@@ -19,19 +19,21 @@ is unset, Emacs prompts for the human login when you open the inbox.
 
 ## Use
 
-Start with `M-x forge-bot`. These keys apply inside forge-bot buffers.
+Start with `M-x forge-bot` (or directly open a view with
+`M-x forge-bot-statistics`, `M-x forge-bot-notifications`, or
+`M-x forge-bot-admin`). These keys and commands apply inside forge-bot buffers.
 
-| Key | Command |
-| --- | --- |
-| `s` | Open thread status |
-| `S` | Open token and cache statistics |
-| `n` | Open the notification inbox |
-| `a` | Open operator controls |
-| `g` | Refresh the current view |
-| `f` | Search status by issue, PR, or comment URL, group statistics by model, repository, or thread, change inbox recipient, or choose an admin repository |
-| `RET` | Show the selected thread's run history or visit the selected notification |
-| `b` | Visit the selected thread or notification on the forge |
-| `q` | Close the current view |
+| Key | Command | Description |
+| --- | --- | --- |
+| `s` | `forge-bot` | Open thread status |
+| `S` | `forge-bot-statistics` | Open token and cache statistics |
+| `n` | `forge-bot-notifications` | Open the notification inbox |
+| `a` | `forge-bot-admin` | Open operator controls |
+| `g` | `forge-bot-refresh` | Refresh the current view |
+| `f` | `forge-bot-filter` | Search status by issue, PR, or comment URL, group statistics by model, repository, or thread, change inbox recipient, or choose an admin repository |
+| `RET` | `forge-bot-open` | Show the selected thread's run history or visit the selected notification |
+| `b` | `forge-bot-browse` | Visit the selected thread or notification on the forge |
+| `q` | `quit-window` | Close the current view |
 
 Visible status, active run details, statistics, and inbox buffers refresh
 automatically. Set `forge-bot-auto-refresh` to `nil` for manual refresh.
