@@ -1644,6 +1644,26 @@ async fn statistics_page_totals_tokens_by_model_thread_and_repository() {
         "{html}"
     );
     assert!(html.contains("forgejo:shylock/forge-bot:pr:2"), "{html}");
+
+    let response = harness
+        .app
+        .oneshot(
+            Request::builder()
+                .uri("/statistics.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stats: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(stats["models"][0][0], "model-<x>");
+    assert_eq!(stats["models"][0][1]["prompt_tokens"], 1_234_667);
+    assert_eq!(stats["repositories"][0]["cached_tokens"], 1_000_000);
+    assert_eq!(
+        stats["threads"][0]["key"],
+        "forgejo:shylock/forge-bot:issue:1"
+    );
 }
 
 #[tokio::test]
@@ -1727,6 +1747,24 @@ async fn details_show_output_while_the_agent_is_running() {
     let html = body_text(response).await;
     assert!(html.contains("<h3>Live output</h3>"), "{html}");
     assert!(html.contains("live tick"), "{html}");
+
+    let response = harness.app.clone().oneshot(
+        Request::builder()
+            .uri("/status/details.json?key=user%3Adefault%3Aforgejo%3Ashylock%2Fforge-bot%3Aissue%3A1")
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let details: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(details["thread"]["key"], key);
+    assert_eq!(details["thread"]["state"], "running");
+    assert_eq!(details["runs"][0]["job_id"], job_id.to_string());
+    assert!(
+        details["live_output"]
+            .as_str()
+            .unwrap()
+            .contains("live tick")
+    );
 
     for _ in 0..200 {
         if harness.sessions.get(key).unwrap().runs[0]
@@ -3583,7 +3621,11 @@ async fn admin_model_discovery_handles_unsupported_and_failed_catalogs() {
 #[tokio::test]
 async fn admin_rejects_anonymous_invalid_and_disabled_credentials_without_mutation() {
     let dir = tempfile::tempdir().unwrap();
-    let h = harness(dir.path());
+    let h = harness_with(dir.path(), |config| {
+        let user = config.users.get_mut("default").unwrap();
+        user.agent = Some("codex".into());
+        user.agent_model = Some("configured-model".into());
+    });
     h.agents
         .mark_unavailable("custom", Duration::from_secs(3600));
     let before = state_fingerprint(dir.path());
@@ -3622,19 +3664,38 @@ async fn admin_rejects_anonymous_invalid_and_disabled_credentials_without_mutati
     assert_eq!(state_fingerprint(dir.path()), before);
     assert_eq!(h.agents.ordered_names(), ranking);
     assert!(!h.agents.is_available("custom"));
+    for path in ["/admin", "/admin/snapshot"] {
+        let response = h
+            .app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert!(response.headers().contains_key("www-authenticate"));
+    }
     let response = h
         .app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/admin")
+                .uri("/admin/snapshot")
+                .header("authorization", "Bearer test-operator-token")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(response.headers().contains_key("www-authenticate"));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let snapshot: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(snapshot["repository"], "");
+    assert_eq!(snapshot["agents"][0]["priority"], 1);
+    assert_eq!(snapshot["users"][0]["id"], "default");
+    assert_eq!(snapshot["users"][0]["configured_agent"], "codex");
+    assert_eq!(snapshot["users"][0]["configured_model"], "configured-model");
+    assert!(snapshot["users"][0].get("token").is_none());
+    assert!(snapshot["users"][0].get("host_user").is_none());
 
     use base64::Engine;
     let basic = base64::engine::general_purpose::STANDARD.encode("operator:test-operator-token");
@@ -4031,6 +4092,29 @@ async fn admin_rejects_unknown_repository_scopes_without_saving() {
     assert!(html.contains("data-repository=\"owner/projct\""));
     assert!(html.contains("data-reset-user=\"default\""));
     assert!(!html.contains("Save settings"));
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/snapshot?repository=owner/projct")
+                .header("authorization", "Bearer test-operator-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let snapshot: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(snapshot["recovery_users"], json!(["default"]));
+    assert!(
+        snapshot["scope_error"]
+            .as_str()
+            .unwrap()
+            .contains("Check the repository name")
+    );
+    assert!(snapshot.get("users").is_none());
+
     // Follow the reset-only page's action and verify its persisted result.
     let reset = h
         .app

@@ -1,0 +1,63 @@
+# forge-bot for Emacs
+
+Browse thread status, live run output, token statistics, and human notifications
+in Emacs. Operators can also manage agents and running threads.
+
+## Install
+
+Use Emacs 28.1 or newer and a forge-bot server built from this revision or later.
+Run `M-x package-install-file` and select `forge-bot.el/forge-bot.el` from the
+repository. Set the URL to your forge-bot dashboard in your Emacs configuration.
+
+```elisp
+(setq forge-bot-url "https://bot.example.org"
+      forge-bot-recipient "my-forge-login")
+```
+
+The default URL is `http://127.0.0.1:8080`. The recipient is optional. If it
+is unset, Emacs prompts for the human login when you open the inbox.
+
+## Use
+
+Start with `M-x forge-bot`. These keys apply inside forge-bot buffers.
+
+| Key | Command |
+| --- | --- |
+| `s` | Open thread status |
+| `S` | Open token and cache statistics |
+| `n` | Open the notification inbox |
+| `a` | Open operator controls |
+| `g` | Refresh the current view |
+| `f` | Search status by issue, PR, or comment URL, group statistics by model, repository, or thread, change inbox recipient, or choose an admin repository |
+| `RET` | Show the selected thread's run history or visit the selected notification |
+| `b` | Visit the selected thread or notification on the forge |
+| `q` | Close the current view |
+
+Visible status, active run details, statistics, and inbox buffers refresh
+automatically. Set `forge-bot-auto-refresh` to `nil` for manual refresh.
+The inbox shows the server's retained notifications. Browser and mobile Web
+Push subscriptions are managed on the Web UI's Notifications page.
+
+## Operator credentials
+
+When the server enables admin authentication, store the dedicated operator
+token in a file configured in Emacs `auth-sources`, such as `~/.authinfo.gpg`.
+Use the dashboard's host and numeric port.
+
+```text
+machine bot.example.org port 443 login operator password YOUR_ADMIN_TOKEN
+```
+
+Connect to an authenticated dashboard over HTTPS. Admin buttons support
+cooldown resets, ranking changes, termination of active runs, and bot-wide or
+repository-specific adapter, model, and effort settings. Model completion uses
+the server's catalog and accepts a custom ID when needed.
+
+## Tests
+
+Run the client regressions from the repository root.
+
+```sh
+emacs -Q --batch -L forge-bot.el -l forge-bot.el/forge-bot-tests.el \
+  -f ert-run-tests-batch-and-exit
+```

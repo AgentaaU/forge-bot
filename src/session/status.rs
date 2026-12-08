@@ -554,7 +554,7 @@ pub fn render_details(
             if run.finished_at.is_none() {
                 let output = live_output
                     .filter(|output| !output.is_empty())
-                    .map(|output| tail_lines(output, LIVE_OUTPUT_LINES))
+                    .map(recent_live_output)
                     .unwrap_or_else(|| "Waiting for agent output.".to_owned());
                 runs.push_str(&format!(
                     include_str!("../../web/details-live.html"),
@@ -580,6 +580,10 @@ pub fn render_details(
         state = thread.state.label(),
         count = thread.runs,
     )
+}
+
+pub(crate) fn recent_live_output(output: &str) -> String {
+    tail_lines(output, LIVE_OUTPUT_LINES)
 }
 
 /// Escape an arbitrary string for safe interpolation into HTML text or a

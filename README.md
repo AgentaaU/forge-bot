@@ -558,6 +558,9 @@ example `https://forgejo.example.com/owner/repo/pulls/460#issuecomment-10561`)
 to filter the table to that thread. The same filter is available to scripts as
 `GET /status.json?q=<url>`.
 
+The [Emacs package](forge-bot.el/README.md) provides thread status and run
+history, token statistics, a notification inbox, and operator controls in Emacs.
+
 An idle thread is kept for `[session] retention_secs` (default seven days)
 and then evicted from memory and disk, so a bot that runs for a long time does
 not accumulate status until it runs out of memory. A thread with a run in

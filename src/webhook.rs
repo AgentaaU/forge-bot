@@ -68,6 +68,7 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     let admin = Router::new()
         .route("/admin", get(admin_page))
+        .route("/admin/snapshot", get(admin_json))
         .route("/admin/reset-cooldown", post(reset_cooldown))
         .route("/admin/agent-ranking", post(save_agent_ranking))
         .route("/admin/terminate-thread", post(terminate_thread))
@@ -92,8 +93,10 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/status", get(status_page))
         .route("/status/details", get(status_details))
+        .route("/status/details.json", get(status_details_json))
         .route("/status.json", get(status_json))
         .route("/statistics", get(statistics_page))
+        .route("/statistics.json", get(statistics_json))
         .route("/notifications", get(notifications_page))
         .route("/notifications.json", get(notifications_json))
         .route("/notifications.webmanifest", get(notifications_manifest))
@@ -359,23 +362,14 @@ async fn admin_page(
     State(state): State<AppState>,
     Query(scope): Query<AdminScope>,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    if let Err(error) = validate_repository_scope(&state, scope.repository.trim(), None).await {
-        let repository = scope.repository.trim();
+    let repository = scope.repository.trim();
+    if let Err(error) = validate_repository_scope(&state, repository, None).await {
         let mut reset_rows = String::new();
-        if valid_repository(repository) {
-            for (id, user) in &state.config.users {
-                if user.role.is_agent()
-                    && state
-                        .dispatcher
-                        .repository_settings(repository, id)
-                        .is_some()
-                {
-                    let id = status::escape_html(id);
-                    reset_rows.push_str(&format!(
-                        "<li>{id} <button data-reset-user=\"{id}\">Use bot defaults</button></li>"
-                    ));
-                }
-            }
+        for id in recovery_users(&state, repository) {
+            let id = status::escape_html(id);
+            reset_rows.push_str(&format!(
+                "<li>{id} <button data-reset-user=\"{id}\">Use bot defaults</button></li>"
+            ));
         }
         if reset_rows.is_empty() {
             return Err(error);
@@ -388,37 +382,21 @@ async fn admin_page(
         )));
     }
     let mut rows = String::new();
-    let ranked = state.agents.ordered_names();
-    let mut names = ranked.clone();
-    names.extend(
-        state
-            .agents
-            .names()
-            .into_iter()
-            .filter(|name| !ranked.contains(name)),
-    );
-    for name in names {
-        let cooldown = state.agents.cooldown_remaining(&name);
-        let availability = match cooldown {
-            Some(remaining) => format!(
-                "{} ({} seconds remaining)",
-                state
-                    .agents
-                    .unavailable_reason(&name)
-                    .map(|reason| reason.label())
-                    .unwrap_or("unavailable"),
-                remaining.as_secs().saturating_add(1),
-            ),
-            None => "Available".to_owned(),
-        };
-        let priority = ranked.iter().position(|candidate| candidate == &name)
-            .map(|index| format!("<span>{}</span> <button data-move=\"up\">Move up</button> <button data-move=\"down\">Move down</button>", index + 1))
-            .unwrap_or_else(|| "Outside automatic selection".to_owned());
-        let ranked_attribute = if ranked.contains(&name) {
+    for AdminAgent {
+        name,
+        availability,
+        priority,
+        ..
+    } in admin_agents(&state)
+    {
+        let ranked_attribute = if priority.is_some() {
             "data-ranked"
         } else {
             ""
         };
+        let priority = priority
+            .map(|index| format!("<span>{index}</span> <button data-move=\"up\">Move up</button> <button data-move=\"down\">Move down</button>"))
+            .unwrap_or_else(|| "Outside automatic selection".to_owned());
         let name = status::escape_html(&name);
         rows.push_str(&format!(
             include_str!("../web/admin-row.html"),
@@ -428,12 +406,6 @@ async fn admin_page(
             name = name
         ));
     }
-    let repository = scope.repository.trim();
-    let repository = if valid_repository(repository) {
-        repository
-    } else {
-        ""
-    };
     let user_rows = agent_user_rows(&state, repository);
     let thread_rows = running_thread_rows(&state);
     Ok(Html(format!(
@@ -444,6 +416,98 @@ async fn admin_page(
         repository = status::escape_html(repository),
         thread_rows = thread_rows
     )))
+}
+
+fn recovery_users<'a>(state: &'a AppState, repository: &str) -> Vec<&'a str> {
+    if !valid_repository(repository) {
+        return Vec::new();
+    }
+    state
+        .config
+        .users
+        .iter()
+        .filter(|(id, user)| {
+            user.role.is_agent()
+                && state
+                    .dispatcher
+                    .repository_settings(repository, id)
+                    .is_some()
+        })
+        .map(|(id, _)| id.as_str())
+        .collect()
+}
+
+#[derive(serde::Serialize)]
+struct AdminAgent {
+    name: String,
+    availability: String,
+    priority: Option<usize>,
+    effort_levels: &'static [&'static str],
+}
+
+fn admin_agents(state: &AppState) -> Vec<AdminAgent> {
+    let ranked = state.agents.ordered_names();
+    let mut names = ranked.clone();
+    names.extend(
+        state
+            .agents
+            .names()
+            .into_iter()
+            .filter(|name| !ranked.contains(name)),
+    );
+    names
+        .into_iter()
+        .map(|name| {
+            let availability = match state.agents.cooldown_remaining(&name) {
+                Some(remaining) => format!(
+                    "{} ({} seconds remaining)",
+                    state
+                        .agents
+                        .unavailable_reason(&name)
+                        .map(|reason| reason.label())
+                        .unwrap_or("unavailable"),
+                    remaining.as_secs().saturating_add(1),
+                ),
+                None => "Available".to_owned(),
+            };
+            AdminAgent {
+                effort_levels: admin_effort_levels(&state.agents, &name),
+                priority: ranked
+                    .iter()
+                    .position(|candidate| candidate == &name)
+                    .map(|index| index + 1),
+                name,
+                availability,
+            }
+        })
+        .collect()
+}
+
+/// Operator snapshot for clients that use the existing JSON mutation routes.
+async fn admin_json(State(state): State<AppState>, Query(scope): Query<AdminScope>) -> Response {
+    let repository = scope.repository.trim();
+    if let Err(error) = validate_repository_scope(&state, repository, None).await {
+        let users = recovery_users(&state, repository);
+        if users.is_empty() {
+            return error.into_response();
+        }
+        return fresh(Json(json!({
+            "repository": repository,
+            "scope_error": error.1.trim(),
+            "recovery_users": users,
+        })));
+    }
+    let threads = match running_threads(&state) {
+        Ok(threads) => threads,
+        Err(error) => return thread_status_error(error).into_response(),
+    };
+    fresh(Json(json!({
+        "repository": repository,
+        "capacity": worker_capacity_summary(&state.dispatcher.capacity()),
+        "agents": admin_agents(&state),
+        "users": admin_users(&state, repository),
+        "threads": threads,
+    })))
 }
 
 #[derive(serde::Deserialize)]
@@ -586,116 +650,155 @@ async fn agent_models(
 /// the cap only bounds what a single request can store.
 const MAX_MODEL_LEN: usize = 200;
 
-/// One row per configured agent user, with its current overrides and the
-/// controls to change them. Human recipients never run an agent, so they are
-/// left out.
-fn agent_user_rows(state: &AppState, repository: &str) -> String {
-    let mut rows = String::new();
+#[derive(Default, serde::Serialize)]
+struct AdminUser {
+    id: String,
+    agent: Option<String>,
+    default_agent: String,
+    configured_agent: String,
+    configured_model: Option<String>,
+    model: Option<String>,
+    models: std::collections::BTreeSet<String>,
+    effort: Option<String>,
+}
+
+/// Only expose the adapter and model settings needed for the operator controls.
+fn admin_users(state: &AppState, repository: &str) -> Vec<AdminUser> {
     let reported_models = state.dispatcher.reported_models();
+    let default_agent = state.agents.default_name();
+    let mut rows = Vec::new();
     for (id, user) in &state.config.users {
         if !user.role.is_agent() {
             continue;
         }
-        let agent = state
-            .dispatcher
-            .repository_agent(repository, id)
-            .or_else(|| user.agent.clone())
-            .unwrap_or_else(|| state.agents.default_name().to_owned());
+        let configured = user.agent.as_deref().unwrap_or(&default_agent);
+        let bot_agent = state.dispatcher.user_agent(id);
+        let default = if repository.is_empty() {
+            configured
+        } else {
+            bot_agent.as_deref().unwrap_or(configured)
+        };
+        let current = state.dispatcher.repository_agent(repository, id);
+        let agent = current.as_deref().unwrap_or(default);
         let settings = state
             .dispatcher
             .repository_settings(repository, id)
             .unwrap_or_else(|| state.dispatcher.user_settings(id));
-        let settings = if settings.agent.as_ref() == Some(&agent) {
+        let settings = if settings.agent.as_deref() == Some(agent) {
             settings
         } else {
             UserAgentSettings::default()
         };
-        let levels = admin_effort_levels(&state.agents, &agent);
+        let models = state
+            .config
+            .users
+            .iter()
+            .filter(|(_, candidate)| candidate.role.is_agent())
+            .flat_map(|(candidate_id, candidate)| {
+                let configured = candidate.agent.as_deref().unwrap_or(&default_agent);
+                let selected = state.dispatcher.user_agent(candidate_id);
+                let effective = selected.as_deref().unwrap_or(configured);
+                [
+                    candidate
+                        .agent_model
+                        .clone()
+                        .filter(|_| configured == agent),
+                    (effective == agent)
+                        .then(|| {
+                            let settings = state.dispatcher.user_settings(candidate_id);
+                            (settings.agent.as_deref() == Some(effective))
+                                .then_some(settings.model)
+                                .flatten()
+                        })
+                        .flatten(),
+                ]
+            })
+            .flatten()
+            .chain(
+                reported_models
+                    .iter()
+                    .filter(|(reporting_agent, _)| reporting_agent == agent)
+                    .map(|(_, model)| model.clone()),
+            )
+            .chain(settings.model.iter().cloned())
+            .filter(|model| !model.is_empty())
+            .collect();
+        rows.push(AdminUser {
+            id: id.clone(),
+            default_agent: default.to_owned(),
+            configured_agent: configured.to_owned(),
+            configured_model: user.agent_model.clone(),
+            agent: current,
+            model: settings.model,
+            models,
+            effort: settings.effort,
+        });
+    }
+    rows
+}
+
+fn agent_user_rows(state: &AppState, repository: &str) -> String {
+    let mut rows = String::new();
+    for user in admin_users(state, repository) {
+        let agent = user.agent.as_deref().unwrap_or(&user.default_agent);
+        let levels = admin_effort_levels(&state.agents, agent);
+        let mut agent_options = format!(
+            "<option value=\"\"{} data-effort-levels=\"{}\">Configured default ({})</option>",
+            if user.agent.is_none() {
+                " selected"
+            } else {
+                ""
+            },
+            admin_effort_levels(&state.agents, &user.default_agent).join(" "),
+            status::escape_html(&user.default_agent),
+        );
+        for name in state.agents.names() {
+            let selected = if user.agent.as_deref() == Some(&name) {
+                " selected"
+            } else {
+                ""
+            };
+            agent_options.push_str(&format!(
+                "<option value=\"{}\"{selected} data-effort-levels=\"{}\">{}</option>",
+                status::escape_html(&name),
+                admin_effort_levels(&state.agents, &name).join(" "),
+                status::escape_html(&name),
+            ));
+        }
         rows.push_str(&format!(
             include_str!("../web/admin-user-row.html"),
-            user = status::escape_html(id),
-            agent_options = {
-                let current = state.dispatcher.repository_agent(repository, id);
-                let default_agent = state.agents.default_name();
-                let bot_agent = state.dispatcher.user_agent(id);
-                let configured = if repository.is_empty() { user.agent.as_deref() } else { bot_agent.as_deref().or(user.agent.as_deref()) }.unwrap_or(&default_agent);
-                let mut options = format!(
-                    "<option value=\"\"{} data-effort-levels=\"{}\">Configured default ({})</option>",
-                    if current.is_none() { " selected" } else { "" },
-                    admin_effort_levels(&state.agents, configured).join(" "),
-                    status::escape_html(configured)
-                );
-                for name in state.agents.names() {
-                    options.push_str(&format!(
-                        "<option value=\"{}\"{} data-effort-levels=\"{}\">{}</option>",
-                        status::escape_html(&name),
-                        if current.as_deref() == Some(&name) {
-                            " selected"
-                        } else {
-                            ""
-                        },
-                        admin_effort_levels(&state.agents, &name).join(" "),
-                        status::escape_html(&name)
-                    ));
-                }
-                options
-            },
-            model_options = model_options(
-                settings.model.as_deref(),
-                user.agent_model.as_deref().filter(|_| user.agent.as_deref().unwrap_or(&state.agents.default_name()) == agent),
-                state.config.users.iter().filter(|(_, candidate)| candidate.role.is_agent())
-                    .flat_map(|(candidate_id, candidate)| {
-                        let default_agent = state.agents.default_name();
-                        let configured = candidate.agent.as_deref().unwrap_or(&default_agent);
-                        let effective = state.dispatcher.user_agent(candidate_id).unwrap_or_else(|| configured.to_owned());
-                        [
-                            (configured == agent).then(|| candidate.agent_model.clone()).flatten(),
-                            (effective == agent).then(|| {
-                                let settings = state.dispatcher.user_settings(candidate_id);
-                                (settings.agent.as_deref() == Some(effective.as_str())).then_some(settings.model).flatten()
-                            }).flatten(),
-                        ]
-                    }).flatten()
-                    .chain(
-                        reported_models
-                            .iter()
-                            .filter(|(reporting_agent, _)| reporting_agent == &agent)
-                            .map(|(_, model)| model.clone())
-                    ),
-            ),
+            user = status::escape_html(&user.id),
+            agent_options = agent_options,
+            model_options = model_options(&user),
             effort_disabled = if levels.is_empty() { " disabled" } else { "" },
-            effort_options = effort_options(settings.effort.as_deref(), levels),
+            effort_options = effort_options(user.effort.as_deref(), levels),
         ));
     }
     rows
 }
 
-/// Model choices come from this adapter's configuration and reported runs,
-/// never a hardcoded provider catalog. Merely rendering them selects no model.
-fn model_options(
-    current: Option<&str>,
-    configured: Option<&str>,
-    known: impl IntoIterator<Item = String>,
-) -> String {
-    let default_label = configured
+fn model_options(user: &AdminUser) -> String {
+    let agent = user.agent.as_deref().unwrap_or(&user.default_agent);
+    let default_label = user
+        .configured_model
+        .as_ref()
+        .filter(|_| agent == user.configured_agent)
         .map(|model| format!("Configured default ({model})"))
         .unwrap_or_else(|| "Agent default".to_owned());
     let mut options = format!(
         "<option value=\"\"{}>{}</option>",
-        if current.is_none() { " selected" } else { "" },
+        if user.model.is_none() {
+            " selected"
+        } else {
+            ""
+        },
         status::escape_html(&default_label),
     );
-    let models: std::collections::BTreeSet<_> = known
-        .into_iter()
-        .chain(current.map(str::to_owned))
-        .chain(configured.map(str::to_owned))
-        .filter(|model| !model.is_empty())
-        .collect();
-    for model in models {
-        let escaped = status::escape_html(&model);
+    for model in &user.models {
+        let escaped = status::escape_html(model);
         options.push_str(&format!(
             "<option value=\"{escaped}\"{}>{escaped}</option>",
-            if current == Some(model.as_str()) {
+            if user.model.as_ref() == Some(model) {
                 " selected"
             } else {
                 ""
@@ -737,10 +840,16 @@ fn effort_options(current: Option<&str>, levels: &[&str]) -> String {
     options
 }
 
+fn running_threads(state: &AppState) -> crate::error::Result<Vec<status::ThreadStatus>> {
+    let mut threads = state.dispatcher.threads()?;
+    threads.retain(|thread| thread.state == ThreadState::Running);
+    Ok(threads)
+}
+
 /// One row per thread with an agent run in flight, each with a terminate
 /// button keyed by the thread's conversation key.
 fn running_thread_rows(state: &AppState) -> String {
-    let threads = match state.dispatcher.threads() {
+    let threads = match running_threads(state) {
         Ok(threads) => threads,
         Err(error) => {
             tracing::warn!(%error, "failed to list threads for the admin page");
@@ -749,10 +858,7 @@ fn running_thread_rows(state: &AppState) -> String {
     };
     let now = chrono::Utc::now();
     let mut rows = String::new();
-    for thread in threads
-        .iter()
-        .filter(|thread| thread.state == ThreadState::Running)
-    {
+    for thread in &threads {
         let number = thread.number.map(|n| format!(" #{n}")).unwrap_or_default();
         let since = thread
             .running_since
@@ -957,33 +1063,60 @@ async fn status_details(
     State(state): State<AppState>,
     Query(query): Query<DetailsQuery>,
 ) -> Response {
-    match state.dispatcher.threads() {
-        Ok(threads) => match threads.iter().find(|thread| thread.key == query.key) {
-            Some(thread) => {
-                let session = state.dispatcher.session(&query.key);
-                let live_output = session
-                    .as_ref()
-                    .and_then(|session| session.runs.last())
-                    .filter(|run| run.finished_at.is_none())
-                    .and_then(|run| state.dispatcher.live_output(run.job_id))
-                    .map(|output| output.text());
-                fresh_html(status::render_details(
-                    thread,
-                    session.as_ref(),
-                    live_output.as_deref(),
-                ))
-            }
-            None => (StatusCode::NOT_FOUND, "thread not found\n").into_response(),
-        },
-        Err(error) => {
-            tracing::warn!(%error, "failed to build thread status");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to read thread status: {error}\n"),
-            )
-                .into_response()
-        }
+    match thread_details(&state, &query.key) {
+        Ok((thread, session, live_output)) => fresh_html(status::render_details(
+            &thread,
+            session.as_ref(),
+            live_output.as_deref(),
+        )),
+        Err(error) => error.into_response(),
     }
+}
+
+async fn status_details_json(
+    State(state): State<AppState>,
+    Query(query): Query<DetailsQuery>,
+) -> Response {
+    match thread_details(&state, &query.key) {
+        Ok((thread, session, live_output)) => fresh(Json(json!({
+            "thread": thread,
+            "runs": session.map(|session| session.runs).unwrap_or_default(),
+            "live_output": live_output.as_deref().map(status::recent_live_output),
+        }))),
+        Err(error) => error.into_response(),
+    }
+}
+
+type ThreadDetails = (
+    status::ThreadStatus,
+    Option<crate::session::Session>,
+    Option<String>,
+);
+
+fn thread_details(state: &AppState, key: &str) -> Result<ThreadDetails, (StatusCode, String)> {
+    let thread = state
+        .dispatcher
+        .threads()
+        .map_err(thread_status_error)?
+        .into_iter()
+        .find(|thread| thread.key == key)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "thread not found\n".to_owned()))?;
+    let session = state.dispatcher.session(key);
+    let live_output = session
+        .as_ref()
+        .and_then(|session| session.runs.last())
+        .filter(|run| run.finished_at.is_none())
+        .and_then(|run| state.dispatcher.live_output(run.job_id))
+        .map(|output| output.text());
+    Ok((thread, session, live_output))
+}
+
+fn thread_status_error(error: BotError) -> (StatusCode, String) {
+    tracing::warn!(%error, "failed to build thread status");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("failed to read thread status: {error}\n"),
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -991,11 +1124,13 @@ struct DetailsQuery {
     key: String,
 }
 
-/// Wrap a status page in a response that is never cached. The pages refresh
-/// themselves every couple of seconds, so a cached copy would keep showing
-/// stale live output even after the agent made progress.
 fn fresh_html(body: String) -> Response {
-    let mut response = Html(body).into_response();
+    fresh(Html(body))
+}
+
+/// Keep live snapshots out of intermediary caches.
+fn fresh(body: impl IntoResponse) -> Response {
+    let mut response = body.into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1005,9 +1140,9 @@ fn fresh_html(body: String) -> Response {
 /// Machine-readable form of the status page, optionally filtered by `q`.
 async fn status_json(State(state): State<AppState>, Query(query): Query<StatusQuery>) -> Response {
     match state.dispatcher.threads() {
-        Ok(threads) => {
-            Json(json!({ "threads": status::search(&threads, query.q.as_deref()) })).into_response()
-        }
+        Ok(threads) => fresh(Json(
+            json!({ "threads": status::search(&threads, query.q.as_deref()) }),
+        )),
         Err(error) => {
             tracing::warn!(%error, "failed to build thread status");
             (
@@ -1021,11 +1156,17 @@ async fn status_json(State(state): State<AppState>, Query(query): Query<StatusQu
 
 /// Prompt-token consumption per thread and repository, split by model.
 async fn statistics_page(State(state): State<AppState>) -> Response {
-    let sessions = state.dispatcher.sessions();
-    let stats = statistics::build(&sessions, |location| {
+    fresh_html(statistics::render_html(&statistics_snapshot(&state)))
+}
+
+async fn statistics_json(State(state): State<AppState>) -> Response {
+    fresh(Json(statistics_snapshot(&state)))
+}
+
+fn statistics_snapshot(state: &AppState) -> statistics::Statistics {
+    statistics::build(&state.dispatcher.sessions(), |location| {
         state.dispatcher.web_location(location)
-    });
-    fresh_html(statistics::render_html(&stats))
+    })
 }
 
 /// Optional search query for the status routes: a comment or issue/PR URL.
@@ -1081,11 +1222,10 @@ async fn notifications_json(
     let notifier = state.dispatcher.notifier();
     let generation = notifier.generation();
     let notifications = notifier.since(&query.recipient, query.after, query.generation.as_deref());
-    Json(json!({
+    fresh(Json(json!({
         "generation": generation,
         "notifications": notifications,
-    }))
-    .into_response()
+    })))
 }
 
 /// The web app manifest linked from the notification page, so an iOS or
@@ -1421,11 +1561,16 @@ mod tests {
 
     #[test]
     fn model_choices_preserve_defaults_and_escape_and_deduplicate_ids() {
-        let options = model_options(
-            Some("saved"),
-            Some("configured"),
-            ["reported", "reported", "<model\"&>", ""].map(str::to_owned),
-        );
+        let options = model_options(&AdminUser {
+            model: Some("saved".into()),
+            default_agent: "codex".into(),
+            configured_agent: "codex".into(),
+            configured_model: Some("configured".into()),
+            models: ["saved", "configured", "reported", "<model\"&>"]
+                .map(str::to_owned)
+                .into(),
+            ..AdminUser::default()
+        });
         assert!(options.contains("<option value=\"saved\" selected>saved</option>"));
         assert!(options.contains("Configured default (configured)"));
         assert!(options.contains("<option value=\"configured\">configured</option>"));
@@ -1434,7 +1579,10 @@ mod tests {
         assert!(!options.contains("<model"));
         assert_eq!(options.matches(" selected").count(), 1);
 
-        let options = model_options(None, None, ["reported".to_owned()]);
+        let options = model_options(&AdminUser {
+            models: ["reported".to_owned()].into(),
+            ..AdminUser::default()
+        });
         assert!(options.contains("<option value=\"\" selected>Agent default</option>"));
         assert!(!options.contains("value=\"reported\" selected"));
     }
