@@ -17,6 +17,10 @@ repository. Set the URL to your forge-bot dashboard in your Emacs configuration.
 The default URL is `http://127.0.0.1:8080`. The recipient is optional. If it
 is unset, Emacs prompts for the human login when you open the inbox.
 
+If an older server is missing a JSON endpoint for admin, run details, or
+statistics, the Emacs view links to the corresponding browser page. Upgrade
+the server to use these views inside Emacs.
+
 ## Use
 
 Start with `M-x forge-bot` (or directly open a view with

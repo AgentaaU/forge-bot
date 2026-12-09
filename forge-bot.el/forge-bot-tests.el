@@ -3,14 +3,17 @@
 (require 'ert)
 (require 'forge-bot)
 
-(defun forge-bot-test--reply (client &optional keep-alive)
+(defun forge-bot-test--respond (client status body &optional keep-alive header)
   (when (process-live-p client)
-    (let ((body "{\"threads\":[],\"models\":[]}"))
-      (process-send-string
-       client (format "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: %s\r\n\r\n%s"
-                      (string-bytes body) (if keep-alive "keep-alive" "close") body))
-      (unless keep-alive
-        (process-send-eof client)))))
+    (process-send-string
+     client (format "HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: %s\r\n%s\r\n%s"
+                    status (string-bytes body) (if keep-alive "keep-alive" "close")
+                    (if header (concat header "\r\n") "") body))
+    (unless keep-alive
+      (process-send-eof client))))
+
+(defun forge-bot-test--reply (client &optional keep-alive)
+  (forge-bot-test--respond client "200 OK" "{\"threads\":[],\"models\":[]}" keep-alive))
 
 (defun forge-bot-test--read-request (client bytes handle)
   (let ((request (concat (process-get client 'request) bytes))
@@ -69,6 +72,81 @@
       (accept-process-output nil 0.05))
     (should-not forge-bot--request-buffer)
     (should-not forge-bot--request-timer)))
+
+(ert-deftest forge-bot-missing-json-views-link-to-the-browser-dashboard ()
+  (dolist (view '(("/admin/snapshot" "/admin" forge-bot-admin)
+                  ("/statistics.json" "/statistics" forge-bot-statistics)
+                  ("/status/details.json?key=owner%2Frepo" "/status/details?key=owner%2Frepo"
+                   forge-bot--open-view details "owner/repo")))
+    (pcase-let ((`(,endpoint ,browser-path ,command . ,arguments) view))
+      (forge-bot-test--with-http-server
+       (lambda (client request)
+         (should (string-prefix-p (concat "GET " endpoint " ") request))
+         (forge-bot-test--respond client "404 Not Found" ""))
+       (lambda ()
+         (save-window-excursion
+           (apply command arguments)
+           (unwind-protect
+               (progn
+                 (forge-bot-test--wait-for-refresh)
+                 (should (string-match-p "Upgrade the forge-bot server" (buffer-string)))
+                 (let ((button (next-button (point-min)))
+                       opened)
+                   (should button)
+                   (cl-letf (((symbol-function 'browse-url)
+                              (lambda (url) (setq opened url))))
+                     (button-activate button))
+                   (should (equal opened (concat forge-bot-url browser-path)))))
+             (kill-buffer (current-buffer)))))))))
+
+(ert-deftest forge-bot-details-keeps-thread-not-found-error ()
+  (forge-bot-test--with-http-server
+   (lambda (client _request)
+     (forge-bot-test--respond client "404 Not Found" "thread not found"))
+   (lambda ()
+     (with-temp-buffer
+       (forge-bot-page-mode)
+       (setq forge-bot--server forge-bot-url forge-bot--view 'details
+             forge-bot--argument "missing")
+       (forge-bot-refresh)
+       (forge-bot-test--wait-for-refresh)
+       (should (equal header-line-format '(" forge-bot HTTP 404 thread not found")))
+       (should-not (next-button (point-min)))))))
+
+(ert-deftest forge-bot-admin-sends-only-a-configured-operator-token ()
+  (let ((forge-bot--server "http://127.0.0.1:8080"))
+    (dolist (case '((nil nil) ("" nil) ("test-token" "Bearer test-token")))
+      (pcase-let ((`(,token ,expected) case))
+        (cl-letf (((symbol-function 'auth-source-search)
+                   (lambda (&rest _) (list (list :secret token))))
+                  ((symbol-function 'forge-bot--await-response)
+                   (lambda (_url _admin)
+                     (should (equal expected
+                                    (cdr (assoc "Authorization" url-request-extra-headers)))))))
+          (forge-bot--request "/admin/snapshot"))))))
+
+(ert-deftest forge-bot-admin-shows-token-guidance-without-prompting ()
+  (let ((requests 0))
+    (forge-bot-test--with-http-server
+     (lambda (client request)
+       (cl-incf requests)
+       (should (string-prefix-p "GET /admin/snapshot " request))
+       (forge-bot-test--respond client "401 Unauthorized" "" nil
+                                "WWW-Authenticate: Basic realm=\"forge-bot admin\", charset=\"UTF-8\""))
+     (lambda ()
+       (save-window-excursion
+         (cl-letf (((symbol-function 'read-string)
+                    (lambda (&rest _) (ert-fail "HTTP authentication prompted for a username")))
+                   ((symbol-function 'read-passwd)
+                    (lambda (&rest _) (ert-fail "HTTP authentication prompted for a password"))))
+           (forge-bot-admin)
+           (unwind-protect
+               (progn
+                 (forge-bot-test--wait-for-refresh)
+                 (should (equal header-line-format
+                                '(" HTTP 401 from forge-bot. Check the operator token in auth-source")))
+                 (should (= requests 1)))
+             (kill-buffer (current-buffer)))))))))
 
 (ert-deftest forge-bot-refresh-timeout-releases-request-and-allows-retry ()
   (forge-bot-test--with-delayed-response

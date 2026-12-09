@@ -53,6 +53,9 @@
 (defvar-local forge-bot--timer nil)
 (defvar-local forge-bot--request-buffer nil)
 (defvar-local forge-bot--request-timer nil)
+(defvar-local forge-bot--admin-request nil)
+
+(define-error 'forge-bot--missing-endpoint "forge-bot HTTP 404")
 
 (define-derived-mode forge-bot-table-mode tabulated-list-mode "Forge-Bot"
   "Display forge-bot rows."
@@ -97,7 +100,7 @@
          (token (if (functionp secret) (funcall secret) secret)))
     (when (and token (string-match-p "[[:space:][:cntrl:]]" token))
       (user-error "Invalid forge-bot operator token in auth-source"))
-    token))
+    (unless (equal token "") token)))
 
 (defun forge-bot--response ()
   (unless (and (bound-and-true-p url-http-response-status)
@@ -115,6 +118,8 @@
                          :null-object nil :false-object :false))
      ((= code 401)
       (error "HTTP 401 from forge-bot. Check the operator token in auth-source"))
+     ((and (= code 404) (string-empty-p (string-trim body)))
+      (signal 'forge-bot--missing-endpoint nil))
      (t
       (error "forge-bot HTTP %d%s" code
              (if (or (string-empty-p (string-trim body))
@@ -136,24 +141,30 @@ With CALLBACK, return the retrieval buffer and handle the response there."
           (append '(("Accept" . "application/json")
                     ("Cache-Control" . "no-cache"))
                   (when payload '(("Content-Type" . "application/json")))
-                  (when admin
-                    (list (cons "Authorization"
-                                (if-let* ((token (forge-bot--token)))
-                                    (concat "Bearer " token)
-                                  "Bearer"))))))
+                  (when-let* ((token (and admin (forge-bot--token))))
+                    (list (cons "Authorization" (concat "Bearer " token))))))
          (url-max-redirections 0)
          (url-automatic-caching nil))
     (if callback
-        (forge-bot--start-request url callback)
-      (forge-bot--await-response url))))
+        (forge-bot--start-request url callback admin)
+      (forge-bot--await-response url admin))))
 
-(defun forge-bot--start-request (url callback)
+(defun forge-bot--start-request (url callback admin)
   (let* ((url-asynchronous t)
          (buffer (url-retrieve url callback nil t t)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (setq-local url-max-redirections 0))
+        (setq-local url-max-redirections 0
+                    forge-bot--admin-request admin))
       buffer)))
+
+(defun forge-bot--handle-authentication (handle proxy)
+  ;; Return t to deliver the original 401 to the callback without a retry.
+  (if (and forge-bot--admin-request (not proxy))
+      t
+    (funcall handle proxy)))
+
+(advice-add 'url-http-handle-authentication :around #'forge-bot--handle-authentication)
 
 (defun forge-bot--dispose-request (buffer)
   (when (buffer-live-p buffer)
@@ -167,10 +178,11 @@ With CALLBACK, return the retrieval buffer and handle the response there."
     (when (buffer-live-p buffer)
       (kill-buffer buffer))))
 
-(defun forge-bot--await-response (url)
+(defun forge-bot--await-response (url admin)
   (let* ((response nil)
          (deadline (+ (float-time) forge-bot-request-timeout))
-         (request (forge-bot--start-request url (lambda (_) (setq response (current-buffer))))))
+         (request (forge-bot--start-request url (lambda (_) (setq response (current-buffer)))
+                                            admin)))
     (unless request
       (error "Could not reach forge-bot"))
     (unwind-protect
@@ -215,6 +227,23 @@ With CALLBACK, return the retrieval buffer and handle the response there."
   (setq header-line-format
         (list (format " %s" (error-message-string error)))))
 
+(defun forge-bot--missing-view (error)
+  (let ((path (pcase forge-bot--view
+                ('admin (forge-bot--query "/admin" "repository" forge-bot--argument))
+                ('details (forge-bot--query "/status/details" "key" forge-bot--argument))
+                ('statistics "/statistics"))))
+    (if path
+        (let ((inhibit-read-only t))
+          (setq forge-bot--snapshot nil
+                header-line-format nil)
+          (erase-buffer)
+          (insert "Upgrade the forge-bot server to use this view in Emacs.\n\n")
+          (let ((start (point)))
+            (forge-bot--button "Open in browser" #'browse-url (concat forge-bot--server path))
+            (insert "\n")
+            (goto-char start)))
+      (forge-bot--refresh-error error))))
+
 (defun forge-bot--refreshed (target status)
   (let ((response (current-buffer)))
     (unwind-protect
@@ -231,6 +260,7 @@ With CALLBACK, return the retrieval buffer and handle the response there."
                                 (forge-bot--response))))
                     (setq forge-bot--snapshot data)
                     (forge-bot--render))
+                (forge-bot--missing-endpoint (forge-bot--missing-view error))
                 (error (forge-bot--refresh-error error))))))
       (forge-bot--dispose-request response))))
 
