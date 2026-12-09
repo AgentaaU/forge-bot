@@ -619,6 +619,12 @@ impl PiRpcClient {
             Ok(Some(text)) if !text.trim().is_empty() => text,
             _ => streamed,
         };
+        if is_text_tool_call(&text) {
+            return Err(BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: "pi ended with an unexecuted tool call in its response".into(),
+            });
+        }
         if usage.prompt_tokens == 0 {
             usage = streamed_usage;
         }
@@ -643,6 +649,23 @@ impl PiRpcClient {
             }
         }
     }
+}
+
+/// Some models print a tool call as a Markdown block and report a normal stop.
+/// Only classify a standalone call, since prose can legitimately quote one.
+fn is_text_tool_call(text: &str) -> bool {
+    let Some((opening, body)) = text.trim().split_once('\n') else {
+        return false;
+    };
+    let Some((payload, closing)) = body.rsplit_once('\n') else {
+        return false;
+    };
+    opening.trim_end() == "```tool_call"
+        && closing.trim() == "```"
+        && serde_json::from_str::<Value>(payload).is_ok_and(|call| {
+            call["name"].as_str().is_some_and(|name| !name.is_empty())
+                && call["arguments"].is_object()
+        })
 }
 
 /// Read one pi usage object (`input` = cache miss, `cacheRead` = cache hit).

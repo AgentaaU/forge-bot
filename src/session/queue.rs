@@ -5756,6 +5756,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pi_rpc_reports_a_text_tool_call_as_failure() {
+        let tool_call = " ```tool_call\n{\"name\":\"bash\",\"arguments\":{\"command\":\"echo forge-reply\"}}\n```\n";
+        for (final_text, failed) in [
+            (tool_call.to_owned(), true),
+            (
+                format!("Here is a tool call example.\n\n{tool_call}"),
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config(dir.path());
+            config.policy.allow_all = true;
+            config.capacity.fallback = false;
+            config.pi_rpc.command =
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_pi_rpc.py").into();
+            config.pi_rpc.timeout_secs = 5;
+            let result_path = dir.path().join("pi-result");
+            std::fs::write(&result_path, &final_text).unwrap();
+            config
+                .pi_rpc
+                .env
+                .insert("FAKE_PI_RESULT".into(), result_path.display().to_string());
+            let config = Arc::new(config);
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let api = Arc::new(RecordingForgeApi::default());
+            let dispatcher = Dispatcher::new(
+                config.clone(),
+                Arc::new(AgentRegistry::from_config(&config)),
+                sessions.clone(),
+                api.clone(),
+                Policy::new(&config.policy),
+            )
+            .unwrap();
+            let message = message("o/r");
+            dispatcher
+                .submit(
+                    message.clone(),
+                    Mention {
+                        model: None,
+                        effort: None,
+                        agent: Some("pi-rpc".into()),
+                        message: "go".into(),
+                    },
+                    "pi-rpc",
+                )
+                .await
+                .unwrap();
+            wait_for_drain(&sessions).await;
+
+            let session = sessions
+                .get(&SessionStore::key(&message, Some("default")))
+                .unwrap();
+            let run = &session.runs[0];
+            assert_eq!(run.success, Some(!failed), "{run:?}");
+            let comments = api.comments();
+            if failed {
+                assert!(
+                    run.summary
+                        .as_deref()
+                        .unwrap()
+                        .contains("unexecuted tool call")
+                );
+                let [(location, comment)] = comments.as_slice() else {
+                    panic!("expected a single failure reply: {comments:?}");
+                };
+                assert_eq!(location, &message.location);
+                assert!(comment.contains("Agent **pi-rpc** ❌ failed"), "{comment}");
+                assert!(!comment.contains("echo forge-reply"), "{comment}");
+            } else {
+                assert_eq!(run.summary.as_deref(), Some(final_text.as_str()));
+                assert!(comments.is_empty(), "{comments:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn failure_is_reported_when_fallback_is_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = capacity_config(dir.path());
