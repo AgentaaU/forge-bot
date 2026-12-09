@@ -67,3 +67,6 @@ Run the client regressions from the repository root.
 emacs -Q --batch -L forge-bot.el -l forge-bot.el/forge-bot-tests.el \
   -f ert-run-tests-batch-and-exit
 ```
+
+The two header redisplay tests require a graphical frame. Start Emacs
+with the test file loaded and run `M-x ert RET t RET` to include them.

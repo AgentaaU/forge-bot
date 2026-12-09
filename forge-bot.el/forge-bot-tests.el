@@ -289,4 +289,104 @@
           (should (equal (alist-get 'model saved) expected-override))
           (should (equal (alist-get 'effort saved) "high")))))))
 
+(defun forge-bot-test--render-status ()
+  (forge-bot-table-mode)
+  (setq forge-bot--view 'status
+        forge-bot--snapshot
+        '((threads ((state . "running") (repository . "thread-name")
+                    (worker . "worker-name")))))
+  (forge-bot--render))
+
+(ert-deftest forge-bot-table-header-clips-titles ()
+  (save-window-excursion
+    (with-temp-buffer
+      (forge-bot-test--render-status)
+      (set-window-buffer nil (current-buffer))
+      ;; Exercise the native header format for this Emacs release.
+      (let ((source forge-bot--header-source)
+            (tail " Agent Model Effort Cache hit Queued Runs Updated Last result"))
+        (dolist (case '((10 . "Thread Worker")
+                        (13 . "ead Worker")
+                        (47 . "Worker")))
+          (set-window-hscroll nil (car case))
+          (let* ((header (forge-bot--header-line))
+                 (titles (if (stringp header) header (nth 2 header))))
+            (should (equal (string-join (split-string titles) " ")
+                           (concat (cdr case) tail)))))
+        (set-window-hscroll nil 0)
+        (should (eq (forge-bot--header-line) source))))))
+
+(defun forge-bot-test--screen-text (window column width &optional body)
+  "Read WIDTH displayed characters from COLUMN in WINDOW's header or BODY."
+  (let* ((frame (window-frame window))
+         (cell (frame-char-width frame))
+         (y (+ (/ (frame-char-height frame) 2)
+               (if body (window-header-line-height window) 0))))
+    (apply #'string
+           (cl-loop for col from column below (+ column width)
+                    for pos = (posn-at-x-y (+ (* col cell) (/ cell 4)) y window)
+                    collect
+                    (if body
+                        (char-after (posn-point pos))
+                      (pcase (posn-string pos)
+                        (`(,string . ,index) (aref string index))
+                        (_ ?\s)))))))
+
+(defun forge-bot-test--check-rendered-column (window column heading value)
+  (should (equal (forge-bot-test--screen-text window column (length heading))
+                 heading))
+  (should (equal (forge-bot-test--screen-text window column (length value) t)
+                 value)))
+
+(ert-deftest forge-bot-table-header-tracks-horizontal-scroll ()
+  (skip-unless (display-graphic-p))
+  (save-window-excursion
+    (delete-other-windows)
+    (with-temp-buffer
+      (forge-bot-test--render-status)
+      (set-window-buffer nil (current-buffer))
+      (dolist (case '((10 0 "Thread" "thread-name")
+                      (13 0 "ead" "ead-name")
+                      (13 34 "Worker" "worker-name")
+                      (47 0 "Worker" "worker-name")
+                      (0 0 "State" "running")
+                      (0 10 "Thread" "thread-name")))
+        (pcase-let ((`(,scroll ,column ,heading ,value) case))
+          (set-window-hscroll nil scroll)
+          (redisplay t)
+          (forge-bot-test--check-rendered-column (selected-window) column heading value))))))
+
+(ert-deftest forge-bot-table-header-is-derived-per-window ()
+  (skip-unless (display-graphic-p))
+  (save-window-excursion
+    (delete-other-windows)
+    (with-temp-buffer
+      (forge-bot-test--render-status)
+      (let* ((top (selected-window))
+             (bottom (split-window-below))
+             (source forge-bot--header-source)
+             (titles (if (stringp source) source (nth 2 source)))
+             (original (copy-sequence titles)))
+        (set-window-buffer top (current-buffer))
+        (set-window-buffer bottom (current-buffer))
+        (set-window-hscroll top 3)
+        (set-window-hscroll bottom 0)
+        (dolist (selected (list top bottom))
+          (with-selected-window selected
+            (force-mode-line-update t)
+            (redisplay t)
+            (forge-bot-test--check-rendered-column top 0 "te" "ning")
+            (forge-bot-test--check-rendered-column top 7 "Thread" "thread-name")
+            (forge-bot-test--check-rendered-column bottom 0 "State" "running")
+            (forge-bot-test--check-rendered-column bottom 10 "Thread" "thread-name")))
+        (should (eq source forge-bot--header-source))
+        (should (equal-including-properties titles original))
+        ;; Sorting rebuilds the header, including the indicator and buttons.
+        (with-selected-window top
+          (tabulated-list-sort 1)
+          (set-window-hscroll top 3)
+          (redisplay t)
+          (forge-bot-test--check-rendered-column top 7 "Thread" "thread-name")
+          (forge-bot-test--check-rendered-column bottom 10 "Thread" "thread-name"))))))
+
 ;;; forge-bot-tests.el ends here

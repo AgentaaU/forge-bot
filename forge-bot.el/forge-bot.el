@@ -57,6 +57,65 @@
 
 (define-error 'forge-bot--missing-endpoint "forge-bot HTTP 404")
 
+(defvar-local forge-bot--header-source nil
+  "Original header built by `tabulated-list-init-header'.")
+
+(defun forge-bot--scroll-header (header hscroll &optional indent)
+  "Clip HEADER by HSCROLL columns, keeping INDENT fixed.
+INDENT is the line-number width included in Emacs 28's absolute
+alignments.  Newer Emacs keeps it in `header-line-indent-width'."
+  (let ((pos 0)
+        (column 0)
+        parts)
+    (while (< pos (length header))
+      (let* ((end (next-single-property-change pos 'display header (length header)))
+             (display (get-text-property pos 'display header))
+             (align (and (eq (car-safe display) 'space)
+                         (plist-get (cdr display) :align-to))))
+        (if align
+            (setq column (if indent (round (- align indent)) (nth 2 align)))
+          (let* ((title (substring header pos end))
+                 (width (string-width title))
+                 (clip (max 0 (- hscroll column))))
+            (when (< clip width)
+              (let ((start (max 0 (- column hscroll))))
+                (push (propertize
+                       " " 'face 'fixed-pitch 'display
+                       `(space :align-to ,(if indent (+ indent start)
+                                            `(+ header-line-indent-width ,start))))
+                      parts)
+                (push (if (zerop clip) title
+                        (truncate-string-to-width title width clip ?\s))
+                      parts)))
+            (setq column (+ column width))))
+        (setq pos end)))
+    (apply #'concat (nreverse parts))))
+
+(defun forge-bot--header-line ()
+  "Return the table header for the window currently being redisplayed."
+  ;; Emacs temporarily selects the window whose header line it evaluates.
+  (let ((hscroll (window-hscroll)))
+    (cond
+     ((zerop hscroll) forge-bot--header-source)
+     ((stringp forge-bot--header-source)
+      (let* ((display (get-text-property 0 'display forge-bot--header-source))
+             (indent (- (plist-get (cdr display) :align-to)
+                        (max 0 tabulated-list-padding))))
+        (forge-bot--scroll-header forge-bot--header-source hscroll indent)))
+     (t
+      (pcase-let ((`(,prefix ,indent ,header) forge-bot--header-source))
+        (list prefix indent (forge-bot--scroll-header header hscroll)))))))
+
+(defun forge-bot--install-header ()
+  "Use a per-window header after Tabulated List builds a Forge-Bot header."
+  (when (and (derived-mode-p 'forge-bot-table-mode)
+             tabulated-list-use-header-line)
+    (setq forge-bot--header-source header-line-format
+          header-line-format '(:eval (forge-bot--header-line)))))
+
+;; Sorting and resizing also rebuild the header through this function.
+(advice-add 'tabulated-list-init-header :after #'forge-bot--install-header)
+
 (define-derived-mode forge-bot-table-mode tabulated-list-mode "Forge-Bot"
   "Display forge-bot rows."
   (setq-local truncate-lines t)
