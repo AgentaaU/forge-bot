@@ -189,7 +189,7 @@ mentions reuse it while it is idle.
 | Poller never triggers | `poller.enabled = false`, or the token cannot see the repository. Reset `state/poller.json` if a cursor ran ahead. |
 | `failed to spawn pi` (or `agy`) | The agent's `~/.local/bin` is not on the unit `PATH`. The executor prepends it; otherwise set `[pi_rpc] command` to an absolute path. |
 | `No available agent` | The agent binary is missing or the account cannot execute it; check `journalctl -u forge-bot`. |
-| No reply comment | `[reply] result = false`, or the token lacks `write:issue`. |
+| No reply comment | `[reply] result = false`, or the token lacks `write:issue`. If the token was rotated with `fj`, forge-bot retries once from the addressed user's `fj` key store; check the log for `refreshed Forgejo token` and verify that store belongs to the same `host_user`. |
 | Jobs pile up | Raise `[session] workers`, the single cap on concurrent agent runs (pooled `pi-rpc` and one-shot alike). |
 
 ## 8. This environment

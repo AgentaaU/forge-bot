@@ -306,7 +306,13 @@ Every operation for a run uses the addressed user's identity:
 
 * **Token**: the gateway's replies, the credentials exported to the agent, and
   polling use that user's `token`. A non-default user never falls back to the
-  legacy `[forgejo].token`, so `@forge-reviewer` replies as the reviewer.
+  legacy `[forgejo].token`, so `@forge-reviewer` replies as the reviewer. If
+  Forgejo rejects that token, the gateway retries once with the token in the
+  user's `fj` key store (`<host_user home>/.local/share/forgejo-cli/keys.json`),
+  so rotating a credential with `fj auth add-token` also restores the running
+  gateway's status and result replies without a restart. The store token must
+  match the configured `base_url`/`web_url` host; a lone stored host is accepted
+  only for a loopback API URL.
 * **Workspace**: the checkout lives directly in the `host_user`'s home
   (`<home>/<owner__repo-number>`), so users never share a working tree and the
   dropped-privilege process creates and owns the directories it writes. The
