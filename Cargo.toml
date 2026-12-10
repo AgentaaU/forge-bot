@@ -2,6 +2,12 @@
 name = "forge-bot"
 version = "0.1.0"
 edition = "2024"
+description = "A forge-agnostic bot that turns @agent mentions into coding-agent runs"
+readme = "README.md"
+repository = "https://github.com/AgentaaU/forge-bot"
+homepage = "https://agentaau.github.io/forge-bot/"
+keywords = ["forgejo", "github", "gitlab", "coding-agent", "automation"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0.104"
