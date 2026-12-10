@@ -1,6 +1,9 @@
 //! Forgejo / Gitea webhook adapter.
 
+use std::sync::{Arc, Mutex};
+
 use axum::http::HeaderMap;
+use reqwest::{RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 use url::Url;
 
@@ -10,6 +13,7 @@ use crate::forge::{
     ForgeAdapter, ForgeMessage, ReplyTarget, ReviewCommentTarget, linked_issue_ref,
     parse_comment_payload, parse_description_payload, verify_hmac_sha256,
 };
+use crate::forge_api::ForgejoTokenFile;
 use crate::location::ForgeKind;
 
 /// The `X-Forgejo-Event` values that carry a submitted pull-request review.
@@ -36,11 +40,25 @@ pub struct ForgejoAdapter {
     base_url: String,
     secret: Option<Vec<u8>>,
     bot_username: Option<String>,
+    /// Token snapshot from configuration. Kept public for compatibility with
+    /// callers that override it while constructing the adapter.
     pub token: Option<String>,
+    /// Token picked up from the account's `fj` store after an authentication
+    /// failure. It takes precedence over the configured snapshot.
+    refreshed_token: Arc<Mutex<Option<String>>>,
+    /// The addressed account's `fj` key store. A long-running adapter can pick
+    /// up a token rotated after startup instead of rejecting every delivery
+    /// whose enrichment needs the review API.
+    token_file: Option<ForgejoTokenFile>,
 }
 
 impl ForgejoAdapter {
     pub fn new(config: &ForgejoConfig) -> Self {
+        Self::with_token_file(config, None)
+    }
+
+    /// Build an adapter that can refresh a rejected token from `token_file`.
+    pub fn with_token_file(config: &ForgejoConfig, token_file: Option<ForgejoTokenFile>) -> Self {
         Self {
             base_url: config.base_url.trim_end_matches('/').to_owned(),
             secret: config
@@ -49,6 +67,8 @@ impl ForgejoAdapter {
                 .map(|s| s.as_bytes().to_vec()),
             bot_username: config.bot_username.clone(),
             token: config.token.clone(),
+            refreshed_token: Arc::new(Mutex::new(None)),
+            token_file,
         }
     }
 
@@ -58,6 +78,80 @@ impl ForgejoAdapter {
 
     pub fn bot_username(&self) -> Option<&str> {
         self.bot_username.as_deref()
+    }
+
+    /// Replace the token used for webhook enrichment. Build-time callers use
+    /// the default user's token when it differs from the global config.
+    pub fn set_token(&mut self, token: Option<String>) {
+        self.token = token;
+        *self
+            .refreshed_token
+            .lock()
+            .expect("forgejo token mutex poisoned") = None;
+    }
+
+    fn token(&self) -> Option<String> {
+        self.refreshed_token
+            .lock()
+            .expect("forgejo token mutex poisoned")
+            .clone()
+            .or_else(|| self.token.clone())
+    }
+
+    /// Reload a rejected token from the account's CLI store. Returns the new
+    /// token only when it differs from the one already in use, so a broken
+    /// credential cannot cause an endless retry loop.
+    fn refresh_token(&self) -> Option<String> {
+        let token_file = self.token_file.as_ref()?;
+        let token = token_file.load()?;
+        let current = self.token();
+        if current.as_deref() == Some(token.as_str()) {
+            return None;
+        }
+        tracing::warn!(
+            path = %token_file.path.display(),
+            "refreshed Forgejo webhook token after an authentication failure"
+        );
+        *self
+            .refreshed_token
+            .lock()
+            .expect("forgejo token mutex poisoned") = Some(token.clone());
+        Some(token)
+    }
+
+    /// Send a Forgejo API request, retrying once with the account's rotated
+    /// `fj` token when the forge rejects the one cached at startup.
+    async fn send(&self, build: impl Fn(Option<String>) -> RequestBuilder) -> Result<Response> {
+        let mut response = build(self.token()).send().await?;
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) && let Some(token) = self.refresh_token()
+        {
+            response = build(Some(token)).send().await?;
+        }
+        Ok(response)
+    }
+
+    async fn fetch_review_comments(
+        &self,
+        client: &reqwest::Client,
+        reviews_url: &str,
+        review_id: i64,
+    ) -> Result<Vec<Value>> {
+        let url = format!("{reviews_url}/{review_id}/comments");
+        Ok(self
+            .send(|token| {
+                let mut request = client.get(&url);
+                if let Some(token) = token {
+                    request = request.header("Authorization", format!("token {token}"));
+                }
+                request
+            })
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 }
 
@@ -153,8 +247,22 @@ impl ForgeAdapter for ForgejoAdapter {
                     && message.comment_id.is_some()
                     && matches!(message.reply_target, ReplyTarget::Conversation)
             }) {
-                if let Some(target) = self.find_review_reply_target(message).await? {
-                    message.reply_target = target;
+                match self.find_review_reply_target(message).await {
+                    Ok(Some(target)) => message.reply_target = target,
+                    Ok(None) => {}
+                    // Resolving the inline thread is context, not a
+                    // precondition for handling the mention. If the review
+                    // API is temporarily unavailable (for example while a
+                    // rotated token is being picked up), still dispatch the
+                    // comment as a normal PR conversation reply instead of
+                    // failing the whole webhook delivery.
+                    Err(error) => tracing::warn!(
+                        %error,
+                        repository = %message.repository,
+                        number = ?message.number,
+                        comment_id = ?message.comment_id,
+                        "could not resolve review reply target; using the PR conversation"
+                    ),
                 }
             }
             return Ok(());
@@ -202,7 +310,7 @@ impl ForgeAdapter for ForgejoAdapter {
             .timeout(std::time::Duration::from_secs(15))
             .build()?;
         let reviews = if let Some(id) = review["id"].as_i64() {
-            vec![(id, None, self.token.is_some())]
+            vec![(id, None, self.token().is_some())]
         } else {
             let rows = self.review_pages(&client, &url).await?;
             let snapshot = payload
@@ -239,9 +347,7 @@ impl ForgeAdapter for ForgejoAdapter {
                 messages.push(message);
             }
             if has_comments {
-                for comment in
-                    fetch_review_comments(&client, &url, id, self.token.as_deref()).await?
-                {
+                for comment in self.fetch_review_comments(&client, &url, id).await? {
                     if let Some(body) = comment["body"].as_str()
                         && let Some(message) = review_message(&payload, Some(&comment), body)
                     {
@@ -259,26 +365,29 @@ impl ForgejoAdapter {
         &self,
         message: &ForgeMessage,
     ) -> Result<Option<ReplyTarget>> {
-        let (Some(token), Some(number), Some(comment_id)) =
-            (self.token.as_deref(), message.number, message.comment_id)
-        else {
+        let (Some(number), Some(comment_id)) = (message.number, message.comment_id) else {
             return Ok(None);
         };
+        if self.token().is_none() {
+            return Ok(None);
+        }
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()?;
-        let auth = format!("token {token}");
         let base = format!(
             "{}/api/v1/repos/{}/pulls/{number}/reviews",
             self.base_url, message.repository
         );
 
         for page in 1.. {
-            let reviews: Vec<Value> = client
-                .get(&base)
-                .query(&[("limit", 100), ("page", page)])
-                .header("Authorization", &auth)
-                .send()
+            let reviews: Vec<Value> = self
+                .send(|token| {
+                    let mut request = client.get(&base).query(&[("limit", 100), ("page", page)]);
+                    if let Some(token) = token {
+                        request = request.header("Authorization", format!("token {token}"));
+                    }
+                    request
+                })
                 .await?
                 .error_for_status()?
                 .json()
@@ -287,8 +396,9 @@ impl ForgejoAdapter {
                 let Some(review_id) = review.get("id").and_then(Value::as_i64) else {
                     continue;
                 };
-                let comments =
-                    fetch_review_comments(&client, &base, review_id, Some(token)).await?;
+                let comments = self
+                    .fetch_review_comments(&client, &base, review_id)
+                    .await?;
                 if let Some(comment) = comments
                     .iter()
                     .find(|comment| comment.get("id").and_then(Value::as_i64) == Some(comment_id))
@@ -306,11 +416,16 @@ impl ForgejoAdapter {
     async fn review_pages(&self, client: &reqwest::Client, url: &str) -> Result<Vec<Value>> {
         let mut items = Vec::new();
         for page in 1.. {
-            let mut request = client.get(url).query(&[("limit", 50), ("page", page)]);
-            if let Some(token) = &self.token {
-                request = request.header("Authorization", format!("token {token}"));
-            }
-            let response = request.send().await?.error_for_status()?;
+            let response = self
+                .send(|token| {
+                    let mut request = client.get(url).query(&[("limit", 50), ("page", page)]);
+                    if let Some(token) = token {
+                        request = request.header("Authorization", format!("token {token}"));
+                    }
+                    request
+                })
+                .await?
+                .error_for_status()?;
             let next = response
                 .headers()
                 .get("link")
@@ -1189,6 +1304,159 @@ mod tests {
                 line: 301,
                 extra_lines_count: 0,
             })
+        );
+    }
+
+    fn pull_request_comment_payload(comment_id: i64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "action": "created",
+            "issue": {
+                "number": 54,
+                "pull_request": {"url": "x"},
+                "html_url": "http://forge.local/a/b/pulls/54"
+            },
+            "comment": {
+                "id": comment_id,
+                "body": "@shylock-reviewer please review",
+                "html_url": format!("http://forge.local/a/b/pulls/54#issuecomment-{comment_id}"),
+                "user": {"login": "shylock-bot"}
+            },
+            "repository": {"full_name": "a/b"}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn review_lookup_auth_failure_does_not_drop_the_mention() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let body = "stale token";
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let adapter = ForgejoAdapter::new(&ForgejoConfig {
+            base_url: format!("http://{addr}"),
+            token: Some("stale-token".into()),
+            ..Default::default()
+        });
+        let body = pull_request_comment_payload(29081);
+        let headers = headers("issue_comment", None);
+        let mut messages = adapter.parse(&headers, &body).unwrap();
+        adapter
+            .enrich(&mut messages, &headers, &body)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].reply_target, ReplyTarget::Conversation);
+        assert!(messages[0].body.contains("@shylock-reviewer"));
+    }
+
+    #[tokio::test]
+    async fn retries_review_lookup_with_a_rotated_fj_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in [
+                (401u16, "stale"),
+                (200u16, r#"[{"id":111}]"#),
+                (
+                    200u16,
+                    r#"[{"id":456,"path":"src/lib.rs","position":3,"original_position":0}]"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).await.unwrap();
+                requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+                let response = format!(
+                    "HTTP/1.1 {status} STATUS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+            requests
+        });
+
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".local/share/forgejo-cli/keys.json");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            &store,
+            serde_json::json!({
+                "hosts": {
+                    format!("127.0.0.1:{}", addr.port()): {
+                        "type": "Application",
+                        "token": "fresh-token"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let base = format!("http://{addr}");
+        let adapter = ForgejoAdapter::with_token_file(
+            &ForgejoConfig {
+                base_url: base.clone(),
+                token: Some("stale-token".into()),
+                ..Default::default()
+            },
+            Some(ForgejoTokenFile::for_home(home.path(), &base, None)),
+        );
+        let body = pull_request_comment_payload(456);
+        let headers = headers("issue_comment", None);
+        let mut messages = adapter.parse(&headers, &body).unwrap();
+        adapter
+            .enrich(&mut messages, &headers, &body)
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+
+        assert_eq!(
+            messages[0].reply_target,
+            ReplyTarget::ReviewComment(ReviewCommentTarget {
+                review_id: 111,
+                path: "src/lib.rs".into(),
+                line: 3,
+                extra_lines_count: 0,
+            })
+        );
+        assert!(
+            requests[0]
+                .to_lowercase()
+                .contains("authorization: token stale-token"),
+            "unexpected first request: {}",
+            requests[0]
+        );
+        assert!(
+            requests[1]
+                .to_lowercase()
+                .contains("authorization: token fresh-token"),
+            "unexpected retry: {}",
+            requests[1]
+        );
+        assert!(
+            requests[2]
+                .to_lowercase()
+                .contains("authorization: token fresh-token"),
+            "comments request did not use the refreshed token: {}",
+            requests[2]
         );
     }
 }

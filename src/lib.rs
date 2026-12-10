@@ -38,11 +38,12 @@ use tracing_subscriber::EnvFilter;
 use crate::agent::AgentRegistry;
 use crate::config::Config;
 use crate::error::Result;
+use crate::executor::Executor;
 use crate::forge::ForgeAdapter;
 use crate::forge::forgejo::ForgejoAdapter;
 use crate::forge::github::GithubAdapter;
 use crate::forge::gitlab::GitlabAdapter;
-use crate::forge_api::HttpForgeApi;
+use crate::forge_api::{ForgejoTokenFile, HttpForgeApi};
 use crate::policy::Policy;
 use crate::session::{Dispatcher, SessionStore};
 use crate::webhook::AppState;
@@ -62,14 +63,26 @@ pub fn build_adapters(config: &Config) -> HashMap<String, Arc<dyn ForgeAdapter>>
     let mut adapters: HashMap<String, Arc<dyn ForgeAdapter>> = HashMap::new();
 
     if let Some(forgejo) = &config.forges.forgejo {
-        let mut adapter = ForgejoAdapter::new(forgejo);
-        if let Some(token) = config
+        let default_user = config
             .users
             .values()
-            .find(|user| user.role == crate::config::UserRole::Default)
-            .and_then(|user| user.token.as_ref())
-        {
-            adapter.token = Some(token.clone());
+            .find(|user| user.role == crate::config::UserRole::Default);
+        // Webhook enrichment is part of the default user's API work, so it
+        // must use that account's current `fj` token just like the reply
+        // clients do. Resolve its home now so a token rotated after startup
+        // can be picked up without another restart.
+        let token_file = default_user.and_then(|user| {
+            let executor = Executor::from_config(&config.executor).ok()?;
+            let account = executor.account(&user.host_user)?;
+            Some(ForgejoTokenFile::for_home(
+                &account.home,
+                &forgejo.base_url,
+                forgejo.web_url.as_deref(),
+            ))
+        });
+        let mut adapter = ForgejoAdapter::with_token_file(forgejo, token_file);
+        if let Some(token) = default_user.and_then(|user| user.token.as_ref()) {
+            adapter.set_token(Some(token.clone()));
         }
         let adapter: Arc<dyn ForgeAdapter> = Arc::new(adapter);
         adapters.insert("forgejo".into(), adapter.clone());

@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::error::{BotError, Result};
 use crate::executor::Executor;
 use crate::forge::ForgeMessage;
-use crate::forge_api::{ForgeApi, HttpForgeApi};
+use crate::forge_api::{ForgeApi, ForgejoTokenFile, HttpForgeApi};
 use crate::identity::Identities;
 use crate::mention::{Mention, extract_mention_at};
 use crate::notify::{Notifier, RecentComments, delivery_key};
@@ -193,16 +193,23 @@ impl Dispatcher {
         // record replies.
         let mut user_apis: HashMap<String, Arc<dyn ForgeApi>> = HashMap::new();
         if !config.executor.direct {
-            let global_token = config
-                .forges
-                .forgejo
-                .as_ref()
-                .and_then(|forgejo| forgejo.token.clone());
+            let forgejo = config.forges.forgejo.as_ref();
+            let global_token = forgejo.and_then(|forgejo| forgejo.token.clone());
             for user in identities.users() {
                 let token = user
                     .effective_token(global_token.as_deref())
                     .map(str::to_owned);
-                let api = HttpForgeApi::with_forgejo_token((*config).clone(), token)?;
+                let token_file = forgejo.and_then(|forgejo| {
+                    executor.account(&user.host_user).map(|account| {
+                        ForgejoTokenFile::for_home(
+                            &account.home,
+                            &forgejo.base_url,
+                            forgejo.web_url.as_deref(),
+                        )
+                    })
+                });
+                let api =
+                    HttpForgeApi::with_forgejo_credentials((*config).clone(), token, token_file)?;
                 user_apis.insert(user.id.clone(), Arc::new(api));
             }
         }

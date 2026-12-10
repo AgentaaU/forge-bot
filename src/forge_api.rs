@@ -4,9 +4,13 @@
 //! also post comments themselves using the credentials exported into their
 //! environment.
 
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use reqwest::{Method, StatusCode};
+use serde_json::Value;
 use url::Url;
 
 use crate::config::Config;
@@ -66,14 +70,84 @@ pub trait ForgeApi: Send + Sync {
     }
 }
 
+/// The Forgejo token store maintained by the `fj` CLI for one Linux account.
+///
+/// Agents use `fj` to rotate their credentials, so a long-running gateway must
+/// be able to pick up the new token even though it read its configuration at
+/// startup. The store contains no privilege the addressed user does not already
+/// have: it is the same account's Forgejo token.
+#[derive(Debug, Clone)]
+pub struct ForgejoTokenFile {
+    pub(crate) path: PathBuf,
+    hosts: Vec<String>,
+    /// A loopback API URL commonly differs from the public host stored by
+    /// `fj`; only in that case is an otherwise-unmatched single host accepted.
+    allow_single_host: bool,
+}
+
+impl ForgejoTokenFile {
+    /// Locate the `fj` key store in `home` and remember which host names may
+    /// identify this instance. API traffic often uses a loopback base URL while
+    /// `fj` stores the public host, so all configured names are accepted.
+    pub fn for_home(home: &Path, base_url: &str, web_url: Option<&str>) -> Self {
+        let mut hosts = Vec::new();
+        let mut allow_single_host = false;
+        for url in std::iter::once(base_url).chain(web_url) {
+            let Ok(url) = Url::parse(url) else {
+                continue;
+            };
+            if let Some(host) = url.host_str() {
+                hosts.push(host.to_owned());
+                if let Some(port) = url.port() {
+                    hosts.push(format!("{host}:{port}"));
+                }
+                allow_single_host |= host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+            }
+        }
+        Self {
+            path: home.join(".local/share/forgejo-cli/keys.json"),
+            hosts,
+            allow_single_host,
+        }
+    }
+
+    /// Read the token for the matching host, or the only configured host when
+    /// the API URL does not name it.
+    pub(crate) fn load(&self) -> Option<String> {
+        let raw = std::fs::read(&self.path).ok()?;
+        let store: Value = serde_json::from_slice(&raw).ok()?;
+        let hosts = store.get("hosts")?.as_object()?;
+        let token = |entry: &Value| {
+            entry
+                .get("token")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+        };
+        for host in &self.hosts {
+            if let Some(token) = hosts.get(host).and_then(token) {
+                return Some(token);
+            }
+        }
+        (self.allow_single_host && hosts.len() == 1)
+            .then(|| hosts.values().next().and_then(token))
+            .flatten()
+    }
+}
+
 /// A [`ForgeApi`] that posts over HTTP to the supported forges.
 pub struct HttpForgeApi {
     client: reqwest::Client,
     config: Config,
     /// Effective Forgejo/Gitea token for this client. It is set from the
     /// addressed user's own token, so one user never replies with another's
-    /// credential.
-    forgejo_token: Option<String>,
+    /// credential. A successful authentication failure can refresh it from the
+    /// account's `fj` store when one is configured.
+    forgejo_token: Mutex<Option<String>>,
+    forgejo_token_file: Option<ForgejoTokenFile>,
 }
 
 impl HttpForgeApi {
@@ -85,6 +159,16 @@ impl HttpForgeApi {
     /// Build a client that uses `token` for Forgejo/Gitea requests instead of
     /// the global token.
     pub fn with_forgejo_token(config: Config, token: Option<String>) -> Result<Self> {
+        Self::with_forgejo_credentials(config, token, None)
+    }
+
+    /// Build a client that can refresh a rejected token from the addressed
+    /// user's `fj` key store.
+    pub fn with_forgejo_credentials(
+        config: Config,
+        token: Option<String>,
+        token_file: Option<ForgejoTokenFile>,
+    ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("forge-bot/", env!("CARGO_PKG_VERSION")))
@@ -92,8 +176,68 @@ impl HttpForgeApi {
         Ok(Self {
             client,
             config,
-            forgejo_token: token,
+            forgejo_token: Mutex::new(token),
+            forgejo_token_file: token_file,
         })
+    }
+
+    fn forgejo_token(&self) -> Option<String> {
+        self.forgejo_token
+            .lock()
+            .expect("forgejo token mutex poisoned")
+            .clone()
+    }
+
+    /// Reload a rejected token from the account's CLI store. Returns the new
+    /// token only when it differs from the one already in use, so a broken
+    /// credential cannot cause an endless retry loop.
+    fn refresh_forgejo_token(&self) -> Option<String> {
+        let token_file = self.forgejo_token_file.as_ref()?;
+        let token = token_file.load()?;
+        let mut current = self
+            .forgejo_token
+            .lock()
+            .expect("forgejo token mutex poisoned");
+        if current.as_deref() == Some(token.as_str()) {
+            return None;
+        }
+        tracing::warn!(
+            path = %token_file.path.display(),
+            "refreshed Forgejo token after an authentication failure"
+        );
+        *current = Some(token.clone());
+        Some(token)
+    }
+
+    /// Send a Forgejo request with the current token, retrying once with the
+    /// account's rotated `fj` token when the forge rejects the old one.
+    async fn send_forgejo(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, String)> {
+        let build = |token: Option<String>| {
+            let mut request = self.client.request(method.clone(), url);
+            if let Some(body) = &body {
+                request = request.json(body);
+            }
+            if let Some(token) = token {
+                request = request.header("Authorization", format!("token {token}"));
+            }
+            request
+        };
+        let mut response = build(self.forgejo_token()).send().await?;
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) && let Some(token) = self.refresh_forgejo_token()
+        {
+            response = build(Some(token)).send().await?;
+        }
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        Ok((status, text))
     }
 
     /// Replace the body of a Forgejo issue comment.
@@ -116,14 +260,17 @@ impl HttpForgeApi {
             loc.repo,
             comment_id
         );
-        let mut req = self
-            .client
-            .patch(&url)
-            .json(&serde_json::json!({ "body": body }));
-        if let Some(token) = &self.forgejo_token {
-            req = req.header("Authorization", format!("token {token}"));
+        let (status, text) = self
+            .send_forgejo(
+                Method::PATCH,
+                &url,
+                Some(serde_json::json!({ "body": body })),
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(forge_error(status, &text));
         }
-        send(req).await
+        Ok(())
     }
 
     /// Post `body` as a Forgejo issue comment and return its id.
@@ -144,16 +291,13 @@ impl HttpForgeApi {
             loc.repo,
             number
         );
-        let mut req = self
-            .client
-            .post(&url)
-            .json(&serde_json::json!({ "body": body }));
-        if let Some(token) = &self.forgejo_token {
-            req = req.header("Authorization", format!("token {token}"));
-        }
-        let response = req.send().await?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let (status, text) = self
+            .send_forgejo(
+                Method::POST,
+                &url,
+                Some(serde_json::json!({ "body": body })),
+            )
+            .await?;
         if !status.is_success() {
             return Err(forge_error(status, &text));
         }
@@ -181,14 +325,17 @@ impl HttpForgeApi {
             loc.repo,
             number
         );
-        let mut req = self
-            .client
-            .post(&url)
-            .json(&serde_json::json!({ "body": body }));
-        if let Some(token) = &self.forgejo_token {
-            req = req.header("Authorization", format!("token {token}"));
+        let (status, text) = self
+            .send_forgejo(
+                Method::POST,
+                &url,
+                Some(serde_json::json!({ "body": body })),
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(forge_error(status, &text));
         }
-        send(req).await
+        Ok(())
     }
 
     /// Post a reply inside the inline review thread `target` identifies.
@@ -241,19 +388,19 @@ impl HttpForgeApi {
         } else {
             (target.line, 0)
         };
-        let mut req = self.client.post(&url).json(&serde_json::json!({
-            "body": body,
-            "path": target.path,
-            "new_position": new_position,
-            "old_position": old_position,
-            "extra_lines_count": target.extra_lines_count,
-        }));
-        if let Some(token) = &self.forgejo_token {
-            req = req.header("Authorization", format!("token {token}"));
-        }
-        let response = req.send().await?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        let (status, text) = self
+            .send_forgejo(
+                Method::POST,
+                &url,
+                Some(serde_json::json!({
+                    "body": body,
+                    "path": target.path,
+                    "new_position": new_position,
+                    "old_position": old_position,
+                    "extra_lines_count": target.extra_lines_count,
+                })),
+            )
+            .await?;
         if !status.is_success() {
             return Err(forge_error(status, &text));
         }
@@ -352,7 +499,7 @@ impl ForgeApi for HttpForgeApi {
                 "{}/api/v1/repos/{repository}",
                 cfg.base_url.trim_end_matches('/')
             ));
-            if let Some(token) = &self.forgejo_token {
+            if let Some(token) = self.forgejo_token() {
                 request = request.header("Authorization", format!("token {token}"));
             }
             requests.push(request);
@@ -424,11 +571,11 @@ impl ForgeApi for HttpForgeApi {
             cfg.base_url.trim_end_matches('/'),
             message.repository
         );
-        let mut request = self.client.get(url);
-        if let Some(token) = &self.forgejo_token {
-            request = request.header("Authorization", format!("token {token}"));
+        let (status, text) = self.send_forgejo(Method::GET, &url, None).await?;
+        if !status.is_success() {
+            return Err(forge_error(status, &text));
         }
-        let pr: serde_json::Value = request.send().await?.error_for_status()?.json().await?;
+        let pr: serde_json::Value = serde_json::from_str(&text)?;
         Ok(pr
             .pointer("/user/login")
             .and_then(serde_json::Value::as_str)
@@ -1128,6 +1275,189 @@ mod tests {
             requests[1]
         );
         assert!(requests[1].contains("On it. Switching."));
+    }
+
+    fn write_token_store(home: &Path, value: serde_json::Value) {
+        let store = home.join(".local/share/forgejo-cli/keys.json");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(store, value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn token_store_uses_the_configured_or_only_host() {
+        let home = tempfile::tempdir().unwrap();
+        let file = ForgejoTokenFile::for_home(
+            home.path(),
+            "http://127.0.0.1:3000",
+            Some("https://forge.example"),
+        );
+        assert!(file.load().is_none(), "missing store must not be an error");
+
+        write_token_store(
+            home.path(),
+            serde_json::json!({
+                "hosts": {
+                    "127.0.0.1:3000": {"token": "loopback"},
+                    "forge.example": {"token": "public"},
+                }
+            }),
+        );
+        assert_eq!(file.load().as_deref(), Some("loopback"));
+
+        let public = ForgejoTokenFile::for_home(
+            home.path(),
+            "http://other.invalid",
+            Some("https://forge.example"),
+        );
+        assert_eq!(public.load().as_deref(), Some("public"));
+
+        let single = ForgejoTokenFile::for_home(home.path(), "http://127.0.0.1:3000", None);
+        write_token_store(
+            home.path(),
+            serde_json::json!({"hosts": {
+                "elsewhere": {"token": "one"},
+                "another": {"token": "two"},
+            }}),
+        );
+        assert_eq!(single.load(), None, "two hosts need a matching name");
+
+        write_token_store(
+            home.path(),
+            serde_json::json!({"hosts": {"elsewhere": {"token": "only"}}}),
+        );
+        assert_eq!(single.load().as_deref(), Some("only"));
+
+        let public = ForgejoTokenFile::for_home(home.path(), "https://unknown.invalid", None);
+        assert_eq!(
+            public.load(),
+            None,
+            "a public API URL must not borrow an unrelated host's token"
+        );
+
+        write_token_store(
+            home.path(),
+            serde_json::json!({"hosts": {"elsewhere": {"token": ""}}}),
+        );
+        assert!(single.load().is_none());
+
+        std::fs::write(&file.path, "not json").unwrap();
+        assert!(single.load().is_none());
+    }
+
+    #[test]
+    fn refresh_only_replaces_a_changed_token() {
+        let home = tempfile::tempdir().unwrap();
+        let config = config_with(Some(ForgejoConfig::default()), None, None);
+        let without_store =
+            HttpForgeApi::with_forgejo_credentials(config.clone(), Some("old".into()), None)
+                .unwrap();
+        assert!(without_store.refresh_forgejo_token().is_none());
+
+        let file = ForgejoTokenFile::for_home(home.path(), "http://forge.example", None);
+        let api =
+            HttpForgeApi::with_forgejo_credentials(config, Some("old".into()), Some(file.clone()))
+                .unwrap();
+        assert!(
+            api.refresh_forgejo_token().is_none(),
+            "a missing store is not a rotation"
+        );
+
+        write_token_store(
+            home.path(),
+            serde_json::json!({"hosts": {"forge.example": {"token": "old"}}}),
+        );
+        assert!(api.refresh_forgejo_token().is_none());
+
+        write_token_store(
+            home.path(),
+            serde_json::json!({"hosts": {"forge.example": {"token": "new"}}}),
+        );
+        assert_eq!(api.refresh_forgejo_token().as_deref(), Some("new"));
+        assert_eq!(api.forgejo_token().as_deref(), Some("new"));
+        assert!(api.refresh_forgejo_token().is_none());
+    }
+
+    #[tokio::test]
+    async fn retries_with_a_rotated_fj_token_after_an_auth_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for status in [401u16, 200u16] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap();
+                requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+                let body = if status == 200 {
+                    "{\"id\":42}"
+                } else {
+                    "stale"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} STATUS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+            requests
+        });
+
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join(".local/share/forgejo-cli/keys.json");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            &store,
+            serde_json::json!({
+                "hosts": {
+                    "forgejo.example": {
+                        "type": "Application",
+                        "token": "fresh-token"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let base = format!("http://{addr}");
+        let config = config_with(
+            Some(ForgejoConfig {
+                base_url: base.clone(),
+                token: Some("stale-token".into()),
+                ..Default::default()
+            }),
+            None,
+            None,
+        );
+        let api = HttpForgeApi::with_forgejo_credentials(
+            config,
+            Some("stale-token".into()),
+            Some(ForgejoTokenFile::for_home(home.path(), &base, None)),
+        )
+        .unwrap();
+
+        let id = api.reply_tracked(&issue_message(), "On it.").await.unwrap();
+        assert_eq!(id.as_deref(), Some("42"));
+
+        let requests = server.await.unwrap();
+        assert!(
+            requests[0]
+                .to_lowercase()
+                .contains("authorization: token stale-token"),
+            "unexpected first request: {}",
+            requests[0]
+        );
+        assert!(
+            requests[1]
+                .to_lowercase()
+                .contains("authorization: token fresh-token"),
+            "unexpected retry: {}",
+            requests[1]
+        );
+        assert!(requests[1].contains("On it."));
     }
 
     #[tokio::test]
