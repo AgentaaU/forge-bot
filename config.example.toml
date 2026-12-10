@@ -153,7 +153,8 @@ transport = "web_push"
 #
 # Post a bubble to the local pet service (https://forgejo.shylockhg.me/shylock/pet)
 # when an agent finishes or fails and when it mentions a configured human.
-# Leave `url` empty to disable. The pet API listens on loopback by default;
+# Clicking a bubble opens the source forge comment. Leave `url` empty to disable.
+# The pet API listens on loopback by default;
 # set `token` when PET_API_TOKEN is configured there. Both event types are on
 # by default; turn either off without disabling the integration.
 # [pet]

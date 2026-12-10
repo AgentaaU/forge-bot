@@ -160,8 +160,10 @@ Implemented:
   works on Android and iOS over HTTPS). Set `[pet] url` to also show the alert
   as a bubble on the [desktop pet](https://forgejo.shylockhg.me/shylock/pet).
 - [x] Desktop pet alerts: optional outbound `POST /v1/alerts` notifications for
-  human requests and finished or failed agent runs. Delivery is asynchronous
-  and best effort, so a stopped pet never blocks a run or a reply.
+  human requests and finished or failed agent runs. Each alert carries the
+  source forge comment URL, so clicking the bubble opens the AT that triggered
+  it. Delivery is asynchronous and best effort, so a stopped pet never blocks a
+  run or a reply.
 
 Still open (see the issue's roadmap):
 
@@ -706,9 +708,12 @@ Leave `url` empty (the default) to disable the integration. The token is sent
 as `Authorization: Bearer <token>` and is never logged. `FORGE_BOT_PET_URL` and
 `FORGE_BOT_PET_TOKEN` override the file. Alerts are queued and delivered in the
 background with redirects disabled; a stopped or unreachable pet is logged and
-does not affect the webhook, agent run, reply, or `/notifications` log. The
-pet's `POST /v1/alerts` accepts the title, body, severity, source and TTL sent
-by forge-bot; titles and bodies are truncated to the pet's display limits.
+does not affect the webhook, agent run, reply, or `/notifications` log. Each
+alert includes the source forge comment URL, so clicking the bubble opens the
+AT that triggered the notification; a location that is not an absolute HTTP(S)
+URL is omitted rather than rejecting the alert. The pet's `POST /v1/alerts`
+accepts the title, body, severity, source, URL and TTL sent by forge-bot;
+titles and bodies are truncated to the pet's display limits.
 
 ## Trigger syntax
 

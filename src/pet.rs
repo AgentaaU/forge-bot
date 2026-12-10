@@ -3,9 +3,10 @@
 //! The pet exposes a small loopback HTTP API with `POST /v1/alerts`. forge-bot
 //! uses it as an additional, best-effort notification transport: a human
 //! request and a finished or failed agent run both become a speech bubble on
-//! the desktop. The existing `/notifications` log and Web Push delivery remain
-//! authoritative; a pet that is stopped or unreachable must never block a job
-//! or a human notification.
+//! the desktop. Each alert links back to the forge comment that triggered it,
+//! so clicking the bubble opens the source AT. The existing `/notifications` log
+//! and Web Push delivery remain authoritative; a pet that is stopped or
+//! unreachable must never block a job or a human notification.
 //!
 //! Configuration lives in [`crate::config::PetConfig`]. Delivery is queued and
 //! performed in the background, with redirects disabled and a bounded timeout,
@@ -23,9 +24,12 @@ use crate::config::Config;
 use crate::forge::ForgeMessage;
 use crate::notify::Notification;
 
-/// The pet truncates titles to 80 characters and bodies to 1000.
+/// The pet truncates titles to 80 characters and bodies to 1000, and accepts
+/// links only up to 2048 characters.
 const MAX_TITLE: usize = 80;
 const MAX_BODY: usize = 1_000;
+const MAX_URL: usize = 2_048;
+
 /// Bound the background queue; a flood of runs must not grow memory forever.
 const QUEUE_CAPACITY: usize = 64;
 
@@ -46,6 +50,9 @@ pub struct PetAlert {
     pub body: String,
     pub severity: PetSeverity,
     pub source: String,
+    /// Source forge comment, opened when the alert bubble is clicked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     pub ttl_seconds: u64,
 }
 
@@ -64,6 +71,7 @@ impl PetAlert {
             body,
             severity: PetSeverity::Warning,
             source: "forge-bot".into(),
+            url: alert_url(&notification.location),
             ttl_seconds,
         }
     }
@@ -102,6 +110,7 @@ impl PetAlert {
             body: truncate(&body, MAX_BODY),
             severity,
             source: "forge-bot".into(),
+            url: alert_url(message.location.as_str()),
             ttl_seconds,
         }
     }
@@ -238,6 +247,24 @@ pub fn alert_endpoint(value: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+/// Return a forge comment URL the pet can open, if it is a safe HTTP(S) link.
+///
+/// The source location is normally a valid HTTP(S) URL, but the notifier also
+/// accepts arbitrary strings and old entries may predate that guarantee. Omit
+/// unusable links instead of letting the pet reject the whole alert.
+fn alert_url(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > MAX_URL || value.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
 /// Truncate on a character boundary, matching the pet's own display limits.
 fn truncate(value: &str, limit: usize) -> String {
     if value.chars().count() <= limit {
@@ -330,6 +357,10 @@ mod tests {
         assert_eq!(human.title, "alice needs you");
         assert_eq!(human.severity, PetSeverity::Warning);
         assert_eq!(human.source, "forge-bot");
+        assert_eq!(
+            human.url.as_deref(),
+            Some("https://forge.example/owner/repo/issues/3")
+        );
         assert!(human.body.contains("owner/repo"));
         assert!(
             human
@@ -342,6 +373,10 @@ mod tests {
         let alert = PetAlert::run(&message(), "codex", &success, 30);
         assert_eq!(alert.title, "Finished: owner/repo");
         assert_eq!(alert.severity, PetSeverity::Success);
+        assert_eq!(
+            alert.url.as_deref(),
+            Some("https://forge.example/owner/repo/issues/3")
+        );
         assert!(alert.body.contains("codex"));
         assert!(alert.body.contains("all checks passed"));
 
@@ -349,6 +384,10 @@ mod tests {
         let alert = PetAlert::run(&message(), "codex", &failure, 30);
         assert_eq!(alert.title, "Failed: owner/repo");
         assert_eq!(alert.severity, PetSeverity::Error);
+        assert_eq!(
+            alert.url.as_deref(),
+            Some("https://forge.example/owner/repo/issues/3")
+        );
         assert!(alert.body.contains("build broke"));
 
         assert_eq!(
@@ -365,6 +404,33 @@ mod tests {
         );
         assert!(truncate(&"x".repeat(MAX_TITLE + 10), MAX_TITLE).ends_with('…'));
         assert!(truncate(&"y".repeat(MAX_BODY + 10), MAX_BODY).ends_with('…'));
+    }
+
+    #[test]
+    fn includes_only_safe_http_source_urls() {
+        assert_eq!(
+            alert_url("  https://forge.example/o/r/issues/3#issuecomment-9  ").as_deref(),
+            Some("https://forge.example/o/r/issues/3#issuecomment-9")
+        );
+        assert_eq!(
+            alert_url("http://127.0.0.1:3000/o/r/pulls/2").as_deref(),
+            Some("http://127.0.0.1:3000/o/r/pulls/2")
+        );
+        for invalid in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "example.com/o/r/issues/3",
+            "https://example.com/has space",
+        ] {
+            assert_eq!(alert_url(invalid), None, "{invalid}");
+        }
+        let prefix = "https://forge.example/";
+        let max = format!("{prefix}{}", "x".repeat(MAX_URL - prefix.len()));
+        assert_eq!(alert_url(&max).as_deref(), Some(max.as_str()));
+        let long = format!("{max}x");
+        assert_eq!(alert_url(&long), None);
     }
 
     struct Received {
@@ -412,6 +478,10 @@ mod tests {
         assert_eq!(received.body["title"], "alice needs you");
         assert_eq!(received.body["severity"], "warning");
         assert_eq!(received.body["source"], "forge-bot");
+        assert_eq!(
+            received.body["url"],
+            "https://forge.example/owner/repo/issues/3"
+        );
         assert_eq!(received.body["ttl_seconds"], 30);
 
         service.enqueue_run(
@@ -427,6 +497,20 @@ mod tests {
         };
         assert_eq!(received.body["title"], "Finished: owner/repo");
         assert_eq!(received.body["severity"], "success");
+        assert_eq!(
+            received.body["url"],
+            "https://forge.example/owner/repo/issues/3"
+        );
+
+        let mut without_url = PetAlert::run(
+            &message(),
+            "codex",
+            &AgentOutcome::success("done", Duration::from_secs(1)),
+            30,
+        );
+        without_url.url = None;
+        let value = serde_json::to_value(&without_url).unwrap();
+        assert!(value.get("url").is_none());
 
         server.abort();
     }
