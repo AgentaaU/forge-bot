@@ -57,7 +57,8 @@ machine bot.example.org port 443 login operator password YOUR_ADMIN_TOKEN
 Connect to an authenticated dashboard over HTTPS. Admin buttons support
 cooldown resets, ranking changes, termination of active runs, and bot-wide or
 repository-specific adapter, model, and effort settings. Model completion uses
-the server's catalog and accepts a custom ID when needed.
+the server's catalog. Select **Custom model…** to enter an ID that the
+catalog does not list, including for agents without model discovery.
 
 ## Tests
 

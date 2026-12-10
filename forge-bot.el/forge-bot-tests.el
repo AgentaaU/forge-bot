@@ -268,6 +268,7 @@
                        ("Adapter: " adapter-choice)
                        ("Model ID: "
                         (should (member "Default (configured)" options))
+                        (should (member forge-bot--custom-model options))
                         model-choice)
                        ("Reasoning effort: "
                         (should (equal options '("Agent default" "low" "high")))
@@ -288,6 +289,41 @@
              ((name . "other"))))
           (should (equal (alist-get 'model saved) expected-override))
           (should (equal (alist-get 'effort saved) "high")))))))
+
+(ert-deftest forge-bot-model-picker-offers-a-custom-id-without-a-catalog ()
+  (let ((forge-bot--argument "")
+        (model-options nil)
+        (saved nil))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (prompt options &rest _)
+                 (pcase prompt
+                   ("Adapter: " "claude")
+                   ("Model ID: "
+                    (setq model-options options)
+                    forge-bot--custom-model)
+                   (_ (ert-fail (format "Unexpected prompt %s" prompt))))))
+              ((symbol-function 'read-string)
+               (lambda (prompt &rest _)
+                 (should (equal prompt
+                                "Enter the model ID accepted by this agent: "))
+                 "claude-opus-5-5"))
+              ((symbol-function 'forge-bot--request)
+               (lambda (path &rest _)
+                 (should (equal path "/admin/agent-models"))
+                 '((models) (supported . :false))))
+              ((symbol-function 'yes-or-no-p) (lambda (_) t))
+              ((symbol-function 'forge-bot--admin-action)
+               (lambda (path payload _)
+                 (should (equal path "agent-settings"))
+                 (setq saved payload))))
+      (forge-bot--edit-settings
+       '((id . "test") (agent . "claude") (default_agent . "claude")
+         (configured_agent . "claude") (configured_model)
+         (model) (models) (effort))
+       '(((name . "claude")))))
+    (should (member forge-bot--custom-model model-options))
+    (should (equal (alist-get 'agent saved) "claude"))
+    (should (equal (alist-get 'model saved) "claude-opus-5-5"))))
 
 (defun forge-bot-test--render-status ()
   (forge-bot-table-mode)

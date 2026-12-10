@@ -643,10 +643,22 @@ With CALLBACK, return the retrieval buffer and handle the response there."
          (model . "") (effort . "") (reset . t))
        (format "Defaults restored for %s" id)))))
 
+(defconst forge-bot--custom-model "Custom model…"
+  "Completion entry for a model ID outside the agent's catalog.")
+
 (defun forge-bot--choice (prompt options default-label current &optional custom)
-  (let ((choice (completing-read prompt (cons default-label options) nil (not custom)
-                                 nil nil (or current default-label))))
-    (if (equal choice default-label) "" choice)))
+  "Read a choice for PROMPT from OPTIONS.
+DEFAULT-LABEL restores the default, CURRENT is the current value, and
+CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
+  (let* ((choices (append (list default-label) options
+                          (when custom (list forge-bot--custom-model))))
+         (choice (completing-read prompt choices nil (not custom)
+                                  nil nil (or current default-label))))
+    (cond
+     ((equal choice default-label) "")
+     ((and custom (equal choice forge-bot--custom-model))
+      (string-trim (read-string "Enter the model ID accepted by this agent: ")))
+     (t choice))))
 
 (defun forge-bot--default-model (user agent)
   (when (equal agent (alist-get 'configured_agent user))
