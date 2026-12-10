@@ -48,6 +48,8 @@ pub struct Config {
     pub poller: PollerConfig,
     /// Browser notification page options.
     pub notifications: NotificationsConfig,
+    /// Optional outbound alerts to the desktop pet.
+    pub pet: PetConfig,
     /// Explicit agent users, keyed by a stable `user_id`.
     ///
     /// At least one entry is required; the bot no longer runs a single
@@ -74,6 +76,7 @@ impl Default for Config {
             pi_rpc: PiRpcConfig::default(),
             poller: PollerConfig::default(),
             notifications: NotificationsConfig::default(),
+            pet: PetConfig::default(),
             users: BTreeMap::new(),
         }
     }
@@ -164,6 +167,12 @@ impl Config {
         if self.poller.page_limit == 0 {
             self.poller.page_limit = 50;
         }
+        if self.pet.timeout_secs == 0 {
+            self.pet.timeout_secs = 5;
+        }
+        if self.pet.ttl_seconds == 0 {
+            self.pet.ttl_seconds = 30;
+        }
     }
 
     fn apply_env(&mut self) {
@@ -186,6 +195,12 @@ impl Config {
         }
         if let Ok(v) = std::env::var("FORGE_BOT_SESSION_DIR") {
             self.session.dir = PathBuf::from(v);
+        }
+        if let Ok(v) = std::env::var("FORGE_BOT_PET_URL") {
+            self.pet.url = v;
+        }
+        if let Ok(v) = std::env::var("FORGE_BOT_PET_TOKEN") {
+            self.pet.token = Some(v);
         }
 
         if let Some(forgejo) = self.forges.forgejo.as_mut() {
@@ -926,6 +941,42 @@ pub enum NotificationTransport {
     Polling,
 }
 
+/// Options for the optional desktop pet alert transport.
+///
+/// The pet is a separate local service with a small loopback HTTP API. An
+/// empty `url` disables the integration, so existing deployments are unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PetConfig {
+    /// Base URL of the pet alert API, for example `http://127.0.0.1:47831`.
+    /// The full `.../v1/alerts` endpoint is also accepted.
+    pub url: String,
+    /// Optional bearer token sent as `Authorization: Bearer <token>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Abort a delivery attempt after this many seconds.
+    pub timeout_secs: u64,
+    /// How long the pet displays each alert.
+    pub ttl_seconds: u64,
+    /// Alert when an agent run finishes or fails.
+    pub notify_runs: bool,
+    /// Alert when an agent mentions a configured human for help.
+    pub notify_humans: bool,
+}
+
+impl Default for PetConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token: None,
+            timeout_secs: 5,
+            ttl_seconds: 30,
+            notify_runs: true,
+            notify_humans: true,
+        }
+    }
+}
+
 /// Configuration for the polling ingester.
 ///
 /// Forge webhooks are the preferred trigger, but a bot account that is only a
@@ -1055,6 +1106,35 @@ mod tests {
             Some(PathBuf::from("/etc/ssl/certs/ca.pem"))
         );
         assert!(Config::default().notifications.ca_cert_path.is_none());
+    }
+
+    #[test]
+    fn parses_pet_alert_options() {
+        let config: Config = toml::from_str(
+            r#"
+[pet]
+url = "http://127.0.0.1:47831"
+token = "secret"
+timeout_secs = 9
+ttl_seconds = 60
+notify_runs = false
+notify_humans = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.pet.url, "http://127.0.0.1:47831");
+        assert_eq!(config.pet.token.as_deref(), Some("secret"));
+        assert_eq!(config.pet.timeout_secs, 9);
+        assert_eq!(config.pet.ttl_seconds, 60);
+        assert!(!config.pet.notify_runs);
+        assert!(config.pet.notify_humans);
+
+        let default = Config::default().pet;
+        assert!(default.url.is_empty());
+        assert_eq!(default.timeout_secs, 5);
+        assert_eq!(default.ttl_seconds, 30);
+        assert!(default.notify_runs);
+        assert!(default.notify_humans);
     }
 
     #[test]

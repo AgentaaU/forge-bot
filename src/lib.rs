@@ -23,6 +23,7 @@ pub mod identity;
 pub mod location;
 pub mod mention;
 pub mod notify;
+pub mod pet;
 pub mod policy;
 pub mod poller;
 pub mod session;

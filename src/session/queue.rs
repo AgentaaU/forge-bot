@@ -30,6 +30,7 @@ use crate::forge_api::{ForgeApi, HttpForgeApi};
 use crate::identity::Identities;
 use crate::mention::{Mention, extract_mention_at};
 use crate::notify::{Notifier, RecentComments, delivery_key};
+use crate::pet::PetService;
 use crate::policy::Policy;
 use crate::session::status::{self, ThreadStatus};
 use crate::session::{Job, SessionStore, UserAgentSettings};
@@ -61,6 +62,8 @@ struct Inner {
     /// ingesters so both record the same human mentions.
     notifier: Notifier,
     push: Option<Arc<crate::web_push::PushService>>,
+    /// Best-effort alerts to the desktop pet, when configured.
+    pet: Option<Arc<PetService>>,
     /// Bounded set of delivery keys already notified, so a comment seen by both
     /// ingesters (or redelivered) notifies a human only once.
     notified: Mutex<RecentComments>,
@@ -217,6 +220,7 @@ impl Dispatcher {
             user_apis,
             notifier: Notifier::new(),
             push: crate::web_push::PushService::new(&config)?,
+            pet: PetService::new(&config)?,
             notified: Mutex::new(RecentComments::new(1024)),
             accepted: Mutex::new(RecentComments::new(1024)),
             user_agents: Mutex::new(HashMap::new()),
@@ -463,6 +467,11 @@ impl Dispatcher {
         self.inner.push.as_ref()
     }
 
+    /// Best-effort desktop pet alerts, when `[pet] url` is configured.
+    pub fn pet(&self) -> Option<&Arc<PetService>> {
+        self.inner.pet.as_ref()
+    }
+
     /// Record a web-page notification for every configured human an agent
     /// comment mentions.
     ///
@@ -502,7 +511,7 @@ impl Dispatcher {
                 message.location.as_str(),
                 &message.body,
             );
-            if let (Some(id), Some(push)) = (id, &self.inner.push)
+            if let Some(id) = id
                 && let Some(notification) = self
                     .inner
                     .notifier
@@ -510,7 +519,12 @@ impl Dispatcher {
                     .into_iter()
                     .find(|n| n.id == id)
             {
-                push.enqueue(notification);
+                if let Some(push) = &self.inner.push {
+                    push.enqueue(notification.clone());
+                }
+                if let Some(pet) = &self.inner.pet {
+                    pet.enqueue_human(&notification);
+                }
             }
             tracing::info!(
                 notification = ?id,
@@ -2091,6 +2105,9 @@ impl Inner {
     fn persist_outcome(&self, key: &str, job: &Job, agent: &str, outcome: &AgentOutcome) {
         if !outcome.success {
             tracing::warn!(job = %job.id, agent, summary = %outcome.summary, "agent run failed");
+        }
+        if let Some(pet) = &self.pet {
+            pet.enqueue_run(&job.message, agent, outcome);
         }
         if let Some(usage) = outcome.usage {
             match usage.hit_rate() {

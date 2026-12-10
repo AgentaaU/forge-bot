@@ -59,6 +59,14 @@ fn print_summary(config: &Config) -> anyhow::Result<()> {
     let mut names: Vec<_> = forges.keys().cloned().collect();
     names.sort();
     println!("forges:        {}", names.join(", "));
+    if config.pet.url.trim().is_empty() {
+        println!("pet:           disabled");
+    } else {
+        println!(
+            "pet:           {}",
+            forge_bot::pet::alert_endpoint(&config.pet.url)?
+        );
+    }
 
     if names.is_empty() {
         eprintln!("warning: no forges are configured; the server will reject every webhook");

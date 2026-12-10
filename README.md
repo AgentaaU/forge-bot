@@ -157,7 +157,11 @@ Implemented:
   agent. Agents are told to mention one when they need a privilege request,
   an account registration or another human action; `/notifications` turns the
   mention into a browser system notification (service-worker based, so it also
-  works on Android and iOS over HTTPS)
+  works on Android and iOS over HTTPS). Set `[pet] url` to also show the alert
+  as a bubble on the [desktop pet](https://forgejo.shylockhg.me/shylock/pet).
+- [x] Desktop pet alerts: optional outbound `POST /v1/alerts` notifications for
+  human requests and finished or failed agent runs. Delivery is asynchronous
+  and best effort, so a stopped pet never blocks a run or a reply.
 
 Still open (see the issue's roadmap):
 
@@ -226,6 +230,7 @@ most important options:
 | `[reply]` | `ack` defaults to true; the acknowledgement and any fallback notices share one status comment. `result` defaults to false because agents normally reply themselves; set `result = true` to also post completion summaries. Failures always post a brief notice; provider diagnostics stay in server logs and run history. |
 | `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
+| `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs`, `notify_humans`. See [Desktop pet alerts](#desktop-pet-alerts). |
 | `[agents.<name>]` | Per-agent `command`, `args`, `prompt`, `timeout_secs`, `env`. |
 | `[users.<id>]` | Required agent users: `role` (`default` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
 | `[executor]` | cgroup executor settings: `cgroup_root`, `passwd_file`. |
@@ -680,6 +685,31 @@ button for troubleshooting. The notification log is in memory and bounded (the
 newest 1024 entries); the forge comment that mentioned the human remains the
 durable record.
 
+### Desktop pet alerts
+
+The optional [pet](https://forgejo.shylockhg.me/shylock/pet) integration posts
+a speech bubble through its local alert API in addition to the browser
+notifications. It alerts when an agent run finishes or fails and when an agent
+mentions a configured human:
+
+```toml
+[pet]
+url = "http://127.0.0.1:47831" # pet API base; .../v1/alerts is also accepted
+# token = "..."                # if the pet runs with PET_API_TOKEN
+timeout_secs = 5
+ttl_seconds = 30
+notify_runs = true
+notify_humans = true
+```
+
+Leave `url` empty (the default) to disable the integration. The token is sent
+as `Authorization: Bearer <token>` and is never logged. `FORGE_BOT_PET_URL` and
+`FORGE_BOT_PET_TOKEN` override the file. Alerts are queued and delivered in the
+background with redirects disabled; a stopped or unreachable pet is logged and
+does not affect the webhook, agent run, reply, or `/notifications` log. The
+pet's `POST /v1/alerts` accepts the title, body, severity, source and TTL sent
+by forge-bot; titles and bodies are truncated to the pet's display limits.
+
 ## Trigger syntax
 
 ```text
@@ -783,6 +813,7 @@ src/
 ├── location.rs     # URL → normalized ForgeLocation
 ├── mention.rs      # @agent parsing
 ├── policy.rs       # authorization
+├── pet.rs          # optional desktop pet alerts
 ├── workspace.rs    # checkout management
 ├── forge_api.rs    # posting comments back
 └── main.rs         # CLI entry point
