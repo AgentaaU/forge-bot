@@ -293,6 +293,8 @@ mod tests {
         Config {
             pet: PetConfig {
                 url: url.into(),
+                // Run alerts are opt-in, so enable them for the delivery test.
+                notify_runs: true,
                 ..PetConfig::default()
             },
             ..Config::default()
@@ -531,5 +533,13 @@ mod tests {
             "codex",
             &AgentOutcome::failure("boom", Duration::from_secs(1)),
         );
+    }
+
+    #[test]
+    fn default_config_alerts_only_when_an_agent_calls_a_human() {
+        let pet = PetConfig::default();
+        assert!(pet.url.is_empty());
+        assert!(pet.notify_humans);
+        assert!(!pet.notify_runs);
     }
 }

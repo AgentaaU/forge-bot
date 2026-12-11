@@ -246,7 +246,7 @@ most important options:
 | `[reply]` | `ack` defaults to true; the acknowledgement and any fallback notices share one status comment. `result` defaults to false because agents normally reply themselves; set `result = true` to also post completion summaries. Failures always post a brief notice; provider diagnostics stay in server logs and run history. |
 | `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
-| `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs`, `notify_humans`. See [Desktop pet alerts](#desktop-pet-alerts). |
+| `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
 | `[agents.<name>]` | Per-agent `command`, `args`, `prompt`, `timeout_secs`, `env`. |
 | `[users.<id>]` | Required agent users: `role` (`default` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
 | `[executor]` | cgroup executor settings: `cgroup_root`, `passwd_file`. |
@@ -705,8 +705,9 @@ durable record.
 
 The optional [pet](https://forgejo.shylockhg.me/shylock/pet) integration posts
 a speech bubble through its local alert API in addition to the browser
-notifications. It alerts when an agent run finishes or fails and when an agent
-mentions a configured human:
+notifications. By default it alerts only when an agent mentions a configured
+human, which is the call that needs attention. Alerts for finished or failed
+agent runs are opt-in:
 
 ```toml
 [pet]
@@ -714,7 +715,7 @@ url = "http://127.0.0.1:47831" # pet API base; .../v1/alerts is also accepted
 # token = "..."                # if the pet runs with PET_API_TOKEN
 timeout_secs = 5
 ttl_seconds = 30
-notify_runs = true
+notify_runs = false # set true to also alert on every run result
 notify_humans = true
 ```
 

@@ -959,8 +959,13 @@ pub struct PetConfig {
     /// How long the pet displays each alert.
     pub ttl_seconds: u64,
     /// Alert when an agent run finishes or fails.
+    ///
+    /// Disabled by default so routine thread completions do not notify; enable
+    /// it explicitly to receive run alerts.
     pub notify_runs: bool,
     /// Alert when an agent mentions a configured human for help.
+    ///
+    /// Enabled by default: calling a human is the alert that needs attention.
     pub notify_humans: bool,
 }
 
@@ -971,7 +976,7 @@ impl Default for PetConfig {
             token: None,
             timeout_secs: 5,
             ttl_seconds: 30,
-            notify_runs: true,
+            notify_runs: false,
             notify_humans: true,
         }
     }
@@ -1133,7 +1138,9 @@ notify_humans = true
         assert!(default.url.is_empty());
         assert_eq!(default.timeout_secs, 5);
         assert_eq!(default.ttl_seconds, 30);
-        assert!(default.notify_runs);
+        // Only a call to a human notifies by default; routine run completion
+        // alerts are opt-in.
+        assert!(!default.notify_runs);
         assert!(default.notify_humans);
     }
 
