@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-"""Regression check for the crates.io mirror probe in the CI toolchain step.
+"""Regression checks for CI mirror selection and dependency fetching.
 
-The script extracts the real `run:` block of the "Set up pinned Rust toolchain"
-step from .github/workflows/ci.yml, stops right before the rustup installer
-(no network installs), and runs it under the runner's shell flags
-(`bash --noprofile --norc -e -o pipefail`) against a local fake mirror.
-
-Every scenario must exit 0, reach the sentinel that follows the crates block,
-and leave CARGO_HOME/config.toml either absent (crates.io) or pointing at the
-mirror only when the mirror is fully healthy.
+Run the workflow preparation script against a local fake mirror, without
+installing Rust. Stub Cargo to check fallback after the probes have passed.
 """
 
 import http.server
@@ -19,10 +13,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
-SENTINEL = "CRATES_BLOCK_DONE"
+PREPARE = ROOT / "contrib" / "prepare-rust-env.sh"
 
 # Scenario name -> (GET config.json behaviour, HEAD/GET of download host ok?,
 # expect mirror config written?)
@@ -33,23 +27,6 @@ SCENARIOS = {
     "head-200-get-garbage": ("garbage", True, False),
     "download-host-404": ("ok", False, False),
 }
-
-
-def extract_crates_block():
-    # Plain-text extraction (no PyYAML dependency) of the step's `run: |` block.
-    lines = WORKFLOW.read_text().splitlines()
-    start = next(i for i, line in enumerate(lines)
-                 if line.strip() == "- name: Set up pinned Rust toolchain")
-    run = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |")
-    indent = len(lines[run]) - len(lines[run].lstrip()) + 2
-    body = []
-    for line in lines[run + 1:]:
-        if line.strip() and len(line) - len(line.lstrip()) < indent:
-            break
-        body.append(line[indent:] if line.strip() else "")
-    cut = next(i for i, line in enumerate(body) if line.startswith("curl --proto"))
-    # Keep only the lines before the rustup installer, then append the sentinel.
-    return "\n".join(body[:cut] + [f"echo {SENTINEL}"]) + "\n"
 
 
 def make_handler(mode, dl_ok, port):
@@ -71,6 +48,7 @@ def make_handler(mode, dl_ok, port):
             self._respond(head=False)
 
         def _respond(self, head):
+            self.server.probes.append(self.path)
             if self.path == "/config.json":
                 if head:
                     return self._send(200, b"")
@@ -94,8 +72,9 @@ def make_handler(mode, dl_ok, port):
     return Handler
 
 
-def run_scenario(name, mode, dl_ok, expect_mirror, script, tmp):
+def run_scenario(name, mode, dl_ok, expect_mirror, tmp, use_mirrors=True):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), None)
+    server.probes = []
     port = server.server_address[1]
     server.RequestHandlerClass = make_handler(mode, dl_ok, port)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -111,15 +90,15 @@ def run_scenario(name, mode, dl_ok, expect_mirror, script, tmp):
             "HOME": str(work),
             "RUNNER_TEMP": str(runner_temp),
             "GITHUB_ENV": str(work / "github_env"),
-            "GITHUB_PATH": str(work / "github_path"),
-            # Disable the Rust dist mirror probe; this check only covers crates.
-            "RUST_MIRROR": "",
+            "GITHUB_OUTPUT": str(work / "github_output"),
+            "RUST_MIRROR": "" if use_mirrors else f"http://127.0.0.1:{port}",
             "CRATES_MIRROR": f"http://127.0.0.1:{port}/",
         }
-        for path in ("github_env", "github_path"):
-            (work / path).touch()
+        command = ["bash", str(PREPARE)]
+        if use_mirrors:
+            command.append("--use-mirrors")
         result = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+            command,
             cwd=work / "repo",
             env=env,
             capture_output=True,
@@ -129,13 +108,24 @@ def run_scenario(name, mode, dl_ok, expect_mirror, script, tmp):
         errors = []
         if result.returncode != 0:
             errors.append(f"exit {result.returncode}")
-        if SENTINEL not in result.stdout:
-            errors.append("setup did not continue past the crates block")
-        cargo_cfg = None
-        for line in (work / "github_env").read_text().splitlines():
-            if line.startswith("CARGO_HOME="):
-                cargo_cfg = pathlib.Path(line.split("=", 1)[1]) / "config.toml"
-        written = cargo_cfg is not None and cargo_cfg.exists()
+        exports = dict(
+            line.split("=", 1) for line in (work / "github_env").read_text().splitlines()
+        )
+        outputs = dict(
+            line.split("=", 1) for line in (work / "github_output").read_text().splitlines()
+        )
+        pin = tomllib.loads((work / "repo" / "rust-toolchain.toml").read_text())["toolchain"]
+        if outputs["channel"] != pin["channel"] or outputs["components"].split(",") != pin["components"]:
+            errors.append("setup inputs do not match rust-toolchain.toml")
+        home = pathlib.Path(outputs["home"])
+        if home.parent != runner_temp or not home.is_dir() or "HOME" in exports:
+            errors.append("setup HOME must be temporary and scoped to the action")
+        if not use_mirrors and (
+            server.probes or "RUSTUP_DIST_SERVER" in exports or "RUSTUP_UPDATE_ROOT" in exports
+        ):
+            errors.append("release preparation used inherited mirrors")
+        cargo_cfg = pathlib.Path(exports["CARGO_HOME"]) / "config.toml"
+        written = cargo_cfg.exists()
         if written != expect_mirror:
             errors.append(f"mirror config written={written}, expected {expect_mirror}")
         if written and f"127.0.0.1:{port}" not in cargo_cfg.read_text():
@@ -152,17 +142,76 @@ def run_scenario(name, mode, dl_ok, expect_mirror, script, tmp):
         server.server_close()
 
 
+def check_fetch(tmp, mirror, official, expected):
+    """Exercise the real fetch script without contacting either registry."""
+    work = tmp / f"fetch-{mirror}-{official}"
+    work.mkdir()
+    config = work / "config.toml"
+    if mirror != "disabled":
+        config.write_text('[source.crates-io]\nreplace-with = "forge-bot-mirror"\n')
+    stubs = {
+        "rustc": "echo 'host: test-host'",
+        "cargo": """
+[[ "$*" == 'fetch --locked --target test-host' ]] || exit 2
+if [[ -f "$CARGO_HOME/config.toml" ]]; then
+    echo mirror
+    if [[ "$MIRROR" == stall ]]; then sleep 10; fi
+    exit "$MIRROR"
+fi
+echo official
+exit "$OFFICIAL"
+""",
+        # Exercise the real timeout with a shorter deadline.
+        "timeout": '[[ "$1" == 60s ]] || exit 2; shift; exec "$REAL_TIMEOUT" 0.5s "$@"',
+    }
+    for name, body in stubs.items():
+        path = work / name
+        path.write_text("#!/usr/bin/env bash\n" + body + "\n")
+        path.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(ROOT / "contrib" / "fetch-ci-crates.sh")],
+        env={
+            "PATH": f"{work}:{os.environ['PATH']}",
+            "CARGO_HOME": str(work),
+            "MIRROR": mirror,
+            "OFFICIAL": official,
+            "REAL_TIMEOUT": shutil.which("timeout"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    calls = [line for line in result.stdout.splitlines() if line in ("mirror", "official")]
+    ok = (
+        calls == expected
+        and result.returncode == int(official)
+        and config.exists() == (mirror == "0")
+    )
+    print("PASS" if ok else "FAIL", work.name)
+    if not ok:
+        print(result.stdout, result.stderr)
+    return ok
+
+
 def main():
-    script = extract_crates_block()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="crates-mirror-test."))
     try:
         results = [
-            run_scenario(name, *params, script, tmp)
+            run_scenario(name, *params, tmp)
             for name, params in SCENARIOS.items()
         ]
+        results.append(
+            run_scenario("release-inherited-mirrors", "ok", True, False, tmp, use_mirrors=False)
+        )
+        results.extend([
+            check_fetch(tmp, "0", "0", ["mirror"]),
+            check_fetch(tmp, "1", "0", ["mirror", "official"]),
+            check_fetch(tmp, "stall", "0", ["mirror", "official"]),
+            check_fetch(tmp, "1", "42", ["mirror", "official"]),
+            check_fetch(tmp, "disabled", "0", ["official"]),
+        ])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    # Empty CRATES_MIRROR (disabled) is covered by the fallback path too.
     return 0 if all(results) else 1
 
 

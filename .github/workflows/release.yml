@@ -10,19 +10,16 @@ jobs:
     runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare Rust environment
+        id: rust-env
+        run: bash contrib/prepare-rust-env.sh
       - name: Set up pinned Rust toolchain
-        run: |
-          # Each job gets fresh homes, avoiding concurrent writes and stale installs.
-          rust_home=$(mktemp -d "$RUNNER_TEMP/forge-bot-rust.XXXXXX")
-          export CARGO_HOME="$rust_home/cargo"
-          export RUSTUP_HOME="$rust_home/rustup"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
-          export PATH="$CARGO_HOME/bin:$PATH"
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-          rustup install --no-self-update
-          rustup show active-toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        env:
+          HOME: ${{ steps.rust-env.outputs.home }}
+        with:
+          toolchain: ${{ steps.rust-env.outputs.channel }}
+          components: ${{ steps.rust-env.outputs.components }}
       - name: Build
         run: cargo build --locked --release
       - name: Package
@@ -45,19 +42,16 @@ jobs:
     runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare Rust environment
+        id: rust-env
+        run: bash contrib/prepare-rust-env.sh
       - name: Set up pinned Rust toolchain
-        run: |
-          # Each job gets fresh homes, avoiding concurrent writes and stale installs.
-          rust_home=$(mktemp -d "$RUNNER_TEMP/forge-bot-rust.XXXXXX")
-          export CARGO_HOME="$rust_home/cargo"
-          export RUSTUP_HOME="$rust_home/rustup"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
-          export PATH="$CARGO_HOME/bin:$PATH"
-          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
-          rustup install --no-self-update
-          rustup show active-toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        env:
+          HOME: ${{ steps.rust-env.outputs.home }}
+        with:
+          toolchain: ${{ steps.rust-env.outputs.channel }}
+          components: ${{ steps.rust-env.outputs.components }}
       - name: Publish to crates.io
         env:
           # Prefer CRATES_IO_TOKEN; CARGO_REGISTRY_TOKEN is also accepted for
