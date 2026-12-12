@@ -3933,6 +3933,23 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let setup_error = body_text(response).await;
+        assert!(setup_error.contains("auth = true"));
+        assert!(!setup_error.contains("operator-token"));
+        let snapshot = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let data: Value = serde_json::from_str(&body_text(snapshot).await).unwrap();
+        assert_eq!(data["provisioning"], false);
+        assert_eq!(data["provisioning_error"], setup_error);
         h.agents
             .mark_unavailable("custom", Duration::from_secs(3600));
         for credential in [None, Some("Bearer wrong")] {
@@ -3948,6 +3965,9 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert!(!response.headers().contains_key("www-authenticate"));
+            let html = body_text(response).await;
+            assert!(html.contains("<section>\n<h2>Create agent user</h2>"));
+            assert!(html.contains(&format!("data-setup-error=\"{setup_error}\"")));
         }
         let response = h
             .app

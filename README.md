@@ -457,8 +457,9 @@ missing or empty credentials deny admin access (401). Browsers prompt for userna
 Serve the admin page through HTTPS so credentials are encrypted in transit.
 Do not share this token with agent users or reuse a forge/webhook token.
 
-**Create agent user** is available in the web and Emacs admin views when
-provisioning is enabled. It adds a bot-wide reviewer, keeping the existing
+Both web and Emacs Admin show **Create agent user**. If setup is incomplete,
+select it to see which configuration is required before entering account
+details. It adds a bot-wide reviewer, keeping the existing
 default user and adapter/model defaults. To enable it on a Linux gateway:
 
 1. Set `auth = true` and configure the dedicated operator credential above.

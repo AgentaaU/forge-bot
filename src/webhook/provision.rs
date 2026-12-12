@@ -39,20 +39,34 @@ fn admin_token() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-pub(super) fn enabled(config: &Config) -> bool {
-    config.auth
-        && config.forges.forgejo.is_some()
-        && config.source_path.is_some()
-        && config.executor.passwd_file == Path::new("/etc/passwd")
-        && admin_token().is_some()
+// Shown in Admin even when operator authentication is off. Never include
+// credential values or deployment-specific paths in these messages.
+pub(super) fn setup_error(config: &Config) -> Option<&'static str> {
+    if !config.auth {
+        Some(
+            "To create users, set auth = true, configure an operator token and a separate FORGE_BOT_FORGEJO_ADMIN_TOKEN, then restart forge-bot.",
+        )
+    } else if config.forges.forgejo.is_none() {
+        Some("Configure [forgejo] and restart forge-bot before creating users.")
+    } else if config.source_path.is_none() {
+        Some("Start forge-bot with a writable TOML configuration file to create users.")
+    } else if config.executor.passwd_file != Path::new("/etc/passwd") {
+        Some("User creation requires the default /etc/passwd for executor.passwd_file.")
+    } else if admin_token().is_none() {
+        Some(
+            "Set FORGE_BOT_FORGEJO_ADMIN_TOKEN to a separate Forgejo site administrator token with write:admin and restart forge-bot.",
+        )
+    } else {
+        None
+    }
 }
 
 pub(super) async fn create(
     State(state): State<AppState>,
     Json(request): Json<Request>,
 ) -> Result<StatusCode, Error> {
-    if !enabled(&state.config) {
-        return Err(DISABLED);
+    if let Some(message) = setup_error(&state.config) {
+        return Err((StatusCode::FORBIDDEN, message));
     }
     if access("/usr/sbin/useradd", Access::EXEC_OK).is_err()
         || access("/etc", Access::WRITE_OK).is_err()

@@ -21,10 +21,10 @@
 <div class="table-scroll">
 <table><thead><tr><th>Thread</th><th>Agent</th><th>Running since</th><th>Action</th></tr></thead><tbody>{thread_rows}</tbody></table>
 </div>
-<section {provisioning}>
+<section>
 <h2>Create agent user</h2>
 <p>Create a bot-wide reviewer with a new Forgejo account and a Linux home under <code>/home</code>. Grant repository access and restart forge-bot to activate it.</p>
-<form id="create-user" method="post">
+<form id="create-user" method="post" data-setup-error="{provisioning_error}">
     <label>Forgejo login <input name="login" required maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"></label>
     <label>Email <input name="email" type="email" required maxlength="254"></label>
     <label>Linux username <input name="host_user" required maxlength="32" pattern="[a-z][a-z0-9_\-]*"></label>
@@ -40,12 +40,19 @@
 </div>
 <p id="result" role="status" aria-live="polite"></p><p><a href="/admin?repository={repository}">Refresh availability</a></p>
 <script>
-document.getElementById('create-user').addEventListener('submit', async event => {{
+const createUserForm = document.getElementById('create-user');
+// Let operators check setup without entering account details first.
+createUserForm.noValidate = Boolean(createUserForm.dataset.setupError);
+createUserForm.addEventListener('submit', async event => {{
     event.preventDefault();
     const form = event.currentTarget;
+    const result = document.getElementById('creation-result');
+    if (form.dataset.setupError) {{
+        result.textContent = form.dataset.setupError;
+        return;
+    }}
     const data = Object.fromEntries(new FormData(form));
     if (!confirm(`Create Forgejo reviewer ${{data.login}} and Linux user ${{data.host_user}}?`)) return;
-    const result = document.getElementById('creation-result');
     const button = form.querySelector('button');
     button.disabled = true;
     result.textContent = 'Creating accounts…';

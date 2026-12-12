@@ -438,11 +438,8 @@ async fn admin_page(
         include_str!("../web/admin.html"),
         capacity = worker_capacity_summary(&state.dispatcher.capacity()),
         rows = rows,
-        provisioning = if provision::enabled(&state.config) {
-            ""
-        } else {
-            "hidden"
-        },
+        provisioning_error =
+            status::escape_html(provision::setup_error(&state.config).unwrap_or_default()),
         user_rows = user_rows,
         repository = status::escape_html(repository),
         thread_rows = thread_rows
@@ -532,11 +529,13 @@ async fn admin_json(State(state): State<AppState>, Query(scope): Query<AdminScop
         Ok(threads) => threads,
         Err(error) => return thread_status_error(error).into_response(),
     };
+    let provisioning_error = provision::setup_error(&state.config);
     fresh(Json(json!({
         "repository": repository,
         "capacity": worker_capacity_summary(&state.dispatcher.capacity()),
         "agents": admin_agents(&state),
-        "provisioning": provision::enabled(&state.config),
+        "provisioning": provisioning_error.is_none(),
+        "provisioning_error": provisioning_error,
         "users": admin_users(&state, repository),
         "threads": threads,
     })))

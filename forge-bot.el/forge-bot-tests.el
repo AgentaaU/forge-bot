@@ -606,6 +606,19 @@
        (should-not header-line-format)
        (should (equal (buffer-string) "@"))))))
 
+(ert-deftest forge-bot-create-user-shows-missing-setup-before-prompting ()
+  (with-temp-buffer
+    (forge-bot--admin-page '((repository . "") (capacity . "Idle")
+                             (provisioning . :false)
+                             (provisioning_error . "Set auth = true")))
+    (goto-char (point-min))
+    (search-forward "Create agent user")
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (&rest _) (ert-fail "Unexpected account prompt"))))
+      (let ((err (should-error (button-activate (button-at (1- (point))))
+                               :type 'user-error)))
+        (should (equal (error-message-string err) "Set auth = true"))))))
+
 (ert-deftest forge-bot-create-user-requires-confirmation ()
   (dolist (confirm '(nil t))
     (let ((answers '("new-bot" "new@example.org" "worker"))

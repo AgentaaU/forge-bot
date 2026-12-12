@@ -744,8 +744,10 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
          (model . ,model) (effort . ,effort))
        (format "Settings saved for %s" id)))))
 
-(defun forge-bot--create-user ()
-  "Create a reviewer on Forgejo and the Linux host."
+(defun forge-bot--create-user (&optional setup-error)
+  "Create a reviewer on Forgejo and the Linux host, or report SETUP-ERROR."
+  (when setup-error
+    (user-error "%s" setup-error))
   (let* ((login (read-string "New Forgejo login: "))
          (email (read-string "Forgejo email: "))
          (host (read-string "New Linux username: " nil nil (downcase login)))
@@ -805,9 +807,11 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
         (insert "\n"))
       (insert "\n")
       (forge-bot--heading "Agent user settings")
-      (when (eq t (alist-get 'provisioning data))
-        (forge-bot--button "Create agent user" #'forge-bot--create-user)
-        (insert "    Bot-wide reviewer, active after restart\n"))
+      (forge-bot--button "Create agent user" #'forge-bot--create-user
+                         (or (alist-get 'provisioning_error data)
+                             (unless (eq t (alist-get 'provisioning data))
+                               "Check agent user provisioning in the server configuration")))
+      (insert "    Bot-wide reviewer, active after restart\n")
       (unless users (insert "No configured agent users.\n"))
       (dolist (user users)
         (let ((id (alist-get 'id user))

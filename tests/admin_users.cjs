@@ -4,14 +4,40 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright');
 
+function adminPage(error = '') {
+    return fs.readFileSync('web/admin.html', 'utf8')
+        .replace('{provisioning_error}', error).replaceAll('{repository}', 'owner/repo')
+        .replaceAll('{{', '{').replaceAll('}}', '}');
+}
+
+test('create agent user explains missing setup before collecting account details', async () => {
+    const browser = await chromium.launch();
+    try {
+        const page = await browser.newPage();
+        const error = 'Set auth = true and restart forge-bot.';
+        await page.route('**/admin', route => route.fulfill({
+            contentType: 'text/html', body: adminPage(error)
+        }));
+        const requests = [];
+        page.on('request', request => {
+            if (request.method() === 'POST') requests.push(request.url());
+        });
+        await page.goto('http://admin.test/admin');
+        const result = page.locator('#creation-result');
+        assert.equal(await result.textContent(), '');
+        await page.getByRole('button', { name: 'Create agent user' }).click();
+        assert.equal(await result.textContent(), error);
+        assert.deepEqual(requests, []);
+    } finally {
+        await browser.close();
+    }
+});
+
 test('create a bot-wide reviewer and retry on a conflict', async () => {
     const browser = await chromium.launch();
     try {
         const page = await browser.newPage();
-        const html = fs.readFileSync('web/admin.html', 'utf8')
-            .replace('{provisioning}', '').replaceAll('{repository}', 'owner/repo')
-            .replaceAll('{{', '{').replaceAll('}}', '}');
-        await page.route('**/admin', route => route.fulfill({ contentType: 'text/html', body: html }));
+        await page.route('**/admin', route => route.fulfill({ contentType: 'text/html', body: adminPage() }));
         const requests = [];
         await page.route('**/admin/users', route => {
             requests.push(route.request().postDataJSON());
