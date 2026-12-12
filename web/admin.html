@@ -34,7 +34,7 @@
 </section>
 <section>
 <h2>Create agent user</h2>
-<p>Create Forgejo and Linux accounts. You must configure the reviewer and its token manually.</p>
+<p>Create Forgejo and Linux accounts. The reviewer configuration includes a private token shown only once.</p>
 <form id="create-user" method="post" data-setup-error="{provisioning_error}">
     <label>Forgejo login <input name="login" required maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"></label>
     <label>Email <input name="email" type="email" required maxlength="254"></label>
@@ -42,6 +42,8 @@
     <button>Create agent user</button>
 </form>
 <p id="creation-result" role="status"></p>
+<pre id="creation-config" hidden></pre>
+<button type="button" id="clear-config" hidden>Clear configuration</button>
 </section>
 <section>
 <h2>Agent models and effort</h2>
@@ -65,6 +67,14 @@
 <p id="result" role="status" aria-live="polite"></p>
 <script>
 const createUserForm = document.getElementById('create-user');
+const creationConfig = document.getElementById('creation-config');
+const clearConfig = document.getElementById('clear-config');
+function discardConfig() {{
+    creationConfig.textContent = '';
+    creationConfig.hidden = clearConfig.hidden = true;
+}}
+clearConfig.addEventListener('click', discardConfig);
+window.addEventListener('pagehide', discardConfig);
 // Let operators check setup without entering account details first.
 createUserForm.noValidate = Boolean(createUserForm.dataset.setupError);
 createUserForm.addEventListener('submit', async event => {{
@@ -79,6 +89,7 @@ createUserForm.addEventListener('submit', async event => {{
     if (!confirm(`Create Forgejo user ${{data.login}} and Linux user ${{data.host_user}}?`)) return;
     const button = form.querySelector('button');
     button.disabled = true;
+    discardConfig();
     result.textContent = 'Creating accounts…';
     try {{
         const response = await fetch('/admin/users', {{
@@ -89,8 +100,12 @@ createUserForm.addEventListener('submit', async event => {{
             result.textContent = await response.text() || 'Creation failed';
             return;
         }}
+        const {{config}} = await response.json();
+        if (!config) throw new Error('Missing configuration');
         form.reset();
-        result.textContent = `Created ${{data.login}}. Grant repository access, create a Forgejo token and add [users.${{data.login}}] with role="reviewer", host_user="${{data.host_user}}" and the token to the TOML before restarting forge-bot.`;
+        result.textContent = `Created ${{data.login}}. Copy this block to your private TOML file and grant repository access before restarting forge-bot.`;
+        creationConfig.textContent = config;
+        creationConfig.hidden = clearConfig.hidden = false;
     }} catch {{
         result.textContent = 'Connection lost. Check both accounts before retrying.';
     }} finally {{

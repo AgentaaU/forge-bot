@@ -463,13 +463,14 @@ Do not share this token with agent users or reuse a forge/webhook token.
 
 Both web and Emacs Admin show **Create agent user**. If setup is incomplete,
 select it to see which configuration is required before entering account
-details. This action creates the two accounts only. You configure the
-reviewer and its token manually. The gateway leaves the TOML unchanged.
+details. Admin displays the new reviewer’s TOML block, including a private
+Forgejo token, once. The gateway leaves the configuration file unchanged.
 
 User creation follows the same `auth` setting as the rest of Admin. With
 `auth = false` or omitted, there is no operator login. **Anyone who can
-reach Admin can create Forgejo and Linux accounts once provisioning is
-enabled.** Restrict access to trusted operators before enabling provisioning,
+reach Admin can create Forgejo and Linux accounts and obtain the new
+user’s token once provisioning is enabled.** Restrict access to trusted
+operators before enabling provisioning,
 for example with an authenticated reverse proxy or the built-in `auth = true`.
 
 To enable provisioning on a Linux gateway:
@@ -501,13 +502,13 @@ To enable provisioning on a Linux gateway:
    and Linux username. The equivalent `POST /admin/users` body is
    `{"login":"review-bot","email":"review@example.org","host_user":"reviewer"}`.
    The gateway creates a Forgejo account with a random password and a Linux
-   account with a private home in `/home`. It discards the password and
-   requests no user token.
-4. Reset the new user's password through Forgejo, sign in as that user and
-   create a personal access token with `write:repository`, `write:issue`,
-   `read:user` and `read:organization`. Grant access to the intended repositories.
-5. Add the reviewer to the private TOML file alongside the existing default
-   user. Use the new user's token in place of the placeholder below.
+   account with a private home in `/home`. After verifying the home, it uses
+   the password to request a personal access token with `write:repository`,
+   `write:issue`, `read:user` and `read:organization`, then discards the password.
+4. Copy the displayed block into the private TOML file alongside the default
+   user. API clients receive it in the `config` field of the HTTP 201 JSON
+   response. Keep the token secret and clear the display after copying.
+   The example below uses a placeholder for the issued token.
 
    ```toml
    [users.review-bot]
@@ -516,13 +517,16 @@ To enable provisioning on a Linux gateway:
    token = "replace-with-the-review-bot-token"
    ```
 
-   Configure adapter credentials under the new Linux account. Remove
+5. Grant access to the intended repositories and configure adapter credentials
+   under the new Linux account. Remove
    `FORGE_BOT_FORGEJO_ADMIN_TOKEN` from the service environment when finished
    and restart forge-bot to activate the reviewer.
 
 On a partial failure or lost response, check both accounts before retrying.
 The gateway leaves created accounts in place. If `useradd` fails, the Forgejo
-account may already exist.
+account may already exist. If both accounts exist but the token is missing,
+reset the new user’s password in Forgejo, revoke any unused `forge-bot` token
+and create a replacement with the scopes above.
 
 The **Running threads** table lists every thread with an agent run in flight.
 **Terminate thread** stops that run: the agent process and its cgroup are

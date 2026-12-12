@@ -862,12 +862,22 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
          (forge-bot-request-timeout (max 45 forge-bot-request-timeout)))
     (when (yes-or-no-p (format "Create Forgejo user %s and Linux user %s? "
                                login host))
-      (forge-bot--admin-action
-       "users" `((login . ,login) (email . ,email) (host_user . ,host))
-       (format (concat "Created %s. Grant repository access, create a Forgejo token "
-                       "and add [users.%s] with role=\"reviewer\", host_user=\"%s\" "
-                       "and the token to the TOML before restarting forge-bot")
-               login login host)))))
+      (forge-bot--cancel-request)
+      (let* ((response (forge-bot--request
+                        "/admin/users"
+                        `((login . ,login) (email . ,email) (host_user . ,host))))
+             (config (alist-get 'config response)))
+        (unless config
+          (user-error "No configuration returned. Check both accounts before retrying"))
+        ;; Keep the token out of *Messages* and discard it on quit.
+        (pop-to-buffer (generate-new-buffer "*forge-bot reviewer configuration*"))
+        (insert "Copy this block to your private TOML file and grant repository access "
+                "before restarting forge-bot. Press q to discard the token.\n\n"
+                config)
+        (goto-char (point-min))
+        (special-mode)
+        (use-local-map (copy-keymap (current-local-map)))
+        (local-set-key (kbd "q") (lambda () (interactive) (quit-window t)))))))
 
 (defun forge-bot--admin-page (data)
   (let ((repository (alist-get 'repository data))

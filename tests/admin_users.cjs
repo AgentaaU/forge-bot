@@ -39,10 +39,11 @@ test('create accounts and retry on a conflict', async () => {
         const page = await browser.newPage();
         await page.route('**/admin', route => route.fulfill({ contentType: 'text/html', body: adminPage() }));
         const requests = [];
+        const config = '[users.other-bot]\nrole = "reviewer"\nhost_user = "new_bot"\ntoken = "secret"\n';
         await page.route('**/admin/users', route => {
             requests.push(route.request().postDataJSON());
             return route.fulfill(requests.length === 1
-                ? { status: 409, body: 'Login taken' } : { status: 204 });
+                ? { status: 409, body: 'Login taken' } : { status: 201, json: { config } });
         });
         await page.goto('http://admin.test/admin');
         page.on('dialog', dialog => dialog.accept());
@@ -54,7 +55,12 @@ test('create accounts and retry on a conflict', async () => {
         await page.getByText('Login taken').waitFor();
         await page.getByLabel('Forgejo login').fill('other-bot');
         await submit.click();
-        await page.getByText(/Created other-bot.*Forgejo token.*\[users\.other-bot\].*new_bot.*before restarting/).waitFor();
+        await page.getByText(/Created other-bot.*before restarting/).waitFor();
+        const snippet = page.locator('#creation-config');
+        await snippet.waitFor();
+        assert.equal(await snippet.textContent(), config);
+        await page.getByRole('button', { name: 'Clear configuration' }).click();
+        assert.equal(await snippet.textContent(), '');
         assert.deepEqual(requests[1], {
             login: 'other-bot', email: 'bot@example.org', host_user: 'new_bot'
         });

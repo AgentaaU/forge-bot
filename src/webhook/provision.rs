@@ -60,7 +60,7 @@ const USERADD: &str = "/usr/sbin/useradd";
 pub(super) async fn create(
     State(state): State<AppState>,
     Json(request): Json<Request>,
-) -> Result<StatusCode, Error> {
+) -> Result<axum::response::Response, Error> {
     if let Some(message) = setup_error(&state.config) {
         return Err((StatusCode::FORBIDDEN, message));
     }
@@ -79,7 +79,7 @@ pub(super) async fn create(
     }
     // Finish the transaction even if the operator closes the page.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    tokio::spawn(async move {
+    let snippet = tokio::spawn(async move {
         let _guard = LOCK
             .try_lock()
             .map_err(|_| (StatusCode::CONFLICT, "Another creation is in progress"))?;
@@ -104,7 +104,10 @@ pub(super) async fn create(
             "Check both accounts before retrying",
         )
     })??;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(super::fresh((
+        StatusCode::CREATED,
+        Json(json!({"config": snippet})),
+    )))
 }
 
 fn home_absent(home: &Path) -> bool {
@@ -161,13 +164,13 @@ async fn provision(
     admin: &str,
     homes: &Path,
     add_user: impl AsyncFnOnce(String, PathBuf) -> bool,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     let Request {
         login,
         email,
         host_user,
     } = request;
-    let user = UserConfig {
+    let mut user = UserConfig {
         role: UserRole::Reviewer,
         host_user,
         agent: None,
@@ -260,7 +263,7 @@ async fn provision(
             }
         }
     }
-    create_forgejo_user(base, admin, &login, &email).await?;
+    let (client, password) = create_forgejo_user(base, admin, &login, &email).await?;
     // useradd can exit successfully when the directory already exists or
     // chmod fails. Recheck after the HTTP calls and verify the result.
     if !home_absent(&home)
@@ -272,7 +275,36 @@ async fn provision(
             "Forgejo user created. Check the Linux account before retrying",
         ));
     }
-    Ok(())
+    // Only issue a token once both accounts are ready. Authenticate as the
+    // new user, keeping the site administrator credential out of this request.
+    #[derive(serde::Deserialize)]
+    struct Token {
+        sha1: String,
+    }
+    let failed = (
+        StatusCode::BAD_GATEWAY,
+        "Both accounts created. Could not confirm token creation. Check Forgejo and issue a replacement token manually.",
+    );
+    let response = client
+        .post(format!("{base}/api/v1/users/{login}/tokens"))
+        .basic_auth(&login, Some(password))
+        .json(&json!({
+            "name": "forge-bot",
+            "scopes": ["write:repository", "write:issue", "read:user", "read:organization"]
+        }))
+        .send()
+        .await
+        .map_err(|_| failed)?;
+    if response.status() != StatusCode::CREATED {
+        return Err(failed);
+    }
+    let token = response.json::<Token>().await.map_err(|_| failed)?;
+    if token.sha1.trim().is_empty() {
+        return Err(failed);
+    }
+    user.token = Some(token.sha1);
+    let fields = toml::to_string(&user).map_err(|_| failed)?;
+    Ok(format!("[users.{login}]\n{fields}"))
 }
 
 async fn create_forgejo_user(
@@ -280,7 +312,7 @@ async fn create_forgejo_user(
     admin: &str,
     login: &str,
     email: &str,
-) -> Result<(), Error> {
+) -> Result<(reqwest::Client, String), Error> {
     let failed = (
         StatusCode::BAD_GATEWAY,
         "Could not confirm Forgejo user creation. Check login, email and admin permissions",
@@ -318,13 +350,14 @@ async fn create_forgejo_user(
     if response.status() != StatusCode::CREATED {
         return Err(failed);
     }
-    Ok(())
+    Ok((client, password))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Router, http::HeaderMap, routing::post};
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use std::os::unix::fs::{PermissionsExt, chown, symlink};
     use std::sync::{
         Arc,
@@ -532,11 +565,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provision_with_read_only_config_without_issuing_tokens() {
+    async fn provision_with_read_only_config_and_reviewer_token() {
         if let Ok(url) = std::env::var("FORGE_BOT_TEST_MOCK_URL") {
             return check_provisioning(&url).await;
         }
         let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(std::sync::Mutex::new(String::new()));
+        let expected = auth.clone();
+        let token_requests = Arc::new(AtomicUsize::new(0));
+        let tokens = token_requests.clone();
         let raced_home = dir.path().join("forge_test_324");
         let unexpected = Arc::new(AtomicUsize::new(0));
         let hits = unexpected.clone();
@@ -551,10 +588,39 @@ mod tests {
                         assert_eq!(body["email"], "review@example.org");
                         assert_eq!(body["must_change_password"], false);
                         assert!(body["password"].as_str().unwrap().len() >= 32);
+                        let password = body["password"].as_str().unwrap();
+                        *auth.lock().unwrap() = format!(
+                            "Basic {}",
+                            STANDARD.encode(format!("review-bot:{password}"))
+                        );
                         if first.swap(false, Ordering::Relaxed) {
                             std::fs::create_dir(&raced_home).unwrap();
                         }
                         StatusCode::CREATED
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/users/review-bot/tokens",
+                post(
+                    async move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                        assert_eq!(headers["authorization"], expected.lock().unwrap().as_str());
+                        assert_eq!(
+                            body["scopes"],
+                            json!([
+                                "write:repository",
+                                "write:issue",
+                                "read:user",
+                                "read:organization"
+                            ])
+                        );
+                        if tokens.fetch_add(1, Ordering::Relaxed) == 0 {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({"message": "private upstream detail"})),
+                            );
+                        }
+                        (StatusCode::CREATED, Json(json!({"sha1":"reviewer-secret"})))
                     },
                 ),
             )
@@ -563,12 +629,13 @@ mod tests {
                 StatusCode::BAD_REQUEST
             });
         run_mock_child(
-            "webhook::provision::tests::provision_with_read_only_config_without_issuing_tokens",
+            "webhook::provision::tests::provision_with_read_only_config_and_reviewer_token",
             app,
             dir.path(),
             true,
         )
         .await;
+        assert_eq!(token_requests.load(Ordering::Relaxed), 2);
         assert_eq!(unexpected.load(Ordering::Relaxed), 0);
     }
 
@@ -620,7 +687,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         std::fs::remove_dir(dir.join("forge_test_324")).unwrap();
         std::fs::remove_file(&passwd).unwrap();
-        provision(
+        let err = provision(
+            &config,
+            request(),
+            "admin-secret",
+            &dir,
+            async |name, home| {
+                make_home(&passwd, &name, &home, 0o700);
+                true
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        assert!(err.1.contains("Both accounts created"));
+        assert!(!err.1.contains("private upstream detail"));
+        assert!(dir.join("forge_test_324").is_dir());
+        std::fs::remove_dir(dir.join("forge_test_324")).unwrap();
+        std::fs::remove_file(&passwd).unwrap();
+        let snippet = provision(
             &config,
             request(),
             "admin-secret",
@@ -634,6 +719,11 @@ mod tests {
         )
         .await
         .unwrap();
+        let parsed: Config = toml::from_str(&snippet).unwrap();
+        let reviewer = &parsed.users["review-bot"];
+        assert_eq!(reviewer.role, UserRole::Reviewer);
+        assert_eq!(reviewer.host_user, "forge_test_324");
+        assert_eq!(reviewer.token.as_deref(), Some("reviewer-secret"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(path.metadata().unwrap().ino(), inode);
         assert_eq!(std::fs::read_dir(&config_dir).unwrap().count(), 1);
