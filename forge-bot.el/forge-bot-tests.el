@@ -610,14 +610,14 @@
   (with-temp-buffer
     (forge-bot--admin-page '((repository . "") (capacity . "Idle")
                              (provisioning . :false)
-                             (provisioning_error . "Set auth = true")))
+                             (provisioning_error . "Set FORGE_BOT_FORGEJO_ADMIN_TOKEN")))
     (goto-char (point-min))
     (search-forward "Create agent user")
     (cl-letf (((symbol-function 'read-string)
                (lambda (&rest _) (ert-fail "Unexpected account prompt"))))
       (let ((err (should-error (button-activate (button-at (1- (point))))
                                :type 'user-error)))
-        (should (equal (error-message-string err) "Set auth = true"))))))
+        (should (equal (error-message-string err) "Set FORGE_BOT_FORGEJO_ADMIN_TOKEN"))))))
 
 (ert-deftest forge-bot-create-user-requires-confirmation ()
   (dolist (confirm '(nil t))

@@ -42,11 +42,7 @@ fn admin_token() -> Option<String> {
 // Shown in Admin even when operator authentication is off. Never include
 // credential values or deployment-specific paths in these messages.
 pub(super) fn setup_error(config: &Config) -> Option<&'static str> {
-    if !config.auth {
-        Some(
-            "To create users, set auth = true, configure an operator token and a separate FORGE_BOT_FORGEJO_ADMIN_TOKEN, then restart forge-bot.",
-        )
-    } else if config.forges.forgejo.is_none() {
+    if config.forges.forgejo.is_none() {
         Some("Configure [forgejo] and restart forge-bot before creating users.")
     } else if config.source_path.is_none() {
         Some("Start forge-bot with a writable TOML configuration file to create users.")
@@ -381,11 +377,15 @@ mod tests {
             .args(["--exact", test, "--nocapture"])
             .env("FORGE_BOT_TEST_MOCK_DIR", dir)
             .env("FORGE_BOT_TEST_MOCK_URL", &url)
+            .env_remove("FORGE_BOT_ADMIN_TOKEN")
+            .env_remove("FORGE_BOT_FORGEJO_ADMIN_TOKEN")
             .env_remove("FORGEJO_BASE_URL")
             .env_remove("FORGEJO_BOT_USERNAME")
             .env_remove("FORGEJO_TOKEN");
         if override_url {
-            child.env("FORGEJO_BASE_URL", &url);
+            child
+                .env("FORGEJO_BASE_URL", &url)
+                .env("FORGE_BOT_FORGEJO_ADMIN_TOKEN", "admin-secret");
         }
         let output = child.output().await.unwrap();
         assert!(
@@ -426,6 +426,11 @@ mod tests {
         std::fs::write(&path, &initial).unwrap();
         let config = Config::load(Some(&path)).unwrap();
         assert_eq!(config.forges.forgejo.as_ref().unwrap().base_url, url);
+        assert!(
+            setup_error(&config)
+                .unwrap()
+                .contains("FORGE_BOT_FORGEJO_ADMIN_TOKEN")
+        );
         let never = async |_, _| panic!("unexpected account creation");
         for raw in [
             "[forgejo]\nbase_url='https://other.example.org'",
@@ -554,6 +559,10 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         let mut config = Config::load(Some(&path)).unwrap();
         assert_eq!(config.forges.forgejo.as_ref().unwrap().base_url, url);
+        // Operator login is optional. The gateway uses its own Forgejo credential.
+        assert!(!config.auth);
+        assert!(config.admin_token.is_none());
+        assert_eq!(setup_error(&config), None);
         let passwd = dir.join("passwd");
         config.executor.passwd_file = passwd.clone();
         let err = provision(&config, request(), "admin-secret", &dir, async |_, _| {

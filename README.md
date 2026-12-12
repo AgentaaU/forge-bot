@@ -460,10 +460,17 @@ Do not share this token with agent users or reuse a forge/webhook token.
 Both web and Emacs Admin show **Create agent user**. If setup is incomplete,
 select it to see which configuration is required before entering account
 details. It adds a bot-wide reviewer, keeping the existing
-default user and adapter/model defaults. To enable it on a Linux gateway:
+default user and adapter/model defaults.
 
-1. Set `auth = true` and configure the dedicated operator credential above.
-   Set `FORGE_BOT_FORGEJO_ADMIN_TOKEN` in the root-only service environment
+User creation follows the same `auth` setting as the rest of Admin. With
+`auth = false` or omitted, there is no operator login. **Anyone who can
+reach Admin can create Forgejo and Linux accounts once provisioning is
+enabled.** Restrict access to trusted operators before enabling provisioning,
+for example with an authenticated reverse proxy or the built-in `auth = true`.
+
+To enable provisioning on a Linux gateway:
+
+1. Set `FORGE_BOT_FORGEJO_ADMIN_TOKEN` in the root-only service environment
    to a separate Forgejo site administrator token with `write:admin`. Use
    HTTPS for the Forgejo base URL or connect over loopback. Forgejo must allow
    password authentication for issuing the new user's token.

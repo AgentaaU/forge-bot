@@ -14,7 +14,7 @@ test('create agent user explains missing setup before collecting account details
     const browser = await chromium.launch();
     try {
         const page = await browser.newPage();
-        const error = 'Set auth = true and restart forge-bot.';
+        const error = 'Set FORGE_BOT_FORGEJO_ADMIN_TOKEN and restart forge-bot.';
         await page.route('**/admin', route => route.fulfill({
             contentType: 'text/html', body: adminPage(error)
         }));
