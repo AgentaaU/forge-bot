@@ -489,6 +489,34 @@
          (insert " --")
          (should-not (forge-bot-completion-at-point)))))))
 
+(ert-deftest forge-bot-post-completes-reported-models-by-agent ()
+  (forge-bot-test--with-http-server
+   (lambda (client request)
+     (should-not (string-match-p "Authorization:" request))
+     (forge-bot-test--respond
+      client "200 OK"
+      "{\"mentions\":[\"@bot\"],\"agents\":[\"one\",\"two\"],
+        \"models_by_agent\":{\"one\":[\"vendor/model.v2\"],\"two\":[\"other\"]}}"))
+   (lambda ()
+     (with-temp-buffer
+       (forge-bot--setup-post)
+       (forge-bot-test--wait-for-refresh)
+       (insert "@bot --model=")
+       (should (equal (all-completions "--model=" (nth 2 (forge-bot-completion-at-point)))
+                      '("--model=vendor/model.v2" "--model=other")))
+       (insert "vendor/")
+       (completion-at-point)
+       (should (equal (buffer-string) "@bot --model=vendor/model.v2"))
+       (erase-buffer)
+       (insert "@bot --agent=two --m")
+       (completion-at-point)
+       (should (equal (buffer-string) "@bot --agent=two --model="))
+       (should (equal (all-completions "--model=" (nth 2 (forge-bot-completion-at-point)))
+                      '("--model=other")))
+       (let ((forge-bot-mention-models '("local" "other")))
+         (should (equal (all-completions "--model=" (nth 2 (forge-bot-completion-at-point)))
+                        '("--model=local" "--model=other"))))))))
+
 (ert-deftest forge-bot-post-does-not-answer-authentication-challenges ()
   (let (requests prompts)
     (forge-bot-test--with-http-server

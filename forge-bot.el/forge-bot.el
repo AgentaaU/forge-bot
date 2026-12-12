@@ -825,19 +825,32 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
 ;;; Forge post completion
 
 (defcustom forge-bot-mention-models nil
-  "Model IDs to offer for explicit --model= arguments in Forge posts."
+  "Additional model IDs to offer for explicit --model= arguments in Forge posts."
   :type '(repeat string))
 
-(defun forge-bot--post-options (previous)
-  "Return launch options still available after PREVIOUS tokens."
+(defun forge-bot--post-models (agent)
+  "Return local model IDs and public suggestions for AGENT, or all agents if nil."
+  (let ((models (alist-get 'models_by_agent forge-bot--snapshot)))
+    (delete-dups
+     (append forge-bot-mention-models
+             (when (proper-list-p models)
+               (cl-loop for entry in models
+                        when (and (consp entry) (symbolp (car entry))
+                                  (or (null agent) (equal agent (symbol-name (car entry))))
+                                  (proper-list-p (cdr entry)))
+                        append (seq-filter #'stringp (cdr entry))))
+             nil))))
+
+(defun forge-bot--post-options (previous prefix)
+  "Return launch options for PREFIX after PREVIOUS tokens."
   (let ((levels (alist-get 'effort_levels forge-bot--snapshot))
         (case-fold-search nil)
-        used)
+        agent used)
     (when (cl-every
            (lambda (token)
              (cond
               ((string-match-p (rx bos "--agent=" (+ (any alnum "_-")) eos) token)
-               (push 'agent used))
+               (setq agent (string-remove-prefix "--agent=" token)))
               ((string-match-p (rx bos "--model=" (+ nonl) eos) token)
                (push 'model used))
               ((and (string-prefix-p "--effort=" token)
@@ -845,12 +858,15 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
                (push 'effort used))))
            previous)
       (append
-       (unless (memq 'agent used)
+       (unless agent
          (mapcar (lambda (name) (concat "--agent=" name))
                  (alist-get 'agents forge-bot--snapshot)))
        (unless (memq 'model used)
-         (cons "--model=" (mapcar (lambda (id) (concat "--model=" id))
-                                  forge-bot-mention-models)))
+         ;; Completing the flag alone must leave the model choice open.
+         (if (string-prefix-p "--model=" prefix)
+             (mapcar (lambda (id) (concat "--model=" id))
+                     (forge-bot--post-models agent))
+           '("--model=")))
        (unless (memq 'effort used)
          (mapcar (lambda (level) (concat "--effort=" level)) levels))))))
 
@@ -875,7 +891,9 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
                 (skip-chars-backward "^ \t" after)
                 (when (or (= (point) end) (eq (char-after) ?-))
                   (when-let* ((tokens (buffer-substring-no-properties after (point)))
-                              (options (forge-bot--post-options (split-string tokens "[ \t]+" t))))
+                              (prefix (buffer-substring-no-properties (point) end))
+                              (options (forge-bot--post-options
+                                        (split-string tokens "[ \t]+" t) prefix)))
                     (list (point) end options :exclusive 'no))))))))))))
 
 (defun forge-bot--post-hint ()

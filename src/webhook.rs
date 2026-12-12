@@ -4,6 +4,7 @@
 //! parsing to the matching [`ForgeAdapter`], extracts `@agent` mentions, and
 //! hands actionable jobs to the [`Dispatcher`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -187,6 +188,13 @@ async fn authenticate_admin(
 /// caches never hand one representation to a client that asked for the other.
 async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !accepts_html(&headers) {
+        // Public completion hints only. Never run operator catalog discovery here.
+        let mut models_by_agent = BTreeMap::<_, BTreeSet<_>>::new();
+        for (agent, model) in state.dispatcher.reported_models() {
+            if !model.is_empty() && !model.contains(char::is_whitespace) {
+                models_by_agent.entry(agent).or_default().insert(model);
+            }
+        }
         return (
             [(header::VARY, "Accept")],
             Json(json!({
@@ -194,6 +202,7 @@ async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 "version": env!("CARGO_PKG_VERSION"),
                 "forges": state.adapters.keys().collect::<Vec<_>>(),
                 "agents": state.agents.names(),
+                "models_by_agent": models_by_agent,
                 "mention": state.config.trigger(),
                 "mentions": state.dispatcher.identities().users().iter()
                     .filter(|user| user.is_agent())

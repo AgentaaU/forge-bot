@@ -3022,7 +3022,7 @@ async fn admin_terminate_rejects_threads_that_are_not_running() {
 }
 
 #[tokio::test]
-async fn admin_reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
+async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
     use forge_bot::agent::AgentOutcome;
     use forge_bot::forge::ForgeMessage;
     use forge_bot::location::ForgeKind;
@@ -3094,6 +3094,18 @@ async fn admin_reported_models_follow_the_reporting_adapter_not_the_queued_adapt
     // Persist without submitting: the follow-up remains queued throughout
     // rendering, reproducing the mixed adapter/model status snapshot.
     h.sessions.save_job(&job).unwrap();
+
+    let summary = h
+        .app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let summary: serde_json::Value = serde_json::from_str(&body_text(summary).await).unwrap();
+    assert_eq!(
+        summary["models_by_agent"],
+        serde_json::json!({"custom": ["custom-only-model"]})
+    );
 
     let response = h
         .app

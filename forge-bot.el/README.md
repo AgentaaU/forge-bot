@@ -55,13 +55,17 @@ also use these candidates.
 
 After the login, type a space and `--` to see launch options. For example,
 complete `--agent=c` to `--agent=codex` if Codex is available. Options belong
-on the same line before the instructions. You can type any model ID after
-`--model=` or set `forge-bot-mention-models` to a list of IDs to suggest.
+on the same line before the instructions.
 
-Each Forge post fetches agent logins, adapters and effort levels once in the
-background from the dashboard's public JSON summary. Older servers provide
-only the legacy trigger and adapter names. Completion sends no post text
-and needs no operator token.
+Type `--model=` to preview model IDs reported by agents, then type part of
+an ID and press `M-TAB` to complete it. A preceding `--agent=` limits these
+suggestions to that adapter. Previously reported models may no longer be
+available. You can always type an ID manually or set `forge-bot-mention-models`
+to a list of additional IDs, including on older servers without model hints.
+
+Each Forge post fetches completion data once in the background from the
+dashboard's public JSON summary. Completion sends no post text and needs
+no operator token.
 
 ## Operator credentials
 
