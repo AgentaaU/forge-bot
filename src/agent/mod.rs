@@ -66,9 +66,8 @@ pub struct AgentContext {
     pub reviewer: Option<String>,
     /// Whether this run belongs to an account with the reviewer role.
     pub is_reviewer: bool,
-    /// One configured human recipient the agent may mention when it needs a
-    /// person to act (a privilege request, an account registration, ...).
-    pub human: Option<String>,
+    /// Human logins in configuration order. The first receives requests for help.
+    pub humans: Vec<String>,
     /// PR submitter resolved by the gateway, distinct from the comment author.
     pub pull_request_author: Option<String>,
     pub issue_number: Option<u64>,
@@ -341,7 +340,7 @@ mod tests {
             automatic_event: false,
             reviewer: None,
             is_reviewer: false,
-            human: None,
+            humans: Vec::new(),
             pull_request_author: None,
             issue_number: Some(1),
             is_pull_request: false,

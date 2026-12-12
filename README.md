@@ -600,10 +600,11 @@ every thread forever.
 
 ## Human notifications
 
-When a run needs something only a person can do, the agent is prompted to post
-a comment mentioning one configured `role = "human"` account (the first in
-configuration order) and to say exactly what it needs. The gateway records the
-mention as a notification without routing another agent run.
+Agents are prompted to post progress, test results and completion reports
+without mentioning configured humans, even when a human started the task.
+Only when a required check or action needs a person should the agent mention
+the first configured `role = "human"` account and explain what it needs and why.
+The gateway records the mention as a notification without routing another agent run.
 
 `GET /notifications` is a small web page that turns those notifications into
 browser system notifications. Pick the human account, grant notification

@@ -4,6 +4,49 @@ use crate::forge::ReplyTarget;
 
 use super::{AgentContext, AgentRequest};
 
+fn is_human(context: &AgentContext, author: &str) -> bool {
+    context
+        .humans
+        .iter()
+        .any(|login| login.eq_ignore_ascii_case(author))
+}
+
+fn review_findings_guidance(context: &AgentContext, comment_source: &str) -> String {
+    let (login, source) = if context.automatic_event {
+        (
+            context.pull_request_author.as_deref(),
+            "the PR submitter's login from the forge PR author",
+        )
+    } else {
+        (Some(context.requester.as_str()), comment_source)
+    };
+    match login.map(str::trim).filter(|login| !login.is_empty()) {
+        Some(login) if is_human(context, login) => {
+            "If changes are needed, post actionable findings in a top-level PR conversation comment without mentions.".into()
+        }
+        Some(login) => format!(
+            "If changes are needed, post an actionable top-level PR conversation comment mentioning only '@{login}', asking them to fix the findings and mention you again after updating."
+        ),
+        None => format!(
+            "If changes are needed, look up {source}. \
+             Only if you can confirm the account is an agent, mention that agent in a top-level PR conversation comment and ask them to fix the findings and mention you again after updating. \
+             Otherwise post actionable findings in a top-level PR conversation comment without mentions."
+        ),
+    }
+}
+
+fn append_human_guidance(prompt: &mut String, context: &AgentContext) {
+    if let Some(human) = context.humans.first() {
+        prompt.push_str(&format!(
+            "\nDo not mention a human for progress updates, test results, or completion reports, even if they called you. \
+             Only contact a human when required verification or an operation cannot be completed without them \
+             (for example, granting access or registering an account). \
+             In that case, post a comment mentioning only @{human} and say exactly what you need and why. \
+             Continue all unblocked work.\n"
+        ));
+    }
+}
+
 pub(super) fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     let mut prompt = String::new();
     prompt.push_str(if context.automatic_event {
@@ -36,7 +79,10 @@ pub(super) fn build_prompt(request: &AgentRequest, context: &AgentContext) -> St
     prompt.push_str(request.message.trim());
     prompt.push('\n');
 
-    if !context.is_reviewer && !context.automatic_event && !context.requester.is_empty() {
+    let mention_caller = !context.automatic_event
+        && !context.requester.trim().is_empty()
+        && !is_human(context, &context.requester);
+    if !context.is_reviewer && mention_caller {
         prompt.push_str(&format!(
             "\nReply to the caller (@{}) when reporting results or asking for task changes. \
              Mention only the caller in that reply, even when the caller is an agent.\n",
@@ -44,7 +90,7 @@ pub(super) fn build_prompt(request: &AgentRequest, context: &AgentContext) -> St
         ));
     }
 
-    if context.is_issue() && !context.automatic_event && !context.requester.is_empty() {
+    if context.is_issue() && mention_caller {
         prompt.push_str(&format!(
             "\nIf you create a pull request, request a review from the caller (@{}) on that pull request.\n",
             context.requester
@@ -52,23 +98,13 @@ pub(super) fn build_prompt(request: &AgentRequest, context: &AgentContext) -> St
     }
 
     if context.is_reviewer {
-        let caller_mention = if context.automatic_event {
-            context
-                .pull_request_author
-                .as_ref()
-                .map(|author| format!("'@{author}'"))
-                .unwrap_or_else(|| {
-                    "the PR submitter's login (read it from the forge PR author)".into()
-                })
-        } else if context.requester.is_empty() {
-            "the invoking comment author's login (read it from the forge comment at Location)"
-                .into()
-        } else {
-            format!("'@{}'", context.requester)
-        };
+        let findings = review_findings_guidance(
+            context,
+            "the invoking comment author's login from the forge comment at Location",
+        );
         prompt.push_str(&format!(
             "\nYou are acting as a reviewer. On a pull request, inspect the current diff and run relevant checks. \
-             If changes are needed, post an actionable top-level PR conversation comment mentioning only {caller_mention}, asking them to fix the findings and mention you again after updating. \
+             {findings} \
              When the review is OK, rebase the branch onto the current base and squash it to one commit, \
              verify the final diff and checks, then approve the final head and enable auto-merge using fast-forward only. \
              Do not approve or enable auto-merge while findings or checks remain unresolved. \
@@ -83,14 +119,7 @@ pub(super) fn build_prompt(request: &AgentRequest, context: &AgentContext) -> St
         ));
     }
 
-    if let Some(human) = &context.human {
-        prompt.push_str(&format!(
-            "\nIf you need a human to do something you cannot (a privilege request, \
-             an account registration, a secret, ...), post a comment mentioning only \
-             @{human} and say exactly what you need and why. Continue with everything \
-             else that is not blocked rather than waiting for the human.\n"
-        ));
-    }
+    append_human_guidance(&mut prompt, context);
 
     if let ReplyTarget::ReviewComment(target) = &context.reply_target {
         prompt.push_str(&format!(
@@ -131,22 +160,22 @@ pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
     if context.is_reviewer {
         prompt.push_str("When approving, do not mention the caller or any other user in the review body or completion comment; \
             report approval and validation results without mentions to avoid invoking another agent.\n\n");
-        if context.automatic_event {
-            prompt.push_str("If changes are needed, mention only the PR submitter and ask them to fix the findings and mention you again after updating.\n\n");
-        } else if context.requester.is_empty() {
-            prompt.push_str("If changes are needed, mention only the author of this follow-up comment (read their login from the follow-up location) and ask them to fix the findings and mention you again after updating.\n\n");
-        } else {
-            prompt.push_str(&format!("If changes are needed, mention only @{} and ask them to fix the findings and mention you again after updating.\n\n", context.requester));
-        }
-    } else if !context.automatic_event {
-        if context.requester.is_empty() {
+        prompt.push_str(&review_findings_guidance(
+            context,
+            "the comment author's login from the follow-up location",
+        ));
+        prompt.push_str("\n\n");
+    } else if !context.automatic_event && !is_human(context, &context.requester) {
+        if context.requester.trim().is_empty() {
             prompt.push_str("Reply to the author of this follow-up comment when reporting its results or asking for task changes. \
-                Read their login from the forge comment at the follow-up location and mention only them, even if they are an agent.\n\n");
+                Read their login from the forge comment at the follow-up location. \
+                Only if you can confirm the account is an agent, mention that agent. Otherwise reply without mentions.\n\n");
         } else {
             prompt.push_str(&format!("Reply to the caller (@{}) of this follow-up comment when reporting its results or asking for task changes. \
                 Mention only them, even if they are an agent.\n\n", context.requester));
         }
     }
+    append_human_guidance(&mut prompt, context);
     prompt.push_str(&format!(
         "Follow-up at {}:\n{}",
         request.location,
@@ -235,15 +264,50 @@ mod tests {
     }
 
     #[test]
-    fn human_guidance_names_the_configured_human() {
+    fn human_caller_only_gets_mentioned_for_required_verification_or_action() {
         let (request, mut context) = sample();
-        context.human = Some("alice".into());
+        context.is_pull_request = false;
+        context.reply_target = ReplyTarget::Conversation;
+        context.humans = vec!["admin".into(), "Alice".into()];
+        context.reviewer = Some("review-bot".into());
         let prompt = build_prompt(&request, &context);
-        assert!(prompt.contains("If you need a human"));
-        assert!(prompt.contains("mentioning only @alice"));
+        assert!(prompt.contains("mentioning only @review-bot"));
+        assert!(!prompt.contains("request a review from the caller"));
+        for prompt in [prompt, build_follow_up_prompt(&request, &context)] {
+            assert!(!prompt.contains("Reply to the caller"));
+            assert!(prompt.contains(
+                "Do not mention a human for progress updates, test results, or completion reports"
+            ));
+            assert!(prompt.contains(
+                "required verification or an operation cannot be completed without them"
+            ));
+            assert!(prompt.contains("mentioning only @admin"));
+        }
 
-        context.human = None;
-        assert!(!build_prompt(&request, &context).contains("If you need a human"));
+        context.humans.clear();
+        assert!(!build_prompt(&request, &context).contains("Do not mention a human"));
+    }
+
+    #[test]
+    fn reviewer_avoids_routine_mentions_of_human_callers_and_submitters() {
+        let (request, mut context) = sample();
+        context.is_reviewer = true;
+        context.humans = vec!["admin".into(), "alice".into()];
+        for automatic in [false, true] {
+            context.automatic_event = automatic;
+            if automatic {
+                context.requester.clear();
+                context.pull_request_author = Some("alice".into());
+            }
+            for prompt in [
+                build_prompt(&request, &context),
+                build_follow_up_prompt(&request, &context),
+            ] {
+                assert!(prompt.contains("post actionable findings"));
+                assert!(!prompt.contains("@alice"));
+                assert!(prompt.contains("mentioning only @admin"));
+            }
+        }
     }
 
     #[test]
@@ -251,7 +315,7 @@ mod tests {
         let (request, mut context) = sample();
         context.is_reviewer = true;
         context.requester = "caller-bot".into();
-        context.human = Some("alice".into());
+        context.humans = vec!["alice".into()];
         context.pull_request_author = Some("submitter-bot".into());
         let prompt = build_prompt(&request, &context);
         assert!(prompt.contains("mentioning only '@caller-bot'"));
@@ -281,12 +345,51 @@ mod tests {
                 }
                 let follow_up = build_follow_up_prompt(&request, &context);
                 if automatic {
-                    assert!(follow_up.contains("mention only the PR submitter"));
+                    assert!(follow_up.contains("look up the PR submitter's login"));
                 } else if requester.is_empty() {
-                    assert!(follow_up.contains("read their login from the follow-up location"));
+                    assert!(
+                        follow_up.contains("comment author's login from the follow-up location")
+                    );
                 } else {
-                    assert!(follow_up.contains("mention only @caller-bot"));
+                    assert!(follow_up.contains("mentioning only '@caller-bot'"));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_follow_up_caller_requires_a_confirmed_agent_for_mentions() {
+        let (request, mut context) = sample();
+        context.humans = vec!["admin".into(), "alice".into()];
+        context.requester.clear();
+        let prompt = build_follow_up_prompt(&request, &context);
+        assert!(prompt.contains("Only if you can confirm the account is an agent"));
+        assert!(prompt.contains("Otherwise reply without mentions"));
+        assert!(!prompt.contains("and mention only them"));
+        assert!(prompt.contains("mentioning only @admin"));
+    }
+
+    #[test]
+    fn unresolved_review_targets_require_a_confirmed_agent_for_mentions() {
+        let (request, mut context) = sample();
+        context.humans = vec!["admin".into(), "alice".into()];
+        context.is_reviewer = true;
+        context.requester.clear();
+        for automatic in [false, true] {
+            context.automatic_event = automatic;
+            if automatic {
+                context.requester = crate::auto_trigger::AUTO_TRIGGER_AUTHOR.into();
+                context.pull_request_author = None;
+            }
+            for prompt in [
+                build_prompt(&request, &context),
+                build_follow_up_prompt(&request, &context),
+            ] {
+                assert!(prompt.contains("Only if you can confirm the account is an agent"));
+                assert!(prompt.contains("Otherwise post actionable findings in a top-level PR conversation comment without mentions"));
+                assert!(prompt.contains("mentioning only @admin"));
+                assert!(!prompt.contains("@forgejo-event"));
+                assert!(!prompt.contains("mention only the PR submitter"));
             }
         }
     }
@@ -313,7 +416,7 @@ mod tests {
             context.automatic_event = true;
             context.requester = crate::auto_trigger::AUTO_TRIGGER_AUTHOR.into();
             context.reviewer = Some("review-bot".into());
-            context.human = Some("human".into());
+            context.humans = vec!["human".into()];
             let prompt = build_prompt(&request, &context);
             assert!(!prompt.contains("@forgejo-event"));
             assert!(!prompt.contains("Reply to the caller"));
@@ -326,9 +429,13 @@ mod tests {
             assert!(!follow_up.contains("login"));
             context.is_reviewer = true;
             context.pull_request_author = Some("submitter-bot".into());
-            let prompt = build_prompt(&request, &context);
-            assert!(prompt.contains("mentioning only '@submitter-bot'"));
-            assert!(!prompt.contains("@forgejo-event"));
+            for prompt in [
+                build_prompt(&request, &context),
+                build_follow_up_prompt(&request, &context),
+            ] {
+                assert!(prompt.contains("mentioning only '@submitter-bot'"));
+                assert!(!prompt.contains("@forgejo-event"));
+            }
         }
     }
 

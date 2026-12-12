@@ -1655,7 +1655,12 @@ impl Inner {
                 .reviewer_for(&user.login)
                 .map(|reviewer| reviewer.login.clone()),
             is_reviewer: user.role == crate::config::UserRole::Reviewer,
-            human: self.identities.human_for().map(|human| human.login.clone()),
+            humans: self
+                .identities
+                .humans()
+                .into_iter()
+                .map(|human| human.login.clone())
+                .collect(),
             pull_request_author,
         };
 
