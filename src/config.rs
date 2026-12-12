@@ -293,7 +293,7 @@ impl Config {
                 .filter(|login| !login.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| user_id.to_owned()),
-            UserRole::Reviewer | UserRole::Human => user_id.to_owned(),
+            UserRole::Reviewer | UserRole::Planner | UserRole::Human => user_id.to_owned(),
         }
     }
 
@@ -424,7 +424,9 @@ pub struct UserConfig {
 pub enum UserRole {
     /// The one primary account. Automatic CI / conflict work targets it.
     Default,
-    /// Additional accounts that can be addressed by their own login.
+    /// Posts an implementation plan and hands it to the default account.
+    Planner,
+    /// Reviews pull requests and reports findings.
     Reviewer,
     /// A human recipient, not an agent. It never runs a process; an agent
     /// mentions it when human action (a privilege request, an account

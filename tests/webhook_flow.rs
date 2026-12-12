@@ -83,9 +83,10 @@ fn harness_with_api(
     std::fs::write(
         &passwd,
         format!(
-            "agent:x:1000:1000::{}:/bin/bash\nreviewer:x:1001:1001::{}:/bin/bash\n",
+            "agent:x:1000:1000::{}:/bin/bash\nreviewer:x:1001:1001::{}:/bin/bash\nplanner:x:1002:1002::{}:/bin/bash\n",
             dir.join("home/agent").display(),
-            dir.join("home/reviewer").display()
+            dir.join("home/reviewer").display(),
+            dir.join("home/planner").display()
         ),
     )
     .unwrap();
@@ -531,6 +532,144 @@ async fn accepts_signed_mention_and_runs_agent() {
             .unwrap()
             .contains("please do the thing")
     );
+}
+
+fn add_planner(config: &mut Config, login: &str) {
+    config.users.insert(
+        login.into(),
+        toml::from_str(
+            r#"
+            role = "planner"
+            host_user = "planner"
+        "#,
+        )
+        .unwrap(),
+    );
+}
+
+fn plan_bot_comment(url: &str, id: u64, body: &str) -> Value {
+    json!({
+        "action": "created",
+        "issue": {"number": 1, "html_url": url},
+        "comment": {"id": id, "body": body, "user": {"login": "plan-bot"},
+                    "html_url": format!("{url}#issuecomment-{id}")},
+        "repository": {"full_name": "shylock/forge-bot"},
+        "sender": {"login": "plan-bot"}
+    })
+}
+
+#[tokio::test]
+async fn github_comment_with_forgejo_planner_login_keeps_caller_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness_with(dir.path(), |config| {
+        add_planner(config, "plan-bot");
+        config.forges.github = Some(forge_bot::config::GithubConfig {
+            webhook_secret: Some(SECRET.into()),
+            ..Default::default()
+        });
+    });
+    let payload = plan_bot_comment(
+        "https://github.com/shylock/forge-bot/issues/1",
+        77,
+        "@shylock-bot Explain the failing test. Do not make changes.",
+    )
+    .to_string();
+    let signature = hmac_sha256_hex(SECRET.as_bytes(), payload.as_bytes());
+    let request = Request::post("/webhooks/github")
+        .header("x-github-event", "issue_comment")
+        .header("x-hub-signature-256", format!("sha256={signature}"))
+        .header("content-type", "application/json")
+        .body(Body::from(payload))
+        .unwrap();
+    let response = harness.app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    wait_for_jobs(&harness.sessions).await;
+    let session = harness
+        .sessions
+        .get("user:default:github:shylock/forge-bot:issue:1")
+        .unwrap();
+    let prompt = session.runs[0].summary.as_ref().unwrap();
+    assert!(!prompt.contains("Read the planner's linked plan"));
+    assert!(prompt.contains("Reply to the caller (@plan-bot)"));
+    assert!(prompt.contains("Explain the failing test. Do not make changes."));
+}
+
+#[tokio::test]
+async fn automatic_conflict_with_planner_named_forgejo_event_keeps_event_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = mock_pr_api_with_update(false, StatusCode::CONFLICT).await;
+    let harness = harness_with(dir.path(), |config| {
+        add_planner(config, "forgejo-event");
+        let forgejo = config.forges.forgejo.as_mut().unwrap();
+        forgejo.base_url = url;
+        forgejo.token = Some("test".into());
+    });
+    let pr = json!({"action":"opened", "repository":{"full_name":"shylock/forge-bot"},
+        "pull_request":{"number":7,"body":""}})
+    .to_string();
+    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 1);
+    wait_for_jobs(&harness.sessions).await;
+    server.abort();
+    let session = harness
+        .sessions
+        .get("user:default:forgejo:shylock/forge-bot:pr:7")
+        .unwrap();
+    let prompt = session.runs[0].summary.as_ref().unwrap();
+    assert!(!prompt.contains("Read the planner's linked plan"));
+    assert!(prompt.contains("invoked by an automatic forge event"));
+    assert!(prompt.contains("Resolve the merge conflict"));
+    assert!(!prompt.contains("Reply to the caller"));
+}
+
+#[tokio::test]
+async fn planner_hands_off_to_effective_default_login_without_calling_itself_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness_with(dir.path(), |config| {
+        config.policy.allow_all = false;
+        config.policy.allowed_users = vec!["shylock".into()];
+        config.policy.allowed_repos = vec!["shylock/forge-bot".into()];
+        add_planner(config, "plan-bot");
+        let mut reviewer = config.users["plan-bot"].clone();
+        reviewer.role = UserRole::Reviewer;
+        reviewer.host_user = "reviewer".into();
+        config.users.insert("review-bot".into(), reviewer);
+    });
+    let mention = "@shylock-bot --agent=custom please do the thing";
+    let request = PAYLOAD.replace(mention, "@plan-bot plan this");
+    assert_eq!(accepted(&harness.app, "issue_comment", &request).await, 1);
+    wait_for_jobs(&harness.sessions).await;
+    let session = harness
+        .sessions
+        .get("user:plan-bot:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    let prompt = session.runs[0].summary.as_ref().unwrap();
+    assert!(prompt.contains("post an actionable implementation plan"));
+    assert!(prompt.contains("mentioning only @shylock-bot"));
+    assert!(!prompt.contains("@review-bot"));
+    assert!(!prompt.contains("commit/push"));
+
+    for (id, thread, path) in [(78, "issue", "issues"), (79, "pr", "pulls")] {
+        let url = format!("http://forge.local:3000/shylock/forge-bot/{path}/1");
+        let mut handoff = plan_bot_comment(&url, id, "@shylock-bot implement this plan");
+        if thread == "pr" {
+            handoff["issue"]["pull_request"] = json!({"url": url});
+        }
+        assert_eq!(
+            accepted(&harness.app, "issue_comment", &handoff.to_string()).await,
+            1
+        );
+        wait_for_jobs(&harness.sessions).await;
+        let session = harness
+            .sessions
+            .get(&format!(
+                "user:default:forgejo:shylock/forge-bot:{thread}:1"
+            ))
+            .unwrap();
+        let prompt = session.runs[0].summary.as_ref().unwrap();
+        assert!(prompt.contains("Read the planner's linked plan and implement it"));
+        assert!(prompt.contains("mentioning only @review-bot"));
+        assert!(!prompt.contains("@plan-bot"));
+    }
 }
 
 #[tokio::test]
@@ -1184,13 +1323,17 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert!(html.contains(r#"href="/role" aria-current="page">Role</a>"#));
     let (_, roles) = html.split_once("<h2>Default</h2>").unwrap();
     let (default, rest) = roles.split_once("<h2>Reviewer</h2>").unwrap();
-    let (reviewer, human) = rest.split_once("<h2>Human</h2>").unwrap();
+    let (reviewer, rest) = rest.split_once("<h2>Planner</h2>").unwrap();
+    let (planner, human) = rest.split_once("<h2>Human</h2>").unwrap();
     assert!(default.contains("Reply to the caller (@{caller})"));
     assert!(default.contains("mentioning only @{reviewer}"));
     assert!(!default.contains("acting as a reviewer"));
     assert!(reviewer.contains("You are acting as a reviewer"));
     assert!(!reviewer.contains("Reply to the caller"));
-    for role in [default, reviewer] {
+    assert_eq!(planner.matches("mentioning only @{default}").count(), 2);
+    assert!(!planner.contains("Reply to the caller"));
+    assert!(!planner.contains("@{reviewer}"));
+    for role in [default, reviewer, planner] {
         assert!(role.contains("Requested work:\n{message}"));
         assert!(role.contains("mentioning only @{human}"));
         assert!(role.contains("A follow-up comment arrived"));
@@ -1205,10 +1348,11 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert_eq!(response.status(), StatusCode::OK);
     let data: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
     let roles = data["roles"].as_array().unwrap();
-    assert_eq!(roles.len(), 3);
+    assert_eq!(roles.len(), 4);
     for (role, (name, section)) in roles.iter().zip([
         ("Default", default),
         ("Reviewer", reviewer),
+        ("Planner", planner),
         ("Human", human),
     ]) {
         assert_eq!(role["name"], name);

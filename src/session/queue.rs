@@ -1237,6 +1237,17 @@ impl Drop for DoneGuard {
 }
 
 impl Inner {
+    /// Configured logins identify Forgejo commenters only. Automatic events
+    /// use a synthetic author that can coincide with a real account.
+    fn requester_role(&self, message: &ForgeMessage) -> Option<crate::config::UserRole> {
+        if message.forge != crate::location::ForgeKind::Forgejo || is_auto_trigger(message) {
+            return None;
+        }
+        self.identities
+            .by_login(&message.author)
+            .map(|user| user.role)
+    }
+
     async fn acknowledge(&self, job: &mut Job) {
         if !self.config.reply.ack {
             return;
@@ -1459,6 +1470,7 @@ impl Inner {
         };
         context.automatic_event = is_auto_trigger(&job.message);
         context.requester = job.message.author.clone();
+        context.requester_role = self.requester_role(&job.message);
         match agent.follow_up(&request, &context).await {
             Ok(Some(receipt)) => {
                 tracing::info!(
@@ -1679,6 +1691,9 @@ impl Inner {
                 .reviewer_for(&user.login)
                 .map(|reviewer| reviewer.login.clone()),
             is_reviewer: user.role == crate::config::UserRole::Reviewer,
+            planner_target: (user.role == crate::config::UserRole::Planner)
+                .then(|| self.identities.default_user().login.clone()),
+            requester_role: self.requester_role(&job.message),
             humans: self
                 .identities
                 .humans()

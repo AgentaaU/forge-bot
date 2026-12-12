@@ -252,7 +252,7 @@ most important options:
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
 | `[agents.<name>]` | Protocol executable (`command`), `enabled`, `timeout_secs`, `env` for Codex, AGY and Claude. Use `[pi_rpc]` for Pi. |
-| `[users.<id>]` | Required agent users: `role` (`default` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
+| `[users.<id>]` | Required agent users: `role` (`default`, `planner` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
 | `[executor]` | cgroup executor settings: `cgroup_root`, `passwd_file`. |
 
 Configuration is loaded from `FORGE_BOT_CONFIG` (or `--config`), falling back to
@@ -293,9 +293,20 @@ token = "..."         # required for a non-default user to act as itself
 agent = "codex"        # optional adapter override
 agent_model = "gpt-fast"   # optional model passed to the agent
 
+[users.forge-planner]
+role = "planner"
+host_user = "forge-planner"
+token = "..."
+
 [users.alice]
 role = "human"        # a person to notify, not an agent; no host_user needed
 ```
+
+Mention `@forge-planner` on an issue or PR to request a plan. Its prompt asks
+it to post the plan and validation steps without mentions, then link the plan
+in a separate top-level comment asking only the default agent to implement it.
+The planner stops there. The default agent reports results without mentioning
+the planner again. Direct requests to the default agent bypass the planner.
 
 When the default agent submits or updates a PR, its prompt asks it to post a
 new top-level PR comment requesting review of the current head, with a summary
@@ -651,8 +662,8 @@ the current model from its ACP session. A dash means
 no model was available.
 The JSON snapshot includes `model` as a nullable field.
 
-`GET /role` shows the initial and follow-up prompt templates for the default
-and reviewer roles using example comments and placeholder values. The human
+`GET /role` shows the initial and follow-up prompt templates for the default,
+planner and reviewer roles using example comments and placeholder values. The human
 role receives notifications and has no agent prompt. The same templates and
 role descriptions are available at `GET /role.json` and in `M-x forge-bot-role`.
 

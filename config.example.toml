@@ -68,6 +68,12 @@ bot_username = "forge-bot"
 # host_user = "agent"
 # token = "change-me-default"
 #
+# Optional. Mention this account to post a plan and call the default agent.
+# [users.forge-planner]
+# role = "planner"
+# host_user = "forge-planner"
+# token = "change-me-planner"
+#
 # [users.forge-reviewer]
 # role = "reviewer"
 # host_user = "forge-reviewer"

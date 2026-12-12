@@ -1,5 +1,6 @@
 //! Prompt text shared by every agent adapter.
 
+use crate::config::UserRole;
 use crate::forge::ReplyTarget;
 
 use super::{AgentContext, AgentRequest};
@@ -47,8 +48,33 @@ fn append_human_guidance(prompt: &mut String, context: &AgentContext) {
     }
 }
 
+fn append_inline_guidance(prompt: &mut String, context: &AgentContext) {
+    if let ReplyTarget::ReviewComment(target) = &context.reply_target {
+        prompt.push_str(&format!(
+            "\nThis mention is an inline pull-request review comment. Post your response to the caller in \
+             the same review thread (review id {}, file `{}`, line {}) instead of \
+             opening a new top-level comment. Agent handoffs, including review requests and requests to fix findings, \
+             must instead be new top-level PR conversation comments (POST /repos/{{owner}}/{{repo}}/issues/{{index}}/comments). \
+             Forgejo 16.0.6 does not emit a webhook for replies created through the review-comment API; \
+             an inline agent mention may never invoke the recipient.\n",
+            target.review_id, target.path, target.line
+        ));
+    }
+}
+
+fn planner_guidance(target: &str) -> String {
+    format!(
+        "You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps on this issue or PR without mentions. \
+         After posting the plan, add a separate top-level conversation comment on the same issue or PR mentioning only @{target}, linking to the plan and asking them to implement it and run the checks. \
+         Stop after the handoff. Do not implement changes, commit, push, or open a pull request.\n"
+    )
+}
+
+const HANDOFF_GUIDANCE: &str = "Read the planner's linked plan and implement it. Report results without mentioning the planner or requesting their review.\n\n";
+
 /// Render both comment templates with synthetic inputs only, even on a live server.
-pub(crate) fn role_prompts(is_reviewer: bool) -> (String, String) {
+pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
+    let is_reviewer = role == UserRole::Reviewer;
     let request = AgentRequest {
         location: if is_reviewer {
             "https://forge.example/owner/repo/pulls/1#issuecomment-2"
@@ -67,6 +93,7 @@ pub(crate) fn role_prompts(is_reviewer: bool) -> (String, String) {
         requester: "{caller}".into(),
         reviewer: Some("{reviewer}".into()),
         humans: vec!["{human}".into()],
+        planner_target: (role == UserRole::Planner).then(|| "{default}".into()),
         is_reviewer,
         is_pull_request: is_reviewer,
         ..Default::default()
@@ -109,7 +136,20 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     prompt.push_str(request.message.trim());
     prompt.push('\n');
 
-    let mention_caller = !context.automatic_event
+    if let Some(target) = &context.planner_target {
+        prompt.push_str("\nUse the available tools and forge credentials in the environment to gather context. ");
+        prompt.push_str(&planner_guidance(target));
+        append_human_guidance(&mut prompt, context);
+        append_inline_guidance(&mut prompt, context);
+        return prompt;
+    }
+
+    let from_planner = context.requester_role == Some(UserRole::Planner);
+    if from_planner && !context.is_reviewer {
+        prompt.push_str(HANDOFF_GUIDANCE);
+    }
+    let mention_caller = !from_planner
+        && !context.automatic_event
         && !context.requester.trim().is_empty()
         && !is_human(context, &context.requester);
     if !context.is_reviewer && mention_caller {
@@ -151,17 +191,7 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
 
     append_human_guidance(&mut prompt, context);
 
-    if let ReplyTarget::ReviewComment(target) = &context.reply_target {
-        prompt.push_str(&format!(
-            "\nThis mention is an inline pull-request review comment. Post your response to the caller in \
-             the same review thread (review id {}, file `{}`, line {}) instead of \
-             opening a new top-level comment. Agent handoffs, including review requests and requests to fix findings, \
-             must instead be new top-level PR conversation comments (POST /repos/{{owner}}/{{repo}}/issues/{{index}}/comments). \
-             Forgejo 16.0.6 does not emit a webhook for replies created through the review-comment API; \
-             an inline agent mention may never invoke the recipient.\n",
-            target.review_id, target.path, target.line
-        ));
-    }
+    append_inline_guidance(&mut prompt, context);
     prompt.push_str(
         "\nUse the tools available to you (forge CLI/API, git, shell, filesystem) to \
          gather context, make changes, run tests, and commit/push when appropriate. \
@@ -187,7 +217,9 @@ pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
         "A follow-up {origin} arrived in this thread while you were working. Treat it \
          as a continuation of the same task and act on it before you finish.\n\n"
     );
-    if context.is_reviewer {
+    if let Some(target) = &context.planner_target {
+        prompt.push_str(&planner_guidance(target));
+    } else if context.is_reviewer {
         prompt.push_str("When approving, do not mention the caller or any other user in the review body or completion comment; \
             report approval and validation results without mentions to avoid invoking another agent.\n\n");
         prompt.push_str(&review_findings_guidance(
@@ -195,6 +227,8 @@ pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
             "the comment author's login from the follow-up location",
         ));
         prompt.push_str("\n\n");
+    } else if context.requester_role == Some(UserRole::Planner) {
+        prompt.push_str(HANDOFF_GUIDANCE);
     } else if !context.automatic_event && !is_human(context, &context.requester) {
         if context.requester.trim().is_empty() {
             prompt.push_str("Reply to the author of this follow-up comment when reporting its results or asking for task changes. \
@@ -219,6 +253,16 @@ mod tests {
     use super::*;
     use crate::forge::ReviewCommentTarget;
     use crate::location::ForgeKind;
+
+    #[test]
+    fn planner_handoff_during_a_run_does_not_reinvoke_the_planner() {
+        let (request, mut context) = sample();
+        context.requester = "plan-bot".into();
+        context.requester_role = Some(UserRole::Planner);
+        let prompt = build_follow_up_prompt(&request, &context);
+        assert!(prompt.contains(HANDOFF_GUIDANCE));
+        assert!(!prompt.contains("@plan-bot"));
+    }
 
     fn sample() -> (AgentRequest, AgentContext) {
         (

@@ -100,7 +100,8 @@ fn print_summary(config: &Config) -> anyhow::Result<()> {
         .as_ref()
         .and_then(|forgejo| forgejo.token.as_deref());
     for user in identities.users() {
-        if user.role == forge_bot::config::UserRole::Reviewer
+        if user.is_agent()
+            && user.role != forge_bot::config::UserRole::Default
             && user.effective_token(global_token).is_none()
         {
             eprintln!(

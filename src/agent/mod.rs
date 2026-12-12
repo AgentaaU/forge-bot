@@ -70,6 +70,10 @@ pub struct AgentContext {
     pub reviewer: Option<String>,
     /// Whether this run belongs to an account with the reviewer role.
     pub is_reviewer: bool,
+    /// Effective default login, present only for a planner run.
+    pub planner_target: Option<String>,
+    /// Role of the current comment author, when configured.
+    pub requester_role: Option<crate::config::UserRole>,
     /// Human logins in configuration order. The first receives requests for help.
     pub humans: Vec<String>,
     /// PR submitter resolved by the gateway, distinct from the comment author.
@@ -388,6 +392,8 @@ mod tests {
             automatic_event: false,
             reviewer: None,
             is_reviewer: false,
+            planner_target: None,
+            requester_role: None,
             humans: Vec::new(),
             pull_request_author: None,
             issue_number: Some(1),
