@@ -547,7 +547,9 @@ request, agent, timestamps, and result summary. Requests are saved for new
 runs; older runs show “Unavailable for this run.” The result is the summary
 recorded by the agent adapter, which may be shorter than its full transcript.
 While a run is active, the details page refreshes every two seconds and shows
-recent command output or Pi RPC assistant text as it arrives. Live output is
+recent command output or Pi RPC assistant text as it arrives. For Codex
+app-server runs, it shows assistant messages, plans, and timestamped tool
+activity. Command lines, raw tool output, and reasoning stay private. Live output is
 kept in memory (up to 1 MiB per run) and disappears when the run finishes;
 the final result summary remains in the run history.
 

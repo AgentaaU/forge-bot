@@ -250,6 +250,7 @@ impl CodexAppServerAgent {
             *live.active_turn.lock().expect("codex turn mutex poisoned") = Some(turn_id.clone());
 
             let mut text = String::new();
+            let mut progress = TurnProgress::default();
             let mut tool_started = false;
             let mut usage = TokenUsage::default();
             let turn = loop {
@@ -294,7 +295,13 @@ impl CodexAppServerAgent {
                         }
                     },
                 };
-                match event["method"].as_str().unwrap_or_default() {
+                let method = event["method"].as_str().unwrap_or_default();
+                if let Some(output) = &context.live_output
+                    && event["params"]["turnId"].as_str() == Some(&turn_id)
+                {
+                    progress.update(output, method, &event["params"]);
+                }
+                match method {
                     "turn/completed" => {
                         if event["params"]["turn"]["id"].as_str() == Some(turn_id.as_str()) {
                             break event["params"]["turn"].clone();
@@ -305,7 +312,6 @@ impl CodexAppServerAgent {
                             && let Some(delta) = event["params"]["delta"].as_str()
                         {
                             text.push_str(delta);
-                            append_live(&context.live_output, delta);
                         }
                     }
                     "item/started" => {
@@ -615,9 +621,97 @@ fn report_model(context: &AgentContext, response: &Value) {
         .map(str::to_owned);
 }
 
-fn append_live(live_output: &Option<LiveOutput>, text: &str) {
-    if let Some(live_output) = live_output {
-        live_output.append(text.as_bytes());
+/// Keep display-only activity separate from the assistant reply and retry logic.
+#[derive(Default)]
+struct TurnProgress {
+    streamed: HashMap<String, String>,
+    last_activity: Option<Instant>,
+}
+
+impl TurnProgress {
+    fn update(&mut self, output: &LiveOutput, method: &str, params: &Value) {
+        let item = &params["item"];
+        match method {
+            "item/agentMessage/delta" | "item/plan/delta" => {
+                if let Some(delta) = params["delta"].as_str() {
+                    let id = params["itemId"].as_str().unwrap_or_default();
+                    self.streamed
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push_str(delta);
+                    output.append(delta.as_bytes());
+                }
+            }
+            "item/completed" if matches!(item["type"].as_str(), Some("agentMessage" | "plan")) => {
+                // Codex may revise a streamed plan before completing it.
+                let id = item["id"].as_str().unwrap_or_default();
+                let sent = self.streamed.remove(id).unwrap_or_default();
+                if let Some(text) = item["text"].as_str() {
+                    if let Some(rest) = text.strip_prefix(&sent) {
+                        output.append(rest.as_bytes());
+                    } else {
+                        output.append(b"\n");
+                        output.append(text.as_bytes());
+                    }
+                }
+                output.append(b"\n");
+            }
+            "turn/plan/updated" => {
+                if let Some(steps) = params["plan"].as_array() {
+                    let completed = steps
+                        .iter()
+                        .filter(|step| step["status"] == "completed")
+                        .count();
+                    Self::activity(
+                        output,
+                        &format!("Plan progress {completed}/{} steps completed", steps.len()),
+                    );
+                }
+            }
+            // The dashboard is unauthenticated. Never copy command lines, tool
+            // payloads, or reasoning into it. Limit noisy output to one update
+            // per page refresh.
+            "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+            | "item/mcpToolCall/progress" => {
+                if self
+                    .last_activity
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+                {
+                    self.last_activity = Some(Instant::now());
+                    Self::activity(output, "Tool producing output");
+                }
+            }
+            "item/started" | "item/completed" => {
+                let label = match item["type"].as_str().unwrap_or_default() {
+                    "commandExecution" => "Command",
+                    "fileChange" => "File change",
+                    "mcpToolCall" | "dynamicToolCall" | "functionCallOutput" => "Tool call",
+                    "collabAgentToolCall" | "subAgentActivity" => "Agent task",
+                    "webSearch" => "Web search",
+                    "imageView" => "Image view",
+                    "imageGeneration" => "Image generation",
+                    "contextCompaction" => "Context compaction",
+                    _ => return,
+                };
+                let state = if method == "item/started" {
+                    "started"
+                } else {
+                    match item["status"].as_str() {
+                        Some("failed") => "failed",
+                        Some("declined") => "declined",
+                        _ => "finished",
+                    }
+                };
+                Self::activity(output, &format!("{label} {state}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn activity(output: &LiveOutput, message: &str) {
+        let time = chrono::Utc::now().format("%H:%M:%S UTC");
+        output.append(format!("[{time}] {message}\n").as_bytes());
     }
 }
 
@@ -739,6 +833,56 @@ mod tests {
             sessions.get("codex", "forgejo:o/r:1").as_deref(),
             Some("thread-1")
         );
+    }
+
+    #[tokio::test]
+    async fn shows_codex_progress_before_the_turn_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = base_config(&dir.path().join("log.jsonl"));
+        config.env.insert("FAKE_CODEX_PROGRESS".into(), "1".into());
+        config
+            .env
+            .insert("FAKE_CODEX_WAIT_FOR_STEER".into(), "1".into());
+        let agent = agent(config, Arc::new(SessionStore::load(dir.path())));
+        let output = LiveOutput::default();
+        let mut ctx = context(dir.path());
+        ctx.live_output = Some(output.clone());
+        let req = request();
+        let run = agent.run(&req, &ctx);
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("turn ended early: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing progress: {}", output.text()),
+            _ = async {
+                while !output.text().ends_with("CODEX-") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        let text = output.text();
+        let lines: Vec<_> = text
+            .lines()
+            .map(|line| line.split_once("] ").map_or(line, |(_, msg)| msg))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Plan progress 0/1 steps completed",
+                "Plan progress 1/2 steps completed",
+                "Draft",
+                "Check tests",
+                "Check tests",
+                "Working",
+                "Command started",
+                "Tool producing output",
+                "Command finished",
+                "CODEX-"
+            ]
+        );
+        agent.follow_up(&req, &ctx).await.unwrap().unwrap();
+        let outcome = run.await.unwrap();
+        assert!(outcome.success);
+        assert!(!outcome.summary.contains("Command"));
     }
 
     #[tokio::test]

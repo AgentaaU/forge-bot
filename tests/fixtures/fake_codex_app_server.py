@@ -203,6 +203,29 @@ for line in sys.stdin:
         if exit_after_turn_start:
             sys.exit(0)
         time.sleep(delay)
+        if os.environ.get("FAKE_CODEX_PROGRESS"):
+            def emit(method, **data):
+                send({"method": method, "params": {
+                    "threadId": thread_id, "turnId": "turn-1", **data}})
+
+            emit("item/completed", turnId="old", item={"type": "agentMessage", "text": "stale"})
+            emit("turn/plan/updated", turnId="old", plan=[{"step": "stale", "status": "completed"}])
+            emit("turn/plan/updated", explanation="private explanation",
+                 plan=[{"step": "private task", "status": "inProgress"}])
+            emit("turn/plan/updated", plan=[{"step": "first", "status": "completed"},
+                                            {"step": "second", "status": "pending"}])
+            emit("item/plan/delta", itemId="draft", delta="Draft")
+            emit("item/completed", item={"type": "plan", "id": "draft", "text": "Check tests"})
+            emit("item/plan/delta", itemId="plan", delta="Ch")
+            emit("item/plan/delta", itemId="plan", delta="eck")
+            emit("item/completed", item={"type": "plan", "id": "plan", "text": "Check tests"})
+            emit("item/completed", item={"type": "agentMessage", "id": "note", "text": "Working"})
+            emit("item/reasoning/textDelta", delta="private")
+            command = {"type": "commandExecution", "id": "cmd", "command": "secret"}
+            emit("item/started", item=command)
+            for _ in range(2):
+                emit("item/commandExecution/outputDelta", itemId="cmd", delta="sensitive")
+            emit("item/completed", item={**command, "status": "completed"})
         send({"method": "item/agentMessage/delta",
               "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "i1",
                          "delta": "CODEX-"}})
