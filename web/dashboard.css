@@ -217,6 +217,8 @@ dd { margin: .25rem 0 0; }
 .state.running { background: var(--selected); color: var(--accent); }
 .state.queued { color: var(--warning); }
 .table-scroll { overflow-x: auto; margin-top: 1rem; }
+/* Flip the native scrollbar to the top and keep the table upright. */
+#status-threads, #status-threads > table { transform: scaleY(-1); }
 table {
   width: 100%;
   border-collapse: collapse;

@@ -39,3 +39,23 @@ for (const [pageName, columns, offsets] of [
         });
     }
 }
+
+test('status places the native scrollbar above the thread headers', async () => {
+    const browser = await chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
+    try {
+        const page = await browser.newPage({ viewport: { width: 600, height: 800 }, javaScriptEnabled: false });
+        await page.setContent(fs.readFileSync('web/status.html', 'utf8')
+            .replace('<link rel="stylesheet" href="/dashboard.css">',
+                '<style>' + fs.readFileSync('web/dashboard.css', 'utf8') + '</style>')
+            .replace('{rows}', '<tr><td>Running</td></tr>'));
+        const region = page.locator('#status-threads');
+        const box = await region.boundingBox();
+        const header = await region.locator('thead').boundingBox();
+        const body = await region.locator('tbody').boundingBox();
+        assert.ok(header.y > box.y + 1);
+        assert.ok(body.y > header.y);
+        assert.ok(Math.abs(body.y + body.height - (box.y + box.height)) <= 1);
+    } finally {
+        await browser.close();
+    }
+});
