@@ -1,6 +1,6 @@
 //! Process execution and Linux-account isolation.
 //!
-//! Every child process forge-bot starts — one-shot command agents, the
+//! Every child process forge-bot starts — agent processes, the
 //! persistent `pi-rpc` pool, and workspace `git` commands — is created through
 //! an [`Executor`]. The backend is chosen per run from the `host_user`:
 //!
@@ -299,24 +299,6 @@ impl Executor {
         Ok(())
     }
 
-    /// Read a CLI reply without letting the gateway's privileges follow an
-    /// agent-created link. Reply paths are direct children of the gateway's
-    /// trusted temporary directory; validate the opened inode, never a path
-    /// checked before opening it.
-    pub fn read_reply_file(&self, path: &Path, host_user: Option<&str>) -> std::io::Result<String> {
-        let uid = if self.direct {
-            // SAFETY: geteuid has no pointer arguments or side effects.
-            unsafe { libc::geteuid() }
-        } else {
-            host_user
-                .and_then(|user| self.account(user))
-                .map(|account| account.uid)
-                .filter(|uid| *uid != 0)
-                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?
-        };
-        read_owned_reply(path, uid)
-    }
-
     /// Build the command for one child process.
     ///
     /// A production executor (built with [`Self::from_config`]) always requires
@@ -442,32 +424,6 @@ impl Executor {
     ) -> BTreeMap<String, String> {
         controlled_env_with(account, extra, |path| path.is_dir())
     }
-}
-
-/// Nonblocking open prevents a FIFO from hanging before its type is checked.
-/// The ownership and link-count checks also exclude hard links to another
-/// account's files. Reads are bounded even if the CLI grows the file.
-fn read_owned_reply(path: &Path, uid: u32) -> std::io::Result<String> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    const MAX_REPLY_BYTES: u64 = 1024 * 1024;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != uid || metadata.nlink() != 1 {
-        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-    }
-    if metadata.len() > MAX_REPLY_BYTES {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-    }
-    let mut text = String::new();
-    file.take(MAX_REPLY_BYTES + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > MAX_REPLY_BYTES {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-    }
-    Ok(text)
 }
 
 /// Build the environment for a cgroup-backed child.
@@ -996,36 +952,5 @@ mod tests {
             .unwrap();
         let after = std::fs::metadata(&target).unwrap();
         assert_eq!((before.uid(), before.gid()), (after.uid(), after.gid()));
-    }
-
-    #[test]
-    fn reply_reader_accepts_only_bounded_owned_regular_files() {
-        use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("reply");
-        std::fs::write(&file, "safe reply").unwrap();
-        let uid = unsafe { libc::geteuid() };
-        assert_eq!(read_owned_reply(&file, uid).unwrap(), "safe reply");
-        assert!(read_owned_reply(&file, uid.wrapping_add(1)).is_err());
-        let symlink = dir.path().join("symlink");
-        std::os::unix::fs::symlink(&file, &symlink).unwrap();
-        assert!(read_owned_reply(&symlink, uid).is_err());
-        let hardlink = dir.path().join("hardlink");
-        std::fs::hard_link(&file, &hardlink).unwrap();
-        assert!(read_owned_reply(&hardlink, uid).is_err());
-        std::fs::remove_file(&hardlink).unwrap();
-        assert!(read_owned_reply(dir.path(), uid).is_err());
-        let fifo = dir.path().join("fifo");
-        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-        assert!(read_owned_reply(&fifo, uid).is_err());
-        assert!(read_owned_reply(Path::new("/dev/zero"), uid).is_err());
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_len(1024 * 1024 + 1)
-            .unwrap();
-        assert!(read_owned_reply(&file, uid).is_err());
     }
 }

@@ -775,7 +775,6 @@ mod tests {
     // cursor handling, repository discovery, and error branches stay covered
     // without touching a live forge.
 
-    use crate::agent::AgentRegistry;
     use crate::config::{AgentConfig, ForgejoConfig};
     use crate::forge_api::NoopForgeApi;
     use crate::session::{Dispatcher, SessionStore};
@@ -936,7 +935,7 @@ mod tests {
         let sessions = Arc::new(SessionStore::open(&config.session.dir).unwrap());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             Arc::new(NoopForgeApi),
             crate::build_policy(&config),
@@ -1579,7 +1578,7 @@ mod tests {
             let config = Arc::new(test_config(dir.path(), &base));
             let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
             let seen: SeenChoices = Default::default();
-            let mut registry = AgentRegistry::from_config(&config);
+            let mut registry = crate::agent::fixtures::registry(&config);
             for name in ["codex", "custom"] {
                 registry.insert_for_test(
                     name,

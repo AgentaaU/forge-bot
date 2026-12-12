@@ -39,7 +39,7 @@ base_url = "http://forgejo.example.com:3000"
 # token = "change-me"
 bot_username = "forge-bot"
 
-# --- explicit multi-user mode (optional) ------------------------------------
+# --- explicit multi-user mode (required) ------------------------------------
 #
 # Every run belongs to a configured `[users.*]` account; at least one table is
 # required. Each user is a real Forgejo account addressed by its own login
@@ -47,9 +47,8 @@ bot_username = "forge-bot"
 # `forgejo.bot_username`) and runs as a separate, non-root Linux account.
 #
 # Exactly one user must have `role = "default"`. A user may pin an adapter
-# with `agent` and a model with `agent_model`; the model is passed to the
-# spawned agent (`--model <id>`) unless the adapter's configured args already
-# set one.
+# with `agent` and a model with `agent_model`. Each adapter uses its native
+# protocol or flags. An explicit model in a mention takes precedence.
 #
 # Each user should set its own `token`. The default user falls back to the
 # global `[forgejo] token`; a non-default user without a token gets none, so a
@@ -191,9 +190,7 @@ markers = []
 # `~` expands to the service account's home. Use an absolute path such as
 # `/var/lib/forge-bot/state` for a system-wide install.
 dir = "~/.local/state/forge-bot/state"
-# How many agent runs may be in flight at once, shared by every adapter:
-# one-shot (codex/pi/claude/...) and pooled (pi-rpc) alike. This is the single
-# total count of agents; there is no separate per-adapter or pool limit. A
+# All adapters share this concurrency limit, including the Pi RPC pool. A
 # worker slot is held for the whole job (workspace preparation, agent run and
 # reply), so this also bounds concurrent checkouts. Because one conversation
 # runs at most one agent at a time, this is also how many different
@@ -211,70 +208,29 @@ retention_secs = 604800
 
 # --- agents -----------------------------------------------------------------
 #
-# Each adapter has sensible defaults; any field can be overridden. A custom
-# adapter only needs a `command`.
-#
-# `timeout_secs = 0` disables the wall-clock limit, so an agent is allowed to
-# run to completion instead of being killed when a timer expires.
-#
-# Agents run with auto-approve (issue #33): codex always bypasses its
-# sandbox; agy and claude get `--dangerously-skip-permissions`, and pi gets
-# `--approve` by default. Set `dangerously_skip_permissions = false` on
-# agy/claude/pi to opt out.
-#
-# `output_format = "json"` tells an adapter to parse one JSON result object
-# (reply + prompt-cache usage) instead of plain text. `agy` and `claude`
-# enable it themselves; set it for a custom adapter whose CLI emits a JSON
-# result, and add the CLI's own machine-readable flag to `args`.
+# Use enabled = false to disable an adapter below. A command override must
+# speak the same protocol. Set timeout_secs = 0 to allow unlimited run time.
+# Codex bypasses its sandbox. AGY and Claude skip permissions by default.
+# Set dangerously_skip_permissions = false on AGY or Claude to opt out.
 
-# The default `codex` binary runs through `codex app-server`, which supports
-# same-turn steering for follow-ups. Setting `command` or `args` keeps the
-# one-shot `codex exec` adapter instead, and a Codex build without app-server
-# falls back to it automatically.
+# Requires app-server with turn/steer. Only -c overrides for model_provider,
+# model_providers.* or model_catalog_json are accepted in args.
 [agents.codex]
 timeout_secs = 0
 
-# Antigravity CLI 1.5+ supports live follow-ups through agy acp.
-# Set args = ["--print"] to force one-shot execution.
+# Requires Antigravity CLI with ACP (1.5+).
 [agents.agy]
 timeout_secs = 0
 
-[agents.pi]
-command = "pi"
-args = ["--print", "--mode", "text"]
-timeout_secs = 0
-
-# Claude Code uses stream-json and --replay-user-messages for follow-ups.
-# Set args = ["--print"] for older versions without replay support.
+# Requires bidirectional stream-json and --replay-user-messages.
 [agents.claude]
 timeout_secs = 0
-
-# The default `kimi` binary runs through `kimi --wire` (Wire 1.4+), which
-# supports same-turn steering. Setting `command` or `args` keeps the one-shot
-# adapter instead. Kimi Code 2.x without Wire falls back to `kimi --prompt`.
-# [agents.kimi]
-# command = "kimi"
-# args = ["--print"]
-# A Kimi CLI that emits a JSON result can report prompt-cache usage:
-# args = ["--print", "--output-format", "json"]
-# output_format = "json"
-
-# A completely custom adapter:
-# [agents.my-agent]
-# command = "my-agent"
-# args = ["--non-interactive"]
-# prompt = "stdin" # or "arg"
-# timeout_secs = 0
-# [agents.my-agent.env]
-# MY_AGENT_FLAG = "1"
 
 # --- long-lived Pi RPC agent pool -------------------------------------------
 #
 # The `pi-rpc` adapter keeps `pi --mode rpc` processes alive and reuses an idle
-# agent for the same workspace, spawning a new one when all are busy. It is the
-# default Pi backend; the one-shot `pi` adapter is kept but disabled unless
-# enabled with `[agents.pi] enabled = true`. The pool has no size limit of its
-# own: `[session] workers` is the single total count and caps live agents too.
+# agent for the same workspace, spawning a new one when all are busy.
+# The global workers limit caps live agents.
 [pi_rpc]
 command = "pi"
 idle_ttl_secs = 900
@@ -285,13 +241,7 @@ approve = true
 # Persist the backend session (deterministic `--session-id`) so an evicted or
 # restarted process resumes the same conversation instead of cold-starting.
 no_session = false
-# A same-thread follow-up mention is delivered into the live `pi` process with
-# pi's `steer` command: it is merged into the current run instead of waiting
-# for that run to settle and becoming the next turn, and it can unblock a run
-# that would otherwise never settle. The default `codex` (via app-server
-# `turn/steer`) and `kimi` (via wire-mode `steer`) adapters also merge
-# follow-ups; a custom command/args or a CLI without that protocol, plus agy
-# and claude, still queue follow-ups and run them as a separate next turn.
+# Compatible follow-ups use the live Pi RPC steer command.
 # Keep one session per conversation. When true (default) an idle process may
 # serve a different conversation in the same workspace, but the pool first
 # points it at that conversation's own session: it switches back to the session

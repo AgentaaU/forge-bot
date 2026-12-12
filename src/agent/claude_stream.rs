@@ -30,7 +30,7 @@ pub async fn exchange(
     mut stdin: ChildStdin,
     stdout: ChildStdout,
     original_completed: &mut bool,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Value> {
     let mut lines = BufReader::new(stdout).lines();
     write_message(&mut stdin, prompt).await?;
     let mut inbox = live.register(ctx);
@@ -67,7 +67,7 @@ pub async fn exchange(
                     // replay can arrive after the caller's delivery notice.
                     Some("result") => {
                         if event["is_error"] == true || pending.is_empty() {
-                            break line;
+                            break event;
                         }
                         // The next result belongs to a separate turn. Keep
                         // this fact even if the exchange is cancelled by timeout.
@@ -87,5 +87,5 @@ pub async fn exchange(
     drop(inbox);
     drop(stdin);
     while lines.next_line().await?.is_some() {}
-    Ok(result.into_bytes())
+    Ok(result)
 }

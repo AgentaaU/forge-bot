@@ -107,7 +107,7 @@
             <li><time datetime="PT0S">00:00</time> 在 Forgejo、GitHub 和 GitLab 的议题或拉取请求中，通过 forge-bot 启动编程智能体。</li>
             <li><time datetime="PT6S">00:06</time> 订单满 50 美元应当包邮，结账时却仍收取 5 美元运费。你在议题 #42 中评论 <code>@agent Fix the shipping rule.</code>，请智能体修复运费规则。</li>
             <li><time datetime="PT14S">00:14</time> 通过带签名的 Webhook 或轮询接收评论。网关验证 Webhook 签名，检查用户和仓库权限，再将评论及其链接交给智能体。智能体自行阅读讨论和代码。</li>
-            <li><time datetime="PT22S">00:22</time> 可选 Codex、Pi RPC、Claude Code、Kimi、Antigravity CLI 或自定义命令。未配置或指定模型时，沿用适配器的默认设置。在同一行的任务描述前可指定 <code>--agent</code>、<code>--model</code> 和 <code>--effort</code>。</li>
+            <li><time datetime="PT22S">00:22</time> 可选 Codex、Pi RPC、Claude Code 或 Antigravity CLI。未配置或指定模型时，沿用适配器的默认设置。在同一行的任务描述前可指定 <code>--agent</code>、<code>--model</code> 和 <code>--effort</code>。</li>
             <li><time datetime="PT30S">00:30</time> 智能体将 <code>total &gt; 50</code> 改为 <code>total &gt;= 50</code>。你追加评论 <code>@agent Test $50.01 too.</code>，请它再测一下 50.01 美元的情况。支持实时跟进的适配器会在本轮接收补充要求，其他适配器会将其排入下一轮。两项测试均通过。</li>
             <li><time datetime="PT38S">00:38</time> 智能体推送修复并回复。拉取请求 #43 关联议题 #42，同一智能体用户可以沿用会话和之前指定的设置。</li>
             <li><time datetime="PT46S">00:46</time> 独立的审查智能体要求补测 49.99 美元的情况。作者添加测试，确认三项测试全部通过，再次请求审查。</li>
@@ -169,8 +169,7 @@
           <p class="eyebrow">选择你的工具链</p>
           <h2 id="capabilities-title">不同的智能体，<br />同一个入口。</h2>
           <p class="lede small">
-            使用 Codex、Pi、Claude Code、Antigravity CLI、Kimi
-            或配置的自定义智能体。模型选择遵循适配器的默认设置，除非你明确配置或指定模型。
+            使用 Codex、Pi RPC、Claude Code 或 Antigravity CLI。模型选择遵循适配器的默认设置，除非你明确配置或指定模型。
           </p>
           <a
             class="text-link"

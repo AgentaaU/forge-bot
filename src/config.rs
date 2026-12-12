@@ -145,7 +145,55 @@ impl Config {
         config.source_path = path;
         config.apply_defaults();
         config.apply_env();
+        config.validate_agent_backends()?;
         Ok(config)
+    }
+
+    pub(crate) fn validate_agent_backends(&self) -> Result<()> {
+        use crate::agent::{catalog::codex_app_server_args, registry::BUILTIN_AGENTS};
+
+        for name in self
+            .agent_sequence
+            .iter()
+            .chain(self.users.values().filter_map(|user| user.agent.as_ref()))
+            .chain(self.agents.overrides.keys())
+        {
+            if !BUILTIN_AGENTS.contains(&name.as_str()) {
+                return Err(BotError::Config(format!(
+                    "unsupported agent '{name}'. Choose {}. Replace pi with pi-rpc and move Pi settings to [pi_rpc]. Remove Kimi and custom command adapters.",
+                    BUILTIN_AGENTS.join(", ")
+                )));
+            }
+        }
+        if self.pi_rpc.prompt.is_some() || self.pi_rpc.output_format.is_some() {
+            return Err(BotError::Config(
+                "[pi_rpc] remove prompt and output_format. The pi-rpc agent uses RPC for input and output.".into(),
+            ));
+        }
+        if self.pi_rpc.args.iter().any(|arg| {
+            matches!(arg.as_str(), "--print" | "-p" | "--mode") || arg.starts_with("--mode=")
+        }) {
+            return Err(BotError::Config(
+                "[pi_rpc] remove --print, -p and --mode from args. The pi-rpc agent sets --mode rpc.".into(),
+            ));
+        }
+        for (name, cfg) in &self.agents.overrides {
+            if name == "pi-rpc" {
+                return Err(BotError::Config(
+                    "configure pi-rpc in [pi_rpc] instead of [agents.pi-rpc]".into(),
+                ));
+            }
+            let args = cfg.args.as_deref().unwrap_or_default();
+            if cfg.prompt.is_some()
+                || cfg.output_format.is_some()
+                || (!args.is_empty() && (name != "codex" || codex_app_server_args(args).is_none()))
+            {
+                return Err(BotError::Config(format!(
+                    "[agents.{name}] remove one-shot prompt, output_format and args settings. Only Codex provider and catalog -c overrides are supported."
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn apply_defaults(&mut self) {
@@ -692,8 +740,7 @@ pub struct SessionConfig {
     /// reply), so this also bounds concurrent workspace preparation. Because a
     /// conversation always runs at most one agent at a time, it is likewise
     /// the number of different conversations that can run in parallel, and the
-    /// single global cap shared by every adapter, pooled (`pi-rpc`) and
-    /// one-shot (`codex`, `pi`, ...) alike.
+    /// single global cap shared by every adapter.
     pub workers: usize,
     /// Maximum size of the in-memory job queue.
     pub queue_capacity: usize,
@@ -758,21 +805,14 @@ impl AgentConfigs {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// Whether the adapter is registered at all. Defaults to `true` for every
-    /// adapter except the one-shot `pi`, which is off by default because
-    /// `pi-rpc` is the default Pi backend. Set `[agents.pi] enabled = true` to
-    /// bring the one-shot adapter back.
+    /// Whether the adapter is registered. Defaults to true.
     pub enabled: Option<bool>,
     pub command: Option<String>,
-    /// Extra arguments passed before the prompt.
+    /// Codex provider and catalog overrides.
     pub args: Option<Vec<String>>,
-    /// How the prompt is delivered: `stdin` (default) or `arg`.
-    pub prompt: Option<PromptDelivery>,
-    /// How to read the CLI's result. `json` tells the adapter to parse one
-    /// JSON result object (reply + token usage) instead of plain text; the
-    /// operator must also pass the CLI's own machine-readable flag in `args`
-    /// unless the adapter already sets one.
-    pub output_format: Option<OutputFormat>,
+    /// Retained only to diagnose obsolete one-shot settings.
+    pub prompt: Option<String>,
+    pub output_format: Option<String>,
     /// Wall-clock limit in seconds; `0` disables it so the agent runs to
     /// completion instead of being killed when a timer expires.
     pub timeout_secs: Option<u64>,
@@ -781,29 +821,6 @@ pub struct AgentConfig {
     /// Whether the agent runs with an unrestricted sandbox. Recorded for
     /// operators and forwarded to adapters that understand it.
     pub dangerously_skip_permissions: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[derive(Default)]
-pub enum PromptDelivery {
-    #[default]
-    Stdin,
-    Arg,
-}
-
-/// How an adapter reads the CLI's final result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[derive(Default)]
-pub enum OutputFormat {
-    /// The CLI prints its reply as plain text (the default).
-    #[default]
-    Text,
-    /// The CLI prints one JSON result object carrying the reply and token
-    /// usage (for example `agy --output-format json` or
-    /// `claude --output-format json`).
-    Json,
 }
 
 /// Default cooldown before a capacity-limited agent is retried: five hours.
@@ -861,7 +878,7 @@ impl CapacityConfig {
 
 /// Configuration for the long-lived Pi RPC agent pool.
 ///
-/// Unlike the one-shot `pi` adapter, `pi-rpc` keeps `pi --mode rpc`
+/// `pi-rpc` keeps `pi --mode rpc`
 /// subprocesses alive and reuses them for subsequent requests. When every
 /// agent in the pool is busy (or the pool is empty) a new one is spawned.
 ///
@@ -882,7 +899,11 @@ pub struct PiRpcConfig {
     /// the gateway never kills a working agent just because a timer expired.
     pub timeout_secs: u64,
     /// Pass `--approve` so project-local files are trusted.
+    #[serde(alias = "dangerously_skip_permissions")]
     pub approve: bool,
+    /// Retained only to diagnose obsolete one-shot settings.
+    pub prompt: Option<String>,
+    pub output_format: Option<String>,
     /// Disable pi's session persistence (`--no-session`).
     pub no_session: bool,
     /// Keep one backend session per conversation.
@@ -907,6 +928,8 @@ impl Default for PiRpcConfig {
             idle_ttl_secs: 900,
             timeout_secs: 0,
             approve: true,
+            prompt: None,
+            output_format: None,
             // Persist the backend session so an evicted/restarted process can
             // resume the same conversation instead of cold-starting.
             no_session: false,
@@ -1271,7 +1294,7 @@ role = "default"
         let raw = r#"
 bind = "127.0.0.1:9000"
 mention = "@bot"
-agent_sequence = ["pi", "codex"]
+agent_sequence = ["pi-rpc", "codex"]
 
 [forgejo]
 base_url = "https://forge.example.com"
@@ -1289,13 +1312,12 @@ markers = ["no tokens left"]
 
 [agents.codex]
 command = "codex"
-args = ["exec", "-"]
 timeout_secs = 60
 "#;
         let config: Config = toml::from_str(raw).unwrap();
         assert_eq!(config.bind, "127.0.0.1:9000");
         assert_eq!(config.mention, "@bot");
-        assert_eq!(config.agent_sequence, ["pi", "codex"]);
+        assert_eq!(config.agent_sequence, ["pi-rpc", "codex"]);
         let forgejo = config.forges.forgejo.unwrap();
         assert_eq!(forgejo.base_url, "https://forge.example.com");
         assert_eq!(config.agents.get("codex").unwrap().timeout_secs, Some(60));
@@ -1306,17 +1328,42 @@ timeout_secs = 60
 
     #[test]
     fn parses_agent_enabled_flag() {
-        let config: Config = toml::from_str("[agents.pi]\nenabled = true\n").unwrap();
-        assert_eq!(config.agents.get("pi").unwrap().enabled, Some(true));
+        let config: Config = toml::from_str("[agents.agy]\nenabled = true\n").unwrap();
+        assert_eq!(config.agents.get("agy").unwrap().enabled, Some(true));
     }
 
     #[test]
-    fn parses_agent_output_format() {
-        let config: Config = toml::from_str("[agents.kimi]\noutput_format = \"json\"\n").unwrap();
-        assert_eq!(
-            config.agents.get("kimi").unwrap().output_format,
-            Some(OutputFormat::Json)
-        );
+    fn rejects_removed_backends_and_legacy_flags_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for raw in [
+            r#"agent_sequence = ["pi"]"#,
+            r#"[users.worker]
+role = "default"
+agent = "kimi""#,
+            r#"[pi_rpc]
+args = ["--mode=text"]"#,
+            r#"[pi_rpc]
+args = ["--print"]"#,
+            r#"[pi_rpc]
+prompt = "arg""#,
+            r#"[pi_rpc]
+output_format = "json""#,
+            r#"[agents.kimi]"#,
+            r#"[agents.custom]
+command = "cat""#,
+            r#"[agents.pi-rpc]"#,
+            r#"[agents.codex]
+args = ["exec"]"#,
+            r#"[agents.agy]
+output_format = "json""#,
+            r#"[agents.claude]
+prompt = "arg""#,
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let err = Config::load(Some(&path)).unwrap_err();
+            assert!(err.to_string().contains("agent"), "{raw}: {err}");
+        }
     }
 
     #[test]

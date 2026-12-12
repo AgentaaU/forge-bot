@@ -85,7 +85,9 @@ fn rpc_arguments(
     args.extend(config.args.iter().cloned());
     // A per-user model is appended unless the operator already set one.
     if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty())
-        && crate::agent::command::model_arg(&args, false).is_none()
+        && !args
+            .iter()
+            .any(|arg| arg == "--model" || arg.starts_with("--model="))
     {
         args.push("--model".to_owned());
         args.push(model.to_owned());
@@ -284,15 +286,21 @@ impl PiRpcClient {
             .collect();
         env.extend(credentials.iter().cloned());
         let mut launch_config = config.clone();
-        crate::agent::command::remove_run_options(
-            &mut launch_config.args,
-            settings.explicit_model,
-            false,
-            settings
-                .explicit_effort
-                .then_some(crate::agent::command::EffortStyle::Flag("--thinking")),
-            None,
-        );
+        for (explicit, flag) in [
+            (settings.explicit_model, "--model"),
+            (settings.explicit_effort, "--thinking"),
+        ] {
+            if explicit {
+                let mut args = std::mem::take(&mut launch_config.args).into_iter();
+                while let Some(arg) = args.next() {
+                    if arg == flag {
+                        args.next();
+                    } else if !arg.strip_prefix(flag).is_some_and(|v| v.starts_with('=')) {
+                        launch_config.args.push(arg);
+                    }
+                }
+            }
+        }
         let spec = ExecSpec {
             program: config.command.clone(),
             args: rpc_arguments(&launch_config, session_id, settings.model, settings.effort),
@@ -1460,6 +1468,17 @@ mod tests {
         assert!((usage.hit_rate().unwrap() - 90.0).abs() < f64::EPSILON);
         // A tool-result message carries no prompt usage and must be ignored.
         assert_eq!(assistant_usage(&json!({"output": 1})), None);
+    }
+
+    #[test]
+    fn migrated_permission_opt_out_omits_approve() {
+        for key in ["dangerously_skip_permissions", "approve"] {
+            let config: crate::config::Config =
+                toml::from_str(&format!("[pi_rpc]\n{key} = false")).unwrap();
+            config.validate_agent_backends().unwrap();
+            let args = rpc_arguments(&config.pi_rpc, None, None, None);
+            assert!(!args.iter().any(|arg| arg == "--approve"), "{key}");
+        }
     }
 
     #[test]

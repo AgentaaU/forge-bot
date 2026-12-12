@@ -1,6 +1,6 @@
 //! Shared line-delimited JSON process plumbing for steering adapters.
 //!
-//! Both the Codex app-server and Kimi wire-mode adapters keep a child process
+//! Both the Codex app-server and Antigravity ACP adapters keep a child process
 //! alive for the duration of a run and speak a newline-delimited JSON protocol
 //! over its stdin/stdout. This module owns everything that does not depend on
 //! the concrete protocol:
@@ -44,11 +44,10 @@ const SCRUBBED_ENV: &[&str] = &[
 ];
 
 /// Marker embedded in an [`BotError::Agent`] reason when the installed CLI
-/// does not implement the persistent protocol. Callers use it to fall back to
-/// the one-shot adapter instead of treating the failure as a real agent error.
+/// does not implement the persistent protocol.
 pub const UNSUPPORTED_MARKER: &str = "persistent protocol is unavailable";
 
-/// Build the error that tells a caller to fall back to the one-shot adapter.
+/// Report a protocol startup failure.
 pub fn unsupported(name: &str, detail: impl std::fmt::Display) -> BotError {
     BotError::Agent {
         name: name.to_owned(),
@@ -56,7 +55,7 @@ pub fn unsupported(name: &str, detail: impl std::fmt::Display) -> BotError {
     }
 }
 
-/// Whether `error` asks the caller to fall back to the one-shot adapter.
+/// Whether the persistent protocol was unavailable.
 pub fn is_unsupported(error: &BotError) -> bool {
     matches!(error, BotError::Agent { reason, .. } if reason.contains(UNSUPPORTED_MARKER))
 }
@@ -142,7 +141,7 @@ type Pending = Arc<Mutex<HashMap<String, ReplyRoute>>>;
 /// A live, bidirectional JSON process.
 pub struct WireProcess {
     label: String,
-    /// Whether messages carry a `"jsonrpc":"2.0"` field (Kimi) or not (Codex).
+    /// Whether messages carry a `"jsonrpc":"2.0"` field (ACP) or not (Codex).
     jsonrpc: bool,
     child: Mutex<Child>,
     writer: mpsc::UnboundedSender<Value>,
@@ -165,10 +164,6 @@ pub struct WireProcess {
 
 impl WireProcess {
     /// Spawn `spec` and start its reader/writer tasks.
-    ///
-    /// A spawn failure is reported as "unsupported" when the program simply
-    /// cannot start the persistent mode, so the caller can fall back to a
-    /// one-shot invocation.
     pub fn spawn(
         label: &str,
         jsonrpc: bool,
@@ -202,13 +197,13 @@ impl WireProcess {
                         std::thread::sleep(Duration::from_millis(10 * attempt as u64));
                     }
                     Err(error) => {
-                        return Err(unsupported(
-                            label,
-                            format!(
+                        return Err(BotError::Agent {
+                            name: label.to_owned(),
+                            reason: format!(
                                 "failed to spawn `{}` in persistent mode: {error}",
                                 spec.program
                             ),
-                        ));
+                        });
                     }
                 }
             }
@@ -573,7 +568,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_program_is_reported_as_unsupported() {
+    async fn only_spawn_failures_mark_the_agent_unavailable() {
         let spec = ExecSpec {
             program: "/nonexistent/definitely-not-a-program".into(),
             ..Default::default()
@@ -582,7 +577,9 @@ mod tests {
             Ok(_) => panic!("a missing program should not spawn"),
             Err(error) => error,
         };
-        assert!(is_unsupported(&error), "{error}");
+        assert!(error.is_agent_unavailable(), "{error}");
+        assert!(!is_unsupported(&error));
+        assert!(!unsupported("x", "initialization failed").is_agent_unavailable());
     }
 
     #[cfg(unix)]

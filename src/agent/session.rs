@@ -1,8 +1,6 @@
 //! Conversation-scoped backend sessions.
 //!
-//! One-shot CLIs (`codex`, `pi`, `claude`, ...) start from scratch on every
-//! comment, so the model loses the conversation and the provider loses the
-//! prompt/KV cache that made the previous turn cheap. This store remembers one
+//! To preserve context across process restarts, this store remembers one
 //! backend session id per `(agent, conversation)` pair, so the next comment in
 //! the same thread can resume the same conversation.
 

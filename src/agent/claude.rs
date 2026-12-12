@@ -1,58 +1,315 @@
-//! Claude Code adapter.
-//!
-//! The default CLI runs `claude --print` with streaming JSON for live input.
-//! Custom invocations keep one-shot delivery. It bypasses permission
-//! checks by default (issue #33); `dangerously_skip_permissions = false` opts
-//! out. The first comment in a thread creates the session with `--session-id`,
-//! later comments resume it with `--resume`, so the model keeps the conversation
-//! context. New attempts use fresh session IDs: a failed CLI can leave a local
-//! session behind even though the gateway has no successful mapping to resume.
+//! Claude Code uses bidirectional stream-json even for a single prompt.
+//! Save a fresh session ID only after the first successful turn.
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::agent::command::{CommandAgent, EffortStyle, SessionStyle};
-use crate::agent::session::SessionStore;
-use crate::config::{AgentConfig, PromptDelivery};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
 
-/// Built-in Claude Code adapter defaults.
-pub fn default_agent() -> CommandAgent {
-    CommandAgent::new("claude", "claude")
-        .args(["--print"])
-        .prompt(PromptDelivery::Arg)
+use super::session::SessionStore;
+use super::steering::Steering;
+use super::{
+    Agent, AgentContext, AgentOutcome, AgentRequest, FollowUpFailure, LiveOutput, OriginalTurn,
+    SteerReceipt, TokenUsage, build_prompt, conversation_key,
+};
+use crate::config::AgentConfig;
+use crate::error::{BotError, Result};
+use crate::executor::ExecSpec;
+
+pub struct ClaudeAgent {
+    program: String,
+    args: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
+    timeout: Option<Duration>,
+    sessions: Arc<SessionStore>,
+    live: Steering,
 }
 
-/// Build a Claude Code adapter, applying user overrides.
-pub fn build(config: &AgentConfig, sessions: Arc<SessionStore>) -> CommandAgent {
-    let auto = config.dangerously_skip_permissions.unwrap_or(true);
-    let agent = default_agent()
-        .apply_config(config)
-        .dangerously_skip_permissions(auto)
-        .effort_style(EffortStyle::Flag("--effort"))
-        .session(
-            SessionStyle {
-                create_args: vec!["--session-id".into(), "{session}".into()],
-                resume_args: vec!["--resume".into(), "{session}".into()],
-                resume_at: None,
-                reply_from_file: false,
-                capture_id: false,
-                replace_on_resume: false,
-            },
-            sessions,
-        );
-    let agent = if config.command.is_none()
-        && config.args.is_none()
-        && config.prompt.is_none()
-        && config.output_format.is_none()
-    {
-        agent.with_claude_stream()
+pub fn build(config: &AgentConfig, sessions: Arc<SessionStore>) -> ClaudeAgent {
+    let mut args = [
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--replay-user-messages",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if config.dangerously_skip_permissions.unwrap_or(true) {
+        args.push("--dangerously-skip-permissions".into());
+    }
+    ClaudeAgent {
+        program: config.command.clone().unwrap_or_else(|| "claude".into()),
+        args,
+        env: config.env.clone(),
+        sessions,
+        live: Steering::default(),
+        timeout: config
+            .timeout_secs
+            .filter(|s| *s > 0)
+            .map(Duration::from_secs),
+    }
+}
+
+impl ClaudeAgent {
+    fn launch_args(&self, ctx: &AgentContext, resume: bool, id: &str) -> Vec<String> {
+        let mut args = self.args.clone();
+        args.push(if resume { "--resume" } else { "--session-id" }.into());
+        args.push(id.into());
+        for (flag, value) in [("--model", &ctx.model), ("--effort", &ctx.effort)] {
+            if let Some(value) = value.as_deref().filter(|v| !v.trim().is_empty()) {
+                args.extend([flag.into(), value.into()]);
+            }
+        }
+        args
+    }
+}
+
+#[async_trait::async_trait]
+impl Agent for ClaudeAgent {
+    fn name(&self) -> &str {
+        "claude"
+    }
+    fn supports_effort(&self) -> bool {
+        true
+    }
+
+    async fn follow_up(
+        &self,
+        request: &AgentRequest,
+        ctx: &AgentContext,
+    ) -> Result<Option<SteerReceipt>> {
+        Ok(self.live.send(request, ctx).await)
+    }
+
+    async fn run(&self, request: &AgentRequest, ctx: &AgentContext) -> Result<AgentOutcome> {
+        let start = Instant::now();
+        if !ctx.workspace.as_os_str().is_empty() {
+            ctx.executor
+                .create_dir_all(&ctx.workspace, ctx.host_user.as_deref())
+                .await?;
+        }
+        let key = conversation_key(ctx);
+        let previous = self.sessions.get(self.name(), &key);
+        let resume = previous.is_some();
+        let id = previous.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut env: Vec<_> = self.env.clone().into_iter().collect();
+        env.extend(ctx.environment(request));
+        let spec = ExecSpec {
+            program: self.program.clone(),
+            args: self.launch_args(ctx, resume, &id),
+            env,
+            cwd: (!ctx.workspace.as_os_str().is_empty()).then(|| ctx.workspace.clone()),
+            host_user: ctx.host_user.clone(),
+        };
+        *ctx.reported_effort.lock().unwrap() = ctx.effort.clone();
+        *ctx.reported_model.lock().unwrap() = ctx.model.clone();
+        let mut prepared = ctx.executor.command(&spec)?;
+        let cmd = &mut prepared.command;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut original_completed = false;
+        let prompt = build_prompt(request, ctx);
+        let run = async {
+            let mut child = spawn_retrying_busy(cmd, self.name(), &self.program).await?;
+            let stdin = child.stdin.take().expect("stdin was piped");
+            let stdout = child.stdout.take().expect("stdout was piped");
+            let stderr = child.stderr.take().expect("stderr was piped");
+            let mut diagnostics = Vec::new();
+            let result = {
+                let exchange = super::claude_stream::exchange(
+                    &self.live,
+                    ctx,
+                    &prompt,
+                    stdin,
+                    stdout,
+                    &mut original_completed,
+                );
+                let capture = capture_stream(stderr, ctx.live_output.clone(), &mut diagnostics);
+                tokio::pin!(exchange, capture);
+                let (result, drained) = tokio::select! {
+                    result = &mut exchange => (result, false),
+                    done = &mut capture => {
+                        done?;
+                        (exchange.await, true)
+                    }
+                };
+                if result.is_err() {
+                    // EOF does not mean the process exited. Reap it even without a run timeout.
+                    child.kill().await?;
+                    if !drained {
+                        // A descendant may still hold stderr open.
+                        let _ = tokio::time::timeout(Duration::from_millis(100), capture).await;
+                    }
+                } else if !drained {
+                    capture.await?;
+                }
+                result
+            };
+            let event = match result {
+                Ok(event) => event,
+                Err(error) => {
+                    return Ok((
+                        AgentOutcome::failure(
+                            summarize(&String::from_utf8_lossy(&diagnostics), &error.to_string()),
+                            start.elapsed(),
+                        ),
+                        FollowUpFailure::Uncertain,
+                    ));
+                }
+            };
+            let text = event["result"].as_str().unwrap_or_default();
+            let status = child.wait().await?;
+            let mut outcome = if status.success() && event["is_error"] != true {
+                AgentOutcome::success(text, start.elapsed())
+            } else {
+                let message = if text.trim().is_empty() {
+                    event["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|error| error.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    text.to_owned()
+                };
+                let mut summary = summarize(&message, &String::from_utf8_lossy(&diagnostics));
+                if summary.is_empty() {
+                    summary = format!("Claude reported an error ({status})");
+                }
+                AgentOutcome::failure(summary, start.elapsed())
+            };
+            outcome.usage = normalize_usage(&event["usage"]);
+            Ok::<_, BotError>((outcome, FollowUpFailure::Failed))
+        };
+        let result = match self.timeout {
+            Some(timeout) => tokio::time::timeout(timeout, run)
+                .await
+                .unwrap_or_else(|_| {
+                    Ok((
+                        AgentOutcome::failure(
+                            format!("agent timed out after {timeout:?}"),
+                            start.elapsed(),
+                        ),
+                        FollowUpFailure::Uncertain,
+                    ))
+                }),
+            None => run.await,
+        };
+        let (mut outcome, failure) = match result {
+            Err(error) if original_completed => (
+                AgentOutcome::failure(error.to_string(), start.elapsed()),
+                FollowUpFailure::Uncertain,
+            ),
+            other => other?,
+        };
+        if !resume && (original_completed || outcome.success) {
+            self.sessions.set(self.name(), &key, &id);
+        }
+        if original_completed && !outcome.success {
+            outcome.original_turn = OriginalTurn::Completed;
+            outcome.follow_up_failure = Some(failure);
+        }
+        let home = self.env.get("CLAUDE_CONFIG_DIR").map(Path::new);
+        outcome.model = model_from_session(&id, home);
+        outcome.effort = ctx.effort.clone();
+        *ctx.reported_model.lock().unwrap() = outcome.model.clone();
+        Ok(outcome)
+    }
+}
+
+fn normalize_usage(value: &serde_json::Value) -> Option<TokenUsage> {
+    let input = value["input_tokens"].as_u64()?;
+    let read = value["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let created = value["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    Some(TokenUsage {
+        prompt_tokens: input.saturating_add(read).saturating_add(created),
+        cached_tokens: read,
+    })
+}
+
+/// Maximum number of characters of captured output kept in the summary.
+const OUTPUT_LIMIT: usize = 4000;
+
+async fn capture_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    live_output: Option<LiveOutput>,
+    output: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let mut chunk = [0; 8192];
+    loop {
+        let count = reader.read(&mut chunk).await?;
+        if count == 0 {
+            break;
+        }
+        output.extend_from_slice(&chunk[..count]);
+        if let Some(live_output) = &live_output {
+            live_output.append(&chunk[..count]);
+        }
+    }
+    Ok(())
+}
+
+/// Keep the tail of the output, preferring stdout over stderr.
+fn summarize(stdout: &str, stderr: &str) -> String {
+    let trimmed = stdout.trim();
+    let source = if trimmed.is_empty() {
+        stderr.trim()
     } else {
-        agent.with_json_output()
+        trimmed
     };
-    if auto {
-        agent.arg("--dangerously-skip-permissions")
-    } else {
-        agent
+    if source.len() <= OUTPUT_LIMIT {
+        return source.to_owned();
+    }
+    let start = source.len() - OUTPUT_LIMIT;
+    // Do not split a UTF-8 code point.
+    let start = source
+        .char_indices()
+        .map(|(i, _)| i)
+        .find(|&i| i >= start)
+        .unwrap_or(source.len());
+    format!("…{}", &source[start..])
+}
+
+/// Wait before retrying a spawn whose executable is still busy.
+const BUSY_SPAWN_ATTEMPTS: usize = 5;
+
+/// Spawn `cmd`, retrying while the kernel reports the program is still being
+/// written. Linux returns `ETXTBSY` (`ExecutableFileBusy`) when a just-written
+/// executable is still held open by a concurrent `fork`, which parallel tests
+/// that write a fake CLI hit by chance, and when an operator replaces the
+/// binary while a run starts. Retrying briefly resolves both.
+async fn spawn_retrying_busy(
+    cmd: &mut Command,
+    name: &str,
+    program: &str,
+) -> Result<tokio::process::Child> {
+    let mut attempt = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < BUSY_SPAWN_ATTEMPTS =>
+            {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10 * attempt as u64)).await;
+            }
+            Err(error) => {
+                return Err(BotError::Agent {
+                    name: name.to_owned(),
+                    reason: format!("failed to spawn `{program}`: {error}"),
+                });
+            }
+        }
     }
 }
 
@@ -94,6 +351,76 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn run_failure_fixture(body: &str) -> AgentOutcome {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nIFS= read -r prompt || exit 2\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = build(
+            &AgentConfig {
+                command: Some(script.display().to_string()),
+                ..Default::default()
+            },
+            store(),
+        );
+        let request = AgentRequest {
+            location: "https://forge.example.com/o/r/issues/1".parse().unwrap(),
+            message: "go".into(),
+        };
+        let ctx = AgentContext {
+            workspace: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(2), agent.run(&request, &ctx))
+            .await
+            .expect("Claude worker still occupied")
+            .unwrap();
+        assert!(!outcome.success);
+        outcome
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broken_stdout_releases_worker_and_keeps_stderr() {
+        let outcome = run_failure_fixture("echo broken >&2\nexec 1>&-\nexec sleep 30").await;
+        assert_eq!(outcome.summary, "broken");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn structured_errors_preserve_quota_and_retry_hint() {
+        use crate::agent::capacity::{is_capacity_limited, retry_after};
+        let outcome = run_failure_fixture(r#"echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Usage limit reached. Try again in 30 seconds."]}'
+exit 1"#).await;
+        assert!(
+            is_capacity_limited(&outcome.summary, &[]),
+            "{}",
+            outcome.summary
+        );
+        assert_eq!(
+            retry_after(&outcome.summary, chrono::Utc::now()),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_error_has_a_diagnostic() {
+        let outcome = run_failure_fixture(
+            r#"echo '{"type":"result","is_error":true,"result":" ","errors":[]}'
+exit 1"#,
+        )
+        .await;
+        assert!(outcome.summary.contains("Claude"), "{}", outcome.summary);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn failed_creation_does_not_collide_on_retry_and_success_resumes() {
         use std::os::unix::fs::PermissionsExt;
@@ -102,6 +429,7 @@ mod tests {
         std::fs::write(
             &script,
             r#"#!/bin/sh
+IFS= read -r prompt || exit 2
 while [ $# -gt 0 ]; do
     case "$1" in
         --session-id|--resume) mode=$1; id=$2; break ;;
@@ -187,7 +515,7 @@ echo '{"type":"result","result":"ok"}'
         let agent = build(&AgentConfig::default(), store());
         assert!(
             agent
-                .arguments()
+                .args
                 .iter()
                 .any(|arg| arg == "--dangerously-skip-permissions")
         );
@@ -202,7 +530,7 @@ echo '{"type":"result","result":"ok"}'
         let agent = build(&config, store());
         assert!(
             !agent
-                .arguments()
+                .args
                 .iter()
                 .any(|arg| arg == "--dangerously-skip-permissions")
         );
@@ -215,7 +543,7 @@ echo '{"type":"result","result":"ok"}'
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-claude.sh");
-        std::fs::write(&script, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --session-id ] || [ \"$1\" = --resume ]; then id=$2; break; fi\n  shift\ndone\nmkdir -p \"$CLAUDE_CONFIG_DIR/projects/test\"\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"model\":\"claude-test-model\"}}' > \"$CLAUDE_CONFIG_DIR/projects/test/$id.jsonl\"\nprintf '{\"type\":\"result\",\"result\":\"CLAUDE-REPLY\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":100}}'\n").unwrap();
+        std::fs::write(&script, "#!/bin/sh\nIFS= read -r prompt || exit 2\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --session-id ] || [ \"$1\" = --resume ]; then id=$2; break; fi\n  shift\ndone\nmkdir -p \"$CLAUDE_CONFIG_DIR/projects/test\"\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"model\":\"claude-test-model\"}}' > \"$CLAUDE_CONFIG_DIR/projects/test/$id.jsonl\"\nprintf '{\"type\":\"result\",\"result\":\"CLAUDE-REPLY\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":100}}'\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let agent = build(
             &AgentConfig {

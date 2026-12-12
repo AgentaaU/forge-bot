@@ -103,9 +103,7 @@ impl Steering {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::agent::{
-        Agent, FollowUpFailure, agy_acp::AgyAgent, claude, kimi, session::SessionStore,
-    };
+    use crate::agent::{Agent, FollowUpFailure, agy_acp::AgyAgent, claude, session::SessionStore};
     use crate::config::AgentConfig;
     use std::sync::Arc;
 
@@ -142,12 +140,11 @@ mod tests {
                 &config,
                 Arc::new(SessionStore::load(dir.path())),
             )),
-            "kimi" => Arc::new(kimi::build(&config)),
             _ => unreachable!(),
         };
         let ctx = AgentContext {
             workspace: dir.path().to_owned(),
-            model: (mode == "model" || name == "kimi").then(|| "selected".into()),
+            model: (mode == "model").then(|| "selected".into()),
             ..Default::default()
         };
         let request = |msg: &str| AgentRequest {
@@ -160,9 +157,11 @@ mod tests {
             async move { agent.run(&request("INITIAL"), &ctx).await }
         });
         if mode == "legacy" {
-            let outcome = task.await.unwrap().unwrap();
-            assert!(outcome.success, "{outcome:?}");
-            assert_eq!(outcome.summary, "legacy");
+            assert!(task.await.unwrap().is_err());
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("starts")).unwrap(),
+                "started\n"
+            );
             return;
         }
         while !dir.path().join("ready").exists() {
@@ -287,10 +286,5 @@ mod tests {
         for name in ["agy", "claude"] {
             exercise(name, "cancel").await;
         }
-    }
-
-    #[tokio::test]
-    async fn kimi_code_without_wire_uses_prompt_after_model() {
-        exercise("kimi", "legacy").await;
     }
 }

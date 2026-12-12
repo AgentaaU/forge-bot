@@ -5,7 +5,7 @@
 //! `[session] workers` limit is the single global cap on concurrent agent
 //! runs: it bounds how many *different* conversations run in parallel, and
 //! because a conversation never runs more than one agent at a time it also
-//! bounds how many agent processes (pooled or one-shot) may be in flight.
+//! bounds how many agent processes may be in flight.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -1037,9 +1037,7 @@ async fn scheduler_loop(
                 let is_blocked = blocked.get(&key).is_some_and(|deps| !deps.is_empty());
                 if running.contains(&key) {
                     // The conversation is busy: try to deliver the follow-up
-                    // into the live run before queueing another one. A
-                    // persistent adapter takes it mid-run; a one-shot adapter
-                    // returns `None` and the job keeps its old queueing path.
+                    // into the live run before queueing another one.
                     // A job waiting on old PR work must not steer into the
                     // issue run, even when the adapter supports steering.
                     if is_blocked
@@ -1401,7 +1399,7 @@ impl Inner {
     /// conversation.
     ///
     /// Returns `true` when the message was merged, so the caller must not
-    /// queue the job. An adapter with no live process (or a one-shot CLI)
+    /// queue the job. An adapter with no live process
     /// returns `None`, keeping the existing "queue the next turn" behaviour.
     async fn try_merge_follow_up(&self, job: &Job) -> bool {
         // Steering an existing turn cannot change its launch settings.
@@ -2740,7 +2738,7 @@ mod tests {
         let sessions = Arc::new(SessionStore::open(dir).unwrap());
         Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions,
             Arc::new(NoopForgeApi),
             Policy::new(&config.policy),
@@ -2937,7 +2935,7 @@ mod tests {
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             Arc::new(NoopForgeApi),
             Policy::new(&config.policy),
@@ -3030,7 +3028,7 @@ mod tests {
         let api = Arc::new(RecordingForgeApi::new());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             api.clone(),
             Policy::new(&config.policy),
@@ -3076,7 +3074,7 @@ mod tests {
         let api = Arc::new(RecordingForgeApi::new());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             api.clone(),
             Policy::new(&config.policy),
@@ -3160,7 +3158,7 @@ mod tests {
         let api = Arc::new(ThreadAwareApi::default());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             api.clone(),
             Policy::new(&config.policy),
@@ -3220,7 +3218,7 @@ mod tests {
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             Arc::new(NoopForgeApi),
             Policy::new(&config.policy),
@@ -3267,7 +3265,7 @@ mod tests {
         let api = Arc::new(RecordingForgeApi::new());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             api.clone(),
             Policy::new(&config.policy),
@@ -3308,14 +3306,14 @@ mod tests {
 
     #[test]
     fn unknown_agent_message_suggests_a_typo_and_lists_agents() {
-        let available: Vec<String> = ["codex", "agy", "pi-rpc", "claude", "kimi"]
+        let available: Vec<String> = ["codex", "agy", "pi-rpc", "claude"]
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
 
         let with_suggestion = unknown_agent_message("pi-rcp", &available);
         assert!(with_suggestion.contains("Did you mean `pi-rpc`?"));
-        assert!(with_suggestion.contains("Available agents: codex, agy, pi-rpc, claude, kimi."));
+        assert!(with_suggestion.contains("Available agents: codex, agy, pi-rpc, claude."));
 
         let without_suggestion = unknown_agent_message("totally-unrelated", &available);
         assert!(!without_suggestion.contains("Did you mean"));
@@ -3359,7 +3357,7 @@ mod tests {
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions,
             Arc::new(NoopForgeApi),
             Policy::new(&config.policy),
@@ -3570,7 +3568,7 @@ mod tests {
             ..SteeringAgent::new()
         });
         steering.ready.store(false, Ordering::SeqCst);
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("steering", steering.clone());
         // Keep the fallback deterministic: only the test agent is available.
         for name in registry.names() {
@@ -3660,7 +3658,7 @@ mod tests {
         let config = Arc::new(config);
 
         let steering = Arc::new(SteeringAgent::new());
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("steering", steering.clone());
         // Keep the fallback deterministic: only the test agent is available.
         for name in registry.names() {
@@ -3835,7 +3833,7 @@ mod tests {
         .unwrap();
 
         let steering = Arc::new(SteeringAgent::new());
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("steering", steering.clone());
         for name in registry.names() {
             if name != "steering" {
@@ -3986,7 +3984,7 @@ mod tests {
         let config = Arc::new(config);
 
         let steering = Arc::new(SteeringAgent::new());
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("steering", steering.clone());
         for name in registry.names() {
             if name != "steering" {
@@ -4194,7 +4192,7 @@ mod tests {
             },
         );
         let config = Arc::new(config);
-        let registry = AgentRegistry::from_config(&config);
+        let registry = crate::agent::fixtures::registry(&config);
         let plain = registry.get("plain").unwrap();
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let dispatcher = Dispatcher::new(
@@ -4240,7 +4238,7 @@ mod tests {
             },
         );
 
-        // The one-shot adapter returns `None`, so the scheduler queues instead.
+        // The fixture adapter returns `None`, so the scheduler queues instead.
         assert!(!dispatcher.inner.try_merge_follow_up(&job).await);
     }
 
@@ -4257,7 +4255,7 @@ mod tests {
     /// Registry with every built-in disabled, so fallback order is
     /// deterministic in tests.
     fn isolated_registry(config: &Config, keep: &[&str]) -> Arc<AgentRegistry> {
-        let registry = AgentRegistry::from_config(config);
+        let registry = crate::agent::fixtures::registry(config);
         for name in registry.names() {
             if !keep.contains(&name.as_str()) {
                 registry.mark_unavailable(&name, Duration::from_secs(3600));
@@ -4490,24 +4488,24 @@ mod tests {
         let mut config = test_config(dir.path());
         config.policy.allow_all = true;
         config.agent_sequence = vec!["cooldown-agent".into(), "good-agent".into()];
+        config.agents.overrides.insert(
+            "good-agent".into(),
+            crate::config::AgentConfig {
+                command: Some("cat".into()),
+                ..Default::default()
+            },
+        );
         // Deliberately different from the response value so the test can
         // tell which one was applied.
         config.capacity.cooldown_secs = 3600;
         let config = Arc::new(config);
 
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test(
             "cooldown-agent",
             Arc::new(CooldownAgent {
                 response: "You have hit your usage limit. Try again in 30 seconds.",
             }),
-        );
-        registry.insert_for_test(
-            "good-agent",
-            Arc::new(crate::agent::command::CommandAgent::new(
-                "good-agent",
-                "cat",
-            )),
         );
         // Keep the fallback deterministic: only these two agents are available.
         for name in registry.names() {
@@ -4601,16 +4599,18 @@ mod tests {
     async fn falls_back_when_an_agent_cannot_be_started() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = capacity_config(dir.path());
-        // An adapter whose binary is not installed: it cannot be started.
-        config.agents.overrides.insert(
-            "missing-agent".into(),
-            crate::config::AgentConfig {
-                command: Some("definitely-not-a-real-binary-xyz".into()),
-                ..Default::default()
-            },
-        );
+        config.agent_sequence = vec!["codex".into(), "agy".into(), "good-agent".into()];
+        for name in ["codex", "agy"] {
+            config.agents.overrides.insert(
+                name.into(),
+                crate::config::AgentConfig {
+                    command: Some(dir.path().join(name).display().to_string()),
+                    ..Default::default()
+                },
+            );
+        }
         let config = Arc::new(config);
-        let registry = isolated_registry(&config, &["missing-agent", "good-agent"]);
+        let registry = isolated_registry(&config, &["codex", "agy", "good-agent"]);
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let api = Arc::new(RecordingApi::default());
         let dispatcher = Dispatcher::new(
@@ -4628,10 +4628,10 @@ mod tests {
                 Mention {
                     model: None,
                     effort: None,
-                    agent: Some("missing-agent".into()),
+                    agent: Some("codex".into()),
                     message: "go".into(),
                 },
-                "missing-agent",
+                "codex",
             )
             .await
             .unwrap();
@@ -4643,7 +4643,12 @@ mod tests {
             .unwrap();
         assert_eq!(session.runs[0].success, Some(true));
         assert_eq!(session.runs[0].agent, "good-agent");
-        assert!(!registry.is_available("missing-agent"));
+        for name in ["codex", "agy"] {
+            assert_eq!(
+                registry.unavailable_reason(name),
+                Some(UnavailableReason::StartFailed)
+            );
+        }
     }
 
     #[tokio::test]
@@ -4886,7 +4891,7 @@ mod tests {
                     seen: Mutex::new(Vec::new()),
                 });
                 let config = Arc::new(config);
-                let mut registry = AgentRegistry::from_config(&config);
+                let mut registry = crate::agent::fixtures::registry(&config);
                 registry.insert_for_test("primary", primary.clone());
                 registry.insert_for_test("secondary", secondary.clone());
                 // Legacy ownership must come from startup configuration, even
@@ -5028,7 +5033,7 @@ mod tests {
         let recorder = Arc::new(Probe {
             seen: Mutex::new(Vec::new()),
         });
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("recorder", recorder.clone());
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let _dispatcher = Dispatcher::new(
@@ -5102,7 +5107,7 @@ mod tests {
                     name: "secondary",
                     seen: Mutex::new(Vec::new()),
                 });
-                let mut registry = AgentRegistry::from_config(&config);
+                let mut registry = crate::agent::fixtures::registry(&config);
                 registry.insert_for_test("blocking", blocker.clone());
                 registry.insert_for_test("primary", primary.clone());
                 registry.insert_for_test("secondary", secondary.clone());
@@ -5239,7 +5244,7 @@ mod tests {
                 failure: "unexpected fallback",
                 seen: Mutex::new(Vec::new()),
             });
-            let mut registry = AgentRegistry::from_config(&config);
+            let mut registry = crate::agent::fixtures::registry(&config);
             registry.insert_for_test("codex", primary.clone());
             registry.insert_for_test("pi-rpc", secondary.clone());
             let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
@@ -5321,7 +5326,7 @@ mod tests {
             fail_once: false.into(),
             seen: Mutex::new(Vec::new()),
         });
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("codex", codex.clone());
         registry.insert_for_test("pi-rpc", pi.clone());
         let registry = Arc::new(registry);
@@ -5480,7 +5485,7 @@ mod tests {
                 supports_effort,
                 seen: Mutex::new(Vec::new()),
             });
-            let mut registry = AgentRegistry::from_config(&config);
+            let mut registry = crate::agent::fixtures::registry(&config);
             registry.insert_for_test("recorder", recorder.clone());
             registry.insert_for_test("alternate", alternate.clone());
             let registry = Arc::new(registry);
@@ -5809,7 +5814,7 @@ mod tests {
         let recorder = Arc::new(Recorder {
             seen: Mutex::new(Vec::new()),
         });
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("recorder", recorder.clone());
         let registry = Arc::new(registry);
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
@@ -5941,7 +5946,7 @@ mod tests {
                 },
             );
             let config = Arc::new(config);
-            let mut registry = AgentRegistry::from_config(&config);
+            let mut registry = crate::agent::fixtures::registry(&config);
             let adapter_config = crate::config::AgentConfig {
                 command: Some(
                     concat!(
@@ -6132,7 +6137,7 @@ mod tests {
             let api = Arc::new(RecordingForgeApi::default());
             let dispatcher = Dispatcher::new(
                 config.clone(),
-                Arc::new(AgentRegistry::from_config(&config)),
+                Arc::new(crate::agent::fixtures::registry(&config)),
                 sessions.clone(),
                 api.clone(),
                 Policy::new(&config.policy),
@@ -6269,7 +6274,7 @@ mod tests {
                 );
             }
             let config = Arc::new(config);
-            let mut registry = AgentRegistry::from_config(&config);
+            let mut registry = crate::agent::fixtures::registry(&config);
             registry.insert_for_test("first", Arc::new(FailingAgent("first")));
             if count == 2 {
                 registry.insert_for_test("second", Arc::new(FailingAgent("second")));
@@ -6564,7 +6569,7 @@ mod tests {
             config.reply.result = false;
             config.reply.ack = false;
             let config = Arc::new(config);
-            let mut registry = AgentRegistry::from_config(&config);
+            let mut registry = crate::agent::fixtures::registry(&config);
             registry.insert_for_test("agy", Arc::new(CompletedAgent(failure)));
             let registry = Arc::new(registry);
             let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
@@ -7351,7 +7356,7 @@ mod tests {
         let api = Arc::new(EditableApi::default());
         let dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions,
             api.clone(),
             Policy::new(&config.policy),
@@ -7785,7 +7790,7 @@ echo "end:$token" >> "$AGENT_LOG"
         let config = Arc::new(config);
 
         let steering = Arc::new(SteeringAgent::new());
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("steering", steering.clone());
         for name in registry.names() {
             if name != "steering" {
@@ -8030,7 +8035,7 @@ echo "end:$token" >> "$AGENT_LOG"
         let config = Arc::new(config);
 
         let steering = Arc::new(SteeringAgent::new());
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("steering", steering.clone());
         for name in registry.names() {
             if name != "steering" {
@@ -8247,7 +8252,7 @@ echo "end:$token" >> "$AGENT_LOG"
         let config = Arc::new(config);
 
         let agent = Arc::new(BlockingFollowUpAgent::new());
-        let mut registry = AgentRegistry::from_config(&config);
+        let mut registry = crate::agent::fixtures::registry(&config);
         registry.insert_for_test("blocking", agent.clone());
         for name in registry.names() {
             if name != "blocking" {
@@ -9030,7 +9035,7 @@ echo "end:$token" >> "$AGENT_LOG"
 
         let _dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             Arc::new(NoopForgeApi),
             Policy::new(&config.policy),
@@ -9112,7 +9117,7 @@ echo "end:$token" >> "$AGENT_LOG"
             .unwrap();
         let _dispatcher = Dispatcher::new(
             config.clone(),
-            Arc::new(AgentRegistry::from_config(&config)),
+            Arc::new(crate::agent::fixtures::registry(&config)),
             sessions.clone(),
             Arc::new(NoopForgeApi),
             Policy::new(&config.policy),

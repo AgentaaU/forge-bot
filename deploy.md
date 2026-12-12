@@ -45,9 +45,8 @@ The important fields:
 
 * `mention`, `agent_sequence` (codex is the first choice by default; the
   `pi-rpc` pool is the default Pi fallback and persists its sessions. Set
-  `agent_sequence = ["pi-rpc", "codex", "agy", "claude"]` to change the order. The
-  one-shot `pi` adapter is disabled by default; enable it with
-  `[agents.pi] enabled = true`);
+  `agent_sequence = ["pi-rpc", "codex", "agy", "claude"]` to change the order.
+  See the [migration notes](README.md#upgrading-from-one-shot-adapters) for old configurations.)
 * `[forgejo]` `base_url`, `bot_username`;
 * `[policy]` `allowed_users` / `allowed_repos`; an empty `allowed_repos` lets
   the configured users trigger the bot on any repository, while leaving both
@@ -190,7 +189,7 @@ mentions reuse it while it is idle.
 | `failed to spawn pi` (or `agy`) | The agent's `~/.local/bin` is not on the unit `PATH`. The executor prepends it; otherwise set `[pi_rpc] command` to an absolute path. |
 | `No available agent` | The agent binary is missing or the account cannot execute it; check `journalctl -u forge-bot`. |
 | No reply comment | `[reply] result = false`, or the token lacks `write:issue`. |
-| Jobs pile up | Raise `[session] workers`, the single cap on concurrent agent runs (pooled `pi-rpc` and one-shot alike). |
+| Jobs pile up | Raise `[session] workers`, the single cap on concurrent agent runs. |
 
 ## 8. This environment
 

@@ -73,8 +73,8 @@ def gateway(d, t):
 def adapters(d, t):
     d.text(105, 227, 'Choose your coding agent.', 84, WHITE, True)
     d.text(110, 339, 'Adapters keep their model defaults unless you configure or request one.', 43, MUTED)
-    for i, name in enumerate(['Codex', 'Pi RPC', 'Claude Code', 'Kimi', 'Antigravity CLI', 'Custom CLI']):
-        x, y = 110 + i % 3 * 573, 434 + i // 3 * 120
+    for i, name in enumerate(['Codex', 'Pi RPC', 'Claude Code', 'Antigravity CLI']):
+        x, y = 390 + i % 2 * 573, 434 + i // 2 * 120
         picked = i == 0 and t > 1.7
         d.rect(x, y, 543, 101, IRIS if picked else PANEL, 22, IRIS if picked else EDGE)
         d.text(x + 40, y + 51, name, 43, INK if picked else WHITE, True)

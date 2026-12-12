@@ -77,7 +77,7 @@ pub(crate) fn role_prompts(is_reviewer: bool) -> (String, String) {
     )
 }
 
-pub(super) fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
+pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     let mut prompt = String::new();
     prompt.push_str(if context.automatic_event {
         "You are an autonomous coding agent invoked by an automatic forge event.\n\n"

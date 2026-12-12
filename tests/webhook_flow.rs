@@ -3,6 +3,8 @@
 //! These exercise the whole path: signed HTTP webhook → Forgejo adapter →
 //! mention extraction → policy → dispatcher → agent.
 
+#[path = "support/agents.rs"]
+mod fixtures;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,7 +125,7 @@ fn harness_with_api(
     let adapters = forge_bot::build_adapters(&config);
     let policy = forge_bot::build_policy(&config);
     let sessions = Arc::new(SessionStore::open(dir).unwrap());
-    let agents = Arc::new(AgentRegistry::from_config(&config));
+    let agents = Arc::new(fixtures::registry(&config));
     let dispatcher = Dispatcher::new(
         config.clone(),
         agents.clone(),

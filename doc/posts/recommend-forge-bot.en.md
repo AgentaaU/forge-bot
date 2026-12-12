@@ -23,7 +23,7 @@ the usual place.
 ## Your forge, your agent
 
 forge-bot supports Forgejo, GitHub, and GitLab. Its agent adapters include Codex,
-Antigravity CLI, Pi, Claude Code, and Kimi, and you can configure a custom command.
+Antigravity CLI, Pi RPC, and Claude Code.
 That makes it useful if you host your own forge or want to keep using the coding
 agent you already know.
 
@@ -45,9 +45,8 @@ message. The agent decides which context to read and how to carry out the task.
 
 A useful coding assistant needs more than a one-off prompt. forge-bot keeps
 per-thread sessions for supported adapters, so follow-up requests can resume
-the conversation. The default Codex, Pi RPC, and Kimi integrations can also
-steer an active run when another mention arrives in the same thread. Other
-adapters queue the follow-up for the next turn.
+the conversation. All four adapters support live follow-ups. Incompatible
+requests wait for the next turn.
 
 Work in a single thread is serialized, while different threads can run in
 parallel within a configured worker limit. Capacity failures can fall back to

@@ -2,22 +2,22 @@
 //!
 //! The gateway knows nothing about how an agent works: it builds an
 //! [`AgentRequest`] from the webhook and hands it to an [`Agent`]. Adapters for
-//! concrete CLIs (Codex, Pi, Claude Code, Kimi, ...) live in submodules.
+//! concrete CLIs (Codex, Pi RPC, Claude Code, AGY) live in submodules.
 
-pub mod agy;
 mod agy_acp;
 pub mod capacity;
 pub mod catalog;
 pub mod claude;
 mod claude_stream;
-pub mod codex;
 pub mod codex_app_server;
-pub mod command;
-pub mod kimi;
-pub mod kimi_wire;
-pub mod pi;
 pub mod pi_rpc;
 mod prompt;
+pub use prompt::build_prompt;
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use crate as forge_bot;
+    include!("../../tests/support/agents.rs");
+}
 pub mod registry;
 pub mod session;
 mod steering;
@@ -350,8 +350,8 @@ pub trait Agent: Send + Sync {
     /// Deliver a follow-up into a conversation that already has a run in
     /// flight, without starting another agent.
     ///
-    /// `Ok(None)` means the adapter has nothing live to steer (for example a
-    /// one-shot CLI), so the caller queues the job exactly as before. The
+    /// `Ok(None)` means the adapter has nothing live to steer,
+    /// so the caller queues the job exactly as before. The
     /// default implementation does exactly that.
     async fn follow_up(
         &self,

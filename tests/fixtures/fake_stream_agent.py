@@ -58,11 +58,7 @@ if agent == "agy":
     with open("starts", "a") as log:
         print("started", file=log)
     if mode == "legacy":
-        if "acp" in args:
-            sys.exit(2)
-        assert args[-2] == "--print" and "INITIAL" in args[-1]
-        send(response="legacy")
-        sys.exit()
+        sys.exit(2)
     assert args == ["acp"]
     reply(rpc("initialize"), protocolVersion=1)
     new = rpc("session/new")
@@ -135,6 +131,8 @@ elif agent == "claude":
     assert "--session-id" in args
     assert "--dangerously-skip-permissions" not in args
     assert ("--model" in args) == (mode == "model")
+    if mode == "model":
+        assert args[args.index("--model") + 1] == "selected"
     first = read()
     assert "INITIAL" in first["message"]["content"]
     ready()
@@ -161,10 +159,5 @@ elif agent == "claude":
     send(**second, isReplay=True)
     send(type="result", result="redirected", usage={"input_tokens": 42, "cache_read_input_tokens": 0})
     sys.stdin.read()
-elif agent == "kimi":
-    if "--wire" in args:
-        sys.exit(2)
-    assert args[:-1] == ["--model", "selected", "--prompt"]
-    print("legacy")
 else:
     raise AssertionError(agent)

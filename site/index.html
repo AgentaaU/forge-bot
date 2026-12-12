@@ -114,7 +114,7 @@
             <li><time datetime="PT0S">00:00</time> Use forge-bot to start coding agents from issues and pull requests on Forgejo, GitHub and GitLab.</li>
             <li><time datetime="PT6S">00:06</time> An order worth $50 should ship free, but checkout adds $5. In issue #42, you write <code>@agent Fix the shipping rule.</code></li>
             <li><time datetime="PT14S">00:14</time> Connect a signed webhook or use polling. The gateway verifies webhook signatures, checks the user and repository, and passes the comment and URL to the agent. The agent reads the thread and code.</li>
-            <li><time datetime="PT22S">00:22</time> Choose Codex, Pi RPC, Claude Code, Kimi, Antigravity CLI or a custom command. Adapters keep their defaults unless configured or explicitly overridden. Put <code>--agent</code>, <code>--model</code> and <code>--effort</code> before the task on the same line.</li>
+            <li><time datetime="PT22S">00:22</time> Choose Codex, Pi RPC, Claude Code or Antigravity CLI. Adapters keep their defaults unless configured or explicitly overridden. Put <code>--agent</code>, <code>--model</code> and <code>--effort</code> before the task on the same line.</li>
             <li><time datetime="PT30S">00:30</time> The agent changes <code>total &gt; 50</code> to <code>total &gt;= 50</code>. You add <code>@agent Test $50.01 too.</code> Compatible adapters take live follow-ups. Others queue the next turn. Both tests pass.</li>
             <li><time datetime="PT38S">00:38</time> The agent pushes the fix and replies. Pull request #43 links to issue #42, so the same agent user can continue the session with the saved choices.</li>
             <li><time datetime="PT46S">00:46</time> A separate reviewer asks for a $49.99 test. The author adds it, confirms that all three tests pass and requests another review.</li>
@@ -181,8 +181,7 @@
             Different agents.<br />One entry point.
           </h2>
           <p class="lede small">
-            Use Codex, Pi, Claude Code, Antigravity CLI, Kimi, or a configured
-            custom agent. Adapter defaults stay in charge of model selection
+            Use Codex, Pi RPC, Claude Code or Antigravity CLI. Adapter defaults stay in charge of model selection
             unless you explicitly configure or request a model.
           </p>
           <a

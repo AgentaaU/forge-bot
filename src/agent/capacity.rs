@@ -9,8 +9,7 @@
 //! failed run as *capacity-limited* by matching the output against a
 //! conservative list of phrases.
 //!
-//! Matching is deliberately restricted to *failed* runs (see
-//! [`super::command::CommandAgent`]): an agent that merely mentions "rate
+//! Matching is deliberately restricted to *failed* runs. For example, an agent that merely mentions "rate
 //! limit" or "capacity" while editing code and still succeeds must not be
 //! treated as exhausted.
 

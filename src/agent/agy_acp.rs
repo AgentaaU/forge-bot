@@ -7,13 +7,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::command::CommandAgent;
 use super::prompt::build_prompt;
 use super::steering::{Ack, Steering};
 use super::wire::WireProcess;
 use super::{
     Agent, AgentContext, AgentOutcome, AgentRequest, FollowUpFailure, OriginalTurn, SteerReceipt,
-    TokenUsage, agy,
+    TokenUsage,
 };
 use crate::config::AgentConfig;
 use crate::error::Result;
@@ -21,7 +20,6 @@ use crate::executor::ExecSpec;
 
 pub(super) struct AgyAgent {
     config: AgentConfig,
-    print: CommandAgent,
     live: Steering,
 }
 
@@ -29,7 +27,6 @@ impl AgyAgent {
     pub fn new(config: &AgentConfig) -> Self {
         Self {
             config: config.clone(),
-            print: agy::build(config),
             live: Steering::default(),
         }
     }
@@ -39,7 +36,7 @@ impl AgyAgent {
         request: &AgentRequest,
         ctx: &AgentContext,
         original: &mut OriginalTurn,
-    ) -> Result<Option<AgentOutcome>> {
+    ) -> Result<AgentOutcome> {
         let started = Instant::now();
         let cwd = if ctx.workspace.as_os_str().is_empty() {
             std::env::current_dir()?
@@ -56,17 +53,13 @@ impl AgyAgent {
         let mut env: Vec<_> = self.config.env.clone().into_iter().collect();
         env.extend(ctx.environment(request));
         let spec = ExecSpec {
-            program: "agy".into(),
+            program: self.config.command.clone().unwrap_or_else(|| "agy".into()),
             args,
             env,
             cwd: Some(cwd.clone()),
             host_user: ctx.host_user.clone(),
         };
-        let process = match WireProcess::spawn("agy", true, &spec, &ctx.executor) {
-            Ok(process) => process,
-            Err(e) if super::wire::is_unsupported(&e) => return Ok(None),
-            Err(e) => return Err(e),
-        };
+        let process = WireProcess::spawn("agy", true, &spec, &ctx.executor)?;
         let mut events = process.subscribe();
         let setup = async {
             let init = process
@@ -75,16 +68,17 @@ impl AgyAgent {
                     json!({"protocolVersion":1,"clientCapabilities":{}}),
                     None,
                 )
-                .await
-                .ok()?;
+                .await?;
             if init["protocolVersion"] != 1 {
-                return None;
+                return Err(super::wire::unsupported("agy", "expected ACP version 1"));
             }
             let session = process
                 .request("session/new", json!({"cwd":cwd,"mcpServers":[]}), None)
-                .await
-                .ok()?;
-            let id = session["sessionId"].as_str()?.to_owned();
+                .await?;
+            let id = session["sessionId"]
+                .as_str()
+                .ok_or_else(|| super::wire::unsupported("agy", "session/new omitted sessionId"))?
+                .to_owned();
             let model = if let Some(model) = ctx.model.as_deref() {
                 process
                     .request(
@@ -92,22 +86,18 @@ impl AgyAgent {
                         json!({"sessionId":id,"modelId":model}),
                         None,
                     )
-                    .await
-                    .ok()?;
+                    .await?;
                 Some(model.to_owned())
             } else {
                 session["models"]["currentModelId"]
                     .as_str()
                     .map(str::to_owned)
             };
-            Some((id, model))
+            Ok::<_, crate::error::BotError>((id, model))
         };
-        // Only fall back before submitting work, even if the server disappears.
-        let Ok(Some((id, model))) = tokio::time::timeout(Duration::from_secs(30), setup).await
-        else {
-            process.kill();
-            return Ok(None);
-        };
+        let (id, model) = tokio::time::timeout(Duration::from_secs(30), setup)
+            .await
+            .map_err(|_| super::wire::unsupported("agy", "ACP initialization timed out"))??;
         *ctx.reported_model.lock().unwrap() = model.clone();
         let mut inbox = self.live.register(ctx);
         let prompt = |text: String| {
@@ -129,7 +119,7 @@ impl AgyAgent {
                 biased;
                 event = process.next_ordered_event(&mut events) => {
                     let Some(event) = event else {
-                        return Ok(Some(interrupted("agy lost the prompt stream", started, original)));
+                        return Ok(interrupted("agy lost the prompt stream", started, original));
                     };
                     event
                 }
@@ -163,10 +153,10 @@ impl AgyAgent {
                     }
                     continue;
                 }
-                return Ok(Some(AgentOutcome::failure(
+                return Ok(AgentOutcome::failure(
                     format!("agy rejected prompt: {error}"),
                     started.elapsed(),
-                )));
+                ));
             }
             let result = &event["result"];
             if result["stopReason"] != "end_turn" {
@@ -178,7 +168,7 @@ impl AgyAgent {
                         notice: "⚠ The agent stopped before completing the follow-up.".into(),
                     }));
                 }
-                return Ok(Some(outcome));
+                return Ok(outcome);
             }
             // The server can return end_turn even for quota failures. Check
             // only the response it just closed, including split text chunks.
@@ -224,7 +214,7 @@ impl AgyAgent {
         outcome.follow_up_failure = follow_up_failure;
         outcome.model = model;
         outcome.usage = usage;
-        Ok(Some(outcome))
+        Ok(outcome)
     }
 }
 
@@ -268,23 +258,11 @@ impl Agent for AgyAgent {
         "agy"
     }
     async fn run(&self, request: &AgentRequest, ctx: &AgentContext) -> Result<AgentOutcome> {
-        if self.config.command.is_some()
-            || self.config.args.is_some()
-            || self.config.prompt.is_some()
-            || self.config.output_format.is_some()
-        {
-            return self.print.run(request, ctx).await;
-        }
         let started = Instant::now();
         // This state outlives the timed future. A later prompt cannot
         // change whether the original completed or exhausted its quota.
         let mut original = OriginalTurn::Unconfirmed;
-        let run = async {
-            match self.acp(request, ctx, &mut original).await? {
-                Some(outcome) => Ok(outcome),
-                None => self.print.run(request, ctx).await,
-            }
-        };
+        let run = self.acp(request, ctx, &mut original);
         let mut outcome = match self.config.timeout_secs {
             Some(seconds) if seconds > 0 => tokio::time::timeout(Duration::from_secs(seconds), run)
                 .await

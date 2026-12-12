@@ -1,5 +1,8 @@
 # Prompt / KV cache hit rate of forge-bot's agents
 
+> Historical measurements. The one-shot adapters and Kimi have since been
+> removed. See [current configuration](../config.example.toml).
+
 Research for issue #43: *"check KVCache hit rate of codex/pi session invoked by
 forge-bot"*. Re-measured for issue #126 (same operation, larger sample).
 

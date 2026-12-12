@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::pi_rpc::{LaunchSettings, PiRpcClient};
 use super::wire::WireProcess;
-use crate::config::{Config, PiRpcConfig};
+use crate::config::Config;
 use crate::error::{BotError, Result};
 use crate::executor::{ExecSpec, Executor};
 
@@ -52,10 +52,8 @@ impl Drop for QueryProcess {
     }
 }
 
-/// Translate only catalog/provider overrides and known execution-only options.
-/// Unknown options (including profiles and workspace changes) may affect the
-/// catalog, so refuse discovery rather than substitute the account's defaults.
-fn codex_discovery_args(args: &[String]) -> Option<Vec<String>> {
+/// Use the same provider and catalog overrides for discovery and live runs.
+pub(crate) fn codex_app_server_args(args: &[String]) -> Option<Vec<String>> {
     let mut discovery = vec!["app-server".into(), "--listen".into(), "stdio://".into()];
     let mut index = 0;
     while index < args.len() {
@@ -68,46 +66,14 @@ fn codex_discovery_args(args: &[String]) -> Option<Vec<String>> {
                 .or_else(|| arg.strip_prefix("-c"))
                 .map(|value| value.strip_prefix('=').unwrap_or(value))
         };
-        if let Some(config) = config {
-            let (key, _) = config.split_once('=')?;
-            match key.trim() {
-                "model_provider" | "model_catalog_json" => {
-                    discovery.extend(["-c".into(), config.into()]);
-                }
-                key if key.starts_with("model_providers.") => {
-                    discovery.extend(["-c".into(), config.into()]);
-                }
-                // Discovery must not select a model or effort.
-                "model" | "model_reasoning_effort" | "model_reasoning_summary" => {}
-                _ => return None,
-            }
-        } else if arg == "exec" && index == 0 {
-            // Replace the execution subcommand with app-server.
-        } else if matches!(
-            arg,
-            "--json"
-                | "--skip-git-repo-check"
-                | "--full-auto"
-                | "--dangerously-bypass-approvals-and-sandbox"
-        ) {
-            // These control execution, not catalog discovery.
-        } else if matches!(
-            arg,
-            "--model" | "-m" | "--color" | "--output-last-message" | "-o"
-        ) {
-            index += 1;
-            let value = args.get(index)?;
-            if value.starts_with('-') {
-                return None;
-            }
-        } else if arg.starts_with("--model=")
-            || arg.starts_with("--color=")
-            || arg.starts_with("--output-last-message=")
+        let config = config?;
+        let key = config.split_once('=')?.0.trim();
+        if !matches!(key, "model_provider" | "model_catalog_json")
+            && !key.starts_with("model_providers.")
         {
-            // Attached execution-only option values.
-        } else {
             return None;
         }
+        discovery.extend(["-c".into(), config.into()]);
         index += 1;
     }
     Some(discovery)
@@ -134,7 +100,7 @@ pub async fn available_models(
                     .get("codex")
                     .cloned()
                     .unwrap_or_default();
-                let Some(args) = codex_discovery_args(cfg.args.as_deref().unwrap_or_default())
+                let Some(args) = codex_app_server_args(cfg.args.as_deref().unwrap_or_default())
                 else {
                     return Ok(None);
                 };
@@ -196,26 +162,8 @@ pub async fn available_models(
                 }
                 Err(malformed("codex"))
             }
-            "pi-rpc" | "pi" => {
-                let mut cfg = if agent == "pi-rpc" {
-                    config.pi_rpc.clone()
-                } else {
-                    let cfg = config
-                        .agents
-                        .overrides
-                        .get("pi")
-                        .cloned()
-                        .unwrap_or_default();
-                    // Custom one-shot arguments may not support RPC discovery.
-                    // Keep them so the query sees the same extensions/providers.
-                    PiRpcConfig {
-                        command: cfg.command.unwrap_or_else(|| "pi".into()),
-                        args: cfg.args.unwrap_or_default(),
-                        env: cfg.env,
-                        approve: cfg.dangerously_skip_permissions.unwrap_or(true),
-                        ..Default::default()
-                    }
-                };
+            "pi-rpc" => {
+                let mut cfg = config.pi_rpc.clone();
                 cfg.no_session = true;
                 let mut client = PiRpcClient::spawn(
                     &cfg,
@@ -264,13 +212,6 @@ mod tests {
             },
         );
         config.pi_rpc.command = fixture();
-        config.agents.overrides.insert(
-            "pi".into(),
-            crate::config::AgentConfig {
-                command: Some(fixture()),
-                ..Default::default()
-            },
-        );
         let executor = Executor::direct();
         assert_eq!(
             available_models(&config, "codex", &executor, "agent")
@@ -281,15 +222,20 @@ mod tests {
                 reasoning_efforts: [("first".into(), vec!["max".into(), "ultra".into()])].into(),
             })
         );
-        for name in ["pi", "pi-rpc"] {
-            assert_eq!(
-                available_models(&config, name, &executor, "agent")
-                    .await
-                    .unwrap()
-                    .map(|catalog| catalog.models),
-                Some(vec!["test/pi-model".into()])
-            );
-        }
+        assert_eq!(
+            available_models(&config, "pi-rpc", &executor, "agent")
+                .await
+                .unwrap()
+                .unwrap()
+                .models,
+            ["test/pi-model"]
+        );
+        assert_eq!(
+            available_models(&config, "pi", &executor, "agent")
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(
             available_models(&config, "custom", &executor, "agent")
                 .await
@@ -325,20 +271,9 @@ mod tests {
             vec!["-cmodel_catalog_json=\"/tmp/catalog.json\""],
             vec!["-c=model_catalog_json=\"/tmp/catalog.json\""],
         ] {
-            let mut args = vec!["exec".to_owned()];
-            args.extend(option.into_iter().map(str::to_owned));
-            args.extend(
-                [
-                    "--json",
-                    "--model",
-                    "ignored",
-                    "-c",
-                    "model_reasoning_effort=\"high\"",
-                ]
-                .map(str::to_owned),
-            );
+            let args: Vec<_> = option.into_iter().map(str::to_owned).collect();
             assert_eq!(
-                codex_discovery_args(&args).unwrap(),
+                codex_app_server_args(&args).unwrap(),
                 [
                     "app-server",
                     "--listen",
@@ -349,15 +284,15 @@ mod tests {
             );
         }
         for args in [
-            vec!["exec", "--profile", "custom"],
-            vec!["exec", "-c"],
-            vec!["exec", "-c", "unknown_setting=true"],
-            vec!["exec", "--cd", "/tmp"],
-            vec!["exec", "a prompt"],
-            vec!["exec", "--model"],
+            vec!["--profile", "custom"],
+            vec!["-c"],
+            vec!["-c", "unknown_setting=true"],
+            vec!["--cd", "/tmp"],
+            vec!["a prompt"],
+            vec!["--model"],
         ] {
             assert!(
-                codex_discovery_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                codex_app_server_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
                     .is_none()
             );
         }
@@ -370,14 +305,10 @@ mod tests {
             command: Some(fixture()),
             args: Some(
                 [
-                    "exec",
                     "-c",
                     "model_catalog_json=\"/tmp/catalog.json\"",
                     "--config=model_provider=\"test\"",
                     "-cmodel_providers.test.name=\"Test\"",
-                    "--model",
-                    "ignored",
-                    "--json",
                 ]
                 .map(str::to_owned)
                 .to_vec(),

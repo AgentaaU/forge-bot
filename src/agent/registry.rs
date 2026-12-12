@@ -1,8 +1,8 @@
 //! Agent registry.
 //!
 //! Holds every configured [`Agent`] and resolves the adapter to use for a
-//! request. The built-ins (Codex, Antigravity, Pi, Claude Code, Kimi) are always
-//! available and can be overridden or extended from configuration.
+//! request. The built-ins (Codex, Antigravity, Pi RPC, Claude Code) are the only
+//! adapters available through configuration.
 //!
 //! Codex leads the built-in fallback order when no sequence is configured.
 
@@ -10,14 +10,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::agent::command::CommandAgent;
 use crate::agent::pi_rpc::PiPoolAgent;
-use crate::agent::{Agent, agy_acp, claude, codex, kimi, pi};
+use crate::agent::{Agent, agy_acp, claude, codex_app_server::CodexAppServerAgent};
 use crate::config::Config;
 use crate::error::{BotError, Result};
 
 /// Names of the adapters that are always registered.
-pub const BUILTIN_AGENTS: &[&str] = &["codex", "agy", "pi-rpc", "pi", "claude", "kimi"];
+pub const BUILTIN_AGENTS: &[&str] = &["codex", "agy", "pi-rpc", "claude"];
 
 /// Why an agent was temporarily marked unavailable.
 ///
@@ -81,6 +80,15 @@ pub struct AgentRegistry {
 impl AgentRegistry {
     /// Build the registry from configuration.
     pub fn from_config(config: &Config) -> Self {
+        Self::with_agents(config, std::iter::empty())
+    }
+
+    /// Inject in-process adapters before resolving the configured order.
+    /// Configuration alone can only register the protocol-backed built-ins.
+    pub fn with_agents(
+        config: &Config,
+        additional: impl IntoIterator<Item = Arc<dyn Agent>>,
+    ) -> Self {
         let mut agents: BTreeMap<String, Arc<dyn Agent>> = BTreeMap::new();
 
         let overrides = &config.agents.overrides;
@@ -91,21 +99,18 @@ impl AgentRegistry {
             &crate::config::expand_tilde(&config.session.dir),
         ));
 
-        // `pi` is disabled by default: `pi-rpc` is the default Pi backend now.
-        // The one-shot adapter is kept and can be re-enabled with
-        // `[agents.pi] enabled = true`.
         let enabled = |name: &str| -> bool {
             overrides
                 .get(name)
                 .and_then(|cfg| cfg.enabled)
-                .unwrap_or(name != "pi")
+                .unwrap_or(true)
         };
 
         if enabled("codex") {
             let codex_cfg = overrides.get("codex").cloned().unwrap_or_default();
             agents.insert(
                 "codex".into(),
-                Arc::new(codex::build(&codex_cfg, Arc::clone(&sessions))),
+                Arc::new(CodexAppServerAgent::new(&codex_cfg, Arc::clone(&sessions))),
             );
         }
 
@@ -114,25 +119,12 @@ impl AgentRegistry {
             agents.insert("agy".into(), Arc::new(agy_acp::AgyAgent::new(&agy_cfg)));
         }
 
-        if enabled("pi") {
-            let pi_cfg = overrides.get("pi").cloned().unwrap_or_default();
-            agents.insert(
-                "pi".into(),
-                Arc::new(pi::build(&pi_cfg, Arc::clone(&sessions))),
-            );
-        }
-
         if enabled("claude") {
             let claude_cfg = overrides.get("claude").cloned().unwrap_or_default();
             agents.insert(
                 "claude".into(),
                 Arc::new(claude::build(&claude_cfg, Arc::clone(&sessions))),
             );
-        }
-
-        if enabled("kimi") {
-            let kimi_cfg = overrides.get("kimi").cloned().unwrap_or_default();
-            agents.insert("kimi".into(), Arc::new(kimi::build(&kimi_cfg)));
         }
 
         // Pooled Pi RPC adapter, configured from its own `[pi_rpc]` section.
@@ -147,27 +139,8 @@ impl AgentRegistry {
             )),
         );
 
-        // Custom adapters: any override that is not a built-in must provide a
-        // command to run.
-        for (name, cfg) in overrides {
-            if BUILTIN_AGENTS.contains(&name.as_str()) || agents.contains_key(name) {
-                continue;
-            }
-            if cfg.enabled == Some(false) {
-                continue;
-            }
-            match &cfg.command {
-                Some(command) if !command.is_empty() => {
-                    let agent = CommandAgent::new(name.clone(), command).apply_config(cfg);
-                    agents.insert(name.clone(), Arc::new(agent));
-                }
-                _ => {
-                    tracing::warn!(
-                        agent = %name,
-                        "custom agent has no `command` configured; skipping"
-                    );
-                }
-            }
+        for agent in additional {
+            agents.insert(agent.name().to_owned(), agent);
         }
 
         let builtin_order = || {
@@ -444,81 +417,25 @@ mod tests {
     use crate::config::AgentConfig;
 
     #[test]
-    fn only_adapters_that_take_an_effort_flag_support_one() {
+    fn only_live_backends_are_registered() {
         let mut config = Config::default();
-        config.agents.overrides.insert(
-            "pi".into(),
-            AgentConfig {
-                enabled: Some(true),
-                ..Default::default()
-            },
-        );
-        let registry = AgentRegistry::from_config(&config);
-        for (name, expected) in [
-            ("codex", true),
-            ("claude", true),
-            ("pi", true),
-            ("pi-rpc", true),
-            ("kimi", false),
-            ("agy", false),
-        ] {
-            assert_eq!(
-                registry.get(name).unwrap().supports_effort(),
-                expected,
-                "{name}"
+        for name in ["pi", "kimi", "kimi-cli", "custom"] {
+            config.agents.overrides.insert(
+                name.into(),
+                AgentConfig {
+                    enabled: Some(true),
+                    command: Some("cat".into()),
+                    ..Default::default()
+                },
             );
         }
-    }
-
-    #[test]
-    fn registers_builtins_except_the_opt_in_pi() {
-        let registry = AgentRegistry::from_config(&Config::default());
-        for name in BUILTIN_AGENTS {
-            if *name == "pi" {
-                // The one-shot adapter is kept but off by default.
-                assert!(registry.get(name).is_err());
-                assert!(!registry.names().contains(&name.to_string()));
-                continue;
-            }
-            assert!(registry.names().contains(&name.to_string()));
-            assert_eq!(registry.get(name).unwrap().name(), *name);
+        let registry = AgentRegistry::from_config(&config);
+        assert_eq!(registry.names(), ["codex", "agy", "pi-rpc", "claude"]);
+        for name in registry.names() {
+            let agent = registry.get(&name).unwrap();
+            assert_eq!(agent.name(), name);
+            assert_eq!(agent.supports_effort(), name != "agy");
         }
-        // `pi-rpc` is the default Pi backend now.
-        assert!(registry.names().contains(&"pi-rpc".to_owned()));
-
-        // The one-shot adapter can be enabled explicitly.
-        let mut config = Config::default();
-        config.agents.overrides.insert(
-            "pi".into(),
-            AgentConfig {
-                enabled: Some(true),
-                ..Default::default()
-            },
-        );
-        let registry = AgentRegistry::from_config(&config);
-        assert_eq!(registry.get("pi").unwrap().name(), "pi");
-        assert!(registry.names().contains(&"pi".to_owned()));
-    }
-
-    #[test]
-    fn custom_agent_requires_command() {
-        let mut config = Config::default();
-        config
-            .agents
-            .overrides
-            .insert("custom".into(), AgentConfig::default());
-        let registry = AgentRegistry::from_config(&config);
-        assert!(registry.get("custom").is_err());
-
-        config.agents.overrides.insert(
-            "custom".into(),
-            AgentConfig {
-                command: Some("my-agent".into()),
-                ..Default::default()
-            },
-        );
-        let registry = AgentRegistry::from_config(&config);
-        assert_eq!(registry.get("custom").unwrap().name(), "custom");
     }
 
     #[test]

@@ -113,6 +113,7 @@ pub fn build_policy(config: &Config) -> Policy {
 
 /// Assemble the complete application state.
 pub fn build_app(config: Config) -> Result<AppState> {
+    config.validate_agent_backends()?;
     let config = Arc::new(config);
 
     let adapters = build_adapters(&config);

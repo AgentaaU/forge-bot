@@ -8,8 +8,7 @@ Mention the bot in a comment on an issue or pull request:
 @agent investigate this test failure and fix it
 ```
 
-and it will route the request to a coding agent (Codex, Antigravity CLI, Pi, Claude Code, Kimi,
-or anything you configure), which reads the surrounding context, changes code,
+and it will route the request to a coding agent (Codex, Antigravity CLI, Pi RPC, or Claude Code), which reads the surrounding context, changes code,
 runs tests, pushes, and replies.
 
 The design keeps a hard boundary:
@@ -50,7 +49,7 @@ Forgejo / GitHub / GitLab
 │  workspace checkout          │
 └──────────────┬───────────────┘
                ▼
-   Codex · Pi · Claude Code · Kimi · custom
+   Codex · Pi RPC · Claude Code · AGY
                │
                ├─ inspect forge
                ├─ inspect/modify code
@@ -97,10 +96,10 @@ Implemented:
 - [x] Authorization (allow-list users/repos, ignore self)
 - [x] Location URL + message extraction
 - [x] Codex adapter
-- [x] Antigravity CLI (`agy`) / Pi / Kimi / Claude Code adapters
+- [x] Antigravity CLI (`agy`) / Pi RPC / Claude Code adapters
 - [x] Auto-approve: codex always bypasses its sandbox; agy and claude skip permission
-  checks and pi trusts project files by default (`dangerously_skip_permissions = false`
-  opts agy, claude, and pi out)
+  checks and Pi trusts project files by default. To opt out set
+  `dangerously_skip_permissions = false` for AGY or Claude and `approve = false` for Pi RPC.
 - [x] Long-lived Pi RPC agent pool (`pi-rpc`), the default Pi backend: reuses an
   idle agent for any conversation in the same workspace/user/model, and persists
   each conversation's `--session-id` so an evicted process resumes it. The pool
@@ -108,11 +107,9 @@ Implemented:
   count. By default a reused process starts the new conversation's own session
   (`new_session` for a brand-new thread, or a switch back to the session file it
   used before), so a new conversation never inherits another one's context
-  (`session_per_conversation`). The one-shot `pi` adapter is kept but disabled
-  by default (`[agents.pi] enabled = true`)
+  (`session_per_conversation`)
 - [x] Per-thread agent sessions: one conversation per `owner/repo` issue or PR,
-  resumed by `pi-rpc`, `codex app-server`, and the one-shot
-  `codex`/`pi`/`claude` adapters, so the model context (and its prompt cache) is
+  resumed by `pi-rpc`, Codex app-server, and Claude Code so the model context is
   reused across comments. Codex starts a new backend thread for a new forge
   conversation, even in the same workspace, and resumes that conversation's
   saved thread on later comments. A PR linked to an issue shares the issue's
@@ -123,10 +120,8 @@ Implemented:
   the issue link; idle historical rows without a new event remain until then
   or until retention evicts them.
 - [x] Same-thread follow-ups: a second mention while a run is in flight is
-  merged into that same run instead of waiting for it to settle and becoming
-  the next turn. `pi-rpc` receives it as a `steer`, the default `codex`
-  binary is driven through `codex app-server` and uses `turn/steer`, and the
-  Wire-compatible `kimi` binary uses `steer` (Wire 1.4+). Antigravity CLI
+  can join it when the agent and requested settings are compatible.
+  Pi RPC uses `steer` and Codex app-server uses `turn/steer`. Antigravity CLI
   1.5+ accepts a second `session/prompt` through `agy acp`. Claude Code
   uses bidirectional `stream-json` and confirms each input by UUID with
   `--replay-user-messages`. Claude can consume the input between tool calls
@@ -143,12 +138,7 @@ Implemented:
   If AGY rejects a follow-up before that deadline, it waits for the next run.
   An implicit follow-up can join the fallback selected for its original adapter;
   explicit adapter/model/effort requirements still require compatible launch
-  settings. Adapters with no live steering
-  channel queue the follow-up for the next turn. These include custom
-  commands or arguments, older AGY builds without ACP, Codex builds without
-  app-server and Kimi Code 2.x without Wire. Kimi Code 2.1.1 rejects a
-  concurrent ACP prompt, so the default fallback uses `kimi --prompt`.
-  For Claude Code without replay support, set `args = ["--print"]`.
+  settings. A follow-up with no available live channel waits for the next turn.
 - [x] Codex response-stream recovery: the default app-server adapter retries
   transport disconnects at most twice on the same thread, with short backoff
   within the original timeout. Turns that started tool work are never replayed.
@@ -156,7 +146,7 @@ Implemented:
 - [x] Per-conversation job scheduling: at most one run per issue/PR at a time,
   while different conversations run in parallel. Since a conversation runs at
   most one agent at a time, `[session] workers` is also the single global cap
-  on concurrent agent processes across every adapter (pooled and one-shot),
+  on concurrent agent processes across every adapter,
   plus on-disk session/job persistence
 - [x] GitHub and GitLab adapters
 - [x] Per-user systemd service (no root)
@@ -261,7 +251,7 @@ most important options:
 | `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
-| `[agents.<name>]` | Per-agent `command`, `args`, `prompt`, `timeout_secs`, `env`. |
+| `[agents.<name>]` | Protocol executable (`command`), `enabled`, `timeout_secs`, `env` for Codex, AGY and Claude. Use `[pi_rpc]` for Pi. |
 | `[users.<id>]` | Required agent users: `role` (`default` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
 | `[executor]` | cgroup executor settings: `cgroup_root`, `passwd_file`. |
 
@@ -593,8 +583,7 @@ recipients are omitted). For each user an operator can set:
   supplies effort options in the catalog, the menu shows the supported choices.
   For agent defaults, custom models, or unavailable catalog data, Codex checks
   compatibility at run time. The default leaves the effort choice to the agent.
-  The control is available for `codex` (`-c model_reasoning_effort`, or
-  `turn/start` on the app-server path), `claude` (`--effort`), and `pi` /
+  The control is available for `codex` (`turn/start`), `claude` (`--effort`), and
   `pi-rpc` (`--thinking`). A request for an effort level outside the adapter's
   list returns 400.
 
@@ -649,9 +638,9 @@ show `—`; the bot does not guess an agent default.
 The Model column shows the model known for the current or most recent run.
 Codex app-server leaves the model unknown in live status and completed history,
 even when a thread start/resume reply includes it or the invocation explicitly
-selects a model. Pi RPC reads the live model through `get_state`; the Codex exec
-fallback and Claude read their session records after a run. Antigravity and Kimi
-read the selected model from their CLI arguments or configuration. A dash means
+selects a model. Pi RPC reads the live model through `get_state`. Claude reads
+its session record after a run. Antigravity reports the requested model or
+the current model from its ACP session. A dash means
 no model was available.
 The JSON snapshot includes `model` as a nullable field.
 
@@ -830,9 +819,25 @@ titles and bodies are truncated to the pet's display limits.
 @agent --agent=pi-rpc review the diff       # any configured adapter
 ```
 
+#### Upgrading from one-shot adapters
+
+- Replace `pi` with `pi-rpc` in user settings and `agent_sequence`. Move Pi settings
+  to `[pi_rpc]` and remove `[agents.pi]`. Rename `dangerously_skip_permissions`
+  to `approve`. Set `approve = false` to omit `--approve`. The old key is
+  accepted as an alias, so use only one of the two names.
+- Remove Kimi (including Wire) and custom command tables. Choose a supported
+  adapter for any users or fallback sequences that referenced them.
+- Remove `prompt`, `output_format` and one-shot `args`. Codex accepts only
+  `-c` or `--config` overrides for `model_provider`, `model_providers.*` and
+  `model_catalog_json`. These also apply during catalog discovery.
+- Executable overrides must implement the selected protocol. Upgrade older
+  CLIs before switching. Protocol startup failures no longer retry in print
+  or exec mode. Obsolete backend configuration fails at startup.
+
+#### Capacity fallback
+
 When a provider reaches capacity, the default fallback order is `codex` →
-`agy` → `pi-rpc` → `claude` → `kimi`. The one-shot `pi` adapter joins after
-`pi-rpc` when enabled. Authenticate `agy` interactively once before using it
+`agy` → `pi-rpc` → `claude`. Authenticate `agy` interactively once before using it
 through the bot.
 
 An agent that hits a capacity limit is skipped for a cooldown as an automatic
@@ -916,7 +921,7 @@ The mention is matched case-insensitively and only at a word boundary, so
 
 ```text
 src/
-├── agent/          # Agent trait + Codex/Antigravity/Pi/Claude/Kimi adapters
+├── agent/          # Agent trait + Codex/Antigravity/Pi RPC/Claude adapters
 ├── forge/          # ForgeAdapter trait + Forgejo/GitHub/GitLab
 ├── session/        # scheduler, workers, session/job persistence
 ├── webhook.rs      # axum HTTP routes

@@ -6,11 +6,6 @@
 //! persists the Codex thread id so later comments resume the same conversation,
 //! and keeps the process reachable from [`Agent::follow_up`] while its turn is
 //! in flight.
-//!
-//! Older Codex builds and operator-supplied `command`/`args` never reach this
-//! module: [`crate::agent::codex::build`] keeps the one-shot `codex exec`
-//! adapter for them, and this adapter reports an [`wire::unsupported`] error so
-//! the wrapper can fall back when the installed binary has no app-server.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -46,6 +41,7 @@ struct LiveSession {
 #[derive(Debug, Clone, Default)]
 pub struct CodexAppServerConfig {
     pub program: String,
+    pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
     pub timeout: Option<Duration>,
 }
@@ -54,6 +50,7 @@ impl CodexAppServerConfig {
     fn from_agent(config: &AgentConfig) -> Self {
         Self {
             program: config.command.clone().unwrap_or_else(|| "codex".to_owned()),
+            args: config.args.clone().unwrap_or_default(),
             env: config.env.clone(),
             timeout: config
                 .timeout_secs
@@ -68,6 +65,26 @@ pub struct CodexAppServerAgent {
     config: CodexAppServerConfig,
     sessions: Arc<SessionStore>,
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
+}
+
+#[async_trait::async_trait]
+impl super::Agent for CodexAppServerAgent {
+    fn name(&self) -> &str {
+        "codex"
+    }
+    fn supports_effort(&self) -> bool {
+        true
+    }
+    async fn run(&self, request: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
+        self.run(request, context).await
+    }
+    async fn follow_up(
+        &self,
+        request: &AgentRequest,
+        context: &AgentContext,
+    ) -> Result<Option<SteerReceipt>> {
+        self.follow_up(request, context).await
+    }
 }
 
 impl CodexAppServerAgent {
@@ -104,7 +121,7 @@ impl CodexAppServerAgent {
         self.live.lock().expect("codex live mutex poisoned").len()
     }
 
-    fn exec_spec(&self, request: &AgentRequest, context: &AgentContext) -> ExecSpec {
+    fn exec_spec(&self, request: &AgentRequest, context: &AgentContext) -> Result<ExecSpec> {
         let mut env: Vec<(String, String)> = self
             .config
             .env
@@ -112,17 +129,14 @@ impl CodexAppServerAgent {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         env.extend(context.environment(request));
-        ExecSpec {
+        Ok(ExecSpec {
             program: self.config.program.clone(),
-            args: vec![
-                "app-server".to_owned(),
-                "--listen".to_owned(),
-                "stdio://".to_owned(),
-            ],
+            args: super::catalog::codex_app_server_args(&self.config.args)
+                .ok_or_else(|| BotError::Config("unsupported Codex app-server arguments".into()))?,
             env,
             cwd: (!context.workspace.as_os_str().is_empty()).then(|| context.workspace.clone()),
             host_user: context.host_user.clone(),
-        }
+        })
     }
 
     pub async fn run(
@@ -151,7 +165,7 @@ impl CodexAppServerAgent {
             stale.process.kill();
         }
 
-        let spec = self.exec_spec(request, context);
+        let spec = self.exec_spec(request, context)?;
         let process = WireProcess::spawn("codex", false, &spec, context.executor.as_ref())?;
         let live = Arc::new(LiveSession {
             process: Arc::clone(&process),
@@ -751,7 +765,6 @@ fn is_transport_failure(error: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::Executor;
 
     fn script() -> String {
         concat!(
@@ -1537,22 +1550,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_process_that_rejects_initialize_is_reported_unsupported() {
+    async fn registry_uses_app_server_overrides_without_retrying_exec() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("fake.sh");
-        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&fake, "#!/bin/sh\necho \"$*\" >> launches\nexit 0\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = crate::config::AgentConfig {
             command: Some(fake.display().to_string()),
+            args: Some(vec!["-c".into(), "model_provider=test".into()]),
             ..Default::default()
         };
-        let agent = agent(config, Arc::new(SessionStore::load(dir.path())));
+        let mut cfg = crate::config::Config::default();
+        cfg.session.dir = dir.path().to_owned();
+        cfg.agents.overrides.insert("codex".into(), config);
+        cfg.validate_agent_backends().unwrap();
+        let registry = crate::agent::AgentRegistry::from_config(&cfg);
+        let agent = registry.get("codex").unwrap();
         let error = agent
             .run(&request(), &context(dir.path()))
             .await
             .unwrap_err();
         assert!(wire::is_unsupported(&error), "{error}");
-        let _ = Executor::direct();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("launches")).unwrap(),
+            "app-server --listen stdio:// -c model_provider=test\n"
+        );
     }
 }
