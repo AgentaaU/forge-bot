@@ -293,19 +293,25 @@ agent_model = "gpt-fast"   # optional model passed to the agent
 role = "human"        # a person to notify, not an agent; no host_user needed
 ```
 
-When an agent submits or updates a PR, its prompt asks it to post a separate
-comment mentioning one configured `role = "reviewer"` account. Forge-bot
-selects the first reviewer in configuration order, excluding the running user;
-without a reviewer, no automatic reviewer handoff is requested. Reviewers are
-given the PR author login by forge-bot and instructed to mention that author
-for fixes and ask for another review after updates. If the author lookup fails,
-the reviewer is asked to read it from the forge. On a successful review, they rebase/squash to one commit, verify the
-final result, approve, and enable fast-forward auto-merge. These are agent
-instructions; completion depends on the agent and its forge permissions.
-Configured accounts can mention peers within the repository policy even when
-`allowed_users` lists only humans. Self-mentions, ambiguous mentions, and
-explicitly ignored authors remain blocked. Use a separate comment containing
-only the intended agent handle for each handoff.
+When the default agent submits or updates a PR, its prompt asks it to post a
+new top-level PR comment requesting review of the current head, with a summary
+of changes and checks. Forge-bot picks the first `role = "reviewer"` account
+in user ID order, excluding the running account. With no reviewer configured,
+it skips this instruction.
+
+For a review invoked by a comment, the reviewer is asked to send findings to
+the **caller** in a new top-level comment and ask for another review after
+fixes. For automatic events the reviewer prompt targets the **PR author**.
+On success the reviewer is asked to rebase and squash to one commit, verify
+the final diff and checks, approve that head, and enable fast-forward-only
+auto-merge. The reviewer's approval and completion messages should contain
+no mentions to avoid another agent run. These steps depend on the agent
+following its prompt and on forge permissions.
+
+Configured agents can mention peers within the repository policy even when
+`allowed_users` lists only humans. Forge-bot ignores self-mentions, comments
+addressed to multiple agents, and explicitly ignored authors. Use a separate
+comment containing only the intended agent handle for each handoff.
 
 A `role = "human"` user is a person, not an agent. It is never routed a run,
 its `host_user` may be omitted, and it is not added to the policy's ignored
@@ -317,11 +323,9 @@ comment mentions a human, the bot records a notification for that human; see
 
 Each user is addressed by its own login (`@forge-reviewer`). The default user
 logs in as `forgejo.bot_username`, or its table key when that is unset; a
-non-default user logs in as its table key. An `--agent=` in the mention still
-takes precedence, then the user's `agent`, then the registry default. A
-comment that addresses more than one configured user is ignored rather than
-routed arbitrarily. Configured agent users may address one another, but may
-not invoke themselves.
+non-default user logs in as its table key. An explicit `--agent=` takes
+precedence over the addressed user's remembered conversation choice and
+defaults. See [Trigger syntax](#trigger-syntax) for how choices carry over.
 
 Every operation for a run uses the addressed user's identity:
 
@@ -888,6 +892,8 @@ Until that secret is set the job logs a notice and exits without doing anything.
 
 Measurements that informed the design live under [`doc/`](doc/):
 
+- [Planning and independent review](doc/agent-roles.md) — review handoffs in
+  28 Forgejo PRs and when to ask the default agent for a plan.
 - [`doc/kvcache-hit-rate.md`](doc/kvcache-hit-rate.md) — prompt/KV cache hit
   rate of the Codex and Pi sessions forge-bot invokes, with the reproducer
   [`contrib/analyze-kvcache.py`](contrib/analyze-kvcache.py).
