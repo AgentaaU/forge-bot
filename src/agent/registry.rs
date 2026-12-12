@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::agent::command::CommandAgent;
 use crate::agent::pi_rpc::PiPoolAgent;
-use crate::agent::{Agent, agy, claude, codex, kimi, pi};
+use crate::agent::{Agent, agy_acp, claude, codex, kimi, pi};
 use crate::config::Config;
 use crate::error::{BotError, Result};
 
@@ -111,7 +111,7 @@ impl AgentRegistry {
 
         if enabled("agy") {
             let agy_cfg = overrides.get("agy").cloned().unwrap_or_default();
-            agents.insert("agy".into(), Arc::new(agy::build(&agy_cfg)));
+            agents.insert("agy".into(), Arc::new(agy_acp::AgyAgent::new(&agy_cfg)));
         }
 
         if enabled("pi") {

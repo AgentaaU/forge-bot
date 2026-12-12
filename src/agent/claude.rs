@@ -1,6 +1,7 @@
 //! Claude Code adapter.
 //!
-//! `claude --print <prompt>` runs non-interactively. It bypasses permission
+//! The default CLI runs `claude --print` with streaming JSON for live input.
+//! Custom invocations keep one-shot delivery. It bypasses permission
 //! checks by default (issue #33); `dangerously_skip_permissions = false` opts
 //! out. The first comment in a thread creates the session with `--session-id`,
 //! later comments resume it with `--resume`, so the model keeps the conversation
@@ -27,7 +28,6 @@ pub fn build(config: &AgentConfig, sessions: Arc<SessionStore>) -> CommandAgent 
     let agent = default_agent()
         .apply_config(config)
         .dangerously_skip_permissions(auto)
-        .with_json_output()
         .effort_style(EffortStyle::Flag("--effort"))
         .session(
             SessionStyle {
@@ -40,6 +40,15 @@ pub fn build(config: &AgentConfig, sessions: Arc<SessionStore>) -> CommandAgent 
             },
             sessions,
         );
+    let agent = if config.command.is_none()
+        && config.args.is_none()
+        && config.prompt.is_none()
+        && config.output_format.is_none()
+    {
+        agent.with_claude_stream()
+    } else {
+        agent.with_json_output()
+    };
     if auto {
         agent.arg("--dangerously-skip-permissions")
     } else {

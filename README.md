@@ -126,15 +126,29 @@ Implemented:
   merged into that same run instead of waiting for it to settle and becoming
   the next turn. `pi-rpc` receives it as a `steer`, the default `codex`
   binary is driven through `codex app-server` and uses `turn/steer`, and the
-  default `kimi` binary uses wire mode's `steer` (Wire 1.4+). The thread gets
-  a "📎 Merged into the current run." notice. Follow-ups received during
-  workspace or adapter startup are reconsidered every 100 ms, in queue order.
+  Wire-compatible `kimi` binary uses `steer` (Wire 1.4+). Antigravity CLI
+  1.5+ accepts a second `session/prompt` through `agy acp`. Claude Code
+  uses bidirectional `stream-json` and confirms each input by UUID with
+  `--replay-user-messages`. Claude can consume the input between tool calls
+  or handle a late message in another turn in the same process. The receipt
+  distinguishes a merge from a new Claude turn. Once AGY or Claude confirms
+  the original task completed, a failed or interrupted follow-up is reported
+  separately and the bot skips fallback for the completed task.
+  If AGY hits quota on the original prompt, the bot retains the reset time
+  and can send that prompt to the configured fallback. It reports any failed
+  or unconfirmed follow-up separately.
+  If an acknowledgment takes longer than five seconds, the bot reports
+  uncertain delivery and keeps listening until the run ends. Follow-ups
+  received during startup are reconsidered every 100 ms, in queue order.
+  If AGY rejects a follow-up before that deadline, it waits for the next run.
   An implicit follow-up can join the fallback selected for its original adapter;
   explicit adapter/model/effort requirements still require compatible launch
   settings. Adapters with no live steering
-  channel (an operator-supplied command/args, a Codex/Kimi build without the
-  persistent protocol, `agy`, `claude`) queue the follow-up and run it as the
-  next turn
+  channel queue the follow-up for the next turn. These include custom
+  commands or arguments, older AGY builds without ACP, Codex builds without
+  app-server and Kimi Code 2.x without Wire. Kimi Code 2.1.1 rejects a
+  concurrent ACP prompt, so the default fallback uses `kimi --prompt`.
+  For Claude Code without replay support, set `args = ["--print"]`.
 - [x] Codex response-stream recovery: the default app-server adapter retries
   transport disconnects at most twice on the same thread, with short backoff
   within the original timeout. Turns that started tool work are never replayed.

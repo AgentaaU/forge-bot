@@ -16,7 +16,8 @@ use tokio::process::Command;
 use crate::agent::prompt::build_prompt;
 use crate::agent::session::SessionStore;
 use crate::agent::{
-    Agent, AgentContext, AgentOutcome, AgentRequest, LiveOutput, TokenUsage, conversation_key,
+    Agent, AgentContext, AgentOutcome, AgentRequest, FollowUpFailure, LiveOutput, OriginalTurn,
+    TokenUsage, conversation_key,
 };
 use crate::config::{OutputFormat, PromptDelivery};
 use crate::error::{BotError, Result};
@@ -55,6 +56,7 @@ pub struct CommandAgent {
     env: BTreeMap<String, String>,
     dangerously_skip_permissions: bool,
     session: Option<SessionContinuation>,
+    claude_stream: Option<Arc<super::steering::Steering>>,
     result_format: OutputFormat,
     /// Index at which a per-user `--model <id>` is inserted. `None` appends it
     /// before the prompt; adapters whose prompt-consuming flag must stay last
@@ -456,6 +458,7 @@ impl CommandAgent {
             env: BTreeMap::new(),
             dangerously_skip_permissions: false,
             session: None,
+            claude_stream: None,
             result_format: OutputFormat::Text,
             model_at: None,
             effort: None,
@@ -534,6 +537,20 @@ impl CommandAgent {
     pub fn model_at(mut self, at: usize) -> Self {
         self.model_at = Some(at);
         self
+    }
+
+    pub(super) fn with_claude_stream(mut self) -> Self {
+        self.claude_stream = Some(Arc::default());
+        self.prompt = PromptDelivery::Stdin;
+        self.result_format = OutputFormat::Json;
+        self.args([
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--replay-user-messages",
+        ])
     }
 
     /// Ask the CLI for one JSON result object and parse the reply and token
@@ -689,6 +706,17 @@ impl Agent for CommandAgent {
         self.effort.is_some()
     }
 
+    async fn follow_up(
+        &self,
+        request: &AgentRequest,
+        ctx: &AgentContext,
+    ) -> Result<Option<super::SteerReceipt>> {
+        match &self.claude_stream {
+            Some(live) => Ok(live.send(request, ctx).await),
+            None => Ok(None),
+        }
+    }
+
     async fn run(&self, request: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
         let workspace: PathBuf = context.workspace.clone();
         if !workspace.as_os_str().is_empty() {
@@ -805,11 +833,37 @@ impl Agent for CommandAgent {
         let prompt_for_spawn = prompt.clone();
         let live_output = context.live_output.clone();
 
+        // The stream can complete one turn and lose the next. This state
+        // must outlive the future that owns the child and its timeout.
+        let mut original_completed = false;
+        let completed = &mut original_completed;
         let run = async move {
             // Hold the run's cgroup guard for the whole run so cancellation
             // stops the unit's descendants.
             let _keep_cgroup = cgroup;
             let mut child = spawn_retrying_busy(&mut cmd, &name, &program).await?;
+
+            if let Some(live) = &self.claude_stream {
+                let stdin = child.stdin.take().expect("stdin was piped");
+                let stdout = child.stdout.take().expect("stdout was piped");
+                let stderr = child.stderr.take().expect("stderr was piped");
+                return tokio::try_join!(
+                    child.wait(),
+                    super::claude_stream::exchange(
+                        live,
+                        context,
+                        &prompt_for_spawn,
+                        stdin,
+                        stdout,
+                        completed
+                    ),
+                    capture_stream(stderr, live_output),
+                )
+                .map_err(|error| BotError::Agent {
+                    name,
+                    reason: error.to_string(),
+                });
+            }
 
             if let Some(mut stdin) = child.stdin.take() {
                 if let Err(error) = stdin.write_all(prompt_for_spawn.as_bytes()).await {
@@ -845,19 +899,31 @@ impl Agent for CommandAgent {
         };
 
         let result = match self.timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, run).await {
-                Err(_) => {
-                    return Ok(AgentOutcome::failure(
-                        format!("agent timed out after {timeout:?}"),
-                        started.elapsed(),
-                    ));
-                }
-                Ok(result) => result,
-            },
-            None => run.await,
+            Some(timeout) => tokio::time::timeout(timeout, run)
+                .await
+                .map_err(|_| timeout),
+            None => Ok(run.await),
         };
 
+        if original_completed {
+            // Claude's session id is allocated before launch. Keep it even
+            // when the follow-up never produces a final result.
+            self.record_session(&plan, "");
+        }
+        let uncertain = |reason: String| {
+            let mut outcome = AgentOutcome::failure(reason, started.elapsed());
+            if original_completed {
+                outcome.original_turn = OriginalTurn::Completed;
+                outcome.follow_up_failure = Some(FollowUpFailure::Uncertain);
+            }
+            Ok(outcome)
+        };
+        let result = match result {
+            Err(timeout) => return uncertain(format!("agent timed out after {timeout:?}")),
+            Ok(result) => result,
+        };
         match result {
+            Err(err) if original_completed => uncertain(err.to_string()),
             Err(err) => Err(err),
             Ok((status, stdout_bytes, stderr_bytes)) => {
                 let stdout = String::from_utf8_lossy(&stdout_bytes);
@@ -926,7 +992,9 @@ impl Agent for CommandAgent {
                         }
                         None => fallback,
                     };
-                    self.record_session(&plan, &stdout);
+                    if !original_completed {
+                        self.record_session(&plan, &stdout);
+                    }
                     let mut outcome = AgentOutcome::success(summary, started.elapsed());
                     outcome.model = observed_model;
                     outcome.effort = context
@@ -955,6 +1023,10 @@ impl Agent for CommandAgent {
                         ),
                         started.elapsed(),
                     );
+                    if original_completed {
+                        outcome.original_turn = OriginalTurn::Completed;
+                        outcome.follow_up_failure = Some(FollowUpFailure::Failed);
+                    }
                     outcome.model = if matches!(self.name.as_str(), "agy" | "kimi") {
                         None
                     } else {

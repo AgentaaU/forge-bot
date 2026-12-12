@@ -132,6 +132,13 @@ impl<T> Drop for LiveRegistration<'_, T> {
     }
 }
 
+enum ReplyRoute {
+    Direct(oneshot::Sender<Value>),
+    InStream,
+}
+
+type Pending = Arc<Mutex<HashMap<String, ReplyRoute>>>;
+
 /// A live, bidirectional JSON process.
 pub struct WireProcess {
     label: String,
@@ -142,7 +149,7 @@ pub struct WireProcess {
     next_id: AtomicU64,
     /// Request id -> response sender. The reader task removes the entry and
     /// sends the response.
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pending: Pending,
     events: broadcast::Sender<Value>,
     /// Set once the reader task stops (EOF or a read error), so notification
     /// consumers stop waiting even though [`WireProcess`] keeps its broadcast
@@ -220,8 +227,7 @@ impl WireProcess {
 
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (closed, _) = watch::channel(false);
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let exited = Arc::new(AtomicBool::new(false));
         tokio::spawn(read_lines(
             label.to_owned(),
@@ -252,22 +258,18 @@ impl WireProcess {
         self.events.subscribe()
     }
 
-    /// Send a request and wait for its response.
-    ///
-    /// `deadline` bounds the wait; `None` waits until the process answers or
-    /// exits. A JSON-RPC error object is turned into an [`BotError::Agent`].
-    pub async fn request(
-        &self,
-        method: &str,
-        params: Value,
-        deadline: Option<Instant>,
-    ) -> Result<Value> {
+    /// Deliver the response in wire order with notifications. ACP text
+    /// chunks have no request ID, so prompt replies delimit their output.
+    pub(super) fn request_in_stream(&self, method: &str, params: Value) -> Result<String> {
+        self.send_request(method, params, ReplyRoute::InStream)
+    }
+
+    fn send_request(&self, method: &str, params: Value, route: ReplyRoute) -> Result<String> {
         let id = format!("forge-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
             .expect("wire pending mutex poisoned")
-            .insert(id.clone(), tx);
+            .insert(id.clone(), route);
         // Insert before the liveness check so an EOF clears this entry for us
         // (dropping the sender) instead of leaving us waiting forever.
         if self.exited.load(Ordering::Acquire) || !self.is_alive() {
@@ -293,6 +295,21 @@ impl WireProcess {
             });
         }
 
+        Ok(id)
+    }
+
+    /// Send a request and wait for its response.
+    ///
+    /// `deadline` bounds the wait; `None` waits until the process answers or
+    /// exits. A JSON-RPC error object is turned into an [`BotError::Agent`].
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        let id = self.send_request(method, params, ReplyRoute::Direct(tx))?;
         let response = match deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(value)) => value,
@@ -343,6 +360,22 @@ impl WireProcess {
             message["jsonrpc"] = json!("2.0");
         }
         let _ = self.writer.send(message);
+    }
+
+    /// A dropped response would leave a prompt pending forever. Fail a
+    /// lagged stream and drain any buffered replies before reporting EOF.
+    pub(super) async fn next_ordered_event(
+        &self,
+        events: &mut broadcast::Receiver<Value>,
+    ) -> Option<Value> {
+        let mut closed = self.closed.subscribe();
+        if *closed.borrow_and_update() {
+            return events.try_recv().ok();
+        }
+        tokio::select! {
+            event = events.recv() => event.ok(),
+            _ = closed.changed() => events.try_recv().ok(),
+        }
     }
 
     /// Wait for the next server notification, or `None` once the reader task
@@ -443,7 +476,7 @@ async fn write_lines(mut stdin: ChildStdin, mut rx: mpsc::UnboundedReceiver<Valu
 async fn read_lines(
     label: String,
     stdout: ChildStdout,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pending: Pending,
     events: broadcast::Sender<Value>,
     closed: watch::Sender<bool>,
     exited: Arc<AtomicBool>,
@@ -464,14 +497,18 @@ async fn read_lines(
         let is_response = value.get("method").is_none() && value.get("id").is_some();
         if is_response {
             let id = id_string(&value["id"]);
-            if let Some(tx) = pending
+            let route = pending
                 .lock()
                 .expect("wire pending mutex poisoned")
-                .remove(&id)
-            {
-                let _ = tx.send(value);
+                .remove(&id);
+            match route {
+                Some(ReplyRoute::Direct(tx)) => {
+                    let _ = tx.send(value);
+                    continue;
+                }
+                Some(ReplyRoute::InStream) => {}
+                None => continue,
             }
-            continue;
         }
         let _ = events.send(value);
     }

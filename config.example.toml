@@ -234,9 +234,9 @@ retention_secs = 604800
 [agents.codex]
 timeout_secs = 0
 
+# Antigravity CLI 1.5+ supports live follow-ups through agy acp.
+# Set args = ["--print"] to force one-shot execution.
 [agents.agy]
-command = "agy"
-args = ["--print"]
 timeout_secs = 0
 
 [agents.pi]
@@ -244,15 +244,14 @@ command = "pi"
 args = ["--print", "--mode", "text"]
 timeout_secs = 0
 
+# Claude Code uses stream-json and --replay-user-messages for follow-ups.
+# Set args = ["--print"] for older versions without replay support.
 [agents.claude]
-command = "claude"
-args = ["--print"]
 timeout_secs = 0
 
 # The default `kimi` binary runs through `kimi --wire` (Wire 1.4+), which
 # supports same-turn steering. Setting `command` or `args` keeps the one-shot
-# `kimi --print` adapter instead, and a Kimi build without wire mode falls
-# back to it automatically.
+# adapter instead. Kimi Code 2.x without Wire falls back to `kimi --prompt`.
 # [agents.kimi]
 # command = "kimi"
 # args = ["--print"]

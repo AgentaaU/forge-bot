@@ -5,9 +5,11 @@
 //! concrete CLIs (Codex, Pi, Claude Code, Kimi, ...) live in submodules.
 
 pub mod agy;
+mod agy_acp;
 pub mod capacity;
 pub mod catalog;
 pub mod claude;
+mod claude_stream;
 pub mod codex;
 pub mod codex_app_server;
 pub mod command;
@@ -18,6 +20,7 @@ pub mod pi_rpc;
 mod prompt;
 pub mod registry;
 pub mod session;
+mod steering;
 pub mod wire;
 
 use std::path::PathBuf;
@@ -220,12 +223,39 @@ impl TokenUsage {
     }
 }
 
+/// The original prompt can finish before the rest of a streaming run.
+/// Keep the provider's reset message even if the stream later disappears.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OriginalTurn {
+    #[default]
+    Unconfirmed,
+    Completed,
+    Quota(String),
+}
+
+/// A follow-up failed separately from the original work. Retrying the
+/// original job cannot recover this input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowUpFailure {
+    LateRejection,
+    Quota,
+    /// A follow-up returned an error.
+    Failed,
+    /// Contact was lost while a follow-up was pending.
+    Uncertain,
+}
+
 /// What an agent reports back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentOutcome {
     /// Replaying the instruction could duplicate side effects.
     #[serde(default)]
     pub replay_unsafe: bool,
+    /// Dispatcher-only status. The summary records the details in history.
+    #[serde(skip)]
+    pub original_turn: OriginalTurn,
+    #[serde(skip)]
+    pub follow_up_failure: Option<FollowUpFailure>,
     pub success: bool,
     pub summary: String,
     pub duration: Duration,
@@ -243,24 +273,28 @@ impl AgentOutcome {
     pub fn success(summary: impl Into<String>, duration: Duration) -> Self {
         Self {
             replay_unsafe: false,
+            original_turn: OriginalTurn::Completed,
             success: true,
             summary: summary.into(),
             duration,
             model: None,
             effort: None,
             usage: None,
+            follow_up_failure: None,
         }
     }
 
     pub fn failure(summary: impl Into<String>, duration: Duration) -> Self {
         Self {
             replay_unsafe: false,
+            original_turn: OriginalTurn::Unconfirmed,
             success: false,
             summary: summary.into(),
             duration,
             model: None,
             effort: None,
             usage: None,
+            follow_up_failure: None,
         }
     }
 }
@@ -280,6 +314,14 @@ impl SteerReceipt {
     pub fn merged() -> Self {
         Self {
             notice: "📎 Merged into the current run.".to_owned(),
+        }
+    }
+
+    /// The CLI accepted the input after the original turn ended.
+    pub fn next_turn() -> Self {
+        Self {
+            notice: "📎 The agent received the follow-up for a new turn in the same session."
+                .into(),
         }
     }
 

@@ -9,7 +9,7 @@
 //! Wire mode is only used when the operator did not override the Kimi command
 //! or arguments. When the installed CLI predates wire mode the process exits
 //! before answering, and the adapter reports [`wire::unsupported`] so the
-//! wrapper falls back to the one-shot `kimi --print` adapter.
+//! wrapper falls back to the one-shot adapter.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -249,7 +249,7 @@ impl KimiWireAgent {
             Ok(result) => result,
             // The prompt is already submitted, so a failure here is an
             // execution failure, never a reason to replay the task through
-            // the one-shot `kimi --print` adapter. Compatibility fallback is
+            // the one-shot adapter. Compatibility fallback is
             // reserved for wire-mode detection before any work is submitted.
             Err(error) => {
                 return Ok(AgentOutcome::failure(error.to_string(), started.elapsed()));

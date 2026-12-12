@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use crate::agent::capacity::is_capacity_limited;
 use crate::agent::{
-    Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, UnavailableReason,
+    Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, FollowUpFailure, OriginalTurn,
+    UnavailableReason,
 };
 use crate::auto_trigger::{AUTO_TRIGGER_AUTHOR, AutoTrigger};
 use crate::config::Config;
@@ -1903,11 +1904,38 @@ impl Inner {
                 failures.push(format!("**{name}**: {}", truncate(&outcome.summary, 1000)));
             }
 
-            let capacity_limited = !outcome.success
-                && is_capacity_limited(&outcome.summary, &self.config.capacity.markers);
+            let original_completed = outcome.original_turn == OriginalTurn::Completed;
+            let can_retry = !original_completed && !outcome.replay_unsafe;
+            let original_quota = match &outcome.original_turn {
+                OriginalTurn::Quota(message) => Some(message.as_str()),
+                _ => None,
+            };
+            let quota = original_quota.is_some()
+                || outcome.follow_up_failure == Some(FollowUpFailure::Quota);
+            // Fallback replaces the original outcome. Report a separate
+            // follow-up problem before continuing to the next candidate.
+            if !original_completed && let Some(failure) = outcome.follow_up_failure.take() {
+                let detail = match failure {
+                    FollowUpFailure::Quota => "hit a capacity limit on the follow-up",
+                    FollowUpFailure::LateRejection => "rejected the follow-up",
+                    FollowUpFailure::Failed => "failed to complete the follow-up",
+                    FollowUpFailure::Uncertain => {
+                        "lost contact while processing the follow-up. Delivery is uncertain"
+                    }
+                };
+                let body = format!(
+                    "⚠ Agent **{name}** {detail}. Any fallback will receive just the original task. Check the agent's work before resending the follow-up."
+                );
+                self.reply(&job.message, &body, job.user_id.as_deref())
+                    .await;
+            }
+            let capacity_limited = quota
+                || (!outcome.success
+                    && is_capacity_limited(&outcome.summary, &self.config.capacity.markers));
 
             if capacity_limited {
-                let overloaded = crate::agent::capacity::is_model_overloaded(&outcome.summary);
+                let overloaded =
+                    !quota && crate::agent::capacity::is_model_overloaded(&outcome.summary);
                 let reason = if overloaded {
                     UnavailableReason::ProviderOverloaded
                 } else {
@@ -1918,23 +1946,25 @@ impl Inner {
                 } else {
                     fallback_cooldown
                 };
-                let cooldown =
-                    crate::agent::capacity::retry_after(&outcome.summary, chrono::Utc::now())
-                        .unwrap_or(fallback_cooldown);
+                let cooldown = crate::agent::capacity::retry_after(
+                    original_quota.unwrap_or(&outcome.summary),
+                    chrono::Utc::now(),
+                )
+                .unwrap_or(fallback_cooldown);
                 self.agents
                     .mark_unavailable_with_reason(name, cooldown, reason.clone());
-                unavailable_hits += 1;
                 tracing::warn!(job = %job.id, agent = %name, summary = %outcome.summary, "agent hit a capacity limit");
                 previous_reason = Some(reason);
-                if outcome.replay_unsafe {
-                    last_outcome = Some(outcome);
+                last_outcome = Some(outcome);
+                // Keep the cooldown even when replay could duplicate work.
+                if !can_retry {
                     break;
                 }
-                last_outcome = Some(outcome);
+                unavailable_hits += 1;
                 continue;
             }
 
-            if !outcome.success && !outcome.replay_unsafe && index + 1 < candidates.len() {
+            if !outcome.success && can_retry && index + 1 < candidates.len() {
                 // The agent never processed the message (non-zero exit, spawn
                 // error, ...). Hand the job to the next candidate exactly like
                 // a capacity hit, so a broken adapter cannot leave the thread
@@ -2117,6 +2147,31 @@ impl Inner {
             return;
         }
         self.persist_outcome(key, job, agent, outcome);
+
+        if let Some(failure) = outcome.follow_up_failure {
+            let notice = match failure {
+                FollowUpFailure::LateRejection => "rejected a follow-up after the delivery notice",
+                FollowUpFailure::Quota => "hit a capacity limit while processing a follow-up",
+                FollowUpFailure::Failed if reason == Some(UnavailableReason::CapacityLimit) => {
+                    "hit a capacity limit while processing a follow-up"
+                }
+                FollowUpFailure::Failed => "failed while processing a follow-up",
+                FollowUpFailure::Uncertain => "lost contact during the follow-up",
+            };
+            let advice = if failure == FollowUpFailure::Uncertain {
+                "Check the agent’s work before resending the follow-up."
+            } else {
+                "Please resend only the follow-up."
+            };
+            let body = format!(
+                "⚠ Agent **{agent}** {notice}. The original task was not replayed. {advice}"
+            );
+            self.reply(&job.message, &body, job.user_id.as_deref())
+                .await;
+            if !outcome.success {
+                return;
+            }
+        }
 
         // A successful agent normally posts its own reply, so result comments
         // stay opt-in. A failed agent may never have received the message and
@@ -6263,6 +6318,295 @@ mod tests {
                     && !expected.iter().any(|text| body.contains(text))),
                 "{:?}",
                 api.comments()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_stream_dispatch(name: &str, mode: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::os::unix::fs::symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/fake_stream_agent.py"
+            ),
+            root.join(name),
+        )
+        .unwrap();
+        let mut config = test_config(root);
+        config.policy.allow_all = true;
+        config.reply.ack = true;
+        config.capacity.fallback = true;
+        config.capacity.cooldown_secs = 30;
+        config.agent_sequence = vec![name.into(), "recorder".into()];
+        let env = [
+            (
+                "PATH".into(),
+                format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
+            ),
+            ("FAKE_MODE".into(), mode.into()),
+            ("FAKE_DIR".into(), root.display().to_string()),
+        ];
+        config.agents.overrides.insert(
+            name.into(),
+            crate::config::AgentConfig {
+                env: env.clone().into(),
+                dangerously_skip_permissions: Some(false),
+                timeout_secs: Some(if mode.ends_with("_timeout") { 1 } else { 3 }),
+                ..Default::default()
+            },
+        );
+        config.agents.overrides.insert(
+            "recorder".into(),
+            crate::config::AgentConfig {
+                command: Some("sh".into()),
+                args: Some(vec!["-c".into(), r#"cat >> "$FAKE_DIR/fallback""#.into()]),
+                env: env.into(),
+                ..Default::default()
+            },
+        );
+        let config = Arc::new(config);
+        let registry = isolated_registry(&config, &[name, "recorder"]);
+        let sessions = Arc::new(SessionStore::open(root).unwrap());
+        let api = Arc::new(RecordingApi::default());
+        let dispatcher = Dispatcher::new(
+            config.clone(),
+            registry.clone(),
+            sessions.clone(),
+            api.clone(),
+            Policy::new(&config.policy),
+        )
+        .unwrap();
+        for text in ["INITIAL", "REDIRECT"] {
+            dispatcher
+                .submit(
+                    message("o/r"),
+                    Mention {
+                        model: None,
+                        effort: None,
+                        agent: Some(name.into()),
+                        message: text.into(),
+                    },
+                    name,
+                )
+                .await
+                .unwrap();
+        }
+        wait_for_drain(&sessions).await;
+        let comments = api.comments();
+        if mode.starts_with("quota_") {
+            let input = std::fs::read_to_string(root.join("fallback")).unwrap_or_default();
+            assert_eq!(input.matches("INITIAL").count(), 1, "{mode}: {comments:?}");
+            assert!(!input.contains("REDIRECT"), "{input}");
+            assert_eq!(
+                registry.unavailable_reason(name),
+                Some(UnavailableReason::CapacityLimit)
+            );
+            let remaining = registry.cooldown_remaining(name).unwrap().as_secs();
+            assert!((3590..=3600).contains(&remaining), "{mode}: {remaining}s");
+            let expected = match mode {
+                "quota_both" => "capacity limit",
+                "quota_cancel" => "failed",
+                _ => "uncertain",
+            };
+            assert!(
+                comments
+                    .iter()
+                    .any(|s| s.contains("follow-up") && s.contains(expected)),
+                "{mode}: {comments:?}"
+            );
+            assert!(
+                !comments
+                    .iter()
+                    .any(|s| s.contains("original task was not replayed")
+                        || s.contains("resend only the follow-up")
+                        || s.contains("Merged into")),
+                "{comments:?}"
+            );
+            let session = sessions
+                .get(&SessionStore::key(&message("o/r"), Some("default")))
+                .unwrap();
+            assert_eq!(session.runs.len(), 1);
+            assert_eq!(session.runs[0].agent, "recorder");
+            assert_eq!(session.runs[0].success, Some(true));
+            return;
+        }
+        assert!(
+            !root.join("fallback").exists(),
+            "{name} {mode}: replayed {:?}, {comments:?}",
+            std::fs::read_to_string(root.join("fallback"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("completed")).unwrap(),
+            "INITIAL\n"
+        );
+        let session = sessions
+            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .unwrap();
+        if mode == "busy" {
+            assert_eq!(
+                std::fs::read_to_string(root.join("offers")).unwrap(),
+                "REDIRECT\n"
+            );
+            assert_eq!(session.runs.len(), 2);
+            assert!(session.runs.iter().all(|run| run.success == Some(true)));
+            assert!(root.join("queued-turn").exists());
+            return;
+        }
+        assert_eq!(session.runs.len(), 1);
+        assert_eq!(session.runs[0].success, Some(false));
+        assert!(
+            !comments.iter().any(|s| s.contains("Merged into")),
+            "{comments:?}"
+        );
+        assert!(
+            comments
+                .iter()
+                .any(|s| s.contains("original task") && s.contains("follow-up")),
+            "{comments:?}"
+        );
+        if name == "claude" {
+            let id = std::fs::read_to_string(root.join("session")).unwrap();
+            assert!(
+                std::fs::read_to_string(root.join("agent-sessions.json"))
+                    .unwrap()
+                    .contains(&id)
+            );
+        }
+        if mode == "after_limit" {
+            assert!(!registry.is_available(name));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_dispatch_original_quota_both() {
+        check_stream_dispatch("agy", "quota_both").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_dispatch_original_quota_disconnect() {
+        check_stream_dispatch("agy", "quota_disconnect").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_dispatch_original_quota_cancel() {
+        check_stream_dispatch("agy", "quota_cancel").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_dispatch_original_quota_timeout() {
+        check_stream_dispatch("agy", "quota_timeout").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_dispatch_rejected_prompt_waits_for_next_turn() {
+        check_stream_dispatch("agy", "busy").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_dispatch_no_replay_after_agy_completion() {
+        for mode in ["after_disconnect", "after_cancel", "after_timeout", "quota"] {
+            check_stream_dispatch("agy", mode).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_dispatch_no_replay_after_claude_completion() {
+        for mode in [
+            "after_limit",
+            "after_disconnect",
+            "after_timeout",
+            "after_error",
+        ] {
+            check_stream_dispatch("claude", mode).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_up_failures_are_reported_without_replaying_the_original_job() {
+        struct CompletedAgent(FollowUpFailure);
+        #[async_trait::async_trait]
+        impl Agent for CompletedAgent {
+            fn name(&self) -> &str {
+                "agy"
+            }
+
+            async fn run(&self, _: &AgentRequest, _: &AgentContext) -> Result<AgentOutcome> {
+                let mut outcome = match self.0 {
+                    FollowUpFailure::LateRejection => {
+                        AgentOutcome::success("original answer", Duration::ZERO)
+                    }
+                    FollowUpFailure::Failed | FollowUpFailure::Uncertain => unreachable!(),
+                    FollowUpFailure::Quota => AgentOutcome::failure(
+                        "original answer\n⚠ Individual quota reached",
+                        Duration::ZERO,
+                    ),
+                };
+                outcome.original_turn = OriginalTurn::Completed;
+                outcome.follow_up_failure = Some(self.0);
+                Ok(outcome)
+            }
+        }
+
+        for failure in [FollowUpFailure::LateRejection, FollowUpFailure::Quota] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = capacity_config(dir.path());
+            config.agent_sequence = vec!["agy".into(), "good-agent".into()];
+            config.capacity.fallback = true;
+            config.reply.result = false;
+            config.reply.ack = false;
+            let config = Arc::new(config);
+            let mut registry = AgentRegistry::from_config(&config);
+            registry.insert_for_test("agy", Arc::new(CompletedAgent(failure)));
+            let registry = Arc::new(registry);
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let api = Arc::new(RecordingApi::default());
+            let dispatcher = Dispatcher::new(
+                config.clone(),
+                registry.clone(),
+                sessions.clone(),
+                api.clone(),
+                Policy::new(&config.policy),
+            )
+            .unwrap();
+            dispatcher
+                .submit(
+                    message("o/r"),
+                    Mention {
+                        model: None,
+                        effort: None,
+                        agent: Some("agy".into()),
+                        message: "go".into(),
+                    },
+                    "agy",
+                )
+                .await
+                .unwrap();
+            wait_for_drain(&sessions).await;
+            let session = sessions
+                .get(&SessionStore::key(&message("o/r"), Some("default")))
+                .unwrap();
+            assert_eq!(session.runs.len(), 1);
+            assert_eq!(session.runs[0].agent, "agy");
+            let quota = failure == FollowUpFailure::Quota;
+            assert_eq!(session.runs[0].success, Some(!quota));
+            assert_eq!(registry.is_available("agy"), !quota);
+            let expected = if quota { "capacity limit" } else { "rejected" };
+            let comments = api.comments();
+            assert!(
+                comments
+                    .iter()
+                    .any(|body| body.contains(expected)
+                        && body.contains("resend only the follow-up")),
+                "{comments:?}"
             );
         }
     }

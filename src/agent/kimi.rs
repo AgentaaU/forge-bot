@@ -21,10 +21,19 @@ pub fn default_agent() -> CommandAgent {
 ///
 /// The default binary is driven through `kimi --wire`, which supports
 /// same-turn steering. A custom `command` or `args` keeps the one-shot
-/// `kimi --print` adapter, and a CLI without wire mode falls back to it at run
-/// time.
+/// adapter. The default Kimi Code 2.x CLI falls back to `kimi --prompt`.
 pub fn build(config: &AgentConfig) -> KimiAgent {
-    let one_shot = default_agent().apply_config(config);
+    // Kimi Code 2.x removed --wire and renamed the headless option.
+    // Keep custom commands on the legacy argv contract.
+    let one_shot = if config.command.is_none() && config.args.is_none() {
+        default_agent()
+            .remove_arg("--print")
+            .model_at(0)
+            .arg("--prompt")
+    } else {
+        default_agent()
+    }
+    .apply_config(config);
     let wire =
         (config.command.is_none() && config.args.is_none()).then(|| KimiWireAgent::new(config));
     KimiAgent { one_shot, wire }
@@ -61,7 +70,7 @@ impl Agent for KimiAgent {
                 Err(error) if wire::is_unsupported(&error) => {
                     tracing::info!(
                         %error,
-                        "kimi wire mode is unavailable; falling back to kimi --print"
+                        "kimi wire mode is unavailable; falling back to kimi --prompt"
                     );
                 }
                 Err(error) => return Err(error),
