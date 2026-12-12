@@ -38,7 +38,13 @@ Start with `M-x forge-bot` (or directly open a view with
 | `f` | `forge-bot-filter` | Search status by issue, PR, or comment URL, group statistics by model, repository, or thread, change inbox recipient, or choose an admin repository |
 | `RET` | `forge-bot-open` | Show the selected thread's run history or visit the selected notification |
 | `b` | `forge-bot-browse` | Visit the selected thread or notification on the forge |
+| `TAB` / `S-TAB` | `forward-button` / `backward-button` | Move between actions on a page |
 | `q` | `quit-window` | Close the current view |
+
+When the tab line is free, each view shows a summary and key hints above
+the contents. The status counts follow the active search. State labels,
+headings and actions use your theme's faces. Use `M-x customize-group RET
+forge-bot RET` to adjust them.
 
 Visible status, active run details, statistics, and inbox buffers refresh
 automatically. Set `forge-bot-auto-refresh` to `nil` for manual refresh.

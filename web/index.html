@@ -5,66 +5,58 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>forge-bot</title>
 <link rel="stylesheet" href="/dashboard.css">
-<style>
-main { max-width: 60rem; margin: auto; padding: clamp(1rem, 5vw, 4rem) 1rem; }
-header {
-  padding: clamp(1.25rem, 4vw, 3rem);
-  color: #eff8f2;
-  background: #193e36;
-  border-radius: 1.25rem;
-}
-h1 { margin: 0; font-size: clamp(2.5rem, 7vw, 4.75rem); letter-spacing: -.055em; line-height: 1.1; }
-dl {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
-  gap: 1.25rem;
-  margin: 2rem 0 0;
-  border-top: 1px solid #527069;
-  padding-top: 1.25rem;
-}
-.commit { grid-column: 1 / -1; }
-dt { color: #bed5cb; font-size: .85rem; }
-dd { margin: .25rem 0 0; overflow-wrap: anywhere; }
-h2 { margin: 2rem 0 .75rem; font-size: 1.45rem; }
-ul { margin: 0; padding: 0; list-style: none; border: 1px solid #cdd8cf; border-radius: 1rem; background: white; }
-li + li { border-top: 1px solid #dce3dc; }
-a {
-  display: grid;
-  grid-template-columns: minmax(9rem, 1fr) 3fr auto;
-  gap: 1rem;
-  align-items: baseline;
-  padding: 1.1rem clamp(1rem, 3vw, 2rem);
-  color: #245d4f;
-  text-decoration: none;
-}
-li:first-child a { border-radius: 1rem 1rem 0 0; }
-li:last-child a { border-radius: 0 0 1rem 1rem; }
-a:hover, a:focus-visible { background: #edf5ee; }
-a:focus-visible { outline: 3px solid #29725a; outline-offset: -3px; }
-a code { font-weight: bold; }
-a span { color: #465951; }
-@media (max-width: 36rem) {
-  a { grid-template-columns: 1fr auto; gap: .2rem .75rem; }
-  a span { grid-column: 1; grid-row: 2; }
-  a b { grid-column: 2; grid-row: 1 / 3; align-self: center; }
-}
-</style>
 </head>
 <body>
 <main class="home">
 <header>
-  <h1>forge-bot</h1>
+  <svg class="branches" aria-hidden="true" viewBox="0 0 420 128" fill="none" stroke-width="2">
+    <path stroke="#578577" d="M0 100h50c52 0 52-72 104-72h266M74 64h126c52 0 52 36 104 36h116"/>
+    <path stroke="#c7f178" d="M0 64h160c52 0 52 36 104 36h15c52 0 52-72 104-72h37"/>
+    <g fill="#152d26" stroke="#87b9a7">
+      <circle cx="48" cy="100" r="6"/><circle cx="172" cy="28" r="6"/>
+      <circle cx="312" cy="28" r="6"/><circle cx="376" cy="100" r="6"/>
+    </g>
+    <g fill="#c7f178">
+      <circle cx="134" cy="64" r="6"/><circle cx="272" cy="100" r="6"/>
+      <circle cx="386" cy="28" r="7"/><circle cx="386" cy="28" r="15" opacity=".2"/>
+    </g>
+  </svg>
+  <div class="title"><h1>forge-bot</h1><span class="version">v{version}</span></div>
   <dl>
-    <div><dt>Version</dt><dd>{version}</dd></div>
     <div><dt>Mention trigger</dt><dd><code>{mention}</code></dd></div>
     <div><dt>Forges</dt><dd>{forges}</dd></div>
     <div><dt>Agents</dt><dd>{agents}</dd></div>
-    <div class="commit"><dt>Commit</dt><dd><code>{commit}</code></dd></div>
+    <div><dt>Commit</dt><dd><code>{commit}</code></dd></div>
   </dl>
 </header>
 <nav aria-labelledby="pages">
-  <h2 id="pages">Pages</h2>
-  <ul>{links}</ul>
+  <h2 id="pages">Dashboard</h2>
+  <ul>
+    <li><a href="/status">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+      <strong>Thread status</strong><span>Track issues, pull requests and live runs.</span>
+    </a></li>
+    <li><a href="/statistics">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 3v17h17M9 15V9m5 6V4m5 11v-4"/></svg>
+      <strong>Token statistics</strong><span>Compare usage and cache hits by model, repository or thread.</span>
+    </a></li>
+    <li><a href="/role">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5zM14 3v5h5M9 12h6m-6 4h4"/></svg>
+      <strong>Roles</strong><span>Read agent prompts and follow-up instructions.</span>
+    </a></li>
+    <li><a href="/admin">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h9m6 0h3"/><circle cx="10" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+      <strong>Administration</strong><span>Manage agents, capacity and running threads.</span>
+    </a></li>
+    <li><a href="/notifications">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 12 0v4l2 4H4l2-4zm4 11q2 3 4 0"/></svg>
+      <strong>Notifications</strong><span>Check your inbox and set up browser alerts.</span>
+    </a></li>
+    <li><a href="/healthz">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>
+      <strong>Health check</strong><span>Check whether the server responds.</span>
+    </a></li>
+  </ul>
 </nav>
 </main>
 </body>

@@ -15,6 +15,7 @@
 (require 'browse-url)
 (require 'button)
 (require 'cl-lib)
+(require 'hl-line)
 (require 'json)
 (require 'seq)
 (require 'subr-x)
@@ -45,6 +46,33 @@
 (defcustom forge-bot-request-timeout 15
   "Number of seconds to wait for an HTTP response."
   :type 'number)
+
+(defface forge-bot-title
+  '((t :inherit bold :height 1.2))
+  "Title of a forge-bot page.")
+
+(defface forge-bot-heading
+  '((t :inherit font-lock-keyword-face :weight bold))
+  "Section heading on a forge-bot page.")
+
+(defface forge-bot-identifier
+  '((t :inherit font-lock-function-name-face))
+  "Thread, user, agent or model name.")
+
+(defface forge-bot-running
+  '((t :inherit success :weight bold))
+  "A thread with an active run.")
+
+(defface forge-bot-queued
+  '((t :inherit warning :weight bold))
+  "A thread waiting for a worker.")
+
+(defface forge-bot-action
+  '((t :inherit link :weight bold))
+  "An action in a forge-bot buffer.")
+
+(defvar-local forge-bot--view-line nil
+  "View summary and key hints shown when the tab line is available.")
 
 (defvar-local forge-bot--server nil)
 (defvar-local forge-bot--view nil)
@@ -122,12 +150,15 @@ alignments.  Newer Emacs keeps it in `header-line-indent-width'."
 (define-derived-mode forge-bot-table-mode tabulated-list-mode "Forge-Bot"
   "Display forge-bot rows."
   (setq-local truncate-lines t)
+  (hl-line-mode 1)
   (add-hook 'kill-buffer-hook #'forge-bot--cleanup nil t)
   (add-hook 'change-major-mode-hook #'forge-bot--cleanup nil t)
   (add-hook 'tabulated-list-revert-hook #'forge-bot-refresh nil t))
 
 (define-derived-mode forge-bot-page-mode special-mode "Forge-Bot"
   "Display forge-bot details, roles and operator controls."
+  (setq-local word-wrap t)
+  (setq-local truncate-lines nil)
   (add-hook 'kill-buffer-hook #'forge-bot--cleanup nil t)
   (add-hook 'change-major-mode-hook #'forge-bot--cleanup nil t))
 
@@ -141,6 +172,8 @@ alignments.  Newer Emacs keeps it in `header-line-indent-width'."
   (define-key map (kbd "f") #'forge-bot-filter)
   (define-key map (kbd "b") #'forge-bot-browse))
 (define-key forge-bot-table-mode-map (kbd "RET") #'forge-bot-open)
+(define-key forge-bot-page-mode-map (kbd "TAB") #'forward-button)
+(define-key forge-bot-page-mode-map (kbd "<backtab>") #'backward-button)
 
 (defun forge-bot--base-url (url)
   (let* ((base (string-remove-suffix "/" (string-trim url)))
@@ -291,7 +324,7 @@ With CALLBACK, return the retrieval buffer and handle the response there."
 
 (defun forge-bot--refresh-error (error)
   (setq header-line-format
-        (list (format " %s" (error-message-string error)))))
+        (list (propertize (format " %s" (error-message-string error)) 'face 'error))))
 
 (defun forge-bot--missing-view (error)
   (let ((path (pcase forge-bot--view
@@ -302,6 +335,7 @@ With CALLBACK, return the retrieval buffer and handle the response there."
     (if path
         (let ((inhibit-read-only t))
           (setq forge-bot--snapshot nil
+                forge-bot--view-line nil
                 header-line-format nil)
           (erase-buffer)
           (insert "Upgrade the forge-bot server to use this view in Emacs.\n\n")
@@ -379,6 +413,7 @@ Call FAILURE with the error if the request fails or times out."
   (unless (equal argument forge-bot--argument)
     (forge-bot--cancel-request)
     (setq forge-bot--argument argument
+          forge-bot--view-line nil
           forge-bot--snapshot nil)
     (let ((inhibit-read-only t))
       (erase-buffer)))
@@ -484,10 +519,18 @@ Call FAILURE with the error if the request fails or times out."
        (forge-bot--open-view 'details (car id)))
       ('notifications (forge-bot-browse)))))
 
-(defun forge-bot--cell (value)
-  (if (null value) "—"
-    (string-trim (replace-regexp-in-string "[[:space:][:cntrl:]]+" " "
-                                          (format "%s" value)))))
+(defun forge-bot--cell (value &optional face)
+  "Format VALUE on one line, applying FACE to nonempty values."
+  (if (null value) (propertize "—" 'face 'shadow)
+    (let ((text (string-trim (replace-regexp-in-string
+                              "[[:space:][:cntrl:]]+" " " (format "%s" value)))))
+      (if face (propertize text 'face face) text))))
+
+(defun forge-bot--state (state)
+  (forge-bot--cell state (pcase state
+                           ("running" 'forge-bot-running)
+                           ("queued" 'forge-bot-queued)
+                           ("idle" 'shadow))))
 
 (defun forge-bot--cache-rate (usage)
   (let ((prompt (or (alist-get 'prompt_tokens usage) 0)))
@@ -496,8 +539,8 @@ Call FAILURE with the error if the request fails or times out."
 
 (defun forge-bot--result (success)
   (pcase success
-    ('t "Succeeded")
-    (:false "Failed")))
+    ('t (propertize "Succeeded" 'face 'success))
+    (:false (propertize "Failed" 'face 'error))))
 
 (defun forge-bot--thread-name (thread)
   (concat (alist-get 'repository thread)
@@ -507,32 +550,41 @@ Call FAILURE with the error if the request fails or times out."
 (defun forge-bot--status-table (data)
   (list
    [("State" 9 t) ("Thread" 36 t) ("Worker" 16 t) ("Agent" 12 t)
-    ("Model" 20 t) ("Effort" 9 t) ("Cache hit" 9 nil) ("Queued" 7 nil)
-    ("Runs" 5 nil) ("Updated" 24 t) ("Last result" 12 t)]
+    ("Model" 20 t) ("Effort" 9 t) ("Cache hit" 9 nil :right-align t)
+    ("Queued" 7 nil :right-align t) ("Runs" 5 nil :right-align t)
+    ("Updated" 24 t) ("Last result" 12 t)]
    (mapcar
     (lambda (thread)
       (list (list (alist-get 'key thread) (alist-get 'location thread))
-            (vconcat
-             (mapcar #'forge-bot--cell
-                     (list (alist-get 'state thread) (forge-bot--thread-name thread)
-                           (alist-get 'worker thread) (alist-get 'agent thread)
-                           (alist-get 'model thread) (alist-get 'effort thread)
-                           (forge-bot--cache-rate (alist-get 'cache thread))
-                           (alist-get 'queued thread) (alist-get 'runs thread)
-                           (alist-get 'updated_at thread)
-                           (forge-bot--result (alist-get 'last_success thread)))))))
+            (vector
+             (forge-bot--state (alist-get 'state thread))
+             (forge-bot--cell (forge-bot--thread-name thread) 'forge-bot-identifier)
+             (forge-bot--cell (alist-get 'worker thread))
+             (forge-bot--cell (alist-get 'agent thread) 'bold)
+             (forge-bot--cell (alist-get 'model thread))
+             (forge-bot--cell (alist-get 'effort thread))
+             (forge-bot--cell (forge-bot--cache-rate (alist-get 'cache thread)))
+             (forge-bot--cell (alist-get 'queued thread))
+             (forge-bot--cell (alist-get 'runs thread))
+             (forge-bot--cell (alist-get 'updated_at thread) 'shadow)
+             (forge-bot--cell (forge-bot--result (alist-get 'last_success thread))))))
     (alist-get 'threads data))))
 
 (defun forge-bot--usage-cells (model usage)
-  (mapcar #'forge-bot--cell
-          (list model (alist-get 'runs usage) (alist-get 'reported_runs usage)
-                (alist-get 'prompt_tokens usage) (alist-get 'cached_tokens usage)
-                (forge-bot--cache-rate usage))))
+  (list (forge-bot--cell model 'forge-bot-identifier)
+        (forge-bot--cell (alist-get 'runs usage))
+        (forge-bot--cell (alist-get 'reported_runs usage))
+        (forge-bot--cell (alist-get 'prompt_tokens usage))
+        (forge-bot--cell (alist-get 'cached_tokens usage))
+        (forge-bot--cell (forge-bot--cache-rate usage) 'bold)))
 
 (defun forge-bot--statistics-table (data)
   (let* ((group (intern forge-bot--argument))
-         (columns [("Model" 24 t) ("Runs" 8 nil) ("With usage" 12 nil)
-                   ("Prompt tokens" 16 nil) ("Cached tokens" 16 nil) ("Cache hit" 10 nil)]))
+         (columns [("Model" 24 t) ("Runs" 8 nil :right-align t)
+                   ("With usage" 12 nil :right-align t)
+                   ("Prompt tokens" 16 nil :right-align t)
+                   ("Cached tokens" 16 nil :right-align t)
+                   ("Cache hit" 10 nil :right-align t)]))
     (list
      (pcase group
        ('models columns)
@@ -545,7 +597,7 @@ Call FAILURE with the error if the request fails or times out."
           (let ((model (alist-get 'model row)))
             (list (list (alist-get 'key row) (alist-get 'location row) model)
                   (vconcat
-                   (list (forge-bot--cell (alist-get 'key row)))
+                   (list (forge-bot--cell (alist-get 'key row) 'bold))
                    (forge-bot--usage-cells model row))))))
       (alist-get group data)))))
 
@@ -555,67 +607,114 @@ Call FAILURE with the error if the request fails or times out."
          (lambda (item)
            (list (list (alist-get 'id item) (alist-get 'location item)
                        (alist-get 'generation item))
-                 (vconcat (mapcar #'forge-bot--cell
-                                  (mapcar (lambda (key) (alist-get key item))
-                                          '(created_at author repository message))))))
+                 (vector (forge-bot--cell (alist-get 'created_at item) 'shadow)
+                         (forge-bot--cell (alist-get 'author item) 'bold)
+                         (forge-bot--cell (alist-get 'repository item) 'forge-bot-identifier)
+                         (forge-bot--cell (alist-get 'message item)))))
          (reverse (alist-get 'notifications data)))))
 
-(defun forge-bot--heading (text)
-  (insert (propertize text 'face 'bold) "\n"))
+(defun forge-bot--view-summary ()
+  "Return a compact context line without displacing sortable column headers."
+  (let ((name (pcase forge-bot--view
+                ('status
+                 (let ((states (mapcar (lambda (row) (alist-get 'state row))
+                                       (alist-get 'threads forge-bot--snapshot))))
+                   (format "%s · %d running · %d queued · %d idle"
+                           (if (string-empty-p (or forge-bot--argument ""))
+                               "Status" "Filtered status")
+                           (cl-count "running" states :test #'equal)
+                           (cl-count "queued" states :test #'equal)
+                           (cl-count "idle" states :test #'equal))))
+                ('statistics (concat "Statistics · " forge-bot--argument))
+                ('notifications (concat "Inbox · " (forge-bot--cell forge-bot--argument)))
+                ('details "Run history")
+                ('role "Roles")
+                ('admin "Administration")))
+        (keys (pcase forge-bot--view
+                ('status "RET Runs   f Filter")
+                ('statistics (if (equal forge-bot--argument "threads")
+                                 "RET Runs   f Group" "f Group"))
+                ('notifications "RET Open   f Recipient")
+                ('details "b Open thread")
+                ('admin "TAB Next action   f Repository")
+                ('role "s Status"))))
+    (concat " " name "    " keys "   g Refresh   q Quit")))
+
+(defun forge-bot--heading (text &optional face)
+  (insert (propertize text 'face (or face 'forge-bot-heading)) "\n"))
+
+(defun forge-bot--field (name value)
+  (insert (propertize (format "%-10s" name) 'face 'shadow)
+          (forge-bot--cell value) "\n"))
 
 (defun forge-bot--button (label action &rest arguments)
   (insert-text-button label 'follow-link t
+                      'face (if (eq action #'forge-bot--terminate)
+                                '(error forge-bot-action) 'forge-bot-action)
                       'action (lambda (_) (apply action arguments))))
 
 (defun forge-bot--details-page (data)
   (let ((thread (alist-get 'thread data))
         (runs (alist-get 'runs data)))
-    (forge-bot--heading (forge-bot--thread-name thread))
+    (forge-bot--heading (forge-bot--thread-name thread) 'forge-bot-title)
+    (insert (forge-bot--state (alist-get 'state thread))
+            (format "  ·  %d %s    " (length runs) (if (= (length runs) 1) "run" "runs")))
     (forge-bot--button "Open forge thread" #'forge-bot-browse)
-    (insert (format "    %s, %d runs\n\n" (alist-get 'state thread) (length runs)))
-    (unless runs (insert "No runs recorded yet.\n"))
+    (insert "\n\n")
+    (unless runs (insert (propertize "No runs recorded yet.\n" 'face 'shadow)))
     (cl-loop for run in (reverse runs)
              for number downfrom (length runs)
              do
-             (forge-bot--heading
-              (format "Run %d · %s · %s" number (alist-get 'agent run)
-                      (or (forge-bot--result (alist-get 'success run))
-                          (if (alist-get 'finished_at run) "Finished" "Running"))))
-             (insert (format "Started %s    Finished %s\nModel %s    Effort %s\n"
-                             (alist-get 'started_at run)
-                             (or (alist-get 'finished_at run) "—")
-                             (forge-bot--cell (alist-get 'model run))
-                             (forge-bot--cell (alist-get 'effort run))))
+             (insert (propertize (format "Run %d · %s" number (alist-get 'agent run))
+                                 'face 'forge-bot-heading)
+                     "  ·  " (or (forge-bot--result (alist-get 'success run))
+                                 (if (alist-get 'finished_at run) "Finished"
+                                   (propertize "Running" 'face 'forge-bot-running)))
+                     "\n")
+             (forge-bot--field "Started" (alist-get 'started_at run))
+             (forge-bot--field "Finished" (alist-get 'finished_at run))
+             (forge-bot--field "Model" (alist-get 'model run))
+             (forge-bot--field "Effort" (alist-get 'effort run))
              (when-let* ((cache (alist-get 'cache run)))
-               (insert (format "Cache %s (%d / %d prompt tokens)\n"
-                               (or (forge-bot--cache-rate cache) "—")
-                               (alist-get 'cached_tokens cache)
-                               (alist-get 'prompt_tokens cache))))
-             (insert "\nRequest\n" (or (alist-get 'message run) "Unavailable for this run.")
-                     "\n\nResult\n" (or (alist-get 'summary run) "No result yet.") "\n\n")
+               (forge-bot--field "Cache" (format "%s (%d / %d prompt tokens)"
+                                                (or (forge-bot--cache-rate cache) "—")
+                                                (alist-get 'cached_tokens cache)
+                                                (alist-get 'prompt_tokens cache))))
+             (insert "\n")
+             (forge-bot--heading "Request" 'bold)
+             (insert (or (alist-get 'message run) "Unavailable for this run.") "\n\n")
+             (forge-bot--heading "Result" 'bold)
+             (insert (or (alist-get 'summary run) "No result yet.") "\n\n")
              (when (and (= number (length runs)) (null (alist-get 'finished_at run)))
                (let ((output (alist-get 'live_output data)))
-                 (insert "Live output\n"
-                         (if (and output (not (string-empty-p output))) output
-                           "Waiting for agent output.")
+                 (forge-bot--heading "Live output" 'bold)
+                 (insert (if (and output (not (string-empty-p output))) output
+                           (propertize "Waiting for agent output." 'face 'shadow))
                          "\n\n"))))))
 
 (defun forge-bot--role-page (data)
-  (forge-bot--heading "Role prompt templates")
-  (insert "These examples use Forgejo comments. Values in braces are placeholders.\n")
+  (forge-bot--heading "Role prompt templates" 'forge-bot-title)
+  (insert (propertize "These examples use Forgejo comments. Values in braces are placeholders.\n"
+                      'face 'shadow))
   (dolist (role (alist-get 'roles data))
     (insert "\n")
     (forge-bot--heading (alist-get 'name role))
     (insert (alist-get 'description role) "\n")
     (when-let* ((prompt (alist-get 'prompt role)))
-      (insert "\n" prompt "\n")
-      (forge-bot--heading "Follow-up comment during a run")
+      (insert "\n")
+      (forge-bot--heading "Initial prompt" 'bold)
+      (insert prompt "\n\n")
+      (forge-bot--heading "Follow-up comment during a run" 'bold)
       (insert (alist-get 'follow_up role) "\n"))))
 
 (defun forge-bot--render ()
   (let ((inhibit-read-only t)
         (data forge-bot--snapshot))
-    (setq header-line-format nil)
+    (setq header-line-format nil
+          forge-bot--view-line (forge-bot--view-summary))
+    ;; Keep an existing tab line, including the user's buffer tabs.
+    (unless tab-line-format
+      (setq-local tab-line-format '("" forge-bot--view-line)))
     (if (derived-mode-p 'forge-bot-table-mode)
         (pcase-let ((`(,columns ,rows)
                      (pcase forge-bot--view
@@ -628,11 +727,20 @@ Call FAILURE with the error if the request fails or times out."
           (tabulated-list-init-header)
           (tabulated-list-print t)
           (unless rows
-            (insert (pcase forge-bot--view
-                      ('status (if (string-empty-p (or forge-bot--argument ""))
-                                   "No threads yet.\n" "No matching threads.\n"))
-                      ('statistics "No runs recorded yet.\n")
-                      ('notifications "No notifications for this recipient.\n")))))
+            (insert
+             (propertize
+              (pcase forge-bot--view
+                ('status (if (string-empty-p (or forge-bot--argument ""))
+                             "No threads yet.\n" "No matching threads.\n"))
+                ('statistics "No runs recorded yet.\n")
+                ('notifications "No notifications for this recipient.\n"))
+              'face 'shadow)))
+          ;; Printing collapses the overlay.  Timer callbacks don't run
+          ;; post-command-hook, and a background refresh must not take
+          ;; the selected window's non-sticky highlight.
+          (when (and hl-line-mode
+                     (or hl-line-sticky-flag (eq (current-buffer) (window-buffer))))
+            (hl-line-highlight)))
       (let ((position (point)))
         (erase-buffer)
         (pcase forge-bot--view
@@ -767,12 +875,13 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
         (scope-error (alist-get 'scope_error data)))
     (forge-bot--heading (if (string-empty-p repository)
                             "Agent administration · Bot-wide"
-                          (format "Agent administration · %s" repository)))
+                          (format "Agent administration · %s" repository))
+                        'forge-bot-title)
     (forge-bot--button "Choose repository" #'forge-bot-filter)
     (insert "\n\n")
     (if scope-error
         (progn
-          (insert scope-error "\n\n")
+          (insert (propertize scope-error 'face 'error) "\n\n")
           (dolist (id (alist-get 'recovery_users data))
             (insert id "    ")
             (forge-bot--button "Use bot defaults" #'forge-bot--reset-settings id)
@@ -782,8 +891,12 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
       (let ((ranked (seq-count (lambda (row) (alist-get 'priority row)) agents)))
         (dolist (row agents)
           (let ((agent (alist-get 'name row))
+                (availability (alist-get 'availability row))
                 (priority (alist-get 'priority row)))
-            (insert (format "%s    %s    " agent (alist-get 'availability row)))
+            (insert (propertize (format "%-12s " agent) 'face 'forge-bot-identifier)
+                    (forge-bot--cell availability
+                                     (if (equal availability "Available") 'success 'warning))
+                    "    ")
             (forge-bot--button "Reset cooldown" #'forge-bot--reset-cooldown agent)
             (if priority
                 (progn
@@ -811,15 +924,15 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
                          (or (alist-get 'provisioning_error data)
                              (unless (eq t (alist-get 'provisioning data))
                                "Check agent user provisioning in the server configuration")))
-      (insert "    Bot-wide reviewer, active after restart\n")
+      (insert (propertize "    Bot-wide reviewer, active after restart\n" 'face 'shadow))
       (unless users (insert "No configured agent users.\n"))
       (dolist (user users)
         (let ((id (alist-get 'id user))
               (agent (or (alist-get 'agent user) (alist-get 'default_agent user))))
-          (insert (format "%s    %s    Model %s    Effort %s    "
-                          id agent
-                          (or (alist-get 'model user) (forge-bot--default-model user agent) "default")
-                          (or (alist-get 'effort user) "default")))
+          (insert "\n" (propertize id 'face 'forge-bot-identifier) "  ·  " agent "\n")
+          (forge-bot--field "Model" (or (alist-get 'model user)
+                                        (forge-bot--default-model user agent) "default"))
+          (forge-bot--field "Effort" (or (alist-get 'effort user) "default"))
           (forge-bot--button "Edit settings" #'forge-bot--edit-settings user agents)
           (insert "    ")
           (forge-bot--button (if (string-empty-p repository) "Restore defaults" "Use bot defaults")

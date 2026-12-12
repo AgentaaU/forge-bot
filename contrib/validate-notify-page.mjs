@@ -140,7 +140,8 @@ function createHarness({ permission, requestedPermission = 'granted', notificati
   }
 
   const elements = {
-    status: element(),
+    'status-message': element(),
+    'poll-time': element(),
     'delivery-status': element(),
     log: element(),
     recipient: element(),
@@ -441,8 +442,8 @@ function createHarness({ permission, requestedPermission = 'granted', notificati
   );
   assert(h.elements.log.children.length === 0, 'the abandoned batch rendered on the new page');
   assert(
-    h.elements.status.textContent.includes('bob'),
-    `status leaked the old recipient: ${h.elements.status.textContent}`,
+    h.elements['status-message'].textContent.includes('bob'),
+    `status leaked the old recipient: ${h.elements['status-message'].textContent}`,
   );
   console.log('recipient switch: pending display did not leak into the new recipient');
 }
@@ -511,11 +512,11 @@ function createHarness({ permission, requestedPermission = 'granted', notificati
   await settle();
   assert(
     !h.elements['delivery-status'].textContent.includes('Test notification accepted'),
-    `the test button falsely reported success: ${h.elements.status.textContent}`,
+    `the test button falsely reported success: ${h.elements['delivery-status'].textContent}`,
   );
   assert(
     h.elements['delivery-status'].textContent.includes('cannot raise system notifications'),
-    `the test button did not report the failure: ${h.elements.status.textContent}`,
+    `the test button did not report the failure: ${h.elements['delivery-status'].textContent}`,
   );
   console.log('registration failure: test button does not falsely claim success');
 }

@@ -11,7 +11,7 @@
 <body>
 <main>
 <nav class="sections" aria-label="Main navigation">
-  <a href="/">forge-bot</a>
+  <a href="/"><span aria-hidden="true">f.</span>forge-bot</a>
   <a href="/status" aria-current="page">Status</a>
   <a href="/statistics">Statistics</a>
   <a href="/role">Role</a>
@@ -19,16 +19,24 @@
   <a href="/notifications">Notifications</a>
 </nav>
 
-<h1>forge-bot — thread status</h1>
+<header class="title">
+  <h1>Thread status</h1>
+  <span class="sub">Refreshes every 15s</span>
+</header>
+<dl class="metrics">
+  <div><dt>{scope}</dt><dd>{count}</dd></div>
+  <div><dt class="running">Running</dt><dd>{running}</dd></div>
+  <div><dt class="queued">Queued</dt><dd>{queued}</dd></div>
+  <div><dt class="idle">Idle</dt><dd>{idle}</dd></div>
+</dl>
 <form class="search" method="get" action="/status">
-<input type="search" name="q" value="{query}" placeholder="owner/repo/pulls/123#issuecomment-456" aria-label="Search by comment URL">
-<button type="submit">Search</button>
-{clear}
+  <input type="search" name="q" value="{query}" placeholder="Thread or comment URL" aria-label="Search by issue, pull request or comment URL">
+  <button type="submit">Search</button>
+  {clear}
 </form>
-<p class="sub">{summary} Refreshes every 15s.</p>
-<div id="status-threads" class="table-scroll">
+<div id="status-threads" class="table-scroll" tabindex="0" role="region" aria-label="Thread status">
 <table>
-<thead><tr><th>State</th><th>Thread</th><th>Worker</th><th>Agent</th><th>Model</th><th>Effort</th><th>Cache</th><th>Queued</th><th>Runs</th><th>Updated</th><th>Last result</th><th>Details</th></tr></thead>
+<thead><tr><th>State</th><th>Thread</th><th>Details</th><th>Worker</th><th>Agent</th><th>Model</th><th>Effort</th><th>Cache</th><th>Queued</th><th>Runs</th><th>Updated</th><th>Last result</th></tr></thead>
 <tbody>
 {rows}
 </tbody>

@@ -1,4 +1,3 @@
-const status = document.getElementById('status');
 const log = document.getElementById('log');
 const recipientSelect = document.getElementById('recipient');
 try {
@@ -103,7 +102,16 @@ const delivered = {};
 // share one promise per id so the same entry is never shown twice.
 const displaying = {};
 
-function setStatus(text) { status.textContent = text; }
+// Replacing identical text in a live region can trigger another announcement.
+function setLiveText(id, text) {
+  const region = document.getElementById(id);
+  if (region.textContent !== text) { region.textContent = text; }
+}
+
+function setStatus(text, time = '') {
+  setLiveText('status-message', text);
+  document.getElementById('poll-time').textContent = time;
+}
 
 // Keep delivery feedback separate from polling/subscription activity. Browsers
 // cannot observe whether Android actually surfaces an accepted notification.
@@ -113,9 +121,9 @@ const deliveryWarnings = {};
 let permissionGuidance = false;
 function refreshDeliveryStatus() {
   const failures = deliveryFailures[recipientSelect.value];
-  document.getElementById('delivery-status').textContent = configurationError ||
+  setLiveText('delivery-status', configurationError ||
     (failures && failures.size ? failures.values().next().value.text
-      : (deliveryWarnings[recipientSelect.value] || {}).text || deliveryGuidance);
+      : (deliveryWarnings[recipientSelect.value] || {}).text || deliveryGuidance));
 }
 function setDeliveryStatus(text, permissionWarning = false) {
   permissionGuidance = permissionWarning;
@@ -547,7 +555,7 @@ async function poll() {
     if (!isCurrent(seq, recipient) || generation !== batchGeneration) { return; }
     commitCursor(recipient, committed);
     if (handled) {
-      setStatus('Watching ' + recipient + ' · ' + new Date().toLocaleTimeString());
+      setStatus('Watching ' + recipient, ' · ' + new Date().toLocaleTimeString());
     }
   } catch (error) {
     setStatus('Polling failed: ' + error);

@@ -1779,6 +1779,7 @@ async fn statistics_page_renders_when_empty() {
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_text(response).await;
     assert!(html.contains("No runs recorded yet."), "{html}");
+    assert!(html.contains("<dt>Cache hit</dt><dd>—</dd>"), "{html}");
 }
 
 #[tokio::test]
@@ -1974,7 +1975,7 @@ async fn status_search_finds_a_thread_by_comment_url() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_text(response).await;
-    assert!(html.contains("1 of 1 thread(s) match"), "{html}");
+    assert!(html.contains("<dt>Matches</dt><dd>1 of 1</dd>"), "{html}");
     assert!(html.contains("shylock/forge-bot"), "{html}");
 
     let response = harness
@@ -2993,6 +2994,7 @@ async fn admin_terminate_rejects_threads_that_are_not_running() {
         .unwrap();
     let html = std::str::from_utf8(&body).unwrap();
     assert!(html.contains("Running threads"));
+    assert!(html.contains("No active runs."));
     assert!(!html.contains("Terminate thread</button>"));
 
     // A form post cannot stop a run; only the JSON body reaches the handler.
@@ -3523,7 +3525,7 @@ async fn ranking_refreshes_default_dependent_user_controls() {
     assert!(
         before.contains("selected data-effort-levels=\"\">Configured default (custom)</option>")
     );
-    assert!(before.contains("<select data-effort disabled>"));
+    assert!(before.contains(r#"<select data-effort disabled aria-label="Effort for default">"#));
     let default_row = before
         .split("<td>default</td>")
         .nth(1)
@@ -3553,7 +3555,7 @@ async fn ranking_refreshes_default_dependent_user_controls() {
     assert!(after.contains(
         "selected data-effort-levels=\"low medium high xhigh\">Configured default (claude)</option>"
     ));
-    assert!(!after.contains("<select data-effort disabled>"));
+    assert!(after.contains(r#"<select data-effort aria-label="Effort for default">"#));
     assert!(after.contains("window.location.reload()"));
     let default_row = after
         .split("<td>default</td>")

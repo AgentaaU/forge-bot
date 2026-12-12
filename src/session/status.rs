@@ -368,17 +368,10 @@ pub fn render_html(threads: &[ThreadStatus], query: Option<&str>) -> String {
         rows.push_str(&render_row(thread, now));
     }
 
-    let summary = match query {
-        Some(query) => format!(
-            "{} of {} thread(s) match “{}”: {running} running · {queued} queued.",
-            matched.len(),
-            threads.len(),
-            escape_html(query),
-        ),
-        None => format!(
-            "{} thread(s): {running} running · {queued} queued.",
-            threads.len(),
-        ),
+    let (scope, count) = if query.is_some() {
+        ("Matches", format!("{} of {}", matched.len(), threads.len()))
+    } else {
+        ("Threads", matched.len().to_string())
     };
     let search_value = escape_html(query.unwrap_or_default());
     let clear = if query.is_some() {
@@ -391,7 +384,11 @@ pub fn render_html(threads: &[ThreadStatus], query: Option<&str>) -> String {
         include_str!("../../web/status.html"),
         table_scroll_script = include_str!("../../web/table-scroll.js"),
         query = search_value,
-        summary = summary,
+        scope = scope,
+        count = count,
+        running = running,
+        queued = queued,
+        idle = matched.len() - running - queued,
         clear = clear,
         rows = rows,
     )
@@ -427,12 +424,13 @@ fn render_row(thread: &ThreadStatus, now: DateTime<Utc>) -> String {
             .finish()
     );
     let number = thread.number.map(|n| format!(" #{n}")).unwrap_or_default();
+    let repository = escape_html(&thread.repository);
     let thread_cell = format!(
         include_str!("../../web/status-thread.html"),
         location = escape_html(&thread.location),
-        repository = escape_html(&thread.repository),
-        number = escape_html(&number),
-        kind = escape_html(&thread.thread_type),
+        repository = repository,
+        number = number,
+        kind = escape_html(&thread.thread_type.replace('_', " ")),
     );
 
     let agent = if thread.state == ThreadState::Running {
@@ -475,6 +473,8 @@ fn render_row(thread: &ThreadStatus, now: DateTime<Utc>) -> String {
             .map(escape_html)
             .unwrap_or_else(|| "—".to_owned()),
         details_url = details_url,
+        repository = repository,
+        number = number,
         last = last,
         thread_cell = thread_cell,
         state = thread.state.label(),
@@ -540,6 +540,18 @@ pub fn render_details(
                 .finished_at
                 .map(|time| time.to_rfc3339())
                 .unwrap_or_else(|| "In progress".to_owned());
+            let live = if run.finished_at.is_none() {
+                let output = live_output
+                    .filter(|output| !output.is_empty())
+                    .map(recent_live_output)
+                    .unwrap_or_else(|| "Waiting for agent output.".to_owned());
+                format!(
+                    include_str!("../../web/details-live.html"),
+                    escape_html(&output)
+                )
+            } else {
+                String::new()
+            };
             runs.push_str(&format!(
                 include_str!("../../web/details-run.html"),
                 result = result,
@@ -550,17 +562,8 @@ pub fn render_details(
                 cache = escape_html(&cache_text(run.cache)),
                 message = escape_html(message),
                 summary = escape_html(summary),
+                live = live,
             ));
-            if run.finished_at.is_none() {
-                let output = live_output
-                    .filter(|output| !output.is_empty())
-                    .map(recent_live_output)
-                    .unwrap_or_else(|| "Waiting for agent output.".to_owned());
-                runs.push_str(&format!(
-                    include_str!("../../web/details-live.html"),
-                    escape_html(&output)
-                ));
-            }
         }
     }
     if runs.is_empty() {
@@ -932,6 +935,8 @@ mod tests {
         let html = render_html(&threads, None);
         assert!(html.contains("forge-bot — thread status"));
         assert!(html.contains("state running"));
+        assert!(html.contains(r#"<dt class="running">Running</dt><dd>1</dd>"#));
+        assert!(html.contains(r#"<dt class="idle">Idle</dt><dd>0</dd>"#));
         assert!(html.contains("owner/repo"));
         assert!(html.contains("pi-rpc"));
         assert!(html.contains("http://forge.local/owner/repo/issues/1"));
@@ -994,7 +999,7 @@ mod tests {
     fn html_page_handles_no_threads() {
         let html = render_html(&[], None);
         assert!(html.contains("No threads yet."));
-        assert!(html.contains("0 thread(s)"));
+        assert!(html.contains("<dt>Threads</dt><dd>0</dd>"));
     }
 
     #[test]
@@ -1104,11 +1109,12 @@ mod tests {
             &threads,
             Some("https://forgejo.shylockhg.me/owner/repo/pulls/460#issuecomment-10561"),
         );
-        assert!(html.contains("1 of 2 thread(s) match"), "{html}");
+        assert!(html.contains("<dt>Matches</dt><dd>1 of 2</dd>"), "{html}");
+        assert!(html.contains(r#"<dt class="queued">Queued</dt><dd>1</dd>"#));
         assert!(html.contains("pulls/460#issuecomment-10561"), "{html}");
         assert!(html.contains("pi-rpc"), "{html}");
         assert!(!html.contains("codex"), "{html}");
-        assert!(html.contains("href=\"/status\">clear</a>"), "{html}");
+        assert!(html.contains("href=\"/status\">Clear</a>"), "{html}");
     }
 
     #[test]
@@ -1116,7 +1122,7 @@ mod tests {
         let threads = snapshot(vec![], vec![job(12, false, "codex")]);
         let html = render_html(&threads, Some("https://forge/owner/repo/issues/999"));
         assert!(html.contains("No thread matches"), "{html}");
-        assert!(html.contains("0 of 1 thread(s) match"), "{html}");
+        assert!(html.contains("<dt>Matches</dt><dd>0 of 1</dd>"), "{html}");
     }
 
     #[test]

@@ -17,7 +17,7 @@
 <body>
 <main>
 <nav class="sections" aria-label="Main navigation">
-  <a href="/">forge-bot</a>
+  <a href="/"><span aria-hidden="true">f.</span>forge-bot</a>
   <a href="/status">Status</a>
   <a href="/statistics">Statistics</a>
   <a href="/role">Role</a>
@@ -25,27 +25,25 @@
   <a href="/notifications" aria-current="page">Notifications</a>
 </nav>
 
-<h1>forge-bot notifications</h1>
-<p>Pick your human account and enable browser notifications. Web push can deliver even when this page is closed; polling requires keeping it open.
-Desktop browsers use the page directly. Mobile browsers require HTTPS and a
-service worker; on iOS 16.4+ add this page to the Home Screen first, then grant
-notification permission. Use <em>Send test notification</em> to confirm the
-notification appears in your system notification shade, or <em>Run diagnostics</em>
-to upload browser state for debugging.</p>
-<p id="hint"><em>{empty_hint}</em></p>
+<h1>Notifications</h1>
+<section>
+<h2>Browser alerts</h2>
+<p>Choose your human account to receive alerts. Web push works with this page closed. For polling, keep the page open.</p>
+<p id="hint">{empty_hint}</p>
 <div class="row">
-<label>Human <select id="recipient">{options}</select></label>
-<button id="enable">Enable notifications</button>
-<button id="disable-push">Disable web push</button>
-<button id="test">Send test notification</button>
-<button id="diagnostics-button">Run diagnostics</button>
-<button id="refresh">Refresh</button>
-{ca_cert_button}
+  <label>Human account <select id="recipient">{options}</select></label>
+  <button id="enable">Enable notifications</button>
+  <button id="disable-push">Disable web push</button>
+  <button id="test">Send test notification</button>
+  {ca_cert_button}
 </div>
-<p><small id="status"></small></p>
+<p><button id="diagnostics-button">Run diagnostics</button> This uploads browser state for debugging.</p>
 <p id="delivery-status" role="status"></p>
+<pre id="diagnostics"></pre>
 <details>
-<summary>Notifications appear here but not in the system notification shade?</summary>
+<summary>Mobile setup and missing system notifications</summary>
+<p>Mobile browsers require HTTPS and a service worker. On iOS 16.4 or later, add this page to the Home Screen first, then grant notification permission.</p>
+<p>Send a test notification to check your system notification shade.</p>
 <p>On Android, open <strong>Settings → Apps → your browser → Notifications</strong>.
 Allow notifications for the browser and this site's notification channel. If you
 installed this page as an app, also check that app's notification settings.
@@ -54,8 +52,14 @@ Check Do Not Disturb and any battery restrictions, then send a test notification
 can accept a notification while Android suppresses it; this page and its
 diagnostics cannot read or change those system settings.</p>
 </details>
-<pre id="diagnostics"></pre>
+</section>
+<div class="title">
+  <h2>Inbox</h2>
+  <button id="refresh">Refresh</button>
+</div>
+<small id="status"><span id="status-message" role="status"></span><span id="poll-time"></span></small>
 <ul id="log"></ul>
+<p class="sub">No notifications to show.</p>
 <script>
 {PAGE_SCRIPT}
 </script>

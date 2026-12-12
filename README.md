@@ -609,8 +609,13 @@ their most recent result. Each row names the agent. `GET /status.json`
 returns the same snapshot as JSON for dashboards or scripts, and `GET /`
 reports the enabled forges and agents.
 
-The **Details** link opens `/status/details?key=...`, showing each run's
-request, agent, timestamps, and result summary. Requests are saved for new
+Paste an issue, pull request or comment URL into the **Status** search box.
+For example, `https://forgejo.example.com/owner/repo/pulls/460#issuecomment-10561`
+filters the rows and the counts above them to that thread. Scripts can use
+`GET /status.json?q=<url>`.
+
+The **View** link opens `/status/details?key=...` to show each run's request,
+agent, timestamps and result summary. Requests are saved for new
 runs; older runs show “Unavailable for this run.” The result is the summary
 recorded by the agent adapter, which may be shorter than its full transcript.
 While a run is active, the details page refreshes every two seconds and shows
@@ -641,17 +646,12 @@ role receives notifications and has no agent prompt. The same templates and
 role descriptions are available at `GET /role.json` and in `M-x forge-bot-role`.
 
 `GET /statistics` counts prompt tokens billed by agent runs and the part served
-from the provider's prompt cache. It shows totals per model, then per repository
-and per thread, with each row split by model and a cache-hit percentage. The
-figures come from the same retained thread history as the status page, so they
-cover only threads still kept under `[session] retention_secs`. Runs whose agent
+from the provider's prompt cache. The overview divides total cached tokens
+by total prompt tokens to show the overall cache hit rate. The tables break
+down usage by model, repository and thread. Like the status page, they cover
+only threads retained under `[session] retention_secs`. Runs whose agent
 reported no usage are counted as runs but add no tokens; runs without a recorded
 model appear as `unknown`. Output tokens are not recorded.
-
-The page has a search box: paste a comment or issue/pull-request URL (for
-example `https://forgejo.example.com/owner/repo/pulls/460#issuecomment-10561`)
-to filter the table to that thread. The same filter is available to scripts as
-`GET /status.json?q=<url>`.
 
 The [Emacs package](forge-bot.el/README.md) provides thread status and run
 history, token statistics, role templates, a notification inbox, and operator

@@ -4,19 +4,18 @@
 <body data-repository="{repository}">
 <main>
 <nav class="sections" aria-label="Main navigation">
-  <a href="/">forge-bot</a>
+  <a href="/"><span aria-hidden="true">f.</span>forge-bot</a>
   <a href="/status">Status</a>
   <a href="/statistics">Statistics</a>
   <a href="/role">Role</a>
-  <a href="/admin">Admin</a>
+  <a href="/admin" aria-current="page">Admin</a>
   <a href="/notifications">Notifications</a>
 </nav>
-
 
 <h1>Repository settings recovery</h1>
 <p role="alert">{error}</p>
 <p>Saved overrides exist for <strong>{repository}</strong>. You can remove them below. Editing and saving settings is unavailable until repository access can be verified.</p>
-<ul>{reset_rows}</ul><p id="result" role="status" aria-live="polite"></p>
+<ul class="recovery">{reset_rows}</ul><p id="result" role="status" aria-live="polite"></p>
 <script>
 document.querySelectorAll('button[data-reset-user]').forEach(button => {{
     button.addEventListener('click', async () => {{

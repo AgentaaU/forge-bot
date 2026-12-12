@@ -4,7 +4,7 @@
 </head><body data-repository="{repository}">
 <main>
 <nav class="sections" aria-label="Main navigation">
-  <a href="/">forge-bot</a>
+  <a href="/"><span aria-hidden="true">f.</span>forge-bot</a>
   <a href="/status">Status</a>
   <a href="/statistics">Statistics</a>
   <a href="/role">Role</a>
@@ -12,15 +12,26 @@
   <a href="/notifications">Notifications</a>
 </nav>
 
-<h1>Agent administration</h1><h2>Remaining capacity</h2><p id="capacity">{capacity}</p><p>Reset a cooldown to make an agent eligible for automatic selection immediately. This does not cancel running jobs.</p>
-<p>Move agents up or down to set automatic selection priority (highest first). Changes apply immediately in memory; restarting restores the configured order. Explicit agent choices take precedence.</p>
-<div class="table-scroll">
+<header class="title">
+  <h1>Agent administration</h1>
+  <a class="button" href="/admin?repository={repository}">Refresh availability</a>
+</header>
+<section>
+<h2>Remaining capacity</h2>
+<p id="capacity">{capacity}</p>
+<p>Reset a cooldown to make an agent eligible for automatic selection immediately. Running jobs continue.</p>
+<p>Agents run in priority order unless a mention specifies an agent. Moving an agent changes the order until restart.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Agent priority">
 <table id="agent-ranking"><thead><tr><th>Agent</th><th>Availability</th><th>Action</th><th>Priority</th></tr></thead><tbody>{rows}</tbody></table>
 </div>
-<h2>Running threads</h2><p>Terminate stops the agent run in flight for a thread, and the thread is told so. Mentions already queued for that thread still run afterwards.</p>
-<div class="table-scroll">
+</section>
+<section>
+<h2>Running threads</h2>
+<p>Terminating a run notifies the thread. Queued mentions still run afterwards.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Running threads">
 <table><thead><tr><th>Thread</th><th>Agent</th><th>Running since</th><th>Action</th></tr></thead><tbody>{thread_rows}</tbody></table>
 </div>
+</section>
 <section>
 <h2>Create agent user</h2>
 <p>Create a bot-wide reviewer with a new Forgejo account and a Linux home under <code>/home</code>. Grant repository access and restart forge-bot to activate it.</p>
@@ -32,13 +43,26 @@
 </form>
 <p id="creation-result" role="status"></p>
 </section>
+<section>
 <h2>Agent models and effort</h2>
-<form method="get" action="/admin"><label>Repository <input name="repository" value="{repository}" placeholder="owner/repo"></label> <button>Choose scope</button> <a href="/admin">Bot-wide settings</a> <button type="button" id="clear-repository" hidden>Clear repo-wide settings</button></form>
-<p>Leave repository empty for bot-wide settings. Repository settings apply only to the selected repository and bot user, and persist across restarts. Save settings creates a complete repository override. Use bot defaults removes it for one user. Clear repo-wide settings removes overrides for all users in the selected repository. Explicit mention options take precedence.</p><p>Set the agent, model and reasoning effort for an agent user's next runs. The default model choice restores its configured <code>agent_model</code>; the default effort leaves the agent's own choice. Choices load from the agent’s own model catalog for this user (where supported), alongside configured and recently reported models for the same agent; choose Custom model to enter another model ID. For bot-wide settings, Save settings changes the agent until restart. Save persistently also remembers the agent across restarts. To clear that choice, select the configured default and click Save persistently. Both buttons save model and effort across restarts.</p>
-<div class="table-scroll">
+<p>Choose a repository or leave the field empty for bot-wide settings. Explicit mention options take precedence.</p>
+<form method="get" action="/admin">
+  <label>Repository <input name="repository" value="{repository}" placeholder="owner/repo"></label>
+  <button>Choose scope</button>
+  <a href="/admin">Bot-wide settings</a>
+  <button type="button" id="clear-repository" hidden>Clear repo-wide settings</button>
+</form>
+<details>
+  <summary>How defaults and saved settings apply</summary>
+  <p><strong>Bot-wide</strong> · Save settings changes the agent until restart. Save persistently keeps the agent across restarts. To clear that choice, select the configured default and save persistently. Both buttons keep model and effort across restarts.</p>
+  <p><strong>Repository</strong> · Save settings stores a complete override for that repository and user across restarts. Use bot defaults removes one override. Clear repo-wide settings removes overrides for all users in the selected repository.</p>
+  <p><strong>Model and effort</strong> · The default model restores the configured <code>agent_model</code>. Default effort lets the agent choose. The list includes models from the user's agent catalog when available, configured models and recently reported models for that agent. Choose Custom model to enter another ID.</p>
+</details>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Agent models and effort">
 <table id="user-settings"><thead><tr><th>User</th><th>Agent</th><th>Model</th><th>Effort</th><th>Action</th></tr></thead><tbody>{user_rows}</tbody></table>
 </div>
-<p id="result" role="status" aria-live="polite"></p><p><a href="/admin?repository={repository}">Refresh availability</a></p>
+</section>
+<p id="result" role="status" aria-live="polite"></p>
 <script>
 const createUserForm = document.getElementById('create-user');
 // Let operators check setup without entering account details first.

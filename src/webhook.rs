@@ -215,28 +215,6 @@ async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
             .into_response();
     }
 
-    let pages = [
-        ("/status", "Live status of every known thread"),
-        ("/statistics", "Token use per model, repository and thread"),
-        ("/role", "Prompt templates for each role"),
-        (
-            "/admin",
-            "Agent cooldowns, models, effort and running threads",
-        ),
-        (
-            "/notifications",
-            "Browser and mobile notifications for humans",
-        ),
-        ("/healthz", "Liveness check"),
-    ];
-    let mut links = String::new();
-    for (path, description) in pages {
-        let path = status::escape_html(path);
-        links.push_str(&format!(
-            "<li><a href=\"{path}\"><code>{path}</code><span>{}</span><b aria-hidden=\"true\">→</b></a></li>",
-            status::escape_html(description)
-        ));
-    }
     let forges = state
         .adapters
         .keys()
@@ -252,15 +230,14 @@ async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .join(", ");
     (
         [(header::VARY, "Accept")],
-        Html(
-            include_str!("../web/index.html")
-                .replace("{version}", env!("CARGO_PKG_VERSION"))
-                .replace("{commit}", env!("FORGE_BOT_COMMIT"))
-                .replace("{mention}", &status::escape_html(state.config.trigger()))
-                .replace("{forges}", &forges)
-                .replace("{agents}", &agents)
-                .replace("{links}", &links),
-        ),
+        Html(format!(
+            include_str!("../web/index.html"),
+            version = env!("CARGO_PKG_VERSION"),
+            commit = env!("FORGE_BOT_COMMIT"),
+            mention = status::escape_html(state.config.trigger()),
+            forges = forges,
+            agents = agents,
+        )),
     )
         .into_response()
 }
@@ -801,6 +778,9 @@ fn agent_user_rows(state: &AppState, repository: &str) -> String {
             effort_options = effort_options(user.effort.as_deref(), levels),
         ));
     }
+    if rows.is_empty() {
+        rows.push_str(r#"<tr class="empty"><td colspan="5">No configured agent users.</td></tr>"#);
+    }
     rows
 }
 
@@ -877,10 +857,13 @@ fn running_threads(state: &AppState) -> crate::error::Result<Vec<status::ThreadS
 /// button keyed by the thread's conversation key.
 fn running_thread_rows(state: &AppState) -> String {
     let threads = match running_threads(state) {
+        Ok(threads) if threads.is_empty() => {
+            return r#"<tr class="empty"><td colspan="4">No active runs.</td></tr>"#.to_owned();
+        }
         Ok(threads) => threads,
         Err(error) => {
             tracing::warn!(%error, "failed to list threads for the admin page");
-            return String::new();
+            return r#"<tr class="empty"><td colspan="4">Could not load running threads.</td></tr>"#.to_owned();
         }
     };
     let now = chrono::Utc::now();
@@ -896,7 +879,7 @@ fn running_thread_rows(state: &AppState) -> String {
             location = status::escape_html(&thread.location),
             repository = status::escape_html(&thread.repository),
             number = status::escape_html(&number),
-            kind = status::escape_html(&thread.thread_type),
+            kind = status::escape_html(&thread.thread_type.replace('_', " ")),
             agent = status::escape_html(&thread.agent),
             since = status::escape_html(&since),
             key = status::escape_html(&thread.key),

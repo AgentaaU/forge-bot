@@ -365,6 +365,83 @@
                     (worker . "worker-name")))))
   (forge-bot--render))
 
+(ert-deftest forge-bot-status-styles-survive-refresh-and-keep-selection ()
+  (save-window-excursion
+    (with-temp-buffer
+      (set-window-buffer nil (current-buffer))
+      (forge-bot-table-mode)
+      (let ((first '((key . "a") (location . "https://forge/a") (state . "running")
+                     (repository . "one") (last_success . :false)))
+            (second '((key . "b") (state . "queued") (repository . "two"))))
+        (setq forge-bot--view 'status
+              forge-bot--snapshot `((threads ,first ,second)))
+        (forge-bot--render)
+        (should (string-match-p "1 running · 1 queued · 0 idle" forge-bot--view-line))
+        (goto-char (point-min))
+        (should (eq (get-text-property (point) 'face) 'forge-bot-running))
+        (search-forward "Failed")
+        (should (eq (get-text-property (1- (point)) 'face) 'error))
+        (forward-line 1)
+        (should (eq (get-text-property (point) 'face) 'forge-bot-queued))
+        ;; Refresh first with unchanged data, then with the selected row
+        ;; moved.  No post-command hook runs between rendering and checking.
+        (hl-line-highlight)
+        (dolist (snapshot (list forge-bot--snapshot `((threads ,second))))
+          (setq forge-bot--snapshot snapshot)
+          (forge-bot--render)
+          (should (equal (car (tabulated-list-get-id)) "b"))
+          (should (= (overlay-start hl-line-overlay) (line-beginning-position)))
+          (should (= (overlay-end hl-line-overlay) (line-beginning-position 2))))
+        (should (string-match-p "0 running · 1 queued · 0 idle" forge-bot--view-line))))))
+
+(ert-deftest forge-bot-background-refresh-respects-nonsticky-highlighting ()
+  (save-window-excursion
+    (let ((hl-line-sticky-flag nil)
+          (hl-line-overlay-buffer nil))
+      (with-temp-buffer
+        (forge-bot-test--render-status)
+        (let ((background (current-buffer)))
+          (with-temp-buffer
+            (set-window-buffer nil (current-buffer))
+            (forge-bot-test--render-status)
+            (with-current-buffer background
+              (forge-bot--render)
+              (should-not hl-line-overlay))
+            (should (eq (overlay-buffer hl-line-overlay) (current-buffer)))
+            (should (eq (overlay-get hl-line-overlay 'window) (selected-window)))
+            (hl-line-mode -1)
+            (forge-bot--render)
+            (should-not hl-line-overlay)))))))
+
+(ert-deftest forge-bot-statistics-respects-an-existing-tab-line ()
+  (with-temp-buffer
+    (forge-bot-table-mode)
+    (setq-local tab-line-format '("Existing tabs"))
+    (setq forge-bot--view 'statistics
+          forge-bot--argument "models"
+          forge-bot--snapshot '((models ("sample" ((runs . 2) (reported_runs . 1)
+                                                  (prompt_tokens . 100) (cached_tokens . 75))))))
+    (forge-bot--render)
+    (should (equal tab-line-format '("Existing tabs")))
+    (should (equal (tabulated-list-get-id) '("sample")))
+    (should (equal (aref (tabulated-list-get-entry) 5) "75.0%"))
+    (should (plist-get (nthcdr 3 (aref tabulated-list-format 3)) :right-align))))
+
+(ert-deftest forge-bot-run-history-keeps-output-and-button-navigation ()
+  (with-temp-buffer
+    (forge-bot-page-mode)
+    (setq forge-bot--view 'details
+          forge-bot--snapshot
+          '((thread (repository . "one") (number . 3) (state . "running"))
+            (runs ((agent . "test") (message . "first\n  second")))
+            (live_output . "line 1\n  line 2")))
+    (forge-bot--render)
+    (should (eq (get-text-property (point-min) 'face) 'forge-bot-title))
+    (call-interactively (key-binding (kbd "TAB")))
+    (should (equal (button-label (button-at (point))) "Open forge thread"))
+    (should (search-forward "Request\nfirst\n  second" nil t))
+    (should (search-forward "Live output\nline 1\n  line 2" nil t))))
+
 (ert-deftest forge-bot-table-header-clips-titles ()
   (save-window-excursion
     (with-temp-buffer
@@ -389,6 +466,7 @@
   (let* ((frame (window-frame window))
          (cell (frame-char-width frame))
          (y (+ (/ (frame-char-height frame) 2)
+               (window-tab-line-height window)
                (if body (window-header-line-height window) 0))))
     (apply #'string
            (cl-loop for col from column below (+ column width)

@@ -2,12 +2,19 @@
 </head><body>
 <main>
 <nav class="sections" aria-label="Main navigation">
-  <a href="/">forge-bot</a>
-  <a href="/status">Status</a>
+  <a href="/"><span aria-hidden="true">f.</span>forge-bot</a>
+  <a href="/status" aria-current="page">Status</a>
   <a href="/statistics">Statistics</a>
   <a href="/role">Role</a>
   <a href="/admin">Admin</a>
   <a href="/notifications">Notifications</a>
 </nav>
-<h1>{title}</h1><p><a href="{location}">Open thread</a> · {state} · {count} run(s)</p>{runs}</main>
-</body></html>
+<header class="title">
+  <h1>{title}</h1>
+  <a class="button" href="{location}">Open thread</a>
+</header>
+<p class="sub"><span class="state {state}">{state}</span> · Runs <strong>{count}</strong></p>
+{runs}
+</main>
+</body>
+</html>

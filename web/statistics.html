@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="60">
-<title>forge-bot — statistics</title>
+<title>forge-bot — token statistics</title>
 
 <link rel="stylesheet" href="/dashboard.css">
 </head>
 <body>
 <main>
 <nav class="sections" aria-label="Main navigation">
-  <a href="/">forge-bot</a>
+  <a href="/"><span aria-hidden="true">f.</span>forge-bot</a>
   <a href="/status">Status</a>
   <a href="/statistics" aria-current="page">Statistics</a>
   <a href="/role">Role</a>
@@ -19,12 +19,20 @@
   <a href="/notifications">Notifications</a>
 </nav>
 
-
-<h1>forge-bot — token statistics</h1>
-<p class="sub">Prompt tokens billed by each agent run, grouped by model. Cached tokens are the part of the prompt served from the provider's prompt cache. Runs whose agent reported no usage count as runs but add no tokens. Refreshes every 60s.</p>
+<header class="title">
+  <h1>Token statistics</h1>
+  <span class="sub">Refreshes every 60s</span>
+</header>
+<dl class="metrics">
+  <div><dt>Runs</dt><dd>{runs}</dd></div>
+  <div><dt>Prompt tokens</dt><dd>{prompt}</dd></div>
+  <div><dt>Cached tokens</dt><dd>{cached}</dd></div>
+  <div><dt>Cache hit</dt><dd>{rate}</dd></div>
+</dl>
+<p class="sub">Prompt tokens include cached tokens. Runs without usage reports count toward runs only.</p>
 
 <h2>By model</h2>
-<div id="by-model" class="table-scroll">
+<div id="by-model" class="table-scroll usage" tabindex="0" role="region" aria-label="Usage by model">
 <table>
 <thead><tr><th>Model</th><th>Runs</th><th>Runs with usage</th><th>Prompt tokens</th><th>Cached tokens</th><th>Cache hit</th></tr></thead>
 <tbody>
@@ -34,7 +42,7 @@
 </div>
 
 <h2>By repository</h2>
-<div id="by-repository" class="table-scroll">
+<div id="by-repository" class="table-scroll usage" tabindex="0" role="region" aria-label="Usage by repository">
 <table>
 <thead><tr><th>Repository</th><th>Model</th><th>Runs</th><th>Runs with usage</th><th>Prompt tokens</th><th>Cached tokens</th><th>Cache hit</th></tr></thead>
 <tbody>
@@ -44,7 +52,7 @@
 </div>
 
 <h2>By thread</h2>
-<div id="by-thread" class="table-scroll">
+<div id="by-thread" class="table-scroll usage" tabindex="0" role="region" aria-label="Usage by thread">
 <table>
 <thead><tr><th>Thread</th><th>Repository</th><th>Model</th><th>Runs</th><th>Runs with usage</th><th>Prompt tokens</th><th>Cached tokens</th><th>Cache hit</th></tr></thead>
 <tbody>

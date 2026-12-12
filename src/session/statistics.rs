@@ -175,6 +175,14 @@ pub fn format_hit_rate(usage: &Usage) -> String {
 
 /// Render the statistics page from the aggregated figures.
 pub fn render_html(stats: &Statistics) -> String {
+    // Each run belongs to exactly one model. Compute the overall cache hit
+    // rate from token counts so a tiny prompt has no extra weight.
+    let mut total = Usage::default();
+    for (_, usage) in &stats.models {
+        total.runs += usage.runs;
+        total.prompt_tokens += usage.prompt_tokens;
+        total.cached_tokens += usage.cached_tokens;
+    }
     let models = if stats.models.is_empty() {
         empty_row(6, "No runs recorded yet.")
     } else {
@@ -219,6 +227,10 @@ pub fn render_html(stats: &Statistics) -> String {
     format!(
         include_str!("../../web/statistics.html"),
         table_scroll_script = include_str!("../../web/table-scroll.js"),
+        runs = group_digits(total.runs),
+        prompt = group_digits(total.prompt_tokens),
+        cached = group_digits(total.cached_tokens),
+        rate = format_hit_rate(&total),
         models = models,
         repositories = repositories,
         threads = threads,
@@ -337,6 +349,13 @@ mod tests {
             .unwrap();
         assert_eq!(unknown.key, "forgejo:b/y:pr:3");
         assert_eq!(unknown.usage.prompt_tokens, 10);
+
+        // The overview counts runs without usage and weights hits by prompt size.
+        let html = render_html(&stats);
+        assert!(html.contains("<dt>Runs</dt><dd>5</dd>"));
+        assert!(html.contains("<dt>Prompt tokens</dt><dd>1,710</dd>"));
+        assert!(html.contains("<dt>Cached tokens</dt><dd>1,005</dd>"));
+        assert!(html.contains("<dt>Cache hit</dt><dd>58.8%</dd>"));
     }
 
     #[test]
