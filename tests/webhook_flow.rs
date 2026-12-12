@@ -3933,6 +3933,63 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
 }
 
 #[tokio::test]
+async fn admin_clears_all_users_only_in_the_selected_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness(dir.path());
+    for repo in ["owner/project", "owner/project-two"] {
+        for user in ["default", "reviewer"] {
+            h.dispatcher
+                .set_repository_settings(repo, user, Some(Default::default()))
+                .unwrap();
+        }
+    }
+    for (repository, expected) in [
+        ("", StatusCode::BAD_REQUEST),
+        ("owner", StatusCode::BAD_REQUEST),
+        ("owner/project", StatusCode::NO_CONTENT),
+    ] {
+        let response = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/clear-repository-settings")
+                    .header("authorization", "Bearer test-operator-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "repository": repository }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        let reopened = SessionStore::open(dir.path()).unwrap();
+        for user in ["default", "reviewer"] {
+            let retained = expected != StatusCode::NO_CONTENT;
+            assert_eq!(
+                h.dispatcher
+                    .repository_settings("owner/project", user)
+                    .is_some(),
+                retained
+            );
+            assert_eq!(
+                reopened
+                    .repository_settings("owner/project", user)
+                    .is_some(),
+                retained
+            );
+            assert!(
+                reopened
+                    .repository_settings("owner/project-two", user)
+                    .is_some()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn admin_repository_settings_are_isolated_persisted_and_resettable() {
     let dir = tempfile::tempdir().unwrap();
     let h = harness(dir.path());

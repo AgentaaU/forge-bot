@@ -257,3 +257,53 @@ for (const editResetRow of [false, true]) {
         }
     });
 }
+
+test('clear repo-wide settings confirms the active scope and preserves edits on failure', async () => {
+    const browser = await chromium.launch({ headless: true });
+    try {
+        const page = await browser.newPage();
+        const row = fs.readFileSync('web/admin-user-row.html', 'utf8')
+            .replaceAll('{user}', 'alice')
+            .replace('{agent_options}', '<option value="one" data-effort-levels="high">One</option>')
+            .replace('{model_options}', '<option value="">Agent default</option>')
+            .replace('{effort_disabled}', '').replace('{effort_options}', '<option value="">Default</option><option>high</option>');
+        const html = fs.readFileSync('web/admin.html', 'utf8')
+            .replace('{user_rows}', row).replace('{rows}', '').replace('{thread_rows}', '')
+            .replace('{capacity}', '').replaceAll('{{', '{').replaceAll('}}', '}');
+        await page.route('**/admin/agent-models', route => route.fulfill({ json: { supported: true, models: [] } }));
+        await page.route(/\/admin(\?|$)/, route => {
+            const repo = new URL(route.request().url()).searchParams.get('repository') || '';
+            return route.fulfill({ contentType: 'text/html', body: html.replaceAll('{repository}', repo) });
+        });
+        const requests = [];
+        await page.route('**/admin/clear-repository-settings', route => {
+            requests.push(route.request().postDataJSON());
+            return route.fulfill({ status: requests.length === 1 ? 500 : 204 });
+        });
+        const clear = page.locator('#clear-repository');
+        await page.goto('http://admin.test/admin');
+        assert.equal(await clear.isHidden(), true);
+        await page.goto('http://admin.test/admin?repository=owner/project');
+        await page.locator('input[name=repository]').fill('other/repo');
+        const effort = page.locator('select[data-effort]');
+        await effort.selectOption('high');
+        page.once('dialog', dialog => {
+            assert.match(dialog.message(), /owner\/project/);
+            return dialog.dismiss();
+        });
+        await clear.click();
+        assert.deepEqual(requests, []);
+        page.on('dialog', dialog => {
+            assert.equal(dialog.type(), 'confirm');
+            return dialog.accept();
+        });
+        await clear.click();
+        await page.getByText('Clear failed (500)').waitFor();
+        assert.equal(await effort.inputValue(), 'high');
+        await Promise.all([page.waitForEvent('load'), clear.click()]);
+        assert.deepEqual(requests, [{ repository: 'owner/project' }, { repository: 'owner/project' }]);
+        assert.equal(await effort.inputValue(), '');
+    } finally {
+        await browser.close();
+    }
+});

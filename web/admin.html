@@ -22,10 +22,10 @@
 <table><thead><tr><th>Thread</th><th>Agent</th><th>Running since</th><th>Action</th></tr></thead><tbody>{thread_rows}</tbody></table>
 </div>
 <h2>Agent models and effort</h2>
-<form method="get" action="/admin"><label>Repository <input name="repository" value="{repository}" placeholder="owner/repo"></label> <button>Choose scope</button> <a href="/admin">Bot-wide settings</a></form>
-<p>Leave repository empty for bot-wide settings. Repository settings apply only to the selected repository and bot user, and persist across restarts. Save settings creates a complete repository override; Use bot defaults removes it. Explicit mention options take precedence.</p><p>Set the agent, model and reasoning effort for an agent user's next runs. The default model choice restores its configured <code>agent_model</code>; the default effort leaves the agent's own choice. Choices load from the agent’s own model catalog for this user (where supported), alongside configured and recently reported models for the same agent; choose Custom model to enter another model ID. For bot-wide settings, Save settings changes the agent until restart. Save persistently also remembers the agent across restarts. To clear that choice, select the configured default and click Save persistently. Both buttons save model and effort across restarts.</p>
+<form method="get" action="/admin"><label>Repository <input name="repository" value="{repository}" placeholder="owner/repo"></label> <button>Choose scope</button> <a href="/admin">Bot-wide settings</a> <button type="button" id="clear-repository" hidden>Clear repo-wide settings</button></form>
+<p>Leave repository empty for bot-wide settings. Repository settings apply only to the selected repository and bot user, and persist across restarts. Save settings creates a complete repository override. Use bot defaults removes it for one user. Clear repo-wide settings removes overrides for all users in the selected repository. Explicit mention options take precedence.</p><p>Set the agent, model and reasoning effort for an agent user's next runs. The default model choice restores its configured <code>agent_model</code>; the default effort leaves the agent's own choice. Choices load from the agent’s own model catalog for this user (where supported), alongside configured and recently reported models for the same agent; choose Custom model to enter another model ID. For bot-wide settings, Save settings changes the agent until restart. Save persistently also remembers the agent across restarts. To clear that choice, select the configured default and click Save persistently. Both buttons save model and effort across restarts.</p>
 <div class="table-scroll">
-<table><thead><tr><th>User</th><th>Agent</th><th>Model</th><th>Effort</th><th>Action</th></tr></thead><tbody>{user_rows}</tbody></table>
+<table id="user-settings"><thead><tr><th>User</th><th>Agent</th><th>Model</th><th>Effort</th><th>Action</th></tr></thead><tbody>{user_rows}</tbody></table>
 </div>
 <p id="result" role="status" aria-live="polite"></p><p><a href="/admin?repository={repository}">Refresh availability</a></p>
 <script>
@@ -248,6 +248,45 @@ window.addEventListener('beforeunload', event => {{
         event.returnValue = '';
     }}
 }});
+const invalidateSettings = row => {{
+    row.dataset.resetApplied = 'true';
+    row.dataset.dirty = 'false';
+    row.querySelectorAll('select').forEach(select => {{
+        select.replaceChildren(new Option('Bot defaults — reload to view', ''));
+        select.disabled = true;
+    }});
+    row.querySelectorAll('input').forEach(input => input.disabled = true);
+    row.querySelector('[data-save-status]').textContent = 'Reset saved. Bot defaults are active; reload to view them.';
+}};
+const clearRepository = document.getElementById('clear-repository');
+const repository = document.body.dataset.repository;
+clearRepository.hidden = !repository;
+clearRepository.addEventListener('click', async () => {{
+    const result = document.getElementById('result');
+    const table = document.getElementById('user-settings');
+    if (table.querySelector('tr:not([data-reset-applied]) button[data-user]:disabled')) {{
+        result.textContent = 'Wait for pending settings changes to finish, then try again.';
+        return;
+    }}
+    if (!repository || !confirm('Clear settings for all users in ' + repository + '? This restores bot defaults and discards unsaved edits.')) return;
+    clearRepository.disabled = true;
+    table.inert = true;
+    result.textContent = 'Clearing repository settings…';
+    try {{
+        const response = await fetch('/admin/clear-repository-settings', {{
+            method: 'POST', headers: {{'Content-Type': 'application/json'}},
+            body: JSON.stringify({{ repository }})
+        }});
+        if (!response.ok) throw new Error('Clear failed (' + response.status + ')');
+        table.querySelectorAll('button[data-user]').forEach(button => invalidateSettings(button.closest('tr')));
+        result.textContent = 'Repository settings cleared. Bot defaults are active.';
+        window.location.reload();
+    }} catch (error) {{
+        result.textContent = error.message;
+        clearRepository.disabled = false;
+        table.inert = false;
+    }}
+}});
 document.querySelectorAll('button[data-reset-user]').forEach(button => {{
     button.hidden = !document.body.dataset.repository;
     button.addEventListener('click', async () => {{
@@ -266,14 +305,7 @@ document.querySelectorAll('button[data-reset-user]').forEach(button => {{
             // dismissed. Invalidate the old controls before attempting reload
             // so Stay cannot display or re-save the removed override.
             applied = true;
-            row.dataset.resetApplied = 'true';
-            row.dataset.dirty = 'false';
-            row.querySelectorAll('select').forEach(select => {{
-                select.replaceChildren(new Option('Bot defaults — reload to view', ''));
-                select.disabled = true;
-            }});
-            row.querySelectorAll('input').forEach(input => input.disabled = true);
-            row.querySelector('[data-save-status]').textContent = 'Reset saved. Bot defaults are active; reload to view them.';
+            invalidateSettings(row);
             window.location.reload();
         }} catch (error) {{ document.getElementById('result').textContent = error.message; }}
         finally {{

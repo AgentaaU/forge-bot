@@ -73,6 +73,10 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/agent-ranking", post(save_agent_ranking))
         .route("/admin/terminate-thread", post(terminate_thread))
         .route("/admin/agent-settings", post(save_agent_settings))
+        .route(
+            "/admin/clear-repository-settings",
+            post(clear_repository_settings),
+        )
         .route("/admin/agent-models", post(agent_models))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -902,6 +906,28 @@ async fn terminate_thread(
     }
     tracing::info!(key = %request.key, "thread terminated by admin");
     StatusCode::NO_CONTENT.into_response()
+}
+
+// Like individual resets, allow removal even when forge access has been lost.
+async fn clear_repository_settings(
+    State(state): State<AppState>,
+    Json(scope): Json<AdminScope>,
+) -> Response {
+    let repository = scope.repository.trim();
+    if !valid_repository(repository) {
+        return (StatusCode::BAD_REQUEST, "repository must be owner/repo\n").into_response();
+    }
+    match state.dispatcher.clear_repository_settings(repository) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            tracing::warn!(%error, repository, "failed to clear repository settings");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to clear repository settings\n",
+            )
+                .into_response()
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]

@@ -733,16 +733,33 @@ impl SessionStore {
         settings: Option<UserAgentSettings>,
     ) -> Result<()> {
         let key = serde_json::to_string(&(repository, user)).expect("string tuple");
+        self.update_repository_settings(|next| {
+            if let Some(settings) = settings {
+                next.insert(key, settings);
+            } else {
+                next.remove(&key);
+            }
+        })
+    }
+
+    pub fn clear_repository_settings(&self, repository: &str) -> Result<()> {
+        self.update_repository_settings(|next| {
+            next.retain(|key, _| {
+                !matches!(serde_json::from_str::<(String, String)>(key), Ok((repo, _)) if repo == repository)
+            });
+        })
+    }
+
+    fn update_repository_settings(
+        &self,
+        update: impl FnOnce(&mut BTreeMap<String, UserAgentSettings>),
+    ) -> Result<()> {
         let mut all = self
             .repository_settings
             .lock()
             .expect("repository settings mutex poisoned");
         let mut next = all.clone();
-        if let Some(settings) = settings {
-            next.insert(key, settings);
-        } else {
-            next.remove(&key);
-        }
+        update(&mut next);
         let path = self.dir.join("repository-agent-settings.json");
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;

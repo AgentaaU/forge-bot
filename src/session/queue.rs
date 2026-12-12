@@ -787,6 +787,10 @@ impl Dispatcher {
             .set_repository_settings(repository, user, settings)
     }
 
+    pub fn clear_repository_settings(&self, repository: &str) -> Result<()> {
+        self.inner.sessions.clear_repository_settings(repository)
+    }
+
     pub fn repository_agent(&self, repository: &str, user: &str) -> Option<String> {
         self.repository_settings(repository, user)
             .and_then(|settings| settings.agent)
