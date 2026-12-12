@@ -17,7 +17,6 @@ use serde_json::json;
 
 use crate::agent::catalog::ModelCatalog;
 use crate::agent::{AgentRegistry, CODEX_EFFORT_LEVELS, EFFORT_LEVELS};
-use crate::auto_trigger::AutoTrigger;
 use crate::config::Config;
 use crate::error::BotError;
 use crate::forge::ForgeAdapter;
@@ -43,7 +42,6 @@ pub struct AppState {
     /// Android notification path depends on OS/browser state the server cannot
     /// see, so the page uploads its self-test here for the operator to read.
     diagnostics: Arc<Mutex<Option<serde_json::Value>>>,
-    auto: Arc<AutoTrigger>,
     model_catalogs: Arc<Mutex<ModelCatalogCache>>,
 }
 
@@ -54,14 +52,12 @@ impl AppState {
         agents: Arc<AgentRegistry>,
         dispatcher: Arc<Dispatcher>,
     ) -> Self {
-        let auto = Arc::new(AutoTrigger::new(&config));
         Self {
             config,
             adapters: Arc::new(adapters),
             agents,
             dispatcher,
             diagnostics: Arc::new(Mutex::new(None)),
-            auto,
             model_catalogs: Arc::new(Mutex::new(ModelCatalogCache::new())),
         }
     }
@@ -1565,6 +1561,7 @@ async fn receive(
     // A mentioned PR description already started a job for this delivery.
     if forge == "forgejo" && !handled_mention {
         match state
+            .dispatcher
             .auto
             .handle(
                 &state.config,

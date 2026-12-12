@@ -194,6 +194,20 @@ impl SessionStore {
         let user_settings = load_user_settings(&dir.join(USER_SETTINGS_FILE));
         let repository_settings = load_user_settings(&dir.join("repository-agent-settings.json"));
         let selection_path = dir.join(CONVERSATION_SELECTIONS_FILE);
+        // A selection write is serialized until rename consumes its staged
+        // file. Only an interrupted transaction has both files on restart.
+        // Ordinary queued jobs may have older choices and must never restore them.
+        for entry in std::fs::read_dir(dir.join("jobs"))? {
+            let staged = entry?.path();
+            if staged.extension().and_then(|ext| ext.to_str()) != Some("selection") {
+                continue;
+            }
+            if staged.with_extension("json").try_exists()? {
+                std::fs::rename(staged, &selection_path)?;
+            } else {
+                std::fs::remove_file(staged)?;
+            }
+        }
         let conversation_selections = match std::fs::read(&selection_path) {
             Ok(raw) => serde_json::from_slice(&raw)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
@@ -346,6 +360,25 @@ impl SessionStore {
         job: &mut Job,
         agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
     ) -> Result<()> {
+        self.resolve_selection(job, agent_supports_effort, false, |_| Ok(()))
+    }
+
+    pub(crate) fn accept_job(
+        &self,
+        job: &mut Job,
+        agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
+        checkpoint: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        self.resolve_selection(job, agent_supports_effort, true, checkpoint)
+    }
+
+    fn resolve_selection(
+        &self,
+        job: &mut Job,
+        agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
+        persist_job: bool,
+        checkpoint: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
         let key = Self::selection_key(&job.message, job.user_id.as_deref());
         let mut selections = self
             .conversation_selections
@@ -400,19 +433,77 @@ impl SessionStore {
             recovered_effort,
             effort_checked: true,
         };
-        if previous != Some(&selection) {
+        job.agent = selection.agent.clone();
+        job.mention.model = selection.model.clone();
+        job.mention.effort = job
+            .mention
+            .effort
+            .take()
+            .or_else(|| selection.effort.clone());
+        job.recovered_effort = selection.recovered_effort.clone();
+
+        let path = self.dir.join(CONVERSATION_SELECTIONS_FILE);
+        let staged = self.dir.join("jobs").join(format!("{}.selection", job.id));
+        let auto_key = job.auto_key.as_deref().filter(|_| persist_job);
+        let mut rollback = None;
+        let next = if previous != Some(&selection) {
+            // Prepare the previous snapshot before admission. A failed event
+            // checkpoint may mean there is no space left to write one.
+            if auto_key.is_some() && path.try_exists()? {
+                let mut backup = tempfile::NamedTempFile::new_in(&self.dir)?;
+                serde_json::to_writer_pretty(backup.as_file_mut(), &*selections)?;
+                rollback = Some(backup);
+            }
             let mut next = selections.clone();
-            next.insert(key, selection.clone());
-            let path = self.dir.join(CONVERSATION_SELECTIONS_FILE);
-            let tmp = path.with_extension("json.tmp");
+            next.insert(key, selection);
+            let tmp = if persist_job {
+                staged.clone()
+            } else {
+                path.with_extension("json.tmp")
+            };
             std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
-            std::fs::rename(tmp, path)?;
+            if persist_job && let Err(error) = self.save_job(job) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(error);
+            }
+            if let Err(error) = std::fs::rename(tmp, &path) {
+                if persist_job {
+                    self.remove_job(job.id)?;
+                }
+                return Err(error.into());
+            }
+            Some(next)
+        } else {
+            if persist_job {
+                self.save_job(job)?;
+            }
+            None
+        };
+
+        // Hold the selection lock through admission so no later mention can
+        // observe a rejected choice. Restore the disk snapshot on failure.
+        if let Some(key) = auto_key
+            && let Err(error) = checkpoint(key)
+        {
+            if next.is_some() {
+                // Re-arm crash recovery before restoring the old selection.
+                // Until job removal, a restart must still recover both files.
+                if let Some(backup) = rollback {
+                    std::fs::hard_link(&path, &staged)?;
+                    backup.persist(&path).map_err(|error| error.error)?;
+                } else {
+                    std::fs::rename(&path, &staged)?;
+                }
+            }
+            self.remove_job(job.id)?;
+            if next.is_some() {
+                let _ = std::fs::remove_file(staged);
+            }
+            return Err(error);
+        }
+        if let Some(next) = next {
             *selections = next;
         }
-        job.agent = selection.agent;
-        job.mention.model = selection.model;
-        job.mention.effort = job.mention.effort.take().or(selection.effort);
-        job.recovered_effort = selection.recovered_effort;
         Ok(())
     }
 
@@ -825,6 +916,7 @@ mod tests {
 
     fn job() -> Job {
         Job {
+            auto_key: None,
             recovered_effort: None,
             model_agent: None,
             configured_model_agent: None,
@@ -855,6 +947,118 @@ mod tests {
             created_at: Utc::now(),
             status_comment: None,
             waiting: false,
+        }
+    }
+
+    #[test]
+    fn interrupted_selection_publish_recovers_once_without_reverting_newer_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let path = dir.path().join(CONVERSATION_SELECTIONS_FILE);
+        let mut older = job();
+        older.mention.model = Some("older".into());
+        store
+            .accept_job(&mut older, |_| Ok(true), |_| Ok(()))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut current = job();
+        current.mention.model = Some("current".into());
+        store
+            .accept_job(&mut current, |_| Ok(true), |_| Ok(()))
+            .unwrap();
+        // Recreate the instant after job publication but before selection rename.
+        let staged = dir
+            .path()
+            .join("jobs")
+            .join(format!("{}.selection", current.id));
+        std::fs::rename(&path, &staged).unwrap();
+        std::fs::write(&path, before).unwrap();
+        drop(store);
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert!(!staged.exists());
+        let mut plain = job();
+        store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
+        assert_eq!(plain.mention.model.as_deref(), Some("current"));
+        let mut latest = job();
+        latest.mention.model = Some("latest".into());
+        store
+            .accept_job(&mut latest, |_| Ok(true), |_| Ok(()))
+            .unwrap();
+        store.remove_job(latest.id).unwrap();
+        drop(store);
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut plain = job();
+        store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
+        assert_eq!(plain.mention.model.as_deref(), Some("latest"));
+        assert_eq!(store.pending_jobs().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn failed_checkpoint_restores_existing_conversation_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut first = job();
+        first.mention.model = Some("original".into());
+        first.mention.effort = Some("high".into());
+        store.select_conversation(&mut first, |_| Ok(true)).unwrap();
+        let expected = store.conversation_selection(&first.message, None).unwrap();
+        let mut rejected = job();
+        rejected.auto_key = Some("ci:a/b:88:2".into());
+        rejected.mention.agent = Some("custom".into());
+        let result = store.accept_job(
+            &mut rejected,
+            |_| Ok(true),
+            |_| Err(std::io::Error::other("checkpoint failed").into()),
+        );
+        assert!(result.is_err());
+        let reopened = SessionStore::open(dir.path()).unwrap();
+        for store in [&store, &reopened] {
+            assert_eq!(
+                store.conversation_selection(&first.message, None).as_ref(),
+                Some(&expected)
+            );
+            assert!(store.pending_jobs().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_job_write_preserves_the_previous_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut first = job();
+        first.mention.model = Some("original".into());
+        store.select_conversation(&mut first, |_| Ok(true)).unwrap();
+        std::fs::remove_dir(dir.path().join("jobs")).unwrap();
+        let mut rejected = job();
+        rejected.mention.model = Some("rejected".into());
+        assert!(
+            store
+                .accept_job(&mut rejected, |_| Ok(true), |_| Ok(()))
+                .is_err()
+        );
+        let reopened = SessionStore::open(dir.path()).unwrap();
+        for store in [&store, &reopened] {
+            let mut next = job();
+            store.select_conversation(&mut next, |_| Ok(true)).unwrap();
+            assert_eq!(next.mention.model.as_deref(), Some("original"));
+            assert!(store.pending_jobs().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn qualified_link_uses_the_issue_repository_spelling() {
+        let mut issue = job();
+        issue.message.repository = "Org/My-Repo".into();
+        let mut pr = issue.clone();
+        pr.message.is_pull_request = true;
+        pr.message.number = Some(3);
+        for body in ["FIXES Org/My-Repo#2", "fixes org/my-repo#2"] {
+            pr.message.linked_issue = crate::forge::linked_issue_ref(body);
+            assert_eq!(issue.session_key(), pr.session_key());
+            assert_eq!(
+                issue.message.conversation_key(),
+                pr.message.conversation_key()
+            );
         }
     }
 

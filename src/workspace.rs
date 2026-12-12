@@ -664,25 +664,19 @@ fn visit_directories(
 }
 
 /// Name of the checkout directory for one message.
-fn workspace_dir_name(message: &ForgeMessage) -> String {
-    let owner = sanitize(message.owner());
-    let repo = sanitize(message.repo_name());
+pub(crate) fn workspace_dir_name(message: &ForgeMessage) -> String {
+    use sha2::{Digest, Sha256};
+    let project = hex::encode(Sha256::digest(message.repository.as_bytes()));
     // Linked PRs in this repository continue in the issue's checkout. A
     // cross-repository PR still needs its own repository's code and remote.
     let local_issue = message.linked_issue.as_ref().filter(|issue| {
-        message.is_pull_request
-            && issue
-                .repository
-                .as_deref()
-                .is_none_or(|repo| repo == message.repository)
+        message.is_pull_request && issue.repository_or(&message.repository) == message.repository
     });
     let number = local_issue.map(|issue| issue.number).or(message.number);
     let suffix = number
         .map(|n| format!("-{n}"))
         .unwrap_or_else(|| "-latest".to_owned());
     if message.forge == ForgeKind::GitLab {
-        use sha2::{Digest, Sha256};
-        let project = hex::encode(Sha256::digest(message.repository.as_bytes()));
         let kind = if message.is_pull_request && local_issue.is_none() {
             "mr"
         } else {
@@ -690,7 +684,7 @@ fn workspace_dir_name(message: &ForgeMessage) -> String {
         };
         format!("gitlab/{project}/{kind}{suffix}")
     } else {
-        format!("{owner}__{repo}{suffix}")
+        format!("{}__{project}{suffix}", message.forge)
     }
 }
 
@@ -1280,12 +1274,14 @@ mod tests {
             ..Default::default()
         });
         let path = manager.path_for(&msg(), None);
-        assert_eq!(path, PathBuf::from("/tmp/ws/Org__My-Repo-3"));
-        // An explicit user gets a private subdirectory; the legacy path is
-        // unchanged.
+        assert_eq!(
+            path,
+            PathBuf::from("/tmp/ws").join(workspace_dir_name(&msg()))
+        );
+        // An explicit user gets a private subdirectory.
         assert_eq!(
             manager.path_for(&msg(), Some("reviewer")),
-            PathBuf::from("/tmp/ws/reviewer/Org__My-Repo-3")
+            PathBuf::from("/tmp/ws/reviewer").join(workspace_dir_name(&msg()))
         );
     }
 
@@ -1343,10 +1339,13 @@ mod tests {
             number: 3,
         });
         assert_eq!(workspace_dir_name(&issue), workspace_dir_name(&pr));
-        pr.linked_issue.as_mut().unwrap().repository = Some(issue.repository.clone());
+        pr.linked_issue.as_mut().unwrap().repository = Some(issue.repository.to_ascii_lowercase());
         assert_eq!(workspace_dir_name(&issue), workspace_dir_name(&pr));
         pr.linked_issue.as_mut().unwrap().repository = Some("other/repo".into());
-        assert_eq!(workspace_dir_name(&pr), "Org__My-Repo-4");
+        assert_ne!(workspace_dir_name(&issue), workspace_dir_name(&pr));
+        let mut github = issue.clone();
+        github.forge = ForgeKind::GitHub;
+        assert_ne!(workspace_dir_name(&issue), workspace_dir_name(&github));
     }
 
     #[test]
@@ -1372,12 +1371,12 @@ mod tests {
         // is rooted in that account's home so it owns every path component.
         assert_eq!(
             manager.dir_for(&msg(), Some("agent"), Some("forge-bot")),
-            PathBuf::from("/home/agent/Org__My-Repo-3")
+            PathBuf::from("/home/agent").join(workspace_dir_name(&msg()))
         );
         // No `host_user` keeps the legacy root.
         assert_eq!(
             manager.dir_for(&msg(), None, None),
-            PathBuf::from("/tmp/ws/Org__My-Repo-3")
+            PathBuf::from("/tmp/ws").join(workspace_dir_name(&msg()))
         );
     }
 
@@ -1457,9 +1456,11 @@ mod tests {
             root: PathBuf::from("/tmp/ws"),
             ..Default::default()
         });
-        assert_eq!(
-            manager.path_for(&message, None),
-            PathBuf::from("/tmp/ws/Org__My-Repo-latest")
+        assert!(
+            manager
+                .path_for(&message, None)
+                .to_string_lossy()
+                .ends_with("-latest")
         );
     }
 

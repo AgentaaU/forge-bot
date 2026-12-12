@@ -103,7 +103,13 @@ impl KimiWireAgent {
     fn exec_spec(&self, request: &AgentRequest, context: &AgentContext) -> ExecSpec {
         let mut args = vec!["--wire".to_owned()];
         args.extend(self.config.args.iter().cloned());
-        crate::agent::command::remove_run_options(&mut args, context.explicit_model, None, None);
+        crate::agent::command::remove_run_options(
+            &mut args,
+            context.explicit_model,
+            true,
+            None,
+            None,
+        );
         // A per-user model is only added when the operator has not chosen one.
         if let Some(model) = context
             .model

@@ -399,6 +399,7 @@ fn apply_effort(
 pub(crate) fn remove_run_options(
     args: &mut Vec<String>,
     model: bool,
+    short_model: bool,
     effort: Option<EffortStyle>,
     mut at: Option<usize>,
 ) -> Option<usize> {
@@ -414,7 +415,7 @@ pub(crate) fn remove_run_options(
     if model {
         let mut index = 0;
         while index < args.len() {
-            let width = if args[index] == "--model" || args[index] == "-m" {
+            let width = if args[index] == "--model" || (short_model && args[index] == "-m") {
                 if index + 1 < args.len() { 2 } else { 1 }
             } else if args[index].starts_with("--model=") {
                 1
@@ -434,9 +435,9 @@ pub(crate) fn remove_run_options(
 /// Insert the addressed user's `--model <id>` unless the operator already
 /// configured one. `at` pins the insertion before a prompt-consuming flag
 /// (agy `--print`); `None` appends it just before the prompt.
-fn apply_model(args: &mut Vec<String>, model: Option<&str>, at: Option<usize>) {
+fn apply_model(args: &mut Vec<String>, model: Option<&str>, at: Option<usize>, short_model: bool) {
     if let Some(model) = model.map(str::trim).filter(|model| !model.is_empty())
-        && model_arg(args, false).is_none()
+        && model_arg(args, short_model).is_none()
     {
         let at = at.unwrap_or(args.len()).min(args.len());
         args.insert(at, model.to_owned());
@@ -714,9 +715,16 @@ impl Agent for CommandAgent {
             }
             None => args.extend(plan.args.iter().cloned()),
         }
-        // Replacing the base args drops the operator's own effort with them.
-        // Keep it, so the configured choice still wins over `/admin`.
+        // Resume replaces the base invocation. Restore operator choices before
+        // applying explicit conversation overrides and user defaults.
+        let short_model = matches!(self.name.as_str(), "codex" | "kimi");
         if plan.replace_base {
+            apply_model(
+                &mut args,
+                model_arg(&self.args, short_model).as_deref(),
+                None,
+                short_model,
+            );
             args.extend(self.operator_effort_args());
         }
 
@@ -726,10 +734,11 @@ impl Agent for CommandAgent {
         let model_at = remove_run_options(
             &mut args,
             context.explicit_model,
+            short_model,
             context.explicit_effort.then_some(self.effort).flatten(),
             self.model_at,
         );
-        apply_model(&mut args, context.model.as_deref(), model_at);
+        apply_model(&mut args, context.model.as_deref(), model_at, short_model);
         apply_effort(&mut args, context.effort.as_deref(), self.effort, model_at);
 
         *context
@@ -745,7 +754,7 @@ impl Agent for CommandAgent {
                 self.env.get("KIMI_CODE_HOME"),
                 &workspace,
             ),
-            _ => model_arg(&args, true),
+            _ => model_arg(&args, short_model),
         };
         *context.reported_model.lock().expect("model mutex poisoned") = configured_model.clone();
 
@@ -1046,11 +1055,12 @@ mod tests {
         let model_at = remove_run_options(
             &mut args,
             true,
+            true,
             Some(EffortStyle::Config("model_reasoning_effort")),
             Some(print_at),
         );
         assert_eq!(model_at, Some(1));
-        apply_model(&mut args, Some("gpt-6.1-sol"), model_at);
+        apply_model(&mut args, Some("gpt-6.1-sol"), model_at, false);
         apply_effort(
             &mut args,
             Some("high"),
@@ -1248,7 +1258,7 @@ mod tests {
             "--effort".into(),
             "low".into(),
         ];
-        apply_model(&mut args, Some("user-model"), None);
+        apply_model(&mut args, Some("user-model"), None, false);
         let style = EffortStyle::Flag("--effort");
         apply_effort(&mut args, Some("high"), Some(style), None);
         assert_eq!(model_arg(&args, true).as_deref(), Some("operator-model"));
@@ -1258,7 +1268,7 @@ mod tests {
     #[test]
     fn apply_model_appends_before_the_prompt_and_respects_an_explicit_choice() {
         let mut args = vec!["exec".to_owned()];
-        apply_model(&mut args, Some("gpt-fast"), None);
+        apply_model(&mut args, Some("gpt-fast"), None, false);
         assert_eq!(args, ["exec", "--model", "gpt-fast"]);
 
         // An operator-configured model is never overridden.
@@ -1267,7 +1277,7 @@ mod tests {
             "--model".to_owned(),
             "operator".to_owned(),
         ];
-        apply_model(&mut args, Some("gpt-fast"), None);
+        apply_model(&mut args, Some("gpt-fast"), None, false);
         assert_eq!(args, ["exec", "--model", "operator"]);
 
         // A pinned index keeps a prompt-consuming flag last (agy --print).
@@ -1275,7 +1285,7 @@ mod tests {
             "--dangerously-skip-permissions".to_owned(),
             "--print".to_owned(),
         ];
-        apply_model(&mut args, Some("gpt-fast"), Some(1));
+        apply_model(&mut args, Some("gpt-fast"), Some(1), false);
         assert_eq!(
             args,
             [
@@ -1288,8 +1298,8 @@ mod tests {
 
         // Nothing to apply is a no-op.
         let mut args = vec!["exec".to_owned()];
-        apply_model(&mut args, None, None);
-        apply_model(&mut args, Some("  "), None);
+        apply_model(&mut args, None, None, false);
+        apply_model(&mut args, Some("  "), None, false);
         assert_eq!(args, ["exec"]);
     }
 
@@ -1438,6 +1448,36 @@ mod tests {
             repository: "o/r".into(),
             issue_number: Some(1),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn python_module_is_not_a_model_option() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("runner.py"),
+            "import sys\nprint(' '.join(sys.argv[1:]))",
+        )
+        .unwrap();
+        let agent = CommandAgent::new("custom", "python3").args(["-m", "runner"]);
+        let request = AgentRequest {
+            location: "https://forge.invalid/o/r/issues/2".parse().unwrap(),
+            message: "go".into(),
+        };
+        for (model, explicit_model) in
+            [(None, false), (Some("user"), false), (Some("inline"), true)]
+        {
+            let context = AgentContext {
+                model: model.map(str::to_owned),
+                explicit_model,
+                ..context_for(dir.path())
+            };
+            let result = agent.run(&request, &context).await.unwrap();
+            assert!(result.success, "{result:?}");
+            assert_eq!(result.model.as_deref(), model);
+            if let Some(model) = model {
+                assert_eq!(result.summary.trim(), format!("--model {model}"));
+            }
         }
     }
 
@@ -1675,7 +1715,7 @@ if out:
             let log = dir.path().join("args.log");
             let store = Arc::new(SessionStore::load(dir.path()));
             let prompts = dir.path().join("prompts.jsonl");
-            let mut args = vec!["exec".to_owned()];
+            let mut args = vec!["exec".to_owned(), "--model".into(), "operator".into()];
             if let Some(effort) = &operator_effort {
                 args.extend(effort.clone());
             }
@@ -1689,6 +1729,7 @@ if out:
                 .env("FAKE_PROMPTS", prompts.display().to_string())
                 .env("CODEX_HOME", dir.path().display().to_string());
             let context = AgentContext {
+                model: Some("user-default".into()),
                 effort: Some("high".into()),
                 ..context_for(dir.path())
             };
@@ -1723,6 +1764,10 @@ if out:
                 None => (codex_high.to_owned(), codex_low),
             };
             for line in &lines {
+                assert!(
+                    line.contains("--model operator") && !line.contains("user-default"),
+                    "{line}"
+                );
                 assert!(line.contains(&expected), "{line}");
                 assert!(!line.contains(rejected), "{line}");
             }

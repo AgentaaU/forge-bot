@@ -37,7 +37,7 @@ pub(crate) struct AutoTrigger {
     seen: Mutex<Seen>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Seen {
     order: VecDeque<String>,
     keys: HashSet<String>,
@@ -55,11 +55,6 @@ impl Seen {
             }
         }
         true
-    }
-
-    fn remove(&mut self, key: &str) {
-        self.keys.remove(key);
-        self.order.retain(|entry| entry != key);
     }
 }
 
@@ -355,34 +350,22 @@ impl AutoTrigger {
 
     /// Record `key` as handled and persist the seen set. Returns `false` when
     /// the key was already handled.
-    fn remember(&self, key: &str) -> Result<bool> {
-        {
-            let mut seen = self.seen.lock().expect("auto-trigger state poisoned");
-            if !seen.insert(key.to_owned()) {
-                return Ok(false);
-            }
+    pub(crate) fn remember(&self, key: &str) -> Result<bool> {
+        let mut seen = self.seen.lock().expect("auto-trigger state poisoned");
+        if seen.keys.contains(key) {
+            return Ok(false);
         }
-        self.persist_seen()?;
-        Ok(true)
-    }
-
-    fn forget(&self, key: &str) {
-        self.seen
-            .lock()
-            .expect("auto-trigger state poisoned")
-            .remove(key);
-    }
-
-    fn persist_seen(&self) -> Result<()> {
-        let seen = self.seen.lock().expect("auto-trigger state poisoned");
+        let mut next = seen.clone();
+        next.insert(key.to_owned());
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec(&seen.order)?;
+        let bytes = serde_json::to_vec(&next.order)?;
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, &self.path)?;
-        Ok(())
+        *seen = next;
+        Ok(true)
     }
 
     async fn submit(
@@ -393,9 +376,6 @@ impl AutoTrigger {
         instruction: String,
         pr_author: &str,
     ) -> Result<usize> {
-        if !self.remember(&key)? {
-            return Ok(0);
-        }
         let mention = Mention {
             model: None,
             effort: None,
@@ -405,19 +385,13 @@ impl AutoTrigger {
         // An automatic trigger continues the thread's conversation, so it
         // reuses the adapter the thread last ran instead of the default.
         let agent = dispatcher.auto_trigger_agent(&message);
-        let result = dispatcher
-            .submit_auto(message, mention, &agent, pr_author)
-            .await;
-        match result {
-            Ok(_) => Ok(1),
-            Err(error) => {
-                self.forget(&key);
-                Err(error)
-            }
-        }
+        let accepted = dispatcher
+            .submit_auto(message, mention, &agent, pr_author, key)
+            .await?;
+        Ok(usize::from(accepted))
     }
 
-    fn is_seen(&self, key: &str) -> bool {
+    pub(crate) fn is_seen(&self, key: &str) -> bool {
         self.seen
             .lock()
             .expect("auto-trigger state poisoned")

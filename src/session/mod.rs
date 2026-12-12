@@ -27,6 +27,9 @@ pub use store::{RunRecord, Session, SessionStore, UserAgentSettings};
 /// One unit of work handed to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
+    /// Deduplication key for automatic events, including across recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_key: Option<String>,
     pub id: Uuid,
     pub message: ForgeMessage,
     pub mention: Mention,

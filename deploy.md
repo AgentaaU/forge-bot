@@ -152,7 +152,7 @@ token only grants forge access; it does not authenticate a model provider.
 
 Each run is isolated by identity: the addressed user's `token` is used for the
 agent environment and gateway replies, the checkout is rooted in the addressed
-user's `host_user` home (`<home>/<owner__repo-number>`), and
+user's `host_user` home (for example, `<home>/forgejo__<repository-hash>-<number>`), and
 job/session/backend-session keys are
 namespaced by `user_id`. Set a `token` on every non-default user; the default
 user falls back to the global `[forgejo] token`. `agent_model` applies only to

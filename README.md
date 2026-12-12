@@ -333,7 +333,7 @@ Every operation for a run uses the addressed user's identity:
   polling use that user's `token`. A non-default user never falls back to the
   legacy `[forgejo].token`, so `@forge-reviewer` replies as the reviewer.
 * **Workspace**: the checkout lives directly in the `host_user`'s home
-  (`<home>/<owner__repo-number>`), so users never share a working tree and the
+  (for example, `<home>/forgejo__<repository-hash>-<number>`), so users never share a working tree and the
   dropped-privilege process creates and owns the directories it writes. The
   gateway never creates or changes ownership of workspace paths as root.
 * **Session**: job, thread and backend-session keys are prefixed with the

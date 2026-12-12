@@ -223,6 +223,9 @@ impl TokenUsage {
 /// What an agent reports back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentOutcome {
+    /// Replaying the instruction could duplicate side effects.
+    #[serde(default)]
+    pub replay_unsafe: bool,
     pub success: bool,
     pub summary: String,
     pub duration: Duration,
@@ -239,6 +242,7 @@ pub struct AgentOutcome {
 impl AgentOutcome {
     pub fn success(summary: impl Into<String>, duration: Duration) -> Self {
         Self {
+            replay_unsafe: false,
             success: true,
             summary: summary.into(),
             duration,
@@ -250,6 +254,7 @@ impl AgentOutcome {
 
     pub fn failure(summary: impl Into<String>, duration: Duration) -> Self {
         Self {
+            replay_unsafe: false,
             success: false,
             summary: summary.into(),
             duration,

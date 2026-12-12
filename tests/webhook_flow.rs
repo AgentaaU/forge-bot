@@ -292,10 +292,19 @@ async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     let dir2 = tempfile::tempdir().unwrap();
-    let enabled = harness_with(dir2.path(), |config| {
+    let configure = |config: &mut Config| {
         config.forges.forgejo.as_mut().unwrap().base_url = url.clone();
         config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    });
+    };
+    let unavailable = harness_with(dir2.path(), configure);
+    std::fs::remove_dir(dir2.path().join("jobs")).unwrap();
+    let failed = unavailable
+        .app
+        .oneshot(signed_request("action_run_failure", &payload))
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    let enabled = harness_with(dir2.path(), configure);
     assert_eq!(
         accepted(&enabled.app, "action_run_failure", &payload).await,
         1
@@ -3044,6 +3053,7 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
         );
     });
     let mut job = Job {
+        auto_key: None,
         recovered_effort: None,
         model_agent: None,
         configured_model_agent: None,

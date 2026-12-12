@@ -21,7 +21,7 @@ use crate::agent::capacity::is_capacity_limited;
 use crate::agent::{
     Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, UnavailableReason,
 };
-use crate::auto_trigger::AUTO_TRIGGER_AUTHOR;
+use crate::auto_trigger::{AUTO_TRIGGER_AUTHOR, AutoTrigger};
 use crate::config::Config;
 use crate::error::{BotError, Result};
 use crate::executor::Executor;
@@ -38,6 +38,7 @@ use crate::workspace::WorkspaceManager;
 
 /// Routes jobs from webhooks to agents.
 pub struct Dispatcher {
+    pub(crate) auto: AutoTrigger,
     inner: Arc<Inner>,
 }
 
@@ -239,6 +240,7 @@ impl Dispatcher {
             waiting_jobs: AtomicUsize::new(0),
         });
 
+        let auto = AutoTrigger::new(&config);
         // Start the consumer before feeding persisted jobs. Recovery can exceed
         // the bounded channel capacity, so await space instead of dropping jobs.
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -248,8 +250,12 @@ impl Dispatcher {
                 Ok(jobs) if !jobs.is_empty() => {
                     {
                         let mut accepted = inner.accepted.lock().expect("delivery mutex poisoned");
-                        for job in jobs.iter().filter(|job| !is_auto_trigger(&job.message)) {
-                            accepted.insert(&delivery_key(&job.message));
+                        for job in &jobs {
+                            if let Some(key) = &job.auto_key {
+                                auto.remember(key)?;
+                            } else if !is_auto_trigger(&job.message) {
+                                accepted.insert(&delivery_key(&job.message));
+                            }
                         }
                     }
                     tracing::info!(count = jobs.len(), "recovering pending jobs");
@@ -286,7 +292,7 @@ impl Dispatcher {
             tokio::spawn(workspace_eviction_loop(inner.clone()));
         }
 
-        Ok(Arc::new(Self { inner }))
+        Ok(Arc::new(Self { inner, auto }))
     }
 
     /// Authorize and enqueue a delivery. A recently accepted duplicate returns `None`.
@@ -315,7 +321,8 @@ impl Dispatcher {
             .policy
             .authorize_with_agent(&message, author_is_agent)?;
         let key = delivery_key(&message);
-        self.enqueue(message, mention, agent_name, Some(key)).await
+        self.enqueue(message, mention, agent_name, Some(key), None)
+            .await
     }
 
     pub(crate) fn auto_authorized(&self, repo: &str, pr_author: &str) -> bool {
@@ -329,12 +336,15 @@ impl Dispatcher {
         mention: Mention,
         agent_name: &str,
         pr_author: &str,
-    ) -> Result<()> {
+        key: String,
+    ) -> Result<bool> {
         self.inner
             .policy
             .authorize_auto(&message.repository, pr_author)?;
-        self.enqueue(message, mention, agent_name, None).await?;
-        Ok(())
+        Ok(self
+            .enqueue(message, mention, agent_name, None, Some(key))
+            .await?
+            .is_some())
     }
 
     async fn enqueue(
@@ -343,6 +353,7 @@ impl Dispatcher {
         mention: Mention,
         agent_name: &str,
         delivery: Option<String>,
+        auto_key: Option<String>,
     ) -> Result<Option<Uuid>> {
         let user = self.inner.recipient_for(&message);
         let override_agent = self.repository_agent(&message.repository, &user.id);
@@ -371,6 +382,7 @@ impl Dispatcher {
             .clone()
             .unwrap_or_else(|| self.inner.agents.default_name());
         let mut job = Job {
+            auto_key,
             recovered_effort: None,
             configured_model_agent: Some(configured_agent),
             model_agent: Some(
@@ -404,16 +416,25 @@ impl Dispatcher {
             if delivery.as_ref().is_some_and(|key| accepted.contains(key)) {
                 return Ok(None);
             }
-            let saved = self
-                .inner
-                .sessions
-                .select_conversation(&mut job, |name| {
+            // Serialize the check and durable acceptance with other deliveries.
+            // No reservation survives cancellation while awaiting queue space.
+            if job
+                .auto_key
+                .as_ref()
+                .is_some_and(|key| self.auto.is_seen(key))
+            {
+                return Ok(None);
+            }
+            let saved = self.inner.sessions.accept_job(
+                &mut job,
+                |name| {
                     self.inner
                         .agents
                         .get(name)
                         .map(|agent| agent.supports_effort())
-                })
-                .and_then(|()| self.inner.sessions.save_job(&job));
+                },
+                |key| self.auto.remember(key).map(|_| ()),
+            );
             if saved.is_ok()
                 && let Some(key) = delivery
             {
@@ -1904,12 +1925,16 @@ impl Inner {
                     .mark_unavailable_with_reason(name, cooldown, reason.clone());
                 unavailable_hits += 1;
                 tracing::warn!(job = %job.id, agent = %name, summary = %outcome.summary, "agent hit a capacity limit");
-                last_outcome = Some(outcome);
                 previous_reason = Some(reason);
+                if outcome.replay_unsafe {
+                    last_outcome = Some(outcome);
+                    break;
+                }
+                last_outcome = Some(outcome);
                 continue;
             }
 
-            if !outcome.success && index + 1 < candidates.len() {
+            if !outcome.success && !outcome.replay_unsafe && index + 1 < candidates.len() {
                 // The agent never processed the message (non-zero exit, spawn
                 // error, ...). Hand the job to the next candidate exactly like
                 // a capacity hit, so a broken adapter cannot leave the thread
@@ -1948,6 +1973,7 @@ impl Inner {
         // itself.
         if self.config.capacity.fallback
             && job.mention.model.is_none()
+            && !outcome.replay_unsafe
             && unavailable_hits == candidates.len()
         {
             self.finish_no_agent(&key, &job, &failures).await;
@@ -2560,6 +2586,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher = dispatcher_for(test_config(dir.path()), dir.path());
         let job = Job {
+            auto_key: None,
             recovered_effort: None,
             id: Uuid::new_v4(),
             message: message("o/r"),
@@ -2876,6 +2903,7 @@ mod tests {
         // earlier human mention with `--agent=custom` would have.
         let user = dispatcher.inner.recipient_for(&auto);
         let job = Job {
+            auto_key: None,
             recovered_effort: None,
             model_agent: None,
             configured_model_agent: None,
@@ -2903,6 +2931,7 @@ mod tests {
         removed.number = Some(2);
         let user = dispatcher.inner.recipient_for(&removed);
         let job = Job {
+            auto_key: None,
             recovered_effort: None,
             model_agent: None,
             configured_model_agent: None,
@@ -3241,6 +3270,7 @@ mod tests {
     #[test]
     fn permission_failure_is_user_facing() {
         let job = Job {
+            auto_key: None,
             recovered_effort: None,
             model_agent: None,
             configured_model_agent: None,
@@ -3617,6 +3647,7 @@ mod tests {
         assert_eq!(steering.runs(), 1);
 
         let mut settings_job = Job {
+            auto_key: None,
             recovered_effort: None,
             model_agent: Some("steering".into()),
             configured_model_agent: Some("steering".into()),
@@ -3818,6 +3849,66 @@ mod tests {
         assert_eq!(steering.steers(), vec!["second".to_owned()]);
     }
 
+    #[tokio::test]
+    async fn failed_auto_checkpoint_preserves_routing_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.policy.allow_all = true;
+        config.policy.auto_allowed_repos = vec!["o/r".into()];
+        config.policy.auto_allowed_pr_authors = vec!["trusted".into()];
+        config.users.get_mut("default").unwrap().agent = Some("codex".into());
+        config.agent_sequence = vec!["custom".into()];
+        config.agents.overrides.insert(
+            "custom".into(),
+            crate::config::AgentConfig {
+                command: Some("cat".into()),
+                ..Default::default()
+            },
+        );
+        let dispatcher = dispatcher_for(config.clone(), dir.path());
+        let mut plain = message("o/r");
+        plain.is_pull_request = true;
+        plain.body = "@agent go".into();
+        let mut event = plain.clone();
+        event.author = AUTO_TRIGGER_AUTHOR.into();
+        event.event = "action_run_failure".into();
+        event.comment_id = None;
+        let check = |dispatcher: &Dispatcher| {
+            assert_eq!(dispatcher.route(&plain).unwrap().unwrap().1, "codex");
+            assert!(
+                dispatcher
+                    .inner
+                    .sessions
+                    .conversation_selection(&plain, Some("default"))
+                    .is_none()
+            );
+            assert!(dispatcher.inner.sessions.pending_jobs().unwrap().is_empty());
+            assert!(dispatcher.sessions().is_empty());
+            assert!(!dispatcher.auto.is_seen("ci:o/r:88:1"));
+        };
+        check(&dispatcher);
+        let agent = dispatcher.auto_trigger_agent(&event);
+        assert_eq!(agent, "custom");
+        let blocked = dir.path().join("auto-triggers.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let mention = Mention {
+            model: None,
+            effort: None,
+            agent: None,
+            message: "repair".into(),
+        };
+        assert!(
+            dispatcher
+                .submit_auto(event, mention, &agent, "trusted", "ci:o/r:88:1".into())
+                .await
+                .is_err()
+        );
+        check(&dispatcher);
+        std::fs::remove_dir(blocked).unwrap();
+        drop(dispatcher);
+        check(&dispatcher_for(config, dir.path()));
+    }
+
     /// An automatic trigger merged into a live run names its origin, so the
     /// thread can tell it apart from a human follow-up.
     #[tokio::test]
@@ -3873,9 +3964,26 @@ mod tests {
             agent: Some("steering".into()),
             message: "first".into(),
         };
+        let blocked = dir.path().join("auto-triggers.json.tmp");
         if fresh_auto {
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(
+                dispatcher
+                    .submit_auto(
+                        first.clone(),
+                        mention.clone(),
+                        "steering",
+                        "trusted",
+                        "initial".into()
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(sessions.pending_jobs().unwrap().is_empty());
+            assert!(!dispatcher.auto.is_seen("initial"));
+            std::fs::remove_dir(&blocked).unwrap();
             dispatcher
-                .submit_auto(first, mention, "steering", "trusted")
+                .submit_auto(first, mention, "steering", "trusted", "initial".into())
                 .await
                 .unwrap();
         } else {
@@ -3898,22 +4006,37 @@ mod tests {
         auto.location = Url::parse("http://forge.local/o/r/pulls/1").unwrap();
         auto.comment_id = None;
         auto.location.set_fragment(None);
+        let resolve = Mention {
+            model: None,
+            effort: None,
+            agent: Some("steering".into()),
+            message: "resolve".into(),
+        };
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(
+            dispatcher
+                .submit_auto(
+                    auto.clone(),
+                    resolve.clone(),
+                    "steering",
+                    "trusted",
+                    "event".into()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(sessions.pending_jobs().unwrap().len(), 1);
+        assert!(!dispatcher.auto.is_seen("event"));
+        std::fs::remove_dir(&blocked).unwrap();
         dispatcher
-            .submit_auto(
-                auto,
-                Mention {
-                    model: None,
-                    effort: None,
-                    agent: Some("steering".into()),
-                    message: "resolve".into(),
-                },
-                "steering",
-                "trusted",
-            )
+            .submit_auto(auto, resolve, "steering", "trusted", "event".into())
             .await
             .unwrap();
 
         wait_for_drain(&sessions).await;
+        let restarted = AutoTrigger::new(&config);
+        assert!(restarted.is_seen("event"));
+        assert_eq!(restarted.is_seen("initial"), fresh_auto);
 
         assert_eq!(
             *steering.recipients.lock().unwrap(),
@@ -3949,6 +4072,7 @@ mod tests {
     #[test]
     fn merged_notice_names_the_trigger() {
         let auto_job = |event: &str| Job {
+            auto_key: None,
             recovered_effort: None,
             model_agent: None,
             configured_model_agent: None,
@@ -4028,6 +4152,7 @@ mod tests {
         .unwrap();
 
         let job = Job {
+            auto_key: None,
             recovered_effort: None,
             model_agent: None,
             configured_model_agent: None,
@@ -4670,6 +4795,7 @@ mod tests {
                 }
                 for (number, agent) in [(1, "secondary"), (2, "primary")] {
                     let pending = Job {
+                        auto_key: None,
                         recovered_effort: None,
                         id: Uuid::new_v4(),
                         message: message_at("o/r", number),
@@ -4771,6 +4897,7 @@ mod tests {
         // the shape produced before effort inheritance had a source marker.
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let seed = Job {
+            auto_key: None,
             recovered_effort: None,
             model_agent: Some("recorder".into()),
             configured_model_agent: Some("recorder".into()),
@@ -5495,6 +5622,7 @@ mod tests {
                 .set_user_settings("default", UserAgentSettings::default())
                 .unwrap();
             let pending = Job {
+                auto_key: None,
                 recovered_effort: None,
                 id: Uuid::new_v4(),
                 message: message("o/r"),
@@ -5717,7 +5845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_turn_start_error_preserves_model_without_leaking_to_fallback() {
+    async fn codex_fallback_respects_tool_execution_and_preserves_model() {
         struct FakeCodex(crate::agent::codex_app_server::CodexAppServerAgent);
 
         #[async_trait::async_trait]
@@ -5735,11 +5863,19 @@ mod tests {
             }
         }
 
-        for fallback in [false, true] {
+        for (fallback, tool, capacity) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let mut config = test_config(dir.path());
             config.policy.allow_all = true;
             config.capacity.fallback = fallback;
+            if capacity {
+                config.capacity.markers = vec!["stream disconnected".into()];
+            }
             config.agent_sequence = vec!["codex".into(), "secondary".into()];
             config.agents.overrides.insert(
                 "secondary".into(),
@@ -5759,7 +5895,15 @@ mod tests {
                     )
                     .into(),
                 ),
-                env: [("FAKE_CODEX_FAIL_TURN".into(), "1".into())].into(),
+                env: if tool {
+                    [
+                        ("FAKE_CODEX_TRANSPORT_FAILURES".into(), "1".into()),
+                        ("FAKE_CODEX_TOOL_STARTED".into(), "1".into()),
+                    ]
+                    .into()
+                } else {
+                    [("FAKE_CODEX_FAIL_TURN".into(), "1".into())].into()
+                },
                 ..Default::default()
             };
             let adapter = crate::agent::codex_app_server::CodexAppServerAgent::new(
@@ -5768,11 +5912,12 @@ mod tests {
             );
             registry.insert_for_test("codex", Arc::new(FakeCodex(adapter)));
             let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let api = Arc::new(RecordingForgeApi::default());
             let dispatcher = Dispatcher::new(
                 config.clone(),
                 Arc::new(registry),
                 sessions.clone(),
-                Arc::new(NoopForgeApi),
+                api.clone(),
                 Policy::new(&config.policy),
             )
             .unwrap();
@@ -5796,7 +5941,18 @@ mod tests {
                 .get(&SessionStore::key(&message("o/r"), Some("default")))
                 .unwrap();
             let run = session.runs.last().unwrap();
-            if fallback {
+            if capacity {
+                assert!(
+                    api.comments()
+                        .iter()
+                        .any(|(_, text)| text.contains("reached a capacity limit"))
+                );
+                assert_eq!(
+                    dispatcher.inner.agents.unavailable_reason("codex"),
+                    Some(UnavailableReason::CapacityLimit)
+                );
+            }
+            if fallback && !tool {
                 assert_eq!(run.agent, "secondary");
                 assert_eq!(run.success, Some(true));
                 assert!(run.summary.as_deref().unwrap().contains("fallback-reply"));
@@ -5807,14 +5963,89 @@ mod tests {
             } else {
                 assert_eq!(run.agent, "codex");
                 assert_eq!(run.success, Some(false));
-                assert!(
-                    run.summary
-                        .as_deref()
-                        .unwrap()
-                        .contains("turn start failed")
-                );
+                assert!(run.summary.as_deref().unwrap().contains(if tool {
+                    "stream disconnected"
+                } else {
+                    "turn start failed"
+                }));
                 assert_eq!(run.model.as_deref(), Some("codex-default"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_queues_a_steer_rejected_after_settlement_exactly_once() {
+        check_terminal_steer("settlement").await;
+    }
+
+    #[tokio::test]
+    async fn pi_drains_rejected_steers_on_prompt_errors() {
+        for terminal in ["capacity", "retry_start", "retry_end", "prompt"] {
+            check_terminal_steer(terminal).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_does_not_replay_an_unconfirmed_steer_on_disconnect() {
+        check_terminal_steer("disconnect").await;
+    }
+
+    async fn check_terminal_steer(terminal: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.policy.allow_all = true;
+        config.capacity.fallback = false;
+        config.pi_rpc.command =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_pi_rpc.py").into();
+        config.pi_rpc.timeout_secs = 5;
+        let log = dir.path().join("prompts");
+        config
+            .pi_rpc
+            .env
+            .insert("FAKE_PI_WAIT_FOR_STEER".into(), "1".into());
+        config
+            .pi_rpc
+            .env
+            .insert("FAKE_PI_PROMPT_LOG".into(), log.display().to_string());
+        if terminal != "settlement" {
+            config
+                .pi_rpc
+                .env
+                .insert("FAKE_PI_TERMINAL_ON_STEER".into(), terminal.into());
+        }
+        let dispatcher = dispatcher_for(config, dir.path());
+        let sessions = &dispatcher.inner.sessions;
+        let follow_up = format!("reject this steer after {terminal}");
+        for text in ["go", &follow_up] {
+            dispatcher
+                .submit(
+                    message("o/r"),
+                    Mention {
+                        model: None,
+                        effort: None,
+                        agent: Some("pi-rpc".into()),
+                        message: text.into(),
+                    },
+                    "pi-rpc",
+                )
+                .await
+                .unwrap();
+            wait_for_log(&log, "received").await;
+        }
+        wait_for_drain(sessions).await;
+        let session = sessions
+            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .unwrap();
+        let expected = if terminal == "disconnect" { 1 } else { 2 };
+        assert_eq!(session.runs.len(), expected, "{terminal}");
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap().lines().count(),
+            expected,
+            "{terminal}"
+        );
+        assert_eq!(session.runs[0].success, Some(terminal == "settlement"));
+        if expected == 2 {
+            assert_eq!(session.runs[1].success, Some(true));
         }
     }
 
@@ -7287,7 +7518,12 @@ echo "end:$token" >> "$AGENT_LOG"
         assert_eq!(contexts[0].0, "o/r");
         assert_eq!(contexts[1].0, "other/repo");
         assert!(
-            contexts[1].1.ends_with("other__repo-4"),
+            contexts[1]
+                .1
+                .ends_with(&crate::workspace::workspace_dir_name(&ForgeMessage {
+                    number: Some(4),
+                    ..message("other/repo")
+                })),
             "the PR needs its own checkout, got {}",
             contexts[1].1
         );
@@ -7756,6 +7992,7 @@ echo "end:$token" >> "$AGENT_LOG"
 
         for (number, token) in [(1, "TOKEN_A"), (2, "TOKEN_B"), (3, "TOKEN_C")] {
             let job = Job {
+                auto_key: Some(format!("ci:o/r:88:{number}")),
                 recovered_effort: None,
                 model_agent: None,
                 configured_model_agent: None,
@@ -7786,6 +8023,10 @@ echo "end:$token" >> "$AGENT_LOG"
         .unwrap();
 
         wait_for_log(&log, "start:TOKEN_A").await;
+        // A crash after saving the job but before checkpointing dedupe state
+        // must not allow a second delivery to start the same work.
+        assert!(dispatcher.auto.is_seen("ci:o/r:88:1"));
+        assert!(AutoTrigger::new(&config).is_seen("ci:o/r:88:1"));
         assert_eq!(
             dispatcher.capacity(),
             Capacity {
@@ -8184,6 +8425,7 @@ echo "end:$token" >> "$AGENT_LOG"
                     },
                     "gate",
                     author,
+                    "event".into(),
                 )
                 .await;
             assert!(matches!(result, Err(BotError::Unauthorized(_))));
@@ -8206,6 +8448,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 },
                 "gate",
                 "trusted",
+                "event".into(),
             )
             .await
             .unwrap();
@@ -8266,6 +8509,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 },
                 "gate",
                 "trusted",
+                "event".into(),
             )
             .await
             .unwrap();
@@ -8335,6 +8579,7 @@ echo "end:$token" >> "$AGENT_LOG"
         // restart with a job still in flight would.
         for (index, token) in ["TOKEN_A", "TOKEN_B"].into_iter().enumerate() {
             let mut job = Job {
+                auto_key: None,
                 recovered_effort: None,
                 model_agent: None,
                 configured_model_agent: None,
@@ -8473,10 +8718,11 @@ echo "end:$token" >> "$AGENT_LOG"
         fs::create_dir_all(&account_home).unwrap();
         fs::create_dir(dir.path().join("home")).unwrap();
         std::os::unix::fs::symlink(&account_home, dir.path().join("home/agent")).unwrap();
+        let checkout = crate::workspace::workspace_dir_name(&message("o/r"));
         let kept = [
-            root.join("o__r-1"),
-            root.join("default/o__r-1"),
-            account_home.join("o__r-1"),
+            root.join(&checkout),
+            root.join("default").join(&checkout),
+            account_home.join(&checkout),
         ];
         let stale = root.join("o__r-2");
         let old = SystemTime::now() - Duration::from_secs(600);
@@ -8514,6 +8760,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 created_at: Utc::now(),
                 status_comment: None,
                 waiting: true,
+                auto_key: None,
                 recovered_effort: None,
                 configured_model_agent: None,
                 model_agent: None,

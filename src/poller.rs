@@ -223,38 +223,51 @@ impl Poller {
         let limit = self.config.poller.page_limit.max(1);
         let url = format!("{base}/api/v1/repos/{repo}/issues/comments");
 
-        let mut request = self
-            .client
-            .get(&url)
-            .query(&[("limit", limit.to_string()), ("since", since)]);
-        if let Some(token) = token {
-            request = request.header("Authorization", format!("token {token}"));
-        }
+        // Forgejo can impose a lower page size than the requested limit.
+        // Stop on an empty page or when a server repeats previously seen IDs.
+        let mut comments = std::collections::BTreeMap::new();
+        for page in 1usize.. {
+            let mut request = self.client.get(&url).query(&[
+                ("limit", limit.to_string()),
+                ("since", since.clone()),
+                ("page", page.to_string()),
+            ]);
+            if let Some(token) = token {
+                request = request.header("Authorization", format!("token {token}"));
+            }
 
-        let response = request.send().await?;
-        let status = response.status();
-        // Repositories the token cannot read are expected when scanning the
-        // whole instance; skip them quietly.
-        if matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-                | reqwest::StatusCode::NOT_FOUND
-        ) {
-            tracing::debug!(repo, %status, "skipping inaccessible repository");
-            return Ok(());
+            let response = request.send().await?;
+            let status = response.status();
+            // Repositories the token cannot read are expected when scanning the
+            // whole instance; skip them quietly.
+            if matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED
+                    | reqwest::StatusCode::FORBIDDEN
+                    | reqwest::StatusCode::NOT_FOUND
+            ) {
+                tracing::debug!(repo, %status, "skipping inaccessible repository");
+                return Ok(());
+            }
+            if !status.is_success() {
+                return Err(BotError::ForgeApi(format!(
+                    "comments query returned {status}"
+                )));
+            }
+            let batch: Vec<Value> = response.json().await?;
+            let before = comments.len();
+            for comment in batch {
+                if let Some(id) = comment["id"].as_i64() {
+                    comments.insert(id, comment);
+                }
+            }
+            if comments.len() == before {
+                break;
+            }
         }
-        if !status.is_success() {
-            return Err(BotError::ForgeApi(format!(
-                "comments query returned {status}"
-            )));
-        }
-        let mut comments: Vec<Value> = response.json().await?;
-        comments.sort_by_key(|comment| comment["id"].as_i64().unwrap_or_default());
 
         let mut cursor = self.cursor(repo);
-        for comment in comments {
-            let id = comment["id"].as_i64().unwrap_or_default();
+        for (id, comment) in comments {
             if id <= cursor.last_id {
                 continue;
             }
@@ -1921,6 +1934,40 @@ mod tests {
                 .iter()
                 .any(|request| request.contains("/repos/o/ok/issues/comments"))
         );
+    }
+
+    #[tokio::test]
+    async fn comment_pages_share_a_cursor_and_are_sorted_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(MockState::default());
+        for (page, body) in [
+            Value::Array((1..=50).map(|id| comment(id, "old", "alice")).collect()),
+            json!([comment(52, "later", "alice")]),
+            json!([comment(51, "@shylock-bot --agent=custom go", "alice")]),
+            json!([comment(51, "@shylock-bot --agent=custom go", "alice")]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state.pages.lock().unwrap().insert(
+                format!("/api/v1/repos/o/r/issues/comments?page={}", page + 1),
+                MockReply::Json(body),
+            );
+        }
+        let base = start_mock(state.clone()).await;
+        let mut config = test_config(dir.path(), &base);
+        config.poller.page_limit = 100;
+        let (poller, sessions) = build_poller(config);
+        poller.poll_repo(&base, None, "o/r").await.unwrap();
+        assert_eq!(poller.cursor("o/r").last_id, 52);
+        assert_eq!(state.requests.lock().unwrap().len(), 4);
+        for _ in 0..200 {
+            if sessions.get("user:default:forgejo:o/r:issue:3").is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("missed mention behind full page");
     }
 
     #[tokio::test]

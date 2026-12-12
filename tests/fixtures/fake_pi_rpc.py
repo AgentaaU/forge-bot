@@ -78,6 +78,7 @@ def emit_usage():
     )
 
 
+terminal = os.environ.get("FAKE_PI_TERMINAL_ON_STEER")
 waiting = False
 prompt_count = 0
 event_batches = json.loads(os.environ.get("FAKE_PI_EVENT_BATCHES", "null"))
@@ -92,15 +93,17 @@ for line in sys.stdin:
     kind = message.get("type")
     request_id = message.get("id")
     if kind == "prompt":
+        prompt_id = request_id
         if prompt_log:
-            with open(prompt_log, "w") as handle:
-                handle.write("received")
+            with open(prompt_log, "a") as handle:
+                handle.write("received\n")
         log_session()
         time.sleep(delay)
-        print(
-            json.dumps({"type": "response", "id": request_id, "success": True}),
-            flush=True,
-        )
+        if terminal != "prompt" or "reject this steer after" in message.get("message", ""):
+            print(
+                json.dumps({"type": "response", "id": request_id, "success": True}),
+                flush=True,
+            )
         if stream_text:
             print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": stream_text}}), flush=True)
         if event_batches:
@@ -111,13 +114,36 @@ for line in sys.stdin:
         elif os.environ.get("FAKE_PI_EVENTS"):
             for event in json.loads(os.environ["FAKE_PI_EVENTS"]):
                 print(json.dumps(event), flush=True)
-        elif wait_for_steer:
+        elif wait_for_steer and "reject this steer after" not in message.get("message", ""):
             waiting = True
         else:
             emit_usage()
             print(json.dumps({"type": "agent_settled"}), flush=True)
     elif kind in ("steer", "follow_up"):
         text = message.get("message", "")
+        if terminal:
+            limit = "You have hit your usage limit"
+            events = {
+                "capacity": {"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "error", "errorMessage": limit}},
+                "retry_start": {"type": "auto_retry_start", "errorMessage": limit},
+                "retry_end": {"type": "auto_retry_end", "success": False, "finalError": limit},
+                "prompt": {"type": "response", "id": prompt_id, "success": False,
+                           "error": "prompt rejected"},
+            }
+            if terminal == "disconnect":
+                print(json.dumps(events["capacity"]), flush=True)
+                sys.exit(0)
+            rejection = {"type": "response", "id": request_id, "success": False}
+            print(json.dumps(events[terminal]) + "\n" + json.dumps(rejection), flush=True)
+            continue
+        if "reject this steer" in text:
+            if "after settlement" in text:
+                waiting = False
+                print(json.dumps({"type": "agent_settled"}), flush=True)
+            print(json.dumps({"type": "response", "id": "unrelated", "success": True}), flush=True)
+            print(json.dumps({"type": "response", "id": message["id"], "success": False}), flush=True)
+            continue
         if steer_log:
             with open(steer_log, "a") as handle:
                 handle.write(f"{kind}:{text}\n")
@@ -125,7 +151,7 @@ for line in sys.stdin:
             with open(result_path, "w") as handle:
                 handle.write(text)
         print(
-            json.dumps({"type": "response", "command": kind, "success": True}),
+            json.dumps({"type": "response", "id": message.get("id"), "command": kind, "success": True}),
             flush=True,
         )
         if waiting:
@@ -148,6 +174,9 @@ for line in sys.stdin:
             flush=True,
         )
     elif kind == "get_state":
+        gate = os.environ.get("FAKE_PI_STATE_GATE")
+        while gate and not os.path.exists(gate):
+            time.sleep(0.01)
         print(json.dumps({"type": "response", "id": request_id, "success": True,
                           "data": {"model": {"provider": "test", "id": "fake-pi"},
                                    "thinkingLevel": "medium",

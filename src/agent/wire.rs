@@ -353,21 +353,40 @@ impl WireProcess {
     /// attach. Waiting on this method instead makes a process that dies
     /// mid-turn fail promptly rather than hanging a conversation forever.
     pub async fn next_event(&self, events: &mut broadcast::Receiver<Value>) -> Option<Value> {
+        self.next_event_tracking_loss(events, &mut false).await
+    }
+
+    /// Once a receiver lags, the missing events could include a tool start.
+    pub async fn next_event_tracking_loss(
+        &self,
+        events: &mut broadcast::Receiver<Value>,
+        lost: &mut bool,
+    ) -> Option<Value> {
+        let mut closed = self.closed.subscribe();
         loop {
-            let mut closed = self.closed.subscribe();
-            if *closed.borrow_and_update() {
-                return None;
-            }
-            tokio::select! {
-                _ = closed.changed() => return None,
-                result = events.recv() => match result {
+            // The reader publishes EOF after sending its last notification.
+            // Recheck the receiver even if EOF won the race with recv().
+            let result = if *closed.borrow_and_update() {
+                match events.try_recv() {
                     Ok(value) => return Some(value),
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::debug!(skipped, "wire event stream lagged");
-                        continue;
+                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                        Err(broadcast::error::RecvError::Lagged(n))
                     }
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                },
+                    Err(_) => return None,
+                }
+            } else {
+                tokio::select! {
+                    result = events.recv() => result,
+                    _ = closed.changed() => continue,
+                }
+            };
+            match result {
+                Ok(value) => return Some(value),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    *lost = true;
+                    tracing::warn!(skipped, "wire event stream lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     }
@@ -593,6 +612,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!is_uncertain(&error), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn buffered_events_precede_eof_and_report_lag() {
+        let dir = tempfile::tempdir().unwrap();
+        let process = spawn_script(
+            dir.path(),
+            "#!/bin/sh\nread line\necho '{\"id\":1,\"result\":{}}'\necho '{\"method\":\"item/started\"}'\n",
+        );
+        let mut events = process.subscribe();
+        process.writer.send(json!({})).unwrap();
+        let mut closed = process.closed.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            closed.wait_for(|done| *done),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            process.next_event(&mut events).await.unwrap()["method"],
+            "item/started"
+        );
+        assert!(process.next_event(&mut events).await.is_none());
+        let (tx, mut lagging) = broadcast::channel(1);
+        tx.send(json!(1)).unwrap();
+        tx.send(json!(2)).unwrap();
+        let mut lost = false;
+        assert_eq!(
+            process
+                .next_event_tracking_loss(&mut lagging, &mut lost)
+                .await,
+            Some(json!(2))
+        );
+        assert!(lost);
     }
 
     #[cfg(unix)]

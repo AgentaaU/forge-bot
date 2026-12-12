@@ -106,6 +106,7 @@ fn rpc_arguments(
 pub struct PiRpcClient {
     child: Child,
     writer: mpsc::UnboundedSender<Value>,
+    steering: Steering,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: u64,
     workspace: PathBuf,
@@ -119,6 +120,34 @@ pub struct PiRpcClient {
 #[derive(Clone)]
 pub struct PiRpcWriter {
     tx: mpsc::UnboundedSender<Value>,
+    steering: Steering,
+}
+
+#[derive(Default)]
+struct SteeringState {
+    accepting: bool,
+    pending: HashMap<String, (Instant, tokio::sync::oneshot::Sender<bool>)>,
+}
+
+type Steering = Arc<Mutex<SteeringState>>;
+
+/// Dropping the prompt also releases waiters on cancellation or disconnect.
+struct ActivePrompt(Steering);
+
+impl ActivePrompt {
+    fn start(steering: &Steering) -> Self {
+        steering
+            .lock()
+            .expect("pi steering mutex poisoned")
+            .accepting = true;
+        Self(steering.clone())
+    }
+}
+
+impl Drop for ActivePrompt {
+    fn drop(&mut self) {
+        *self.0.lock().expect("pi steering mutex poisoned") = SteeringState::default();
+    }
 }
 
 impl PiRpcWriter {
@@ -258,6 +287,7 @@ impl PiRpcClient {
         crate::agent::command::remove_run_options(
             &mut launch_config.args,
             settings.explicit_model,
+            false,
             settings
                 .explicit_effort
                 .then_some(crate::agent::command::EffortStyle::Flag("--thinking")),
@@ -321,6 +351,7 @@ impl PiRpcClient {
         Ok(Self {
             child,
             writer,
+            steering: Steering::default(),
             lines: BufReader::new(stdout).lines(),
             next_id: 1,
             workspace: workspace.to_path_buf(),
@@ -332,6 +363,7 @@ impl PiRpcClient {
     pub fn writer(&self) -> PiRpcWriter {
         PiRpcWriter {
             tx: self.writer.clone(),
+            steering: self.steering.clone(),
         }
     }
 
@@ -400,10 +432,45 @@ impl PiRpcClient {
             }
             None => self.next_record().await?,
         };
-        record.ok_or_else(|| BotError::Agent {
+        let record = record.ok_or_else(|| BotError::Agent {
             name: "pi-rpc".into(),
             reason: "pi exited before the run settled".into(),
-        })
+        })?;
+        // Steer responses can arrive while fetching the final assistant text.
+        if record["type"] == "response"
+            && let Some(id) = record["id"].as_str()
+            && let Some((_, reply)) = self
+                .steering
+                .lock()
+                .expect("pi steering mutex poisoned")
+                .pending
+                .remove(id)
+            && let Some(success) = record["success"].as_bool()
+        {
+            let _ = reply.send(success);
+        }
+        Ok(record)
+    }
+
+    async fn drain_steers(&mut self, deadline: Option<Instant>) {
+        loop {
+            let last = self
+                .steering
+                .lock()
+                .expect("pi steering mutex poisoned")
+                .pending
+                .values()
+                .map(|(until, _)| *until)
+                .max();
+            let Some(last) = last else { break };
+            if self
+                .next_record_before(Some(deadline.map_or(last, |end| end.min(last))))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     fn timeout_error(&self) -> BotError {
@@ -429,7 +496,7 @@ impl PiRpcClient {
         live_output: Option<&LiveOutput>,
     ) -> Result<(String, TokenUsage)> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
-        let mut request_id = self.next_request_id();
+        let request_id = self.next_request_id();
         self.send(&json!({
             "id": request_id,
             "type": "prompt",
@@ -437,6 +504,24 @@ impl PiRpcClient {
         }))
         .await?;
 
+        let _active = ActivePrompt::start(&self.steering);
+        let result = self.drive_prompt(request_id, deadline, live_output).await;
+        // A terminal error can be immediately followed by a steer rejection.
+        // Keep the responders alive until the existing deadlines on every exit.
+        self.steering
+            .lock()
+            .expect("pi steering mutex poisoned")
+            .accepting = false;
+        self.drain_steers(deadline).await;
+        result
+    }
+
+    async fn drive_prompt(
+        &mut self,
+        mut request_id: String,
+        deadline: Option<Instant>,
+        live_output: Option<&LiveOutput>,
+    ) -> Result<(String, TokenUsage)> {
         let mut streamed = String::new();
         let mut usage = TokenUsage::default();
         let mut streamed_usage = TokenUsage::default();
@@ -566,6 +651,10 @@ impl PiRpcClient {
                     }
                 }
                 "agent_settled" => {
+                    self.steering
+                        .lock()
+                        .expect("pi steering mutex poisoned")
+                        .accepting = false;
                     if let Some(error) = assistant_error.take() {
                         // Pi may exhaust its own retries during a temporary
                         // outage. Give this session one chance to continue
@@ -574,6 +663,7 @@ impl PiRpcClient {
                             && !record["aborted"].as_bool().unwrap_or(false)
                             && error.trim().eq_ignore_ascii_case("Connection error.")
                         {
+                            self.drain_steers(deadline).await;
                             connection_retried = true;
                             append_live(
                                 live_output,
@@ -599,6 +689,10 @@ impl PiRpcClient {
                                 "streamingBehavior": "followUp",
                             }))
                             .await?;
+                            self.steering
+                                .lock()
+                                .expect("pi steering mutex poisoned")
+                                .accepting = true;
                             streamed.clear();
                             streamed_usage = TokenUsage::default();
                             continue;
@@ -1308,12 +1402,34 @@ impl Agent for PiPoolAgent {
             return Ok(None);
         };
 
-        writer.send(json!({
-            "type": "steer",
-            "message": build_follow_up_prompt(request, context),
-        }))?;
-        tracing::info!(key, "injected a steer into a live pi agent");
-        Ok(Some(SteerReceipt::merged()))
+        let id = Uuid::new_v4().to_string();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut steering = writer.steering.lock().expect("pi steering mutex poisoned");
+            if !steering.accepting {
+                return Ok(None);
+            }
+            writer.send(json!({
+                "id": id,
+                "type": "steer",
+                "message": build_follow_up_prompt(request, context),
+            }))?;
+            steering.pending.insert(id.clone(), (deadline, reply));
+        }
+        match tokio::time::timeout_at(deadline.into(), response).await {
+            Ok(Ok(true)) => Ok(Some(SteerReceipt::merged())),
+            Ok(Ok(false)) => Ok(None),
+            _ => {
+                writer
+                    .steering
+                    .lock()
+                    .expect("pi steering mutex poisoned")
+                    .pending
+                    .remove(&id);
+                Ok(Some(SteerReceipt::uncertain()))
+            }
+        }
     }
 }
 
@@ -2578,6 +2694,7 @@ mod tests {
     #[tokio::test]
     async fn injects_a_follow_up_into_a_waiting_run_without_spawning() {
         let dir = tempfile::tempdir().unwrap();
+        let state_gate = dir.path().join("state.gate");
         let steer_log = dir.path().join("steer.log");
         let prompt_log = dir.path().join("prompt.log");
         let result = dir.path().join("result.txt");
@@ -2590,6 +2707,10 @@ mod tests {
         config
             .env
             .insert("FAKE_PI_WAIT_FOR_STEER".into(), "1".into());
+        config.env.insert(
+            "FAKE_PI_STATE_GATE".into(),
+            state_gate.display().to_string(),
+        );
         config
             .env
             .insert("FAKE_PI_STEER_LOG".into(), steer_log.display().to_string());
@@ -2639,6 +2760,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         bound.expect("agent should be bound to the thread");
+        assert!(agent.follow_up(&request, &context).await.unwrap().is_none());
+        std::fs::write(state_gate, "").unwrap();
         for _ in 0..500 {
             if prompt_log.exists() {
                 break;
@@ -2655,6 +2778,18 @@ mod tests {
         }
         assert!(output.text().contains("working now"));
         assert!(!run.is_finished(), "Pi text should appear during the run");
+
+        let rejected = AgentRequest {
+            location: request.location.clone(),
+            message: "reject this steer".into(),
+        };
+        assert!(
+            agent
+                .follow_up(&rejected, &context)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let follow_up_request = AgentRequest {
             location: request.location.clone(),

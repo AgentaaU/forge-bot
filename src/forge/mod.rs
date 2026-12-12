@@ -30,6 +30,16 @@ pub struct IssueRef {
     pub number: u64,
 }
 
+impl IssueRef {
+    /// Prefer the forge's spelling when a link qualifies its own repository.
+    pub(crate) fn repository_or<'a>(&'a self, current: &'a str) -> &'a str {
+        self.repository
+            .as_deref()
+            .filter(|repo| !repo.eq_ignore_ascii_case(current))
+            .unwrap_or(current)
+    }
+}
+
 /// Where a reply to an incoming comment should be posted.
 ///
 /// Most mentions are answered in the issue / pull-request conversation. An
@@ -112,10 +122,7 @@ impl ForgeMessage {
         if self.is_pull_request
             && let Some(issue) = &self.linked_issue
         {
-            conversation.repository = issue
-                .repository
-                .clone()
-                .unwrap_or_else(|| self.repository.clone());
+            conversation.repository = issue.repository_or(&self.repository).to_owned();
             conversation.number = Some(issue.number);
             conversation.is_pull_request = false;
             let mut location = self.location.clone();
@@ -175,7 +182,7 @@ pub(crate) fn backend_conversation_key(
 ) -> String {
     let linked = linked_issue.filter(|_| is_pull_request);
     let repository = linked
-        .and_then(|issue| issue.repository.as_deref())
+        .map(|issue| issue.repository_or(repository))
         .unwrap_or(repository);
     let number = linked
         .map(|issue| issue.number)
@@ -509,7 +516,7 @@ pub(crate) fn linked_issue_ref(body: &str) -> Option<IssueRef> {
                 continue;
             }
 
-            let mut rest = lower[end..].trim_start();
+            let mut rest = body[end..].trim_start();
             rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
 
             // The reference is the next whitespace-delimited token, shaped like

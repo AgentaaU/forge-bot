@@ -201,6 +201,9 @@ for line in sys.stdin:
               "params": {"threadId": thread_id, "turn": {"id": "turn-1"}}})
         respond(request_id, {"turn": {"id": "turn-1", "status": "inProgress", "items": []}})
         if exit_after_turn_start:
+            if os.environ.get("FAKE_CODEX_TOOL_STARTED") == "1":
+                send({"method": "item/started", "params": {"turnId": "turn-1",
+                      "item": {"type": "commandExecution"}}})
             sys.exit(0)
         time.sleep(delay)
         if os.environ.get("FAKE_CODEX_PROGRESS"):

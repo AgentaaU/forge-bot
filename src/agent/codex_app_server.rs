@@ -230,22 +230,33 @@ impl CodexAppServerAgent {
             if let Some(effort) = &effort {
                 turn["effort"] = json!(effort);
             }
-            let response = process
-                .request("turn/start", turn, deadline)
-                .await
-                .map_err(|error| BotError::Agent {
-                    name: "codex".into(),
-                    reason: error.to_string(),
-                })?;
+            let response = match process.request("turn/start", turn, deadline).await {
+                Ok(response) => response,
+                Err(error) if wire::is_uncertain(&error) => {
+                    return Ok(AgentOutcome {
+                        replay_unsafe: true,
+                        ..AgentOutcome::failure(error.to_string(), started.elapsed())
+                    });
+                }
+                Err(error) => {
+                    return Err(BotError::Agent {
+                        name: "codex".into(),
+                        reason: error.to_string(),
+                    });
+                }
+            };
             let turn_id = response["turn"]["id"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
             if turn_id.is_empty() {
-                return Ok(AgentOutcome::failure(
-                    "codex app-server did not return a turn id".to_owned(),
-                    started.elapsed(),
-                ));
+                return Ok(AgentOutcome {
+                    replay_unsafe: true,
+                    ..AgentOutcome::failure(
+                        "codex app-server did not return a turn id",
+                        started.elapsed(),
+                    )
+                });
             }
             *live.active_turn.lock().expect("codex turn mutex poisoned") = Some(turn_id.clone());
 
@@ -254,46 +265,42 @@ impl CodexAppServerAgent {
             let mut tool_started = false;
             let mut usage = TokenUsage::default();
             let turn = loop {
-                let event = match deadline {
-                    Some(deadline) => {
-                        match tokio::time::timeout_at(deadline, process.next_event(&mut events))
-                            .await
-                        {
-                            Ok(Some(event)) => event,
-                            Ok(None) => {
-                                *live.active_turn.lock().expect("codex turn mutex poisoned") = None;
-                                return Ok(AgentOutcome::failure(
-                                    "codex app-server exited before the turn completed".to_owned(),
-                                    started.elapsed(),
-                                ));
-                            }
-                            Err(_) => {
-                                let _ = process
-                                    .request(
-                                        "turn/interrupt",
-                                        json!({ "threadId": thread_id, "turnId": turn_id }),
-                                        Some(Instant::now() + Duration::from_secs(2)),
-                                    )
-                                    .await;
-                                *live.active_turn.lock().expect("codex turn mutex poisoned") = None;
-                                let timeout = self.config.timeout.unwrap_or_default();
-                                return Ok(AgentOutcome::failure(
-                                    format!("agent timed out after {timeout:?}"),
-                                    started.elapsed(),
-                                ));
-                            }
-                        }
-                    }
-                    None => match process.next_event(&mut events).await {
-                        Some(event) => event,
-                        None => {
-                            *live.active_turn.lock().expect("codex turn mutex poisoned") = None;
-                            return Ok(AgentOutcome::failure(
-                                "codex app-server exited before the turn completed".to_owned(),
+                let next = process.next_event_tracking_loss(&mut events, &mut tool_started);
+                let result = match deadline {
+                    Some(end) => tokio::time::timeout_at(end, next).await,
+                    None => Ok(next.await),
+                };
+                let event = match result {
+                    Ok(Some(event)) => event,
+                    Ok(None) => {
+                        *live.active_turn.lock().expect("codex turn mutex poisoned") = None;
+                        return Ok(AgentOutcome {
+                            replay_unsafe: tool_started,
+                            ..AgentOutcome::failure(
+                                "codex app-server exited before the turn completed",
                                 started.elapsed(),
-                            ));
-                        }
-                    },
+                            )
+                        });
+                    }
+                    Err(_) => {
+                        let _ = process
+                            .request(
+                                "turn/interrupt",
+                                json!({ "threadId": thread_id, "turnId": turn_id }),
+                                Some(Instant::now() + Duration::from_secs(2)),
+                            )
+                            .await;
+                        *live.active_turn.lock().expect("codex turn mutex poisoned") = None;
+                        let timeout = self.config.timeout.unwrap_or_default();
+                        return Ok(AgentOutcome {
+                            // A timeout can race with notifications still in transit.
+                            replay_unsafe: true,
+                            ..AgentOutcome::failure(
+                                format!("agent timed out after {timeout:?}"),
+                                started.elapsed(),
+                            )
+                        });
+                    }
                 };
                 let method = event["method"].as_str().unwrap_or_default();
                 if let Some(output) = &context.live_output
@@ -389,8 +396,9 @@ impl CodexAppServerAgent {
                     )
                 })
             });
+            outcome.replay_unsafe = tool_started;
             if status == "failed"
-                && !tool_started
+                && !outcome.replay_unsafe
                 && attempt < 2
                 && is_transport_failure(&turn["error"])
             {
@@ -1218,6 +1226,7 @@ mod tests {
             let agent = agent(config, Arc::new(SessionStore::load(dir.path())));
             let outcome = agent.run(&request(), &context(dir.path())).await.unwrap();
             assert_eq!(outcome.success, success, "{outcome:?}");
+            assert_eq!(outcome.replay_unsafe, tool);
             let calls = std::fs::read_to_string(log).unwrap();
             assert_eq!(
                 calls
@@ -1419,6 +1428,9 @@ mod tests {
         config
             .env
             .insert("FAKE_CODEX_EXIT_AFTER_TURN_START".into(), "1".into());
+        config
+            .env
+            .insert("FAKE_CODEX_TOOL_STARTED".into(), "1".into());
         let agent = agent(config, Arc::new(SessionStore::load(dir.path())));
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1429,6 +1441,7 @@ mod tests {
         .unwrap();
         assert!(!outcome.success);
         assert!(outcome.summary.contains("exited"), "{outcome:?}");
+        assert!(outcome.replay_unsafe);
     }
 
     #[tokio::test]
