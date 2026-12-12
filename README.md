@@ -821,12 +821,13 @@ Leave `url` empty (the default) to disable the integration. The token is sent
 as `Authorization: Bearer <token>` and is never logged. `FORGE_BOT_PET_URL` and
 `FORGE_BOT_PET_TOKEN` override the file. Alerts are queued and delivered in the
 background with redirects disabled; a stopped or unreachable pet is logged and
-does not affect the webhook, agent run, reply, or `/notifications` log. Each
-alert includes the source forge comment URL, so clicking the bubble opens the
-AT that triggered the notification; a location that is not an absolute HTTP(S)
-URL is omitted rather than rejecting the alert. The pet's `POST /v1/alerts`
-accepts the title, body, severity, source, URL and TTL sent by forge-bot;
-titles and bodies are truncated to the pet's display limits.
+does not affect the webhook, agent run, reply, or `/notifications` log. The pet
+opens the source comment when you click the bubble. Forge-bot sends the link
+in the alert's `url` field and reserves the body for the message or run summary.
+If `base_url` points to an internal service, set `web_url` to the browser-facing
+base URL alongside `base_url` in the top-level `[forgejo]` table. The link keeps
+the comment fragment.
+Missing or invalid HTTP(S) links leave the bubble dismissible without a link.
 
 ## Trigger syntax
 

@@ -60,10 +60,7 @@ impl PetAlert {
     fn human(notification: &Notification, ttl_seconds: u64) -> Self {
         let title = truncate(&format!("{} needs you", notification.recipient), MAX_TITLE);
         let body = truncate(
-            &format!(
-                "{}\n{}\n\n{}",
-                notification.repository, notification.location, notification.message
-            ),
+            &format!("{}\n\n{}", notification.repository, notification.message),
             MAX_BODY,
         );
         Self {
@@ -94,17 +91,11 @@ impl PetAlert {
             "failed"
         };
         let summary = outcome.summary.trim();
-        let body = if summary.is_empty() {
-            format!(
-                "Agent {agent} {status} in {:?}.\n{}",
-                outcome.duration, message.location
-            )
-        } else {
-            format!(
-                "Agent {agent} {status} in {:?}.\n{}\n\n{summary}",
-                outcome.duration, message.location
-            )
-        };
+        let mut body = format!("Agent {agent} {status} in {:?}.", outcome.duration);
+        if !summary.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(summary);
+        }
         Self {
             title: truncate(&title, MAX_TITLE),
             body: truncate(&body, MAX_BODY),
@@ -119,6 +110,7 @@ impl PetAlert {
 /// A configured, best-effort pet alert client with its background worker.
 pub struct PetService {
     endpoint: String,
+    forgejo_bases: Option<(String, String)>,
     token: Option<String>,
     ttl_seconds: u64,
     notify_runs: bool,
@@ -146,6 +138,11 @@ impl PetService {
         let (sender, mut receiver) = mpsc::channel::<PetAlert>(QUEUE_CAPACITY);
         let service = Arc::new(Self {
             endpoint,
+            forgejo_bases: config.forges.forgejo.as_ref().and_then(|forge| {
+                // Match the URL serialization used by alert_url, including default ports.
+                let api = url::Url::parse(&forge.base_url).ok()?;
+                Some((api.into(), forge.web_url.clone()?))
+            }),
             token: options
                 .token
                 .as_deref()
@@ -186,7 +183,11 @@ impl PetService {
         }
     }
 
-    fn enqueue(&self, alert: PetAlert) {
+    fn enqueue(&self, mut alert: PetAlert) {
+        // The browser may be on a different host from the bot's API endpoint.
+        if let (Some((api, web)), Some(location)) = (&self.forgejo_bases, &alert.url) {
+            alert.url = alert_url(&crate::session::status::public_location(location, api, web));
+        }
         if self.sender.try_send(alert).is_err() {
             tracing::warn!("pet alert queue full or closed; dropping alert");
         }
@@ -262,7 +263,7 @@ fn alert_url(value: &str) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return None;
     }
-    Some(value.to_owned())
+    (url.as_str().len() <= MAX_URL).then(|| url.into())
 }
 
 /// Truncate on a character boundary, matching the pet's own display limits.
@@ -364,11 +365,7 @@ mod tests {
             Some("https://forge.example/owner/repo/issues/3")
         );
         assert!(human.body.contains("owner/repo"));
-        assert!(
-            human
-                .body
-                .contains("https://forge.example/owner/repo/issues/3")
-        );
+        assert!(!human.body.contains("https://forge.example"));
         assert!(human.body.contains("deployment token"));
 
         let success = AgentOutcome::success("all checks passed", Duration::from_secs(4));
@@ -433,6 +430,9 @@ mod tests {
         assert_eq!(alert_url(&max).as_deref(), Some(max.as_str()));
         let long = format!("{max}x");
         assert_eq!(alert_url(&long), None);
+        // Percent encoding can push a short input past the delivery limit.
+        let encoded = format!("{prefix}{}", "é".repeat(MAX_URL / 4));
+        assert_eq!(alert_url(&encoded), None);
     }
 
     struct Received {
@@ -455,6 +455,15 @@ mod tests {
 
     #[tokio::test]
     async fn delivers_human_and_run_alerts_with_the_api_token() {
+        check_alert_delivery("http://localhost:3000").await;
+    }
+
+    #[tokio::test]
+    async fn delivers_public_human_and_run_links_with_explicit_default_port() {
+        check_alert_delivery("http://localhost:80").await;
+    }
+
+    async fn check_alert_delivery(api_base: &str) {
         let state: Arc<Mutex<Option<Received>>> = Arc::new(Mutex::new(None));
         let app = Router::new()
             .route("/v1/alerts", post(capture))
@@ -467,8 +476,18 @@ mod tests {
 
         let mut config = config(&format!("http://{address}"));
         config.pet.token = Some("pet-token".into());
+        config.forges.forgejo = Some(crate::config::ForgejoConfig {
+            base_url: api_base.into(),
+            web_url: Some("https://forge.example/".into()),
+            ..Default::default()
+        });
+        let internal = format!("{api_base}/owner/repo/issues/3?a=1&b=2#issuecomment-42");
+        let public = "https://forge.example/owner/repo/issues/3?a=1&b=2#issuecomment-42";
         let service = PetService::new(&config).unwrap().unwrap();
-        service.enqueue_human(&notification());
+        service.enqueue_human(&Notification {
+            location: internal.clone(),
+            ..notification()
+        });
 
         let received = loop {
             if let Some(received) = state.lock().unwrap().take() {
@@ -480,14 +499,15 @@ mod tests {
         assert_eq!(received.body["title"], "alice needs you");
         assert_eq!(received.body["severity"], "warning");
         assert_eq!(received.body["source"], "forge-bot");
-        assert_eq!(
-            received.body["url"],
-            "https://forge.example/owner/repo/issues/3"
-        );
+        assert_eq!(received.body["url"], public);
+        assert!(!received.body["body"].as_str().unwrap().contains("http"));
         assert_eq!(received.body["ttl_seconds"], 30);
 
         service.enqueue_run(
-            &message(),
+            &ForgeMessage {
+                location: internal.parse().unwrap(),
+                ..message()
+            },
             "codex",
             &AgentOutcome::success("done", Duration::from_secs(1)),
         );
@@ -499,10 +519,8 @@ mod tests {
         };
         assert_eq!(received.body["title"], "Finished: owner/repo");
         assert_eq!(received.body["severity"], "success");
-        assert_eq!(
-            received.body["url"],
-            "https://forge.example/owner/repo/issues/3"
-        );
+        assert_eq!(received.body["url"], public);
+        assert!(!received.body["body"].as_str().unwrap().contains("http"));
 
         let mut without_url = PetAlert::run(
             &message(),
