@@ -15,6 +15,9 @@ use crate::error::{BotError, Result};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Only file-backed configurations can be extended by provisioning.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
     /// Address the webhook server binds to.
     pub bind: String,
     /// Enable operator authentication on /admin routes. Defaults to false.
@@ -60,6 +63,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            source_path: None,
             bind: "0.0.0.0:8080".to_owned(),
             auth: false,
             admin_token: None,
@@ -124,10 +128,10 @@ impl Config {
         let env_path = std::env::var("FORGE_BOT_CONFIG").ok().map(PathBuf::from);
         let path = path.map(Path::to_path_buf).or(env_path);
 
-        let mut config = match path {
+        let mut config = match &path {
             Some(path) => {
                 if path.exists() {
-                    let raw = std::fs::read_to_string(&path)?;
+                    let raw = std::fs::read_to_string(path)?;
                     toml::from_str(&raw).map_err(|e| {
                         BotError::Config(format!("failed to parse {}: {e}", path.display()))
                     })?
@@ -138,6 +142,7 @@ impl Config {
             None => Config::default(),
         };
 
+        config.source_path = path;
         config.apply_defaults();
         config.apply_env();
         Ok(config)
@@ -175,7 +180,7 @@ impl Config {
         }
     }
 
-    fn apply_env(&mut self) {
+    pub(crate) fn apply_env(&mut self) {
         if let Ok(v) = std::env::var("FORGE_BOT_ADMIN_TOKEN") {
             self.admin_token = Some(v);
         }

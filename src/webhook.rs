@@ -24,6 +24,8 @@ use crate::session::statistics;
 use crate::session::status;
 use crate::session::{Dispatcher, ThreadState, UserAgentSettings};
 
+mod provision;
+
 type ModelCatalogCache = std::collections::HashMap<
     (String, String),
     Arc<tokio::sync::Mutex<Option<(std::time::Instant, Option<ModelCatalog>)>>>,
@@ -77,6 +79,7 @@ pub fn router(state: AppState) -> Router {
             "/admin/clear-repository-settings",
             post(clear_repository_settings),
         )
+        .route("/admin/users", post(provision::create))
         .route("/admin/agent-models", post(agent_models))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -425,6 +428,11 @@ async fn admin_page(
         include_str!("../web/admin.html"),
         capacity = worker_capacity_summary(&state.dispatcher.capacity()),
         rows = rows,
+        provisioning = if provision::enabled(&state.config) {
+            ""
+        } else {
+            "hidden"
+        },
         user_rows = user_rows,
         repository = status::escape_html(repository),
         thread_rows = thread_rows
@@ -518,6 +526,7 @@ async fn admin_json(State(state): State<AppState>, Query(scope): Query<AdminScop
         "repository": repository,
         "capacity": worker_capacity_summary(&state.dispatcher.capacity()),
         "agents": admin_agents(&state),
+        "provisioning": provision::enabled(&state.config),
         "users": admin_users(&state, repository),
         "threads": threads,
     })))

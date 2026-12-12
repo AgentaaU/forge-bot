@@ -79,6 +79,10 @@ repository-specific adapter, model, and effort settings. Model completion uses
 the server's catalog. Select **Custom model…** to enter an ID that the
 catalog does not list, including for agents without model discovery.
 
+When [provisioning is enabled](../README.md#admin-page), choose **Create agent
+user** in `M-x forge-bot-admin`. Enter the new Forgejo login, email and Linux
+username, then confirm. The new reviewer applies bot-wide after a server restart.
+
 ## Tests
 
 Run the client regressions from the repository root.

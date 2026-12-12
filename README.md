@@ -457,6 +457,40 @@ missing or empty credentials deny admin access (401). Browsers prompt for userna
 Serve the admin page through HTTPS so credentials are encrypted in transit.
 Do not share this token with agent users or reuse a forge/webhook token.
 
+**Create agent user** is available in the web and Emacs admin views when
+provisioning is enabled. It adds a bot-wide reviewer, keeping the existing
+default user and adapter/model defaults. To enable it on a Linux gateway:
+
+1. Set `auth = true` and configure the dedicated operator credential above.
+   Set `FORGE_BOT_FORGEJO_ADMIN_TOKEN` in the root-only service environment
+   to a separate Forgejo site administrator token with `write:admin`. Use
+   HTTPS for the Forgejo base URL or connect over loopback. Forgejo must allow
+   password authentication for issuing the new user's token.
+2. Run as root with the normal `/etc/passwd`, `/usr/bin/getent`,
+   `/usr/sbin/useradd`, and writable `/etc` and `/home`. Keep the TOML file
+   and its directory private and writable by root. The packaged service
+   mounts `/etc` read-only. To allow account creation, use
+   `systemctl edit forge-bot` to set `ProtectSystem=true` under `[Service]`.
+   This allows the gateway to write throughout `/etc`. Restart the service.
+3. Choose **Create agent user** and enter an unused Forgejo login, email
+   and Linux username. The equivalent `POST /admin/users` body is
+   `{"login":"review-bot","email":"review@example.org","host_user":"reviewer"}`.
+   The gateway creates a Forgejo account with a random password, issues its
+   own token, and creates a Linux user with a private home in `/home`.
+   It appends a `[users.<login>]` table to the active TOML file by atomic
+   replacement (mode 0600). Credentials stay out of the admin response.
+4. Grant the Forgejo user access to the intended repositories, configure
+   any adapter credentials under the new Linux account and restart forge-bot.
+   The gateway now uses the new token for that user's Git and API access.
+   Remove the provisioning token and restore the original systemd protection
+   when account creation is no longer needed.
+
+Account creation spans two systems. On a partial failure or lost response,
+check Forgejo, the Linux account and the TOML file before retrying. The
+gateway leaves created accounts in place. If the config was not saved,
+revoke any issued token and complete setup manually or remove the unused
+accounts before retrying.
+
 The **Running threads** table lists every thread with an agent run in flight.
 **Terminate thread** stops that run: the agent process and its cgroup are
 killed, the run is recorded as failed with the summary `terminated by an

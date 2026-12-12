@@ -578,4 +578,21 @@
        (should-not header-line-format)
        (should (equal (buffer-string) "@"))))))
 
+(ert-deftest forge-bot-create-user-requires-confirmation ()
+  (dolist (confirm '(nil t))
+    (let ((answers '("new-bot" "new@example.org" "worker"))
+          saved)
+      (cl-letf (((symbol-function 'read-string)
+                 (lambda (&rest _) (pop answers)))
+                ((symbol-function 'yes-or-no-p) (lambda (_) confirm))
+                ((symbol-function 'forge-bot--admin-action)
+                 (lambda (path payload _)
+                   (should (equal path "users"))
+                   (setq saved payload))))
+        (forge-bot--create-user)
+        (should (equal saved
+                       (and confirm '((login . "new-bot")
+                                      (email . "new@example.org")
+                                      (host_user . "worker")))))))))
+
 ;;; forge-bot-tests.el ends here

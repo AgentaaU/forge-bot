@@ -3753,6 +3753,7 @@ async fn admin_rejects_anonymous_invalid_and_disabled_credentials_without_mutati
                 json!({"user":"default","model":"attacker"}),
             ),
             ("/admin/agent-models", json!({"user":"default"})),
+            ("/admin/users", json!({})),
         ] {
             let mut request = Request::builder()
                 .method("POST")
@@ -3899,6 +3900,23 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
             config.auth = false;
             config.admin_token = token;
         });
+        let response = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/users")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"login":"new","email":"new@example.org","host_user":"new"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         h.agents
             .mark_unavailable("custom", Duration::from_secs(3600));
         for credential in [None, Some("Bearer wrong")] {
