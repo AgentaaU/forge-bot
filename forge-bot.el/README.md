@@ -92,7 +92,9 @@ catalog does not list, including for agents without model discovery.
 Choose **Create agent user** in `M-x forge-bot-admin`. If the server needs
 [provisioning setup](../README.md#admin-page), Emacs explains what to configure.
 Otherwise, enter the new Forgejo login, email and Linux
-username, then confirm. The new reviewer applies bot-wide after a server restart.
+username, then confirm. Create a Forgejo token for the new account,
+grant repository access and add the reviewer and token to the TOML manually
+before restarting forge-bot.
 
 ## Tests
 

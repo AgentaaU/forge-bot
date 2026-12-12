@@ -34,7 +34,7 @@
 </section>
 <section>
 <h2>Create agent user</h2>
-<p>Create a bot-wide reviewer with a new Forgejo account and a Linux home under <code>/home</code>. Grant repository access and restart forge-bot to activate it.</p>
+<p>Create Forgejo and Linux accounts. You must configure the reviewer and its token manually.</p>
 <form id="create-user" method="post" data-setup-error="{provisioning_error}">
     <label>Forgejo login <input name="login" required maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"></label>
     <label>Email <input name="email" type="email" required maxlength="254"></label>
@@ -76,7 +76,7 @@ createUserForm.addEventListener('submit', async event => {{
         return;
     }}
     const data = Object.fromEntries(new FormData(form));
-    if (!confirm(`Create Forgejo reviewer ${{data.login}} and Linux user ${{data.host_user}}?`)) return;
+    if (!confirm(`Create Forgejo user ${{data.login}} and Linux user ${{data.host_user}}?`)) return;
     const button = form.querySelector('button');
     button.disabled = true;
     result.textContent = 'Creating accounts…';
@@ -90,7 +90,7 @@ createUserForm.addEventListener('submit', async event => {{
             return;
         }}
         form.reset();
-        result.textContent = `Created ${{data.login}}. Grant repository access and restart forge-bot to activate it.`;
+        result.textContent = `Created ${{data.login}}. Grant repository access, create a Forgejo token and add [users.${{data.login}}] with role="reviewer", host_user="${{data.host_user}}" and the token to the TOML before restarting forge-bot.`;
     }} catch {{
         result.textContent = 'Connection lost. Check both accounts before retrying.';
     }} finally {{

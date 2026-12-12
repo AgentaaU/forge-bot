@@ -3948,7 +3948,7 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let setup_error = body_text(response).await;
-        assert!(setup_error.contains("writable TOML configuration file"));
+        assert!(setup_error.contains("default /etc/passwd"));
         assert!(!setup_error.contains("operator-token"));
         let snapshot = h
             .app

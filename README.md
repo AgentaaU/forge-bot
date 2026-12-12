@@ -463,8 +463,8 @@ Do not share this token with agent users or reuse a forge/webhook token.
 
 Both web and Emacs Admin show **Create agent user**. If setup is incomplete,
 select it to see which configuration is required before entering account
-details. It adds a bot-wide reviewer, keeping the existing
-default user and adapter/model defaults.
+details. This action creates the two accounts only. You configure the
+reviewer and its token manually. The gateway leaves the TOML unchanged.
 
 User creation follows the same `auth` setting as the rest of Admin. With
 `auth = false` or omitted, there is no operator login. **Anyone who can
@@ -476,19 +476,23 @@ To enable provisioning on a Linux gateway:
 
 1. Set `FORGE_BOT_FORGEJO_ADMIN_TOKEN` in the root-only service environment
    to a separate Forgejo site administrator token with `write:admin`. Use
-   HTTPS for the Forgejo base URL or connect over loopback. Forgejo must allow
-   password authentication for issuing the new user's token.
+   HTTPS for the Forgejo base URL or connect over loopback.
 2. Run as root with the normal `/etc/passwd`, `/usr/bin/getent`,
-   `/usr/sbin/useradd`, and writable `/etc` and `/home`. Keep the TOML file
-   and its directory private and writable by root. The packaged service
-   mounts `/etc` read-only, which prevents even root from staging the new
-   TOML file. From the repository root, install the temporary systemd
-   drop-in below. It sets `ProtectSystem=true`, allowing writes throughout
-   `/etc` for both the config update and `useradd`. It expires on reboot.
+   `/usr/sbin/useradd` and writable `/home`. The configuration directory
+   can remain read-only. The packaged unit keeps `ProtectSystem=full`.
+   It sets `FORGE_BOT_SYSTEMD_USERADD=1` so the gateway
+   uses `/usr/bin/systemd-run` to run only `useradd` in a transient service
+   with access to the host's writable account databases. Other installations
+   run `useradd` directly and need writable `/etc` in the gateway.
+
+   When upgrading a standard installation, update **both** the binary and
+   unit. After installing the new binary, run these commands from the
+   repository root. Preserve any local unit customizations and remove the
+   old temporary provisioning override if present.
 
    ```sh
-   sudo install -Dm644 contrib/forge-bot-provision.conf \
-     /run/systemd/system/forge-bot.service.d/forge-bot-provision.conf
+   sudo install -Dm644 contrib/forge-bot.system.service /etc/systemd/system/forge-bot.service
+   sudo rm -f /run/systemd/system/forge-bot.service.d/forge-bot-provision.conf
    sudo systemctl daemon-reload
    sudo systemctl restart forge-bot
    ```
@@ -496,30 +500,29 @@ To enable provisioning on a Linux gateway:
 3. Choose **Create agent user** and enter an unused Forgejo login, email
    and Linux username. The equivalent `POST /admin/users` body is
    `{"login":"review-bot","email":"review@example.org","host_user":"reviewer"}`.
-   The gateway creates a Forgejo account with a random password, issues its
-   own token, and creates a Linux user with a private home in `/home`.
-   It appends a `[users.<login>]` table to the active TOML file by atomic
-   replacement (mode 0600). Credentials stay out of the admin response.
-4. Grant the Forgejo user access to the intended repositories, configure
-   any adapter credentials under the new Linux account and remove the
-   provisioning token from the service environment when finished. Remove
-   the temporary drop-in and restart to restore protection and load the
-   new user for Git and API access.
+   The gateway creates a Forgejo account with a random password and a Linux
+   account with a private home in `/home`. It discards the password and
+   requests no user token.
+4. Reset the new user's password through Forgejo, sign in as that user and
+   create a personal access token with `write:repository`, `write:issue`,
+   `read:user` and `read:organization`. Grant access to the intended repositories.
+5. Add the reviewer to the private TOML file alongside the existing default
+   user. Use the new user's token in place of the placeholder below.
 
-   ```sh
-   sudo rm /run/systemd/system/forge-bot.service.d/forge-bot-provision.conf
-   sudo systemctl daemon-reload
-   sudo systemctl restart forge-bot
+   ```toml
+   [users.review-bot]
+   role = "reviewer"
+   host_user = "reviewer"
+   token = "replace-with-the-review-bot-token"
    ```
 
-The gateway does not check whether `/etc` is writable before creating the
-Forgejo account. If `useradd` cannot update `/etc`, the Forgejo account
-may already exist.
+   Configure adapter credentials under the new Linux account. Remove
+   `FORGE_BOT_FORGEJO_ADMIN_TOKEN` from the service environment when finished
+   and restart forge-bot to activate the reviewer.
 
-On a partial failure or lost response, check Forgejo, the Linux account and
-the TOML file before retrying. The gateway leaves created accounts in place.
-If the config was not saved, revoke any issued token and complete setup
-manually or remove the unused accounts before retrying.
+On a partial failure or lost response, check both accounts before retrying.
+The gateway leaves created accounts in place. If `useradd` fails, the Forgejo
+account may already exist.
 
 The **Running threads** table lists every thread with an agent run in flight.
 **Terminate thread** stops that run: the agent process and its cgroup are

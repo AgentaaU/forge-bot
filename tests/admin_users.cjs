@@ -33,7 +33,7 @@ test('create agent user explains missing setup before collecting account details
     }
 });
 
-test('create a bot-wide reviewer and retry on a conflict', async () => {
+test('create accounts and retry on a conflict', async () => {
     const browser = await chromium.launch();
     try {
         const page = await browser.newPage();
@@ -54,7 +54,7 @@ test('create a bot-wide reviewer and retry on a conflict', async () => {
         await page.getByText('Login taken').waitFor();
         await page.getByLabel('Forgejo login').fill('other-bot');
         await submit.click();
-        await page.getByText(/Created other-bot/).waitFor();
+        await page.getByText(/Created other-bot.*Forgejo token.*\[users\.other-bot\].*new_bot.*before restarting/).waitFor();
         assert.deepEqual(requests[1], {
             login: 'other-bot', email: 'bot@example.org', host_user: 'new_bot'
         });

@@ -15,7 +15,7 @@ use crate::error::{BotError, Result};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Only file-backed configurations can be extended by provisioning.
+    /// Optional TOML source for checking pending account changes before provisioning.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
     /// Address the webhook server binds to.

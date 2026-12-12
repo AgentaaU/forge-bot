@@ -33,6 +33,8 @@ StandardError=append:/var/log/forge-bot/forge-bot.log
 # /tmp for the workspace and the codex `-o` reply file.
 NoNewPrivileges=true
 ProtectSystem=full
+# Run useradd in its own transient service so only it can update /etc/passwd.
+Environment=FORGE_BOT_SYSTEMD_USERADD=1
 ProtectKernelTunables=true
 ProtectKernelModules=true
 RestrictSUIDSGID=true

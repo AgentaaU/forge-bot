@@ -705,8 +705,10 @@
                  (lambda (&rest _) (pop answers)))
                 ((symbol-function 'yes-or-no-p) (lambda (_) confirm))
                 ((symbol-function 'forge-bot--admin-action)
-                 (lambda (path payload _)
+                 (lambda (path payload message)
                    (should (equal path "users"))
+                   (should (string-match-p (regexp-quote "[users.new-bot]") message))
+                   (should (string-match-p "Forgejo token.*worker.*before restarting" message))
                    (setq saved payload))))
         (forge-bot--create-user)
         (should (equal saved

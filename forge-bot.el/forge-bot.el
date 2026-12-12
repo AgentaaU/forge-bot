@@ -860,12 +860,14 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
          (email (read-string "Forgejo email: "))
          (host (read-string "New Linux username: " nil nil (downcase login)))
          (forge-bot-request-timeout (max 45 forge-bot-request-timeout)))
-    (when (yes-or-no-p (format "Create Forgejo reviewer %s and Linux user %s? "
+    (when (yes-or-no-p (format "Create Forgejo user %s and Linux user %s? "
                                login host))
       (forge-bot--admin-action
        "users" `((login . ,login) (email . ,email) (host_user . ,host))
-       (format "Created %s. Grant repository access and restart forge-bot to activate it"
-               login)))))
+       (format (concat "Created %s. Grant repository access, create a Forgejo token "
+                       "and add [users.%s] with role=\"reviewer\", host_user=\"%s\" "
+                       "and the token to the TOML before restarting forge-bot")
+               login login host)))))
 
 (defun forge-bot--admin-page (data)
   (let ((repository (alist-get 'repository data))
