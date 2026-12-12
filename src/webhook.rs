@@ -902,6 +902,8 @@ struct AgentSettingsRequest {
     repository: String,
     #[serde(default)]
     reset: bool,
+    #[serde(default)]
+    persist: bool,
     /// Omitted preserves the runtime choice; empty restores configuration.
     agent: Option<String>,
     /// Empty restores the configured `agent_model`.
@@ -1008,18 +1010,18 @@ async fn save_agent_settings(
             }
         };
     }
-    if let Err(error) = state.dispatcher.set_user_settings(&request.user, settings) {
+    if let Err(error) = state.dispatcher.save_admin_settings(
+        &request.user,
+        settings,
+        request.agent.as_deref(),
+        request.persist,
+    ) {
         tracing::warn!(user = %request.user, %error, "failed to save agent settings");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to save agent settings\n",
         )
             .into_response();
-    }
-    if request.agent.is_some() {
-        state
-            .dispatcher
-            .set_user_agent(&request.user, selected_agent.map(str::to_owned));
     }
     tracing::info!(user = %request.user, "agent settings changed by admin");
     StatusCode::NO_CONTENT.into_response()

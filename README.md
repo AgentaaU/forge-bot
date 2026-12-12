@@ -496,8 +496,10 @@ The **Agent models and effort** table lists every configured agent user (human
 recipients are omitted). For each user an operator can set:
 
 * **Agent**: selects an adapter for mentions without an explicit `--agent=`.
-  An empty value restores the configured adapter. This choice is in memory
-  only and resets on restart; running jobs keep their original adapter.
+  For bot-wide settings, **Save settings** switches the adapter until restart.
+  **Save persistently** also sets the adapter to use after restart. To clear
+  the saved choice, select the configured default and click **Save persistently**.
+  Both buttons save model and effort. Running jobs keep their original adapter.
   Automatic follow-ups continue with the conversation’s remembered adapter.
 * **Model**: replaces that user's `agent_model` for its next runs. An empty
   value restores the configured model (or the agent's own default). The menu
@@ -521,7 +523,9 @@ recipients are omitted). For each user an operator can set:
 Each save is `POST /admin/agent-settings` with a JSON body such as
 `{"user":"forge-reviewer","agent":"codex","model":"gpt-fast","effort":"high"}`; an empty `model`
 or `effort` clears that override. An omitted `agent` preserves the current
-runtime choice; an empty `agent` restores configuration. Unknown adapters
+runtime choice. An empty `agent` restores configuration. Include `"persist":true`
+to save or clear the bot-wide adapter choice across restarts. Ordinary saves
+leave the previously saved adapter choice intact. Unknown adapters
 return 400. Unknown or human users return 404, and an invalid model or effort
 returns 400. Model and effort overrides are written to `agent-settings.json`
 in the session directory together with their owning adapter, so they survive

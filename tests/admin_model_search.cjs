@@ -37,6 +37,16 @@ test('Codex effort choices follow the model and adapter', async () => {
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'high', 'max']);
         assert.equal(await effort.inputValue(), '');
         await effort.selectOption('max');
+        let submitted;
+        await page.route('**/admin/agent-settings', route => {
+            submitted = route.request().postDataJSON();
+            return route.fulfill({ status: 204 });
+        });
+        await page.getByRole('button', { name: 'Save persistently' }).click();
+        await page.getByText('Saved persistently', { exact: false }).waitFor();
+        assert.deepEqual(submitted, {
+            user: 'alice', repository: '', agent: 'codex', model: 'luna', effort: 'max', persist: true
+        });
         await agent.selectOption('claude');
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'low', 'medium', 'high', 'xhigh']);
         assert.equal(await effort.inputValue(), '');
@@ -141,6 +151,7 @@ test('admin saves report success without discarding other rows and warn about un
         const row = user => page.locator('tr').filter({ has: page.locator(`button[data-user="${user}"]`) });
         const alice = row('alice');
         const bob = row('bob');
+        assert.equal(await alice.locator('button[data-persist]').isHidden(), true);
         const status = alice.locator('[data-save-status]');
         await alice.locator('select[data-model]').selectOption(model);
         await bob.locator('select[data-effort]').selectOption('high');

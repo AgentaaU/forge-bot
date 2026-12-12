@@ -68,7 +68,7 @@ struct Inner {
     /// ingesters (or redelivered) notifies a human only once.
     notified: Mutex<RecentComments>,
     accepted: Mutex<RecentComments>,
-    /// Runtime-only adapter choices; restarting restores configuration.
+    /// Active adapter choices, initialized from explicitly saved defaults.
     user_agents: Mutex<HashMap<String, String>>,
     tx: mpsc::Sender<Job>,
     /// Conversation key -> agent currently running for it, so a follow-up can
@@ -207,6 +207,14 @@ impl Dispatcher {
             }
         }
 
+        let mut user_agents = sessions.persistent_agents();
+        user_agents.retain(|id, agent| {
+            config
+                .users
+                .get(id)
+                .is_some_and(|user| user.role.is_agent())
+                && agents.get(agent).is_ok()
+        });
         let inner = Arc::new(Inner {
             workspaces: WorkspaceManager::new(&config.workspace, executor.clone()),
             workspace_cleanup: tokio::sync::Mutex::new(()),
@@ -223,7 +231,7 @@ impl Dispatcher {
             pet: PetService::new(&config)?,
             notified: Mutex::new(RecentComments::new(1024)),
             accepted: Mutex::new(RecentComments::new(1024)),
-            user_agents: Mutex::new(HashMap::new()),
+            user_agents: Mutex::new(user_agents),
             tx,
             running: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
@@ -793,6 +801,35 @@ impl Dispatcher {
             .expect("user agents mutex poisoned")
             .get(user_id)
             .cloned()
+    }
+
+    /// Serialize admin writes with runtime changes so a failed save never
+    /// switches the active adapter.
+    pub(crate) fn save_admin_settings(
+        &self,
+        user_id: &str,
+        settings: UserAgentSettings,
+        agent: Option<&str>,
+        persist: bool,
+    ) -> Result<()> {
+        let mut agents = self
+            .inner
+            .user_agents
+            .lock()
+            .expect("user agents mutex poisoned");
+        self.inner
+            .sessions
+            .save_user_settings(user_id, settings, agent.filter(|_| persist))?;
+        match agent {
+            Some("") => {
+                agents.remove(user_id);
+            }
+            Some(name) => {
+                agents.insert(user_id.to_owned(), name.to_owned());
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     /// Set or clear a runtime adapter override. The caller validates the user.

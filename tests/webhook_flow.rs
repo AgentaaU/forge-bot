@@ -3036,7 +3036,7 @@ async fn admin_reported_models_follow_the_reporting_adapter_not_the_queued_adapt
 #[tokio::test]
 async fn admin_sets_each_agent_users_model_and_effort() {
     let dir = tempfile::tempdir().unwrap();
-    let h = harness_with(dir.path(), |config| {
+    let configure = |config: &mut Config| {
         // `claude` supports effort; `custom` does not. The default user runs
         // `claude`, the reviewer runs `custom`, and a human is not an agent.
         config.agent_sequence = vec!["claude".into(), "custom".into(), "codex".into()];
@@ -3067,7 +3067,9 @@ async fn admin_sets_each_agent_users_model_and_effort() {
                 token: None,
             },
         );
-    });
+    };
+    let start = || harness_with(dir.path(), configure);
+    let h = start();
 
     let get_admin = |app: axum::Router| async move {
         let response = app
@@ -3241,31 +3243,57 @@ async fn admin_sets_each_agent_users_model_and_effort() {
             .unwrap()
             .contains("claude")
     );
-    let restarted = harness_with(dir.path(), |_| {});
-    assert_eq!(restarted.dispatcher.user_agent("reviewer"), None);
-    assert_eq!(
-        post(
-            h.app.clone(),
-            Body::from(json!({"user":"reviewer", "agent":""}).to_string()),
-            true
-        )
-        .await
-        .status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(h.dispatcher.user_agent("reviewer"), None);
+    // The owner of ordinary model/effort settings must never select the adapter.
+    assert_eq!(start().dispatcher.user_agent("reviewer"), None);
+    for (body, active, restored) in [
+        (
+            json!({"agent":"claude","persist":true}),
+            Some("claude"),
+            Some("claude"),
+        ),
+        (json!({"agent":"custom"}), Some("custom"), Some("claude")),
+        (
+            json!({"agent":"claude","model":"chosen","effort":"high","persist":true}),
+            Some("claude"),
+            Some("claude"),
+        ),
+        (json!({"agent":"","persist":true}), None, None),
+    ] {
+        let mut request = body.clone();
+        request["user"] = json!("reviewer");
+        assert_eq!(
+            post(h.app.clone(), Body::from(request.to_string()), true)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(h.dispatcher.user_agent("reviewer").as_deref(), active);
+        let restarted = start();
+        assert_eq!(
+            restarted.dispatcher.user_agent("reviewer").as_deref(),
+            restored
+        );
+        assert_eq!(restarted.dispatcher.user_agent("default"), None);
+        let settings = restarted.dispatcher.user_settings("reviewer");
+        assert_eq!(settings.model.as_deref(), body["model"].as_str());
+        assert_eq!(settings.effort.as_deref(), body["effort"].as_str());
+    }
 
     // A save that cannot be persisted is reported and changes nothing.
     let tmp = dir.path().join("agent-settings.json.tmp");
     std::fs::create_dir(&tmp).unwrap();
     let response = post(
         h.app.clone(),
-        Body::from(json!({"user": "default", "agent": "custom", "model": "gpt-lost"}).to_string()),
+        Body::from(
+            json!({"user": "default", "agent": "custom", "model": "gpt-lost", "persist":true})
+                .to_string(),
+        ),
         true,
     )
     .await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(h.dispatcher.user_agent("default"), None);
+    assert_eq!(start().dispatcher.user_agent("default"), None);
     assert!(!get_admin(h.app.clone()).await.contains("gpt-lost"));
     std::fs::remove_dir(&tmp).unwrap();
 

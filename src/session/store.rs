@@ -100,6 +100,15 @@ pub struct UserAgentSettings {
     pub effort: Option<String>,
 }
 
+/// The model owner in older records is not an instruction to select an agent.
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredUserSettings {
+    #[serde(flatten)]
+    settings: UserAgentSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    persistent_agent: Option<String>,
+}
+
 impl UserAgentSettings {
     /// Whether no override is set.
     pub fn is_empty(&self) -> bool {
@@ -134,14 +143,14 @@ pub struct SessionStore {
     dir: PathBuf,
     sessions: Mutex<HashMap<String, Session>>,
     live_output: Mutex<HashMap<Uuid, LiveOutput>>,
-    user_settings: Mutex<BTreeMap<String, UserAgentSettings>>,
+    user_settings: Mutex<BTreeMap<String, StoredUserSettings>>,
     repository_settings: Mutex<BTreeMap<String, UserAgentSettings>>,
     conversation_selections: Mutex<BTreeMap<String, ConversationSelection>>,
 }
 
 /// Read the saved overrides. A missing file means none; an unreadable one is
 /// logged and ignored so a bad file cannot stop the bot from starting.
-fn load_user_settings(path: &Path) -> BTreeMap<String, UserAgentSettings> {
+fn load_user_settings<T: serde::de::DeserializeOwned>(path: &Path) -> BTreeMap<String, T> {
     match std::fs::read(path) {
         Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|error| {
             tracing::warn!(file = %path.display(), %error, "ignoring unreadable agent settings");
@@ -632,28 +641,60 @@ impl SessionStore {
         Ok(())
     }
 
+    pub(super) fn persistent_agents(&self) -> HashMap<String, String> {
+        self.user_settings
+            .lock()
+            .expect("user settings mutex poisoned")
+            .iter()
+            .filter_map(|(id, entry)| Some((id.clone(), entry.persistent_agent.clone()?)))
+            .collect()
+    }
+
     /// The operator's overrides for `user_id`; empty when none were set.
     pub fn user_settings(&self, user_id: &str) -> UserAgentSettings {
         self.user_settings
             .lock()
             .expect("user settings mutex poisoned")
             .get(user_id)
-            .cloned()
+            .map(|entry| entry.settings.clone())
             .unwrap_or_default()
     }
 
-    /// Replace the overrides for `user_id` and persist them. Empty settings
-    /// remove the entry, so the user falls back to its configuration.
+    /// Replace the overrides for `user_id` and persist them. Keep the saved adapter choice.
     pub fn set_user_settings(&self, user_id: &str, settings: UserAgentSettings) -> Result<()> {
+        self.save_user_settings(user_id, settings, None)
+    }
+
+    /// Omit the adapter update for ordinary saves. An explicit empty choice
+    /// clears the saved adapter without pinning the current configured default.
+    pub(super) fn save_user_settings(
+        &self,
+        user_id: &str,
+        settings: UserAgentSettings,
+        persistent_agent: Option<&str>,
+    ) -> Result<()> {
         let mut all = self
             .user_settings
             .lock()
             .expect("user settings mutex poisoned");
         let previous = all.get(user_id).cloned();
-        if settings.is_empty() {
+        let persistent_agent = match persistent_agent {
+            Some("") => None,
+            Some(agent) => Some(agent.to_owned()),
+            None => previous
+                .as_ref()
+                .and_then(|entry| entry.persistent_agent.clone()),
+        };
+        if settings.is_empty() && persistent_agent.is_none() {
             all.remove(user_id);
         } else {
-            all.insert(user_id.to_owned(), settings);
+            all.insert(
+                user_id.to_owned(),
+                StoredUserSettings {
+                    settings,
+                    persistent_agent,
+                },
+            );
         }
         if let Err(error) = self.persist_user_settings(&all) {
             // Keep memory and disk in agreement: a failed write must not leave
@@ -667,7 +708,7 @@ impl SessionStore {
         Ok(())
     }
 
-    fn persist_user_settings(&self, all: &BTreeMap<String, UserAgentSettings>) -> Result<()> {
+    fn persist_user_settings(&self, all: &BTreeMap<String, StoredUserSettings>) -> Result<()> {
         let path = self.dir.join(USER_SETTINGS_FILE);
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(all)?)?;
