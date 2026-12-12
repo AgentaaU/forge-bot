@@ -523,3 +523,8 @@ html:lang(zh) h3 {
 .intro li {
   margin-block: 8px;
 }
+.intro time {
+  color: #36604d;
+  font: 600 0.9em ui-monospace, monospace;
+  margin-inline-end: 0.35em;
+}

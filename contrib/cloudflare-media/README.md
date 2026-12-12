@@ -5,13 +5,13 @@ The project pages stream the startup video from a small Cloudflare Worker
 byte-range support. This directory is the deployable source for that Worker.
 
 - Worker URL — `https://forge-bot-cdn.forge-bot-media.workers.dev`
-- Video — `https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4`
-- Poster — `https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-poster-v3.webp`
+- Video — `https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4`
+- Poster — `https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-poster-v5.webp`
 - KV namespace — `forge-bot-media` (`418b77163d444d4db0fb1a25b45521d8`)
-- KV keys — `media/startup-v3.mp4`, `media/startup-poster-v3.webp`
+- KV keys — `media/startup-v5.mp4`, `media/startup-poster-v5.webp`
 
-The published MP4 is 2,293,721 bytes. Its SHA-256 digest is
-`4542b463e2bb974a20d94a0a06187a80ff1ef48876740d11fc71b87f274e7ba4`.
+The published MP4 is 17,079,368 bytes. Its SHA-256 digest is
+`f9d518ed98e788c8d84380256eebbe74dc621aa8c5d6950b9dcc326def6201a1`.
 
 The private Cloudflare R2 archive holds the same files under `forge-bot/media/`.
 Pages serves a local copy of the poster. The deployment workflow downloads
@@ -46,14 +46,14 @@ export CLOUDFLARE_ACCOUNT_ID=1d114c565b6f8f61e6626c21bb94f404
 
 Render the files using the [site guide](../../site/README.md#regenerating-the-walkthrough).
 The Worker marks assets immutable for one year. Pick a fresh version for
-both files before uploading. The following example uses `v4` after `v3`.
+both files before uploading. The following example uses `v6` after `v5`.
 
 First archive the files with an R2-scoped rclone remote named `r2` and set
 `R2_BUCKET` to the private bucket name. Verify each object by downloading it.
 
 ```sh
 set -eu
-version=v4
+version=v6
 archive="r2:${R2_BUCKET}/forge-bot/media"
 video="startup-$version.mp4"
 poster="startup-poster-$version.webp"

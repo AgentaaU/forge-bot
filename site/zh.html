@@ -88,34 +88,46 @@
         </div>
       </section>
       <section class="wrap intro" aria-labelledby="intro-title">
-        <h2 id="intro-title">从议题到拉取请求</h2>
-        <p>用 32 秒看编程智能体如何修复结账时的运费计算错误。视频无声，画面文字为英文，下方提供中文文字稿。</p>
+        <h2 id="intro-title">了解 forge-bot 的主要功能</h2>
+        <p>跟随一次运费错误修复，了解从议题到代码审查的流程，再看看控制面板、Emacs 客户端和部署方式。视频时长 2 分 20 秒，配有背景音乐、英文画面文字和中文字幕。</p>
         <video controls playsinline preload="none" width="1920" height="1080"
           poster="./media/startup-poster.webp" aria-label="项目介绍"
           aria-describedby="intro-transcript">
-          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4" type="video/mp4" />
+          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4" type="video/mp4" />
           <source src="./media/startup.mp4" type="video/mp4" />
+          <track kind="subtitles" src="./media/startup-zh.vtt" srclang="zh-CN" label="简体中文" default />
           <a
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4"
             >下载视频</a
           >
         </video>
         <details id="intro-transcript">
           <summary>阅读视频文字稿</summary>
           <ol>
-            <li>在 Forgejo、GitHub 或 GitLab 上发表评论，通过 forge-bot 启动编程智能体。</li>
-            <li>维护者在议题 #42 中指出，订单满 50 美元应当包邮，结账时却仍要支付 5 美元运费。你回复 <code>@agent Fix the shipping rule.</code>，请智能体修复运费规则。</li>
-            <li>网关验证 Webhook 签名、检查权限，然后将评论及其链接交给智能体。</li>
-            <li>智能体将 <code>shipping.py</code> 中的 <code>total &gt; 50</code> 改为 <code>total &gt;= 50</code>。金额为 50 美元和 50.01 美元的两项测试均通过。</li>
-            <li>智能体发起拉取请求 #43，并在原议题中回复。免去运费后，订单总额从 55 美元降至 50 美元。</li>
-            <li>你在关联的拉取请求中评论 <code>@agent Test $49.99 too.</code>，请智能体再测一下 49.99 美元的情况。智能体沿用议题的上下文，添加测试并确认仍收取 5 美元运费。三项测试全部通过。</li>
-            <li>查看 <code>github.com/AgentaaU/forge-bot</code> 中的部署指南即可开始使用。</li>
+            <li><time datetime="PT0S">00:00</time> 在 Forgejo、GitHub 和 GitLab 的议题或拉取请求中，通过 forge-bot 启动编程智能体。</li>
+            <li><time datetime="PT6S">00:06</time> 订单满 50 美元应当包邮，结账时却仍收取 5 美元运费。你在议题 #42 中评论 <code>@agent Fix the shipping rule.</code>，请智能体修复运费规则。</li>
+            <li><time datetime="PT14S">00:14</time> 通过带签名的 Webhook 或轮询接收评论。网关验证 Webhook 签名，检查用户和仓库权限，再将评论及其链接交给智能体。智能体自行阅读讨论和代码。</li>
+            <li><time datetime="PT22S">00:22</time> 可选 Codex、Pi RPC、Claude Code、Kimi、Antigravity CLI 或自定义命令。未配置或指定模型时，沿用适配器的默认设置。在同一行的任务描述前可指定 <code>--agent</code>、<code>--model</code> 和 <code>--effort</code>。</li>
+            <li><time datetime="PT30S">00:30</time> 智能体将 <code>total &gt; 50</code> 改为 <code>total &gt;= 50</code>。你追加评论 <code>@agent Test $50.01 too.</code>，请它再测一下 50.01 美元的情况。支持实时跟进的适配器会在本轮接收补充要求，其他适配器会将其排入下一轮。两项测试均通过。</li>
+            <li><time datetime="PT38S">00:38</time> 智能体推送修复并回复。拉取请求 #43 关联议题 #42，同一智能体用户可以沿用会话和之前指定的设置。</li>
+            <li><time datetime="PT46S">00:46</time> 独立的审查智能体要求补测 49.99 美元的情况。作者添加测试，确认三项测试全部通过，再次请求审查。</li>
+            <li><time datetime="PT54S">00:54</time> 不同会话可在工作进程数上限内并行运行，每个会话一次只执行一个任务。会话和排队任务会保存到磁盘。</li>
+            <li><time datetime="PT62S">01:02</time> 当配额用尽时，符合条件的任务可以换用其他适配器重试，已保存的选择保持不变。指定模型的任务仍使用原适配器。</li>
+            <li><time datetime="PT70S">01:10</time> 可为指定仓库和拉取请求作者启用自动处理。Forgejo 通过带签名的 Webhook 报告 Actions 失败或合并冲突时，智能体可接手处理。</li>
+            <li><time datetime="PT78S">01:18</time> 在状态页按链接查找讨论，打开详情查看实时进度和历史记录。脚本可查询 <code>/status.json</code>。</li>
+            <li><time datetime="PT86S">01:26</time> 按模型、仓库或讨论查看提示词用量和缓存命中率。示例中 16,000 个输入词元有 12,000 个命中缓存。</li>
+            <li><time datetime="PT94S">01:34</time> 在管理页查看剩余容量、调整候选适配器顺序、重置冷却时间或终止运行中的任务。</li>
+            <li><time datetime="PT102S">01:42</time> 默认智能体负责实现，审查智能体检查改动，需要授权时由人处理。各智能体使用独立的 Linux 账号、凭据、工作区和会话。在角色页查看提示词模板，在管理页为用户或仓库指定设置。</li>
+            <li><time datetime="PT110S">01:50</time> 需要预发布环境权限时，可通过 Web Push 通知相关人员。点击可选的桌面宠物提醒即可打开原评论。</li>
+            <li><time datetime="PT118S">01:58</time> 在 Emacs 中运行 <code>M-x forge-bot</code> 查看状态、统计、通知和管理选项。撰写 Forge 评论时按 <code>M-TAB</code> 补全智能体名称和启动参数。</li>
+            <li><time datetime="PT126S">02:06</time> 按部署指南配置使用 cgroup v2 的 Linux 服务、可信仓库、智能体用户和命令行凭据。运行 <code>cargo run -- check</code> 验证 <code>forge-bot.toml</code>。</li>
+            <li><time datetime="PT134S">02:14</time> 从一个议题开始。项目地址为 <code>github.com/AgentaaU/forge-bot</code>。</li>
           </ol>
         </details>
         <p>
           <a
             class="text-link"
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4"
             download
             >下载视频</a
           >

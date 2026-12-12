@@ -95,34 +95,46 @@
         </div>
       </section>
       <section class="wrap intro" aria-labelledby="intro-title">
-        <h2 id="intro-title">From issue to pull request</h2>
-        <p>Watch a coding agent fix a checkout bug in this 32-second example. The video is silent with English text.</p>
+        <h2 id="intro-title">Take a tour of forge-bot</h2>
+        <p>Follow a checkout bug from issue to review, then explore the dashboard, Emacs and deployment. This 2-minute, 20-second tour has instrumental music, English text and optional Chinese subtitles.</p>
         <video controls playsinline preload="none" width="1920" height="1080"
           poster="./media/startup-poster.webp" aria-label="Project introduction"
           aria-describedby="intro-transcript">
-          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4" type="video/mp4" />
+          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4" type="video/mp4" />
           <source src="./media/startup.mp4" type="video/mp4" />
+          <track kind="subtitles" src="./media/startup-zh.vtt" srclang="zh-CN" label="简体中文" />
           <a
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4"
             >Download the video</a
           >
         </video>
         <details id="intro-transcript">
           <summary>Read the video transcript</summary>
           <ol>
-            <li>A comment on Forgejo, GitHub, or GitLab starts a coding agent through forge-bot.</li>
-            <li>In issue #42, a maintainer reports that a $50 order still incurs a $5 shipping fee. You reply <code>@agent Fix the shipping rule.</code></li>
-            <li>The gateway verifies the webhook signature, checks access, and sends the comment and its URL to the agent.</li>
-            <li>The agent changes <code>total &gt; 50</code> to <code>total &gt;= 50</code> in <code>shipping.py</code>. The tests for $50 and $50.01 both pass.</li>
-            <li>The agent opens pull request #43 and replies on the issue. Free shipping brings the order total down from $55 to $50.</li>
-            <li>On the linked pull request, you write <code>@agent Test $49.99 too.</code> The agent remembers the issue, adds a test, and confirms shipping still costs $5. All three tests pass.</li>
-            <li>See the deployment guide in <code>github.com/AgentaaU/forge-bot</code> to get started.</li>
+            <li><time datetime="PT0S">00:00</time> Use forge-bot to start coding agents from issues and pull requests on Forgejo, GitHub and GitLab.</li>
+            <li><time datetime="PT6S">00:06</time> An order worth $50 should ship free, but checkout adds $5. In issue #42, you write <code>@agent Fix the shipping rule.</code></li>
+            <li><time datetime="PT14S">00:14</time> Connect a signed webhook or use polling. The gateway verifies webhook signatures, checks the user and repository, and passes the comment and URL to the agent. The agent reads the thread and code.</li>
+            <li><time datetime="PT22S">00:22</time> Choose Codex, Pi RPC, Claude Code, Kimi, Antigravity CLI or a custom command. Adapters keep their defaults unless configured or explicitly overridden. Put <code>--agent</code>, <code>--model</code> and <code>--effort</code> before the task on the same line.</li>
+            <li><time datetime="PT30S">00:30</time> The agent changes <code>total &gt; 50</code> to <code>total &gt;= 50</code>. You add <code>@agent Test $50.01 too.</code> Compatible adapters take live follow-ups. Others queue the next turn. Both tests pass.</li>
+            <li><time datetime="PT38S">00:38</time> The agent pushes the fix and replies. Pull request #43 links to issue #42, so the same agent user can continue the session with the saved choices.</li>
+            <li><time datetime="PT46S">00:46</time> A separate reviewer asks for a $49.99 test. The author adds it, confirms that all three tests pass and requests another review.</li>
+            <li><time datetime="PT54S">00:54</time> Different conversations run in parallel up to the worker limit. Each conversation runs one task at a time. Sessions and queued work persist on disk.</li>
+            <li><time datetime="PT62S">01:02</time> On a quota limit, eligible work can retry on another adapter. Fallback preserves saved preferences. Pinning a model keeps work on its adapter.</li>
+            <li><time datetime="PT70S">01:10</time> Signed Forgejo webhooks can trigger work on Actions failures and pull request conflicts. Enable this for selected repositories and PR authors.</li>
+            <li><time datetime="PT78S">01:18</time> Find a thread by URL on the Status page. Open its details for live updates and past runs. Scripts can query <code>/status.json</code>.</li>
+            <li><time datetime="PT86S">01:26</time> Compare prompt and cached tokens by model, repository or thread. In the example, 12,000 of 16,000 prompt tokens came from cache.</li>
+            <li><time datetime="PT94S">01:34</time> In Admin, check worker capacity, change fallback priority, reset cooldowns or stop a running thread.</li>
+            <li><time datetime="PT102S">01:42</time> Default agents implement changes, reviewers check them and humans handle requests for access. Agents have separate Linux accounts, credentials, workspaces and sessions. Read prompt templates in Roles and manage user or repository settings in Admin.</li>
+            <li><time datetime="PT110S">01:50</time> When an agent needs staging access, Web Push can alert a person on a phone or desktop. An optional desktop pet alert opens the source comment.</li>
+            <li><time datetime="PT118S">01:58</time> In Emacs, use <code>M-x forge-bot</code> for status, statistics, notifications and administration. Complete mentions and launch options in Forge posts with <code>M-TAB</code>.</li>
+            <li><time datetime="PT126S">02:06</time> Follow the deployment guide to set up the Linux service with cgroup v2, trusted repositories, agent users and CLI credentials. Validate <code>forge-bot.toml</code> with <code>cargo run -- check</code>.</li>
+            <li><time datetime="PT134S">02:14</time> Start with one issue. Find the project at <code>github.com/AgentaaU/forge-bot</code>.</li>
           </ol>
         </details>
         <p>
           <a
             class="text-link"
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4"
             download
             >Download the video</a
           >
