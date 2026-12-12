@@ -493,11 +493,14 @@ To enable provisioning on a Linux gateway:
    Remove the provisioning token and restore the original systemd protection
    when account creation is no longer needed.
 
-Account creation spans two systems. On a partial failure or lost response,
-check Forgejo, the Linux account and the TOML file before retrying. The
-gateway leaves created accounts in place. If the config was not saved,
-revoke any issued token and complete setup manually or remove the unused
-accounts before retrying.
+The gateway does not check whether `/etc` is writable before creating the
+Forgejo account. If `useradd` cannot update `/etc`, the Forgejo account
+may already exist.
+
+On a partial failure or lost response, check Forgejo, the Linux account and
+the TOML file before retrying. The gateway leaves created accounts in place.
+If the config was not saved, revoke any issued token and complete setup
+manually or remove the unused accounts before retrying.
 
 The **Running threads** table lists every thread with an agent run in flight.
 **Terminate thread** stops that run: the agent process and its cgroup are

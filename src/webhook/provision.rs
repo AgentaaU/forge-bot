@@ -65,12 +65,11 @@ pub(super) async fn create(
         return Err((StatusCode::FORBIDDEN, message));
     }
     if access("/usr/sbin/useradd", Access::EXEC_OK).is_err()
-        || access("/etc", Access::WRITE_OK).is_err()
         || access("/home", Access::WRITE_OK).is_err()
     {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "Linux account creation requires useradd and writable /etc and /home",
+            "Linux account creation requires useradd and writable /home",
         ));
     }
     // Finish the transaction even if the operator closes the page.
