@@ -1271,6 +1271,10 @@ async fn browser_index_links_user_pages_only() {
     }
     assert!(html.contains("forgejo"), "{html}");
     assert!(html.contains("custom"), "{html}");
+    assert!(html.contains(&format!(
+        "<dt>Commit</dt><dd><code>{}</code></dd>",
+        env!("FORGE_BOT_COMMIT")
+    )));
 
     // Clients that do not ask for HTML keep the JSON summary.
     let response = harness

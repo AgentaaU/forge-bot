@@ -250,6 +250,7 @@ async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Html(
             include_str!("../web/index.html")
                 .replace("{version}", env!("CARGO_PKG_VERSION"))
+                .replace("{commit}", env!("FORGE_BOT_COMMIT"))
                 .replace("{mention}", &status::escape_html(state.config.trigger()))
                 .replace("{forges}", &forges)
                 .replace("{agents}", &agents)

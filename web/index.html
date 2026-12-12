@@ -16,12 +16,13 @@ header {
 h1 { margin: 0; font-size: clamp(2.5rem, 7vw, 4.75rem); letter-spacing: -.055em; line-height: 1.1; }
 dl {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
   gap: 1.25rem;
   margin: 2rem 0 0;
   border-top: 1px solid #527069;
   padding-top: 1.25rem;
 }
+.commit { grid-column: 1 / -1; }
 dt { color: #bed5cb; font-size: .85rem; }
 dd { margin: .25rem 0 0; overflow-wrap: anywhere; }
 h2 { margin: 2rem 0 .75rem; font-size: 1.45rem; }
@@ -58,6 +59,7 @@ a span { color: #465951; }
     <div><dt>Mention trigger</dt><dd><code>{mention}</code></dd></div>
     <div><dt>Forges</dt><dd>{forges}</dd></div>
     <div><dt>Agents</dt><dd>{agents}</dd></div>
+    <div class="commit"><dt>Commit</dt><dd><code>{commit}</code></dd></div>
   </dl>
 </header>
 <nav aria-labelledby="pages">
