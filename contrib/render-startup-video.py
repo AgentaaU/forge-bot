@@ -1,272 +1,302 @@
 #!/usr/bin/env python3
-"""Render the silent project introduction. Requires Pillow and ffmpeg.
-
-The output is a 1920x1080 H.264 MP4 at 30 fps. The renderer draws every
-frame with Pillow and streams raw RGB frames to ffmpeg. The storyboard follows
-one concrete run end to end -- a review comment, the gateway, the agent's
-terminal session, and the reply in the thread -- instead of showing static
-title cards. The MP4 is published to the Cloudflare CDN and intentionally not
-committed to Git (see contrib/cloudflare-media/); only the poster is tracked.
-No audio or external footage is used.
-"""
+"""Render the silent forge-bot walkthrough and poster with Pillow and ffmpeg."""
+from functools import lru_cache
+from math import cos, pi, sin
 from pathlib import Path
 import subprocess
+
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / 'site/media'
-FONT = '/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf'
-FONT_BOLD = '/usr/share/fonts/TTF/JetBrainsMono-Bold.ttf'
+OUT = Path(__file__).resolve().parents[1] / 'site/media'
+FONTS = Path('/usr/share/fonts/TTF')
+WIDTH, HEIGHT, FPS = 1920, 1080, 30
 
-WIDTH, HEIGHT = 1920, 1080
-FPS, SECONDS = 30, 4
-
-INK = '#f2f6f0'
-MUTED = '#9ab4aa'
-FAINT = '#5f7d72'
-ACCENT = '#80e1b5'
-ACCENT_DIM = '#37614f'
-PANEL = '#0f1c18'
-PANEL_ALT = '#162924'
-BORDER = '#2f4f44'
-CODE = '#cdd8cd'
-AMBER = '#e5c07b'
-BLUE = '#6cb6ff'
-RED = '#e06c75'
-
-_font_cache = {}
+INK = '#111b19'
+PAPER = '#f7f8f2'
+LIME = '#c7f178'
+MINT = '#a0c9b7'
+GREEN = '#216046'
+LINE = '#d7ded3'
+PANEL = '#1e312d'
+EDGE = '#39534b'
+CORAL = '#ff9c87'
+LILAC = '#c9bcff'
+SANS = 'FiraSans-Regular'
+BOLD = 'FiraSans-Bold'
+MONO = 'JetBrainsMono-Regular'
+CODE = 'JetBrainsMono-Bold'
 
 
-def _font(path, size):
-    key = (path, size)
-    font = _font_cache.get(key)
-    if font is None:
-        font = ImageFont.truetype(path, size)
-        _font_cache[key] = font
-    return font
+@lru_cache(None)
+def font(face, size):
+    # Keep the two characters in the Python >= operator distinct.
+    layout = ImageFont.Layout.BASIC if face in (MONO, CODE) else None
+    return ImageFont.truetype(FONTS / f'{face}.ttf', size, layout_engine=layout)
 
 
-def _background():
-    """Vertical gradient from deep green to a slightly lighter panel tone."""
-    top = (10, 20, 18)
-    bottom = (21, 41, 36)
-    im = Image.new('RGB', (WIDTH, HEIGHT), top)
-    d = ImageDraw.Draw(im)
-    for y in range(HEIGHT):
-        t = y / (HEIGHT - 1)
-        color = tuple(round(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
-        d.line([(0, y), (WIDTH, y)], fill=color)
-    return im
+def label(d, x, y, text, size, color, face=SANS, anchor='lm'):
+    d.text((x, y), text, color, font=font(face, size), anchor=anchor)
 
 
-_BASE = _background()
+def box(d, x, y, right, bottom, fill, radius=32, outline=None):
+    d.rounded_rectangle((x, y, right, bottom), radius, fill, outline, width=2)
 
 
-def _clamp01(value):
-    return max(0.0, min(1.0, value))
+def phase(t, start, end):
+    return min(1, max(0, (t - start) / (end - start)))
 
 
-def _phase(progress, start, end):
-    if end <= start:
-        return 1.0 if progress >= end else 0.0
-    return _clamp01((progress - start) / (end - start))
+def ease(t, start, end):
+    return (1 - cos(pi * phase(t, start, end))) / 2
 
 
-def _ease(value):
-    value = _clamp01(value)
-    return 1 - (1 - value) ** 3
+def comment(d, y, text, t):
+    value = '@agent ' + text
+    typed = value[:round(len(value) * phase(t, 0, 1.25))]
+    advance = d.textlength(' ', font=font(MONO, 46))
+    label(d, 168, y, typed[:6], 46, GREEN, CODE)
+    label(d, 168 + 6 * advance, y, typed[6:], 46, INK, MONO)
+    if 0 <= t < 1.4:
+        x = 172 + len(typed) * advance
+        d.rectangle((x, y - 26, x + 4, y + 26), GREEN)
 
 
-def _typed(value, progress, start, end):
-    return value[:round(len(value) * _ease(_phase(progress, start, end)))]
+def check(d, x, y, color):
+    d.line([(x - 15, y), (x - 4, y + 11), (x + 17, y - 12)], color, 7, joint='curve')
 
 
-def _write(d, xy, value, size, color, bold=False, anchor=None):
-    d.text(xy, value, font=_font(FONT_BOLD if bold else FONT, size), fill=color, anchor=anchor)
+def mark(d, x, y, dark):
+    box(d, x - 35, y - 35, x + 35, y + 35, LIME if dark else INK, 16)
+    label(d, x, y, 'f.', 48, INK if dark else LIME, BOLD, 'mm')
 
 
-def _window(d, x0, y0, x1, y1, title):
-    d.rounded_rectangle((x0, y0, x1, y1), radius=24, fill=PANEL, outline=BORDER, width=3)
-    d.line((x0 + 2, y0 + 66, x1 - 2, y0 + 66), fill=BORDER, width=3)
-    for index, color in enumerate((RED, AMBER, ACCENT)):
-        cx = x0 + 40 + index * 36
-        d.ellipse((cx - 9, y0 + 33 - 9, cx + 9, y0 + 33 + 9), fill=color)
-    _write(d, (x0 + 168, y0 + 33), title, 24, MUTED, anchor='lm')
+def branch(d, x, y, color):
+    """Pull request symbol centered at x, y."""
+    d.line((x - 20, y - 17, x - 20, y + 17), color, 7)
+    d.line([(x + 1, y - 23), (x + 20, y - 23), (x + 20, y + 17)], color, 7)
+    d.polygon([(x - 7, y - 23), (x + 7, y - 37), (x + 7, y - 9)], color)
+    for a, b in [(-20, -23), (-20, 23), (20, 23)]:
+        d.ellipse((x + a - 10, y + b - 10, x + a + 10, y + b + 10), outline=color, width=6)
 
 
-def _avatar(d, cx, cy, label, fill=ACCENT_DIM):
-    radius = 34
-    d.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=fill)
-    _write(d, (cx, cy), label, 26, INK, bold=True, anchor='mm')
+def header(d, dark, location):
+    color = PAPER if dark else INK
+    mark(d, 145, 112, dark)
+    label(d, 204, 112, 'forge-bot', 50, color, BOLD)
+    label(d, 1810, 112, location, 34, MINT if dark else GREEN, MONO, 'rm')
 
 
-def _bubble(d, x0, y0, x1, y1, fill=PANEL_ALT):
-    d.rounded_rectangle((x0, y0, x1, y1), radius=22, fill=fill, outline=BORDER, width=2)
+def cover(d, t, closing=False):
+    header(d, True, 'Forgejo  /  GitHub  /  GitLab')
+    # Draw a commit graph with a pulse travelling from the issue to the PR.
+    for x in range(1100, 1811, 44):
+        for y in range(248, 866, 44):
+            d.ellipse((x - 2, y - 2, x + 2, y + 2), fill=EDGE)
+    d.line((1160, 740, 1750, 740), EDGE, 10)
+    d.ellipse((1728, 718, 1772, 762), INK, EDGE, 9)
+    # Sample the straight and curved parts at roughly two-pixel intervals.
+    angles = [i * pi / 156 for i in range(79)]
+    path = ([(x, 740) for x in range(1160, 1350, 2)]
+            + [(1350 + 100 * sin(a), 640 + 100 * cos(a)) for a in angles]
+            + [(1450, y) for y in range(638, 502, -2)]
+            + [(1550 - 100 * cos(a), 502 - 100 * sin(a)) for a in angles]
+            + [(x, 402) for x in range(1552, 1722, 2)])
+    d.line(path, GREEN, 12, joint='curve')
+    index = round(ease(t, 0.25, 2.15) * (len(path) - 1))
+    d.line(path[:index + 1], LIME, 12, joint='curve')
+    cx, cy = path[index]
+    d.ellipse((cx - 18, cy - 18, cx + 18, cy + 18), LIME)
+    d.ellipse((1090, 670, 1230, 810), LILAC)
+    d.ellipse((1123, 703, 1197, 777), outline=INK, width=9)
+    d.ellipse((1150, 730, 1170, 750), INK)
+    box(d, 1630, 312, 1810, 492, LIME if cx >= 1630 else PAPER, 44)
+    branch(d, 1720, 402, INK)
+    y = 410 + round(38 * (1 - ease(t, 0, 0.55)))
+    box(d, 1060, y - 60, 1370, y + 60, PAPER, 30)
+    d.polygon([(1110, y + 58), (1110, y + 96), (1150, y + 58)], PAPER)
+    label(d, 1215, y, '@agent', 62, INK, CODE, 'mm')
+    if closing:
+        label(d, 110, 382, 'Try forge-bot.', 120, LIME, BOLD)
+        label(d, 110, 528, 'Start with the deployment guide.', 52, PAPER)
+        box(d, 110, 642, 984, 766, PANEL, 22, EDGE)
+        label(d, 547, 704, 'github.com/AgentaaU/forge-bot', 44, LIME, CODE, 'mm')
+    else:
+        label(d, 110, 388, 'From issue', 128, PAPER, BOLD)
+        label(d, 110, 534, 'to pull request.', 128, LIME, BOLD)
+        label(d, 114, 708, 'Start a coding agent with a comment.', 50, PAPER)
 
 
-def _caption(d, value):
-    _write(d, (WIDTH // 2, 936), value, 34, MUTED, anchor='mm')
+def author(d, y, name):
+    if name == 'forge-bot':
+        mark(d, 203, y, False)
+    else:
+        fill = LILAC if name == 'You' else LIME
+        d.ellipse((168, y - 35, 238, y + 35), fill)
+        label(d, 203, y, name[0], 40, INK, BOLD, 'mm')
+    label(d, 266, y, name, 43, INK, BOLD)
 
 
-def scene_brand(d, progress):
-    intro = _ease(_phase(progress, 0.0, 0.5))
-    rise = round(46 * (1 - intro))
-    cx = WIDTH // 2
-    d.rounded_rectangle((cx - 74, 322 + rise, cx + 74, 336 + rise), radius=7, fill=ACCENT)
-    _write(d, (cx, 470 + rise), 'forge-bot', 176, INK, bold=True, anchor='mm')
-    _write(d, (cx, 620 + rise), 'Turn a comment into a working agent.', 54, MUTED, anchor='mm')
-    labels = ['Forgejo', 'GitHub', 'GitLab']
-    widths = [round(d.textlength(label, font=_font(FONT, 30))) + 52 for label in labels]
-    gap = 26
-    total = sum(widths) + gap * (len(labels) - 1)
-    x = round(cx - total / 2)
-    for label, width in zip(labels, widths):
-        d.rounded_rectangle((x, 730, x + width, 794), radius=32, fill=PANEL, outline=BORDER, width=2)
-        _write(d, (x + width // 2, 762), label, 30, ACCENT, anchor='mm')
-        x += width + gap
-    _caption(d, 'One bot for Forgejo, GitHub, and GitLab.')
+def thread(d, title, location='Issue #42'):
+    header(d, False, f'acme/shop   /   {location}')
+    label(d, 110, 283, title, 92, INK, BOLD)
+    box(d, 110, 414, 1090, 892, 'white', outline=LINE)
 
 
-def scene_mention(d, progress):
-    _window(d, 170, 214, 1750, 858, 'shylock/forge-bot · issue #187 · needs: agent')
-    _write(d, (240, 322), 'Login test fails on expired sessions', 48, INK, bold=True)
-    _write(d, (240, 392), 'maintainer · opened 2 minutes ago', 26, FAINT)
-
-    _avatar(d, 284, 500, 'm')
-    _bubble(d, 340, 452, 1160, 548)
-    _write(d, (376, 478), 'The retry loop never expires the token.', 38, CODE)
-
-    _avatar(d, 284, 686, 'you', fill='#244a5f')
-    _bubble(d, 340, 620, 1340, 752, fill='#122b2a')
-    typed = _typed('@agent fix the failing login test', progress, 0.3, 0.8)
-    _write(d, (376, 662), typed, 42, ACCENT)
-    if progress < 0.96:
-        width = d.textlength(typed, font=_font(FONT, 42))
-        d.rectangle((376 + width + 8, 654, 376 + width + 30, 712), fill=ACCENT)
-
-    _caption(d, 'It starts where the work already happens: in a comment.')
-
-
-def scene_gateway(d, progress):
-    _write(d, (WIDTH // 2, 300), 'The gateway', 68, INK, bold=True, anchor='mm')
-    _write(d, (WIDTH // 2, 386), 'Each mention is verified, authorized, and routed.', 38, MUTED, anchor='mm')
-    steps = [('webhook', 'event received'), ('verify', 'signature valid'), ('authorize', 'policy checked'), ('route', 'agent selected')]
-    box_w, box_h, gap = 320, 190, 56
-    total = len(steps) * box_w + (len(steps) - 1) * gap
-    left = (WIDTH - total) // 2
-    top = 520
-    for index, (name, sub) in enumerate(steps):
-        active = _phase(progress, 0.08 + index * 0.19, 0.26 + index * 0.19) > 0.5
-        x0 = left + index * (box_w + gap)
-        d.rounded_rectangle((x0, top, x0 + box_w, top + box_h), radius=24,
-                            fill=PANEL_ALT if active else PANEL,
-                            outline=ACCENT if active else BORDER, width=4 if active else 3)
-        _write(d, (x0 + box_w // 2, top + 66), name, 44, INK if active else MUTED, bold=True, anchor='mm')
-        _write(d, (x0 + box_w // 2, top + 132), sub, 26, ACCENT if active else FAINT, anchor='mm')
-        if index < len(steps) - 1:
-            ax = x0 + box_w + 8
-            line_color = '#3d6154' if active else BORDER
-            d.line((ax, top + box_h // 2, ax + gap - 16, top + box_h // 2), fill=line_color, width=4)
-            d.polygon([(ax + gap - 16, top + box_h // 2 - 10), (ax + gap - 16, top + box_h // 2 + 10),
-                       (ax + gap, top + box_h // 2)], fill=line_color)
-    _caption(d, 'Verify the event. Authorize the actor. Route to your agent.')
+def receipt(d, discount=0):
+    box(d, 1130, 414, 1810, 892, INK)
+    label(d, 1188, 498, 'Checkout', 50, PAPER, BOLD)
+    # Parcel with folded flaps and tape.
+    d.polygon([(1684, 484), (1718, 466), (1752, 484), (1718, 502)], LIME)
+    d.polygon([(1684, 489), (1716, 506), (1716, 540), (1684, 522)], MINT)
+    d.polygon([(1720, 506), (1752, 489), (1752, 522), (1720, 540)], GREEN)
+    d.line((1700, 475, 1734, 493), INK, 5)
+    d.line((1188, 565, 1752, 565), EDGE, 2)
+    d.line((1188, 759, 1752, 759), EDGE, 2)
+    shipping = 5 - discount
+    for y, name, value, color in [
+        (620, 'Subtotal', '$50.00', PAPER),
+        (700, 'Shipping', f'${shipping:.2f}' if shipping else 'FREE', CORAL if shipping else LIME),
+        (824, 'Total', f'${50 + shipping:.2f}', PAPER),
+    ]:
+        label(d, 1188, y, name, 46, color, BOLD if y == 824 else SANS)
+        label(d, 1752, y, value, 46, color, CODE, 'rm')
 
 
-def scene_agent(d, progress):
-    _window(d, 180, 214, 1740, 858, 'pi-rpc · agent session')
-    _write(d, (240, 312), 'forge-bot', 30, ACCENT, bold=True)
-    _write(d, (470, 312), 'working in shylock/forge-bot', 28, FAINT)
+def issue(d, t):
+    thread(d, 'Shipping should be free at $50.')
+    author(d, 493, 'Maintainer')
+    label(d, 168, 588, 'Checkout still adds $5 for shipping.', 48, INK)
+    d.line((168, 653, 1032, 653), LINE, 2)
+    author(d, 730, 'You')
+    comment(d, 818, 'Fix the shipping rule.', t - 1.3)
+    receipt(d)
 
-    lines = [
-        ('$ cargo test --workspace', CODE, False),
-        ('    running 1937 tests', MUTED, False),
-        ('    test result: ok. 1937 passed; 0 failed', ACCENT, True),
-        ('$ git diff --stat', CODE, False),
-        (' src/session/queue.rs | 42 +++++++++++++++++---------', BLUE, False),
-        (' 1 file changed, 33 insertions(+), 9 deletions(-)', AMBER, False),
-    ]
-    y = 392
-    for index, (line, color, bold) in enumerate(lines):
-        if _phase(progress, 0.06 + index * 0.11, 0.12 + index * 0.11) <= 0:
+
+def gateway(d, t):
+    header(d, True, 'acme/shop   /   Issue #42')
+    label(d, 110, 283, 'forge-bot checks the request.', 92, PAPER, BOLD)
+    for x, start in [(436, 0.25), (1056, 2.35)]:
+        p = ease(t, start, start + 0.75)
+        end = x + 428
+        d.line((x, 556, end, 556), EDGE, 9)
+        cx = x + round(428 * p)
+        d.line((x, 556, cx, 556), LIME, 9)
+        if 0 < p < 1:
+            d.ellipse((cx - 18, 538, cx + 18, 574), LIME)
+    for x, icon, name, start in [
+        (340, '#42', 'Issue', 0), (960, 'f.', 'Gateway', 1), (1580, '>_', 'Coding agent', 3.1),
+    ]:
+        active = t >= start
+        fill = (LILAC if x == 340 else LIME) if active else PANEL
+        box(d, x - 96, 460, x + 96, 652, fill, 44)
+        label(d, x, 556, icon, 98 if icon == 'f.' else 78, INK if active else MINT,
+              BOLD if icon == 'f.' else CODE, 'mm')
+        label(d, x, 739, name, 56, PAPER, BOLD, 'mm')
+    label(d, 340, 823, 'New comment', 40, MINT, SANS, 'mm')
+    for y, start, text in [(823, 1.2, 'Signature verified'), (880, 1.9, 'Access granted')]:
+        if t >= start:
+            check(d, 780, y, LIME)
+            label(d, 820, y, text, 40, PAPER)
+    if t >= 3.1:
+        label(d, 1580, 823, 'Comment + URL', 40, LIME, SANS, 'mm')
+
+
+def tests(d, t, review=False):
+    box(d, 1130, 414, 1810, 892, INK, outline=EDGE)
+    label(d, 1188, 498, 'Shipping tests', 50, PAPER, BOLD)
+    d.line((1188, 565, 1752, 565), EDGE, 2)
+    for i, amount in enumerate(['$50.00', '$50.01', '$49.99']):
+        if i == 2 and (not review or t < 1.9):
             break
-        _write(d, (250, y), line, 38, color or CODE, bold=bold)
-        y += 66
-
-    if progress > 0.82:
-        bx0, by0 = 1150, 300
-        d.rounded_rectangle((bx0, by0, 1680, 440), radius=26, fill='#123326', outline=ACCENT, width=3)
-        _write(d, (bx0 + 265, by0 + 52), '✓ tests passed', 46, ACCENT, bold=True, anchor='mm')
-        _write(d, (bx0 + 265, by0 + 108), '33 insertions, 9 deletions', 28, MUTED, anchor='mm')
-
-    _caption(d, 'Your agent inspects, edits, tests, and commits.')
-
-
-def scene_reply(d, progress):
-    _window(d, 170, 214, 1750, 858, 'shylock/forge-bot · issue #187')
-    _write(d, (240, 322), 'Login test fails on expired sessions', 48, INK, bold=True)
-    _write(d, (240, 392), 'maintainer · opened 2 minutes ago', 26, FAINT)
-
-    _avatar(d, 284, 500, 'm')
-    _bubble(d, 340, 452, 1160, 548, fill='#101a17')
-    _write(d, (376, 478), 'The retry loop never expires the token.', 38, FAINT)
-
-    _avatar(d, 284, 690, 'f', fill='#1f4a3a')
-    _write(d, (340, 596), 'forge-bot', 30, ACCENT, bold=True)
-    _bubble(d, 340, 632, 1620, 792, fill='#122b2a')
-    reply = 'Fixed the expiry check in queue.rs and added a regression test.'
-    typed = _typed(reply, progress, 0.25, 0.85)
-    _write(d, (376, 664), typed, 36, CODE)
-    if len(typed) == len(reply):
-        _write(d, (376, 722), '✓ 1937 tests pass', 32, ACCENT, bold=True)
-    _caption(d, 'It replies in the same thread, with the context it gathered.')
+        y = 631 + i * 94
+        passed = review or i > 0 or t >= 3.1
+        label(d, 1188, y, amount, 46, PAPER, MONO)
+        if (not review and 2.25 <= t < 3.1) or (i == 2 and t < 2.7):
+            start = 1.9 if review else 2.25
+            d.line((1188, y + 39, 1188 + 564 * ease(t, start, start + 0.8), y + 39), LIME, 4)
+            label(d, 1752, y, 'Running', 42, MINT, MONO, 'rm')
+        elif passed:
+            check(d, 1578, y, LIME)
+            label(d, 1752, y, 'PASS', 46, LIME, CODE, 'rm')
+        else:
+            label(d, 1752, y, 'FAIL', 46, CORAL, CODE, 'rm')
 
 
-def scene_cta(d, progress):
-    intro = _ease(_phase(progress, 0.0, 0.5))
-    rise = round(40 * (1 - intro))
-    _write(d, (WIDTH // 2, 330 + rise), 'Give your next issue an agent.', 78, INK, bold=True, anchor='mm')
-    steps = [('1', 'Mention @agent in the thread'), ('2', 'Review the diff and the tests'), ('3', 'Continue in the same session')]
-    y = 500
-    for index, (step, label) in enumerate(steps):
-        reveal = _phase(progress, 0.2 + index * 0.16, 0.36 + index * 0.16) > 0.5
-        x = 470
-        d.ellipse((x, y, x + 72, y + 72), fill=ACCENT if reveal else PANEL_ALT, outline=BORDER, width=2)
-        _write(d, (x + 36, y + 36), step, 40, '#0d1b17' if reveal else MUTED, bold=True, anchor='mm')
-        _write(d, (x + 120, y + 36), label, 44, INK if reveal else MUTED, anchor='lm')
-        y += 118
-    _caption(d, 'Read the deployment guide to get started.')
+def patch(d, t):
+    header(d, True, 'acme/shop   /   Issue #42')
+    label(d, 110, 283, 'The agent fixes the cutoff.', 92, PAPER, BOLD)
+    box(d, 110, 414, 1090, 892, PANEL, outline=EDGE)
+    label(d, 168, 498, 'shipping.py', 44, MINT, CODE)
+    d.line((168, 565, 1032, 565), EDGE, 2)
+    label(d, 164, 631, '  def ships_free(total):', 49, PAPER, MONO)
+    changed = t >= 1
+    label(d, 164, 725, '-     return total > 50' if changed else '      return total > 50',
+          49, CORAL if changed else PAPER, MONO)
+    if t >= 1.55:
+        line = '+     return total >= 50'
+        box(d, 146, 779, 1054, 858, '#254a37', 14)
+        label(d, 164, 819, line[:round(len(line) * phase(t, 1.55, 2.1))], 49, LIME, CODE)
+    tests(d, t)
 
 
-SCENES = [scene_brand, scene_mention, scene_gateway, scene_agent, scene_reply, scene_cta]
+def reply(d, t):
+    thread(d, 'The agent opens a pull request.')
+    author(d, 506, 'forge-bot')
+    label(d, 168, 609, 'Shipping is free at $50. Both tests pass.', 46, INK)
+    if t >= 0.6:
+        box(d, 168, 700, 1032, 823, LIME, 20)
+        branch(d, 238, 762, INK)
+        label(d, 304, 762, 'PR #43    Fix free shipping', 46, INK, BOLD)
+    receipt(d, discount=round(5 * ease(t, 1.2, 1.95), 2))
 
 
-def _progress(d, index, progress):
-    count = len(SCENES)
-    left, right, gap = 140, WIDTH - 140, 20
-    seg = (right - left - gap * (count - 1)) / count
-    for n in range(count):
-        x = left + n * (seg + gap)
-        d.rounded_rectangle((x, 1000, x + seg, 1008), radius=4, fill='#2c4a40')
-        if n < index:
-            d.rounded_rectangle((x, 1000, x + seg, 1008), radius=4, fill=ACCENT)
-        elif n == index:
-            d.rounded_rectangle((x, 1000, x + max(3, seg * progress), 1008), radius=4, fill=ACCENT)
+def followup(d, t):
+    thread(d, 'The linked PR keeps the context.', 'PR #43   /   Issue #42')
+    author(d, 493, 'You')
+    comment(d, 588, 'Test $49.99 too.', t - 0.35)
+    if t >= 2.9:
+        d.line((168, 653, 1032, 653), LINE, 2)
+        author(d, 730, 'forge-bot')
+        label(d, 168, 818, 'Test added. Shipping still costs $5.', 48, INK)
+    tests(d, t, review=True)
 
 
-def frame(index, progress):
-    im = _BASE.copy()
+def closing(d, t):
+    cover(d, t, closing=True)
+
+
+# Scene lengths are in seconds. Each scene uses its own local clock.
+SCENES = [
+    (cover, 3.5, INK),
+    (issue, 5.5, PAPER),
+    (gateway, 4.5, INK),
+    (patch, 5, INK),
+    (reply, 4.5, PAPER),
+    (followup, 5.5, PAPER),
+    (closing, 3.5, INK),
+]
+
+
+def frame(index, t, poster=False):
+    draw, _, bg = SCENES[index]
+    im = Image.new('RGB', (WIDTH, HEIGHT), bg)
     d = ImageDraw.Draw(im)
-    d.rounded_rectangle((70, 56, WIDTH - 70, HEIGHT - 56), radius=40, outline='#28443a', width=3)
-    _write(d, (140, 130), 'f. / forge-bot', 34, MUTED, anchor='lm')
-    _write(d, (WIDTH - 140, 130), 'silent · 24 s', 28, FAINT, anchor='rm')
-    SCENES[index](d, progress)
-    _progress(d, index, progress)
+    draw(d, t)
+    if not poster:
+        # Ease the new content into place while the header stays anchored.
+        if index and t < 0.3:
+            offset = round(34 * (1 - ease(t, 0, 0.3)))
+            im.paste(im.crop((0, 168, WIDTH, 930)), (0, 168 + offset))
+        d.line((110, 984, 1810, 984), EDGE if bg == INK else LINE, 6)
+        elapsed = sum(seconds for _, seconds, _ in SCENES[:index]) + t
+        total = sum(seconds for _, seconds, _ in SCENES)
+        d.line((110, 984, 110 + 1700 * elapsed / total, 984), LIME if bg == INK else GREEN, 6)
     return im
 
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    frame(0, 1).save(OUT / 'startup-poster.webp', quality=90, method=6)
+    frame(0, 3, poster=True).save(OUT / 'startup-poster.webp', quality=92, method=6)
     command = [
         'ffmpeg', '-y', '-loglevel', 'error',
         '-f', 'rawvideo', '-pixel_format', 'rgb24',
@@ -276,14 +306,11 @@ def main():
         '-g', str(FPS), '-keyint_min', str(FPS), '-sc_threshold', '0',
         '-movflags', '+faststart', str(OUT / 'startup.mp4'),
     ]
-    proc = subprocess.Popen(command, stdin=subprocess.PIPE)
-    try:
-        for index in range(len(SCENES)):
-            for tick in range(FPS * SECONDS):
-                proc.stdin.write(frame(index, tick / (FPS * SECONDS - 1)).tobytes())
-    finally:
-        proc.stdin.close()
-    if proc.wait() != 0:
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as proc:
+        for index, (_, duration, _) in enumerate(SCENES):
+            for tick in range(round(FPS * duration)):
+                proc.stdin.write(frame(index, tick / FPS).tobytes())
+    if proc.returncode:
         raise SystemExit('ffmpeg failed')
 
 

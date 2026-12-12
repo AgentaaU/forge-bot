@@ -46,65 +46,46 @@ https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-
 
 ## Startup video
 
-Both languages stream the 24-second silent introduction from the Cloudflare
-Worker CDN. The storyboard follows one concrete run: a maintainer's bug report,
-your `@agent` reply, the gateway, the agent's test-and-diff terminal session,
-and the reply in the thread. The MP4 is generated locally, published to the CDN,
-and intentionally not committed to Git, so `site/media/startup.mp4` is listed in
-`.gitignore`. The local `<source>` stays as a fallback: the Pages workflow
-materializes it from the page's primary CDN URL before publishing, and the
-renderer recreates it for local previews. The poster is committed, playback
-requires an explicit user action, and `preload="none"` avoids fetching the
-video before playback. English and Chinese transcripts are included below it.
-No audio or external footage is used.
+The 32-second silent walkthrough follows a checkout bug in an example shop.
+You mention an agent on issue #42. The gateway checks the request and the
+agent fixes the free-shipping threshold. A follow-up on linked PR #43 prompts
+the agent to add a regression test. Both pages use the same English video
+and provide transcripts in their respective languages.
 
-### CDN hosting
+The player uses native controls, inline playback and `preload="none"`. It shows
+the committed poster until playback. The primary MP4 streams from the
+[Cloudflare Worker](https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4)
+with HTTP byte ranges for seeking. The Worker reads from Workers KV. A private
+Cloudflare R2 bucket holds the same MP4 and poster for recovery.
 
-The primary video is stored in Cloudflare Workers KV under the
-`shylock/agent-earn-money` Cloudflare account and served by the
-`forge-bot-cdn` Worker at:
+The generated MP4 stays out of Git. The Pages workflow reads the first source
+from `index.html` and downloads it to `site/media/startup.mp4` for the local
+fallback. A failed download stops deployment. For local fallback tests, render
+the file first and use a server that supports byte ranges for seeking.
 
-```text
-https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v2.mp4
-```
+### Regenerating the walkthrough
 
-The Worker adds explicit HTTP byte-range support so desktop and mobile
-browsers (including iOS Safari) can seek. The `*-media.workers.dev` host is
-provided by Cloudflare; no custom domain or DNS zone is required. The Worker
-source, pinned Wrangler commands, and upload/verification steps live in
-`contrib/cloudflare-media/`.
-
-### Publishing a replacement
-
-The Worker sends `Cache-Control: public, max-age=31536000, immutable`, so a URL
-must never change content. Publish a replacement under a new versioned key:
-
-1. Render the new asset (below) and note its SHA-256.
-2. Upload it under a new key, for example `media/startup-v3.mp4` (the current
-   primary is `media/startup-v2.mp4`). The Worker derives the content type from
-   the `media/*.mp4` file name, so no Worker edit or redeploy is needed. See
-   `contrib/cloudflare-media/README.md` for the exact commands.
-3. Update the primary `<source>` and download URLs on both `index.html` and
-   `zh.html` to the new key. The Pages workflow reads the primary URL from
-   `index.html`, so the fallback follows automatically.
-4. Verify the new URL: the full GET matches the local file byte-for-byte,
-   `Range` requests return `206` with the expected bytes, out-of-range returns
-   `416`, and `HEAD` reports the correct length. Old keys can be deleted once no
-   page references them.
-
-To regenerate the local video and the committed poster, install Python Pillow
-and ffmpeg, and use the JetBrains Mono Regular and Bold fonts at the paths in
-the renderer:
+Install Python with Pillow, ffmpeg with libx264, and the Regular and Bold TTF
+files for Fira Sans and JetBrains Mono. Set `FONTS` in the renderer if the
+fonts are outside `/usr/share/fonts/TTF`. Run from the repository root.
 
 ```sh
 python3 contrib/render-startup-video.py
-ffprobe -v error -show_entries format=duration,size site/media/startup.mp4
+ffprobe -v error -show_entries stream=codec_name,width,height,pix_fmt,avg_frame_rate:format=duration,size site/media/startup.mp4
+ffmpeg -v error -xerror -i site/media/startup.mp4 -f null -
 ```
 
-The renderer writes the 1080p MP4 to `site/media/startup.mp4` (gitignored) and
-the poster to `site/media/startup-poster.webp`, and creates six animated scenes
-at 1920x1080, 30 fps, encoded as H.264 with yuv420p and MP4 fast-start metadata
-for browser playback. Keep the page transcripts aligned with the scene text. The
-pages remain plain static HTML/CSS; `.github/workflows/pages.yml` fails the
-deploy instead of publishing a broken local fallback when the CDN video cannot
-be materialized.
+The renderer writes `site/media/startup-poster.webp` and a seven-scene,
+1920×1080 H.264 video at 30 fps with yuv420p and MP4 fast start. All graphics
+are drawn locally.
+
+### Publishing a replacement
+
+1. Review the render, update both transcripts and commit the new poster.
+2. Follow the [media guide](../contrib/cloudflare-media/README.md) to store
+   and verify both files in R2 and KV. Use fresh keys for each release because
+   the Worker serves immutable URLs.
+3. Update the primary video source and both download links in `index.html`
+   and `zh.html`. Keep the local fallback path unchanged.
+4. Test playback and seeking on both pages, then block the CDN to check the
+   local fallback. Keep the previous version available through deployment.

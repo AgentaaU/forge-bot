@@ -88,33 +88,34 @@
         </div>
       </section>
       <section class="wrap intro" aria-labelledby="intro-title">
-        <h2 id="intro-title">从评论到代码</h2>
-        <p>观看 24 秒产品演示。视频无音频，画面文字为英文；下方提供中文文字稿。</p>
+        <h2 id="intro-title">从议题到拉取请求</h2>
+        <p>用 32 秒看编程智能体如何修复结账时的运费计算错误。视频无声，画面文字为英文，下方提供中文文字稿。</p>
         <video controls playsinline preload="none" width="1920" height="1080"
           poster="./media/startup-poster.webp" aria-label="项目介绍"
           aria-describedby="intro-transcript">
-          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v2.mp4" type="video/mp4" />
+          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4" type="video/mp4" />
           <source src="./media/startup.mp4" type="video/mp4" />
           <a
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v2.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4"
             >下载视频</a
           >
         </video>
         <details id="intro-transcript">
           <summary>阅读视频文字稿</summary>
           <ol>
-            <li>forge-bot 在 Forgejo、GitHub 和 GitLab 上将一次提及变成可用的智能体。</li>
-            <li>维护者描述缺陷；你回复 <code>@agent fix the failing login test</code>。</li>
-            <li>网关验证事件、授权请求，并将任务路由给你的智能体。</li>
-            <li>智能体读取代码、修改 <code>queue.rs</code>、运行全部 1,937 项测试并提交。</li>
-            <li>它在同一讨论串中回复修复内容、测试结果和完整上下文。</li>
-            <li>在下一个议题中提及智能体并审查改动；阅读部署指南即可开始。</li>
+            <li>在 Forgejo、GitHub 或 GitLab 上发表评论，通过 forge-bot 启动编程智能体。</li>
+            <li>维护者在议题 #42 中指出，订单满 50 美元应当包邮，结账时却仍要支付 5 美元运费。你回复 <code>@agent Fix the shipping rule.</code>，请智能体修复运费规则。</li>
+            <li>网关验证 Webhook 签名、检查权限，然后将评论及其链接交给智能体。</li>
+            <li>智能体将 <code>shipping.py</code> 中的 <code>total &gt; 50</code> 改为 <code>total &gt;= 50</code>。金额为 50 美元和 50.01 美元的两项测试均通过。</li>
+            <li>智能体发起拉取请求 #43，并在原议题中回复。免去运费后，订单总额从 55 美元降至 50 美元。</li>
+            <li>你在关联的拉取请求中评论 <code>@agent Test $49.99 too.</code>，请智能体再测一下 49.99 美元的情况。智能体沿用议题的上下文，添加测试并确认仍收取 5 美元运费。三项测试全部通过。</li>
+            <li>查看 <code>github.com/AgentaaU/forge-bot</code> 中的部署指南即可开始使用。</li>
           </ol>
         </details>
         <p>
           <a
             class="text-link"
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v2.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4"
             download
             >下载视频</a
           >

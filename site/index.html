@@ -95,33 +95,34 @@
         </div>
       </section>
       <section class="wrap intro" aria-labelledby="intro-title">
-        <h2 id="intro-title">From comment to working code</h2>
-        <p>Watch the 24-second product walkthrough. Silent, with English on-screen text.</p>
+        <h2 id="intro-title">From issue to pull request</h2>
+        <p>Watch a coding agent fix a checkout bug in this 32-second example. The video is silent with English text.</p>
         <video controls playsinline preload="none" width="1920" height="1080"
           poster="./media/startup-poster.webp" aria-label="Project introduction"
           aria-describedby="intro-transcript">
-          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v2.mp4" type="video/mp4" />
+          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4" type="video/mp4" />
           <source src="./media/startup.mp4" type="video/mp4" />
           <a
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v2.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4"
             >Download the video</a
           >
         </video>
         <details id="intro-transcript">
           <summary>Read the video transcript</summary>
           <ol>
-            <li>forge-bot turns a mention into a working agent on Forgejo, GitHub, and GitLab.</li>
-            <li>A maintainer describes the bug; you reply <code>@agent fix the failing login test</code>.</li>
-            <li>The gateway verifies the event, authorizes the request, and routes it to your agent.</li>
-            <li>The agent inspects the code, edits <code>queue.rs</code>, runs all 1,937 tests, and commits.</li>
-            <li>It replies in the same thread with the fix, the test result, and the full context.</li>
-            <li>Mention an agent in your next issue and review the diff; read the deployment guide to get started.</li>
+            <li>A comment on Forgejo, GitHub, or GitLab starts a coding agent through forge-bot.</li>
+            <li>In issue #42, a maintainer reports that a $50 order still incurs a $5 shipping fee. You reply <code>@agent Fix the shipping rule.</code></li>
+            <li>The gateway verifies the webhook signature, checks access, and sends the comment and its URL to the agent.</li>
+            <li>The agent changes <code>total &gt; 50</code> to <code>total &gt;= 50</code> in <code>shipping.py</code>. The tests for $50 and $50.01 both pass.</li>
+            <li>The agent opens pull request #43 and replies on the issue. Free shipping brings the order total down from $55 to $50.</li>
+            <li>On the linked pull request, you write <code>@agent Test $49.99 too.</code> The agent remembers the issue, adds a test, and confirms shipping still costs $5. All three tests pass.</li>
+            <li>See the deployment guide in <code>github.com/AgentaaU/forge-bot</code> to get started.</li>
           </ol>
         </details>
         <p>
           <a
             class="text-link"
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v2.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v3.mp4"
             download
             >Download the video</a
           >
