@@ -24,14 +24,29 @@ pub(super) struct Request {
 
 type Error = (StatusCode, &'static str);
 const DISABLED: Error = (StatusCode::FORBIDDEN, "Agent creation is disabled");
-const CONFIG: Error = (
+const CONFIG_READ: Error = (
     StatusCode::INTERNAL_SERVER_ERROR,
-    "Check the configuration file and directory permissions",
+    "Cannot read the active configuration file",
 );
 const CONFLICT: Error = (
     StatusCode::CONFLICT,
     "Login, Linux user or home already exists",
 );
+
+fn staging_error(error: std::io::Error) -> Error {
+    let message = match error.kind() {
+        std::io::ErrorKind::ReadOnlyFilesystem => {
+            "Configuration directory is read-only. For the packaged systemd service, enable the provisioning drop-in and restart forge-bot"
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            "Cannot create a temporary file in the configuration directory. Check directory permissions"
+        }
+        _ => {
+            "Cannot create a temporary file in the configuration directory. Check available space and filesystem access"
+        }
+    };
+    (StatusCode::INTERNAL_SERVER_ERROR, message)
+}
 
 fn admin_token() -> Option<String> {
     std::env::var("FORGE_BOT_FORGEJO_ADMIN_TOKEN")
@@ -171,11 +186,16 @@ async fn provision(
         .as_ref()
         .ok_or(DISABLED)?
         .canonicalize()
-        .map_err(|_| CONFIG)?;
-    let raw = std::fs::read_to_string(&path).map_err(|_| CONFIG)?;
+        .map_err(|_| CONFIG_READ)?;
+    let raw = std::fs::read_to_string(&path).map_err(|_| CONFIG_READ)?;
     // Resolve the same bytes that will be extended and committed, including
     // FORGEJO_BASE_URL. Never store one instance's token for another.
-    let mut disk: Config = toml::from_str(&raw).map_err(|_| CONFIG)?;
+    let mut disk: Config = toml::from_str(&raw).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot parse the active TOML configuration",
+        )
+    })?;
     disk.apply_env();
     let base = config
         .forges
@@ -230,12 +250,22 @@ async fn provision(
             }
         }
     }
-    let mut staged =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or(CONFIG)?).map_err(|_| CONFIG)?;
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().ok_or(CONFIG_READ)?)
+        .map_err(staging_error)?;
     // Validate the append before creating accounts (e.g. inline users tables).
     let prefix = format!("{raw}\n[users.{login}]\n");
-    let table = toml::to_string(&user).map_err(|_| CONFIG)?;
-    toml::from_str::<Config>(&format!("{prefix}{table}")).map_err(|_| CONFIG)?;
+    let table = toml::to_string(&user).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot serialize the new user configuration",
+        )
+    })?;
+    toml::from_str::<Config>(&format!("{prefix}{table}")).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot append a user to the configuration. Use separate [users.<login>] tables",
+        )
+    })?;
 
     user.token = Some(create_forgejo_user(base, admin, &login, &email).await?);
     let partial = (
@@ -272,7 +302,12 @@ async fn create_forgejo_user(
         StatusCode::BAD_GATEWAY,
         "Could not confirm Forgejo user creation. Check login, email and admin permissions",
     );
-    let url = url::Url::parse(base).map_err(|_| CONFIG)?;
+    let url = url::Url::parse(base).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Invalid Forgejo base URL",
+        )
+    })?;
     if url.scheme() != "https"
         && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
     {
@@ -333,6 +368,20 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn staging_errors_distinguish_read_only_mounts_from_permissions() {
+        use std::io::ErrorKind;
+        let readonly = staging_error(ErrorKind::ReadOnlyFilesystem.into());
+        assert!(readonly.1.contains("read-only"));
+        assert!(readonly.1.contains("systemd"));
+        let denied = staging_error(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "private path",
+        ));
+        assert!(denied.1.contains("permissions"));
+        assert!(!denied.1.contains("private path"));
+    }
 
     fn request() -> Request {
         Request {
@@ -440,6 +489,17 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.0, StatusCode::CONFLICT);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+        for (raw, message) in [
+            ("[invalid".to_string(), "Cannot parse"),
+            (format!("users = {{}}\n{initial}"), "Cannot append"),
+        ] {
+            std::fs::write(&path, &raw).unwrap();
+            let error = provision(&config, request(), "", &dir, never)
+                .await
+                .unwrap_err();
+            assert!(error.1.contains(message), "{}", error.1);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
         }
         std::fs::write(&path, &initial).unwrap();

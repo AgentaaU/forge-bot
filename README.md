@@ -491,9 +491,18 @@ To enable provisioning on a Linux gateway:
 2. Run as root with the normal `/etc/passwd`, `/usr/bin/getent`,
    `/usr/sbin/useradd`, and writable `/etc` and `/home`. Keep the TOML file
    and its directory private and writable by root. The packaged service
-   mounts `/etc` read-only. To allow account creation, use
-   `systemctl edit forge-bot` to set `ProtectSystem=true` under `[Service]`.
-   This allows the gateway to write throughout `/etc`. Restart the service.
+   mounts `/etc` read-only, which prevents even root from staging the new
+   TOML file. From the repository root, install the temporary systemd
+   drop-in below. It sets `ProtectSystem=true`, allowing writes throughout
+   `/etc` for both the config update and `useradd`. It expires on reboot.
+
+   ```sh
+   sudo install -Dm644 contrib/forge-bot-provision.conf \
+     /run/systemd/system/forge-bot.service.d/forge-bot-provision.conf
+   sudo systemctl daemon-reload
+   sudo systemctl restart forge-bot
+   ```
+
 3. Choose **Create agent user** and enter an unused Forgejo login, email
    and Linux username. The equivalent `POST /admin/users` body is
    `{"login":"review-bot","email":"review@example.org","host_user":"reviewer"}`.
@@ -502,10 +511,16 @@ To enable provisioning on a Linux gateway:
    It appends a `[users.<login>]` table to the active TOML file by atomic
    replacement (mode 0600). Credentials stay out of the admin response.
 4. Grant the Forgejo user access to the intended repositories, configure
-   any adapter credentials under the new Linux account and restart forge-bot.
-   The gateway now uses the new token for that user's Git and API access.
-   Remove the provisioning token and restore the original systemd protection
-   when account creation is no longer needed.
+   any adapter credentials under the new Linux account and remove the
+   provisioning token from the service environment when finished. Remove
+   the temporary drop-in and restart to restore protection and load the
+   new user for Git and API access.
+
+   ```sh
+   sudo rm /run/systemd/system/forge-bot.service.d/forge-bot-provision.conf
+   sudo systemctl daemon-reload
+   sudo systemctl restart forge-bot
+   ```
 
 The gateway does not check whether `/etc` is writable before creating the
 Forgejo account. If `useradd` cannot update `/etc`, the Forgejo account
