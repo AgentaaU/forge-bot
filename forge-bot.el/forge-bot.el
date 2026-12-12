@@ -127,7 +127,7 @@ alignments.  Newer Emacs keeps it in `header-line-indent-width'."
   (add-hook 'tabulated-list-revert-hook #'forge-bot-refresh nil t))
 
 (define-derived-mode forge-bot-page-mode special-mode "Forge-Bot"
-  "Display forge-bot details and operator controls."
+  "Display forge-bot details, roles and operator controls."
   (add-hook 'kill-buffer-hook #'forge-bot--cleanup nil t)
   (add-hook 'change-major-mode-hook #'forge-bot--cleanup nil t))
 
@@ -135,6 +135,7 @@ alignments.  Newer Emacs keeps it in `header-line-indent-width'."
   (define-key map (kbd "g") #'forge-bot-refresh)
   (define-key map (kbd "s") #'forge-bot)
   (define-key map (kbd "S") #'forge-bot-statistics)
+  (define-key map (kbd "r") #'forge-bot-role)
   (define-key map (kbd "n") #'forge-bot-notifications)
   (define-key map (kbd "a") #'forge-bot-admin)
   (define-key map (kbd "f") #'forge-bot-filter)
@@ -269,6 +270,7 @@ With CALLBACK, return the retrieval buffer and handle the response there."
     ('status (forge-bot--query "/status.json" "q" forge-bot--argument))
     ('details (forge-bot--query "/status/details.json" "key" forge-bot--argument))
     ('statistics "/statistics.json")
+    ('role "/role.json")
     ('notifications (forge-bot--query "/notifications.json" "recipient"
                                       forge-bot--argument))
     ('admin (forge-bot--query "/admin/snapshot" "repository" forge-bot--argument))))
@@ -295,6 +297,7 @@ With CALLBACK, return the retrieval buffer and handle the response there."
   (let ((path (pcase forge-bot--view
                 ('admin (forge-bot--query "/admin" "repository" forge-bot--argument))
                 ('details (forge-bot--query "/status/details" "key" forge-bot--argument))
+                ('role "/role")
                 ('statistics "/statistics"))))
     (if path
         (let ((inhibit-read-only t))
@@ -390,7 +393,7 @@ Call FAILURE with the error if the request fails or times out."
                                      (statistics . 60) (notifications . 10)))))
     (pop-to-buffer buffer)
     (unless (eq forge-bot--view view)
-      (if (memq view '(details admin))
+      (if (memq view '(details role admin))
           (forge-bot-page-mode)
         (forge-bot-table-mode))
       (setq forge-bot--server server forge-bot--view view)
@@ -410,6 +413,12 @@ Call FAILURE with the error if the request fails or times out."
   "Open forge-bot token and cache statistics."
   (interactive)
   (forge-bot--open-view 'statistics "models"))
+
+;;;###autoload
+(defun forge-bot-role ()
+  "Show the initial and follow-up prompt templates for each agent role."
+  (interactive)
+  (forge-bot--open-view 'role))
 
 ;;;###autoload
 (defun forge-bot-notifications (recipient)
@@ -591,6 +600,18 @@ Call FAILURE with the error if the request fails or times out."
                            "Waiting for agent output.")
                          "\n\n"))))))
 
+(defun forge-bot--role-page (data)
+  (forge-bot--heading "Role prompt templates")
+  (insert "These examples use Forgejo comments. Values in braces are placeholders.\n")
+  (dolist (role (alist-get 'roles data))
+    (insert "\n")
+    (forge-bot--heading (alist-get 'name role))
+    (insert (alist-get 'description role) "\n")
+    (when-let* ((prompt (alist-get 'prompt role)))
+      (insert "\n" prompt "\n")
+      (forge-bot--heading "Follow-up comment during a run")
+      (insert (alist-get 'follow_up role) "\n"))))
+
 (defun forge-bot--render ()
   (let ((inhibit-read-only t)
         (data forge-bot--snapshot))
@@ -616,6 +637,7 @@ Call FAILURE with the error if the request fails or times out."
         (erase-buffer)
         (pcase forge-bot--view
           ('details (forge-bot--details-page data))
+          ('role (forge-bot--role-page data))
           ('admin (forge-bot--admin-page data)))
         (goto-char (min position (point-max)))))))
 

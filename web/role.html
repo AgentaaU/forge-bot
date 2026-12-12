@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>forge-bot — role</title>
+
+<link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+<main>
+<nav class="sections" aria-label="Main navigation">
+  <a href="/">forge-bot</a>
+  <a href="/status">Status</a>
+  <a href="/statistics">Statistics</a>
+  <a href="/role" aria-current="page">Role</a>
+  <a href="/admin">Admin</a>
+  <a href="/notifications">Notifications</a>
+</nav>
+
+
+<h1>forge-bot — Role</h1>
+<p class="sub">These prompt templates show how forge-bot handles comments on Forgejo. Values in braces are placeholders. Instructions vary by event, thread type and configured recipients.</p>
+
+<section>
+<h2>Default</h2>
+<p>{default_description}</p>
+<pre>{default_prompt}</pre>
+<details>
+<summary>Follow-up comment during a run</summary>
+<pre>{default_follow_up}</pre>
+</details>
+</section>
+
+<section>
+<h2>Reviewer</h2>
+<p>{reviewer_description}</p>
+<pre>{reviewer_prompt}</pre>
+<details>
+<summary>Follow-up comment during a run</summary>
+<pre>{reviewer_follow_up}</pre>
+</details>
+</section>
+
+<section>
+<h2>Human</h2>
+<p>{human_description}</p>
+</section>
+</main>
+</body>
+</html>

@@ -1160,6 +1160,63 @@ async fn root_lists_forges_and_healthz_is_ok() {
 }
 
 #[tokio::test]
+async fn role_page_shows_comment_prompts_for_each_agent_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = harness(dir.path()).app;
+    let response = app
+        .clone()
+        .oneshot(Request::get("/role").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_text(response).await;
+    assert!(html.contains(r#"href="/role" aria-current="page">Role</a>"#));
+    let (_, roles) = html.split_once("<h2>Default</h2>").unwrap();
+    let (default, rest) = roles.split_once("<h2>Reviewer</h2>").unwrap();
+    let (reviewer, human) = rest.split_once("<h2>Human</h2>").unwrap();
+    assert!(default.contains("Reply to the caller (@{caller})"));
+    assert!(default.contains("mentioning only @{reviewer}"));
+    assert!(!default.contains("acting as a reviewer"));
+    assert!(reviewer.contains("You are acting as a reviewer"));
+    assert!(!reviewer.contains("Reply to the caller"));
+    for role in [default, reviewer] {
+        assert!(role.contains("Requested work:\n{message}"));
+        assert!(role.contains("mentioning only @{human}"));
+        assert!(role.contains("A follow-up comment arrived"));
+    }
+    assert!(human.contains("no prompt template"));
+    assert!(!human.contains("<pre>"));
+
+    let response = app
+        .oneshot(Request::get("/role.json").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let data: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    let roles = data["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 3);
+    for (role, (name, section)) in roles.iter().zip([
+        ("Default", default),
+        ("Reviewer", reviewer),
+        ("Human", human),
+    ]) {
+        assert_eq!(role["name"], name);
+        assert!(section.contains(role["description"].as_str().unwrap()));
+        for key in ["prompt", "follow_up"] {
+            if name == "Human" {
+                assert!(role.get(key).is_none());
+            } else {
+                let prompt = role[key].as_str().unwrap();
+                assert!(section.contains(&format!(
+                    "<pre>{}</pre>",
+                    forge_bot::session::status::escape_html(prompt)
+                )));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn browser_index_links_user_pages_only() {
     let dir = tempfile::tempdir().unwrap();
     // A configured, existing CA must not add a certificate link to the index.
@@ -1194,6 +1251,7 @@ async fn browser_index_links_user_pages_only() {
     for path in [
         "/status",
         "/statistics",
+        "/role",
         "/admin",
         "/notifications",
         "/healthz",

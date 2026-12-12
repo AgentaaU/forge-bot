@@ -1,7 +1,7 @@
 # forge-bot for Emacs
 
-Browse thread status, live run output, token statistics, and human notifications
-in Emacs. Operators can also manage agents and running threads.
+Browse thread status, live run output, token statistics, role templates, and human
+notifications in Emacs. Operators can also manage agents and running threads.
 
 ## Install
 
@@ -17,20 +17,21 @@ repository. Set the URL to your forge-bot dashboard in your Emacs configuration.
 The default URL is `http://127.0.0.1:8080`. The recipient is optional. If it
 is unset, Emacs prompts for the human login when you open the inbox.
 
-If an older server is missing a JSON endpoint for admin, run details, or
-statistics, the Emacs view links to the corresponding browser page. Upgrade
+If an older server is missing a JSON endpoint for admin, run details, roles,
+or statistics, the Emacs view links to the corresponding browser page. Upgrade
 the server to use these views inside Emacs.
 
 ## Use
 
 Start with `M-x forge-bot` (or directly open a view with
-`M-x forge-bot-statistics`, `M-x forge-bot-notifications`, or
+`M-x forge-bot-statistics`, `M-x forge-bot-role`, `M-x forge-bot-notifications`, or
 `M-x forge-bot-admin`). These keys and commands apply inside forge-bot buffers.
 
 | Key | Command | Description |
 | --- | --- | --- |
 | `s` | `forge-bot` | Open thread status |
 | `S` | `forge-bot-statistics` | Open token and cache statistics |
+| `r` | `forge-bot-role` | Show Default and Reviewer prompts, follow-ups, and the Human role |
 | `n` | `forge-bot-notifications` | Open the notification inbox |
 | `a` | `forge-bot-admin` | Open operator controls |
 | `g` | `forge-bot-refresh` | Refresh the current view |

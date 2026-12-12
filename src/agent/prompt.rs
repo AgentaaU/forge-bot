@@ -47,6 +47,36 @@ fn append_human_guidance(prompt: &mut String, context: &AgentContext) {
     }
 }
 
+/// Render both comment templates with synthetic inputs only, even on a live server.
+pub(crate) fn role_prompts(is_reviewer: bool) -> (String, String) {
+    let request = AgentRequest {
+        location: if is_reviewer {
+            "https://forge.example/owner/repo/pulls/1#issuecomment-2"
+        } else {
+            "https://forge.example/owner/repo/issues/1#issuecomment-2"
+        }
+        .parse()
+        .expect("valid example comment URL"),
+        message: "{message}".into(),
+    };
+    let context = AgentContext {
+        forge: Some(crate::location::ForgeKind::Forgejo),
+        repository: "{repository}".into(),
+        title: Some("{title}".into()),
+        workspace: "{working_directory}".into(),
+        requester: "{caller}".into(),
+        reviewer: Some("{reviewer}".into()),
+        humans: vec!["{human}".into()],
+        is_reviewer,
+        is_pull_request: is_reviewer,
+        ..Default::default()
+    };
+    (
+        build_prompt(&request, &context),
+        build_follow_up_prompt(&request, &context),
+    )
+}
+
 pub(super) fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     let mut prompt = String::new();
     prompt.push_str(if context.automatic_event {

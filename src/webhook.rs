@@ -95,6 +95,8 @@ pub fn router(state: AppState) -> Router {
         .route("/status/details", get(status_details))
         .route("/status/details.json", get(status_details_json))
         .route("/status.json", get(status_json))
+        .route("/role", get(role_page))
+        .route("/role.json", get(role_json))
         .route("/statistics", get(statistics_page))
         .route("/statistics.json", get(statistics_json))
         .route("/notifications", get(notifications_page))
@@ -193,6 +195,7 @@ async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 "effort_levels": crate::agent::EFFORT_LEVELS,
                 "status": "/status",
                 "statistics": "/statistics",
+                "role": "/role",
                 "admin": "/admin",
                 "notifications": "/notifications",
             })),
@@ -203,6 +206,7 @@ async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let pages = [
         ("/status", "Live status of every known thread"),
         ("/statistics", "Token use per model, repository and thread"),
+        ("/role", "Prompt templates for each role"),
         (
             "/admin",
             "Agent cooldowns, models, effort and running threads",
@@ -1159,6 +1163,44 @@ async fn status_json(State(state): State<AppState>, Query(query): Query<StatusQu
                 .into_response()
         }
     }
+}
+
+const DEFAULT_DESCRIPTION: &str =
+    "Responds to an issue comment with a reviewer and a human available.";
+const REVIEWER_DESCRIPTION: &str = "Responds to a review request on a pull request.";
+const HUMAN_DESCRIPTION: &str = "Humans receive notifications and can help when an agent needs assistance. This role runs no agent and has no prompt template.";
+
+async fn role_json() -> Response {
+    let (default_prompt, default_follow_up) = crate::agent::role_prompts(false);
+    let (reviewer_prompt, reviewer_follow_up) = crate::agent::role_prompts(true);
+    fresh(Json(json!({
+        "roles": [
+            {
+                "name": "Default", "description": DEFAULT_DESCRIPTION,
+                "prompt": default_prompt, "follow_up": default_follow_up,
+            },
+            {
+                "name": "Reviewer", "description": REVIEWER_DESCRIPTION,
+                "prompt": reviewer_prompt, "follow_up": reviewer_follow_up,
+            },
+            { "name": "Human", "description": HUMAN_DESCRIPTION },
+        ]
+    })))
+}
+
+async fn role_page() -> Response {
+    let (default_prompt, default_follow_up) = crate::agent::role_prompts(false);
+    let (reviewer_prompt, reviewer_follow_up) = crate::agent::role_prompts(true);
+    fresh_html(format!(
+        include_str!("../web/role.html"),
+        default_description = DEFAULT_DESCRIPTION,
+        reviewer_description = REVIEWER_DESCRIPTION,
+        human_description = HUMAN_DESCRIPTION,
+        default_prompt = status::escape_html(&default_prompt),
+        default_follow_up = status::escape_html(&default_follow_up),
+        reviewer_prompt = status::escape_html(&reviewer_prompt),
+        reviewer_follow_up = status::escape_html(&reviewer_follow_up),
+    ))
 }
 
 /// Prompt-token consumption per thread and repository, split by model.

@@ -73,8 +73,40 @@
     (should-not forge-bot--request-buffer)
     (should-not forge-bot--request-timer)))
 
+(ert-deftest forge-bot-role-displays-server-templates-and-human-description ()
+  (dolist (map (list forge-bot-table-mode-map forge-bot-page-mode-map))
+    (should (eq (lookup-key map (kbd "r")) #'forge-bot-role)))
+  (forge-bot-test--with-http-server
+   (lambda (client request)
+     (should (string-prefix-p "GET /role.json " request))
+     (forge-bot-test--respond
+      client "200 OK"
+      (json-serialize
+       '((roles . [((name . "Default") (description . "Issue comment")
+                    (prompt . "Work for @{caller}\n{message}") (follow_up . "Continue work"))
+                   ((name . "Reviewer") (description . "Pull request")
+                    (prompt . "Review <diff>") (follow_up . "Continue review"))
+                   ((name . "Human") (description . "No prompt template."))])))))
+   (lambda ()
+     (save-window-excursion
+       (forge-bot-role)
+       (unwind-protect
+           (progn
+             (forge-bot-test--wait-for-refresh)
+             (should (derived-mode-p 'forge-bot-page-mode))
+             (should buffer-read-only)
+             (should-not forge-bot--timer)
+             (goto-char (point-min))
+             (dolist (text '("Default" "Issue comment" "Work for @{caller}\n{message}"
+                             "Continue work" "Reviewer" "Pull request" "Review <diff>"
+                             "Continue review" "Human" "No prompt template."))
+               (should (search-forward text nil t)))
+             (should (string-empty-p (string-trim (buffer-substring (point) (point-max))))))
+         (kill-buffer (current-buffer)))))))
+
 (ert-deftest forge-bot-missing-json-views-link-to-the-browser-dashboard ()
   (dolist (view '(("/admin/snapshot" "/admin" forge-bot-admin)
+                  ("/role.json" "/role" forge-bot-role)
                   ("/statistics.json" "/statistics" forge-bot-statistics)
                   ("/status/details.json?key=owner%2Frepo" "/status/details?key=owner%2Frepo"
                    forge-bot--open-view details "owner/repo")))

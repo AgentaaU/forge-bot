@@ -576,6 +576,11 @@ read the selected model from their CLI arguments or configuration. A dash means
 no model was available.
 The JSON snapshot includes `model` as a nullable field.
 
+`GET /role` shows the initial and follow-up prompt templates for the default
+and reviewer roles using example comments and placeholder values. The human
+role receives notifications and has no agent prompt. The same templates and
+role descriptions are available at `GET /role.json` and in `M-x forge-bot-role`.
+
 `GET /statistics` counts prompt tokens billed by agent runs and the part served
 from the provider's prompt cache. It shows totals per model, then per repository
 and per thread, with each row split by model and a cache-hit percentage. The
@@ -590,7 +595,8 @@ to filter the table to that thread. The same filter is available to scripts as
 `GET /status.json?q=<url>`.
 
 The [Emacs package](forge-bot.el/README.md) provides thread status and run
-history, token statistics, a notification inbox, and operator controls in Emacs.
+history, token statistics, role templates, a notification inbox, and operator
+controls in Emacs.
 
 An idle thread is kept for `[session] retention_secs` (default seven days)
 and then evicted from memory and disk, so a bot that runs for a long time does
