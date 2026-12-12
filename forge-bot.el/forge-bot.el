@@ -53,7 +53,10 @@
 (defvar-local forge-bot--timer nil)
 (defvar-local forge-bot--request-buffer nil)
 (defvar-local forge-bot--request-timer nil)
-(defvar-local forge-bot--admin-request nil)
+(defvar-local forge-bot--auth-policy nil
+  "HTTP challenge handling for this retrieval buffer.
+Use `anonymous' for post summaries, `operator' for admin requests,
+and nil for ordinary URL handling.")
 
 (define-error 'forge-bot--missing-endpoint "forge-bot HTTP 404")
 
@@ -191,7 +194,8 @@ alignments.  Newer Emacs keeps it in `header-line-indent-width'."
   "Send a request to PATH, using POST when PAYLOAD is supplied.
 With CALLBACK, return the retrieval buffer and handle the response there."
   (let* ((url (concat forge-bot--server path))
-         (admin (string-prefix-p "/admin" path))
+         (policy (cond ((string-prefix-p "/admin" path) 'operator)
+                       ((equal path "/") 'anonymous)))
          (url-request-method (if payload "POST" "GET"))
          (url-request-data (when payload
                              (encode-coding-string (json-serialize payload)
@@ -200,26 +204,27 @@ With CALLBACK, return the retrieval buffer and handle the response there."
           (append '(("Accept" . "application/json")
                     ("Cache-Control" . "no-cache"))
                   (when payload '(("Content-Type" . "application/json")))
-                  (when-let* ((token (and admin (forge-bot--token))))
+                  (when-let* ((token (and (eq policy 'operator) (forge-bot--token))))
                     (list (cons "Authorization" (concat "Bearer " token))))))
          (url-max-redirections 0)
          (url-automatic-caching nil))
     (if callback
-        (forge-bot--start-request url callback admin)
-      (forge-bot--await-response url admin))))
+        (forge-bot--start-request url callback policy)
+      (forge-bot--await-response url policy))))
 
-(defun forge-bot--start-request (url callback admin)
+(defun forge-bot--start-request (url callback policy)
   (let* ((url-asynchronous t)
          (buffer (url-retrieve url callback nil t t)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (setq-local url-max-redirections 0
-                    forge-bot--admin-request admin))
+                    forge-bot--auth-policy policy))
       buffer)))
 
 (defun forge-bot--handle-authentication (handle proxy)
   ;; Return t to deliver the original 401 to the callback without a retry.
-  (if (and forge-bot--admin-request (not proxy))
+  (if (or (eq forge-bot--auth-policy 'anonymous)
+          (and (eq forge-bot--auth-policy 'operator) (not proxy)))
       t
     (funcall handle proxy)))
 
@@ -237,11 +242,11 @@ With CALLBACK, return the retrieval buffer and handle the response there."
     (when (buffer-live-p buffer)
       (kill-buffer buffer))))
 
-(defun forge-bot--await-response (url admin)
+(defun forge-bot--await-response (url policy)
   (let* ((response nil)
          (deadline (+ (float-time) forge-bot-request-timeout))
          (request (forge-bot--start-request url (lambda (_) (setq response (current-buffer)))
-                                            admin)))
+                                            policy)))
     (unless request
       (error "Could not reach forge-bot"))
     (unwind-protect
@@ -303,7 +308,7 @@ With CALLBACK, return the retrieval buffer and handle the response there."
             (goto-char start)))
       (forge-bot--refresh-error error))))
 
-(defun forge-bot--refreshed (target status)
+(defun forge-bot--refreshed (target success failure status)
   (let ((response (current-buffer)))
     (unwind-protect
         (when (buffer-live-p target)
@@ -318,38 +323,46 @@ With CALLBACK, return the retrieval buffer and handle the response there."
                                   (error "Could not reach forge-bot"))
                                 (forge-bot--response))))
                     (setq forge-bot--snapshot data)
-                    (forge-bot--render))
-                (forge-bot--missing-endpoint (forge-bot--missing-view error))
-                (error (forge-bot--refresh-error error))))))
+                    (funcall success))
+                (error (funcall failure error))))))
       (forge-bot--dispose-request response))))
 
-(defun forge-bot--timeout (target request)
+(defun forge-bot--timeout (target request failure)
   (when (buffer-live-p target)
     (with-current-buffer target
       (when (eq forge-bot--request-buffer request)
         (forge-bot--cancel-request)
-        (forge-bot--refresh-error '(error "Timed out waiting for forge-bot"))))))
+        (funcall failure '(error "Timed out waiting for forge-bot"))))))
+
+(defun forge-bot--fetch-snapshot (path success failure)
+  "Load PATH into the current buffer's snapshot, then call SUCCESS.
+Call FAILURE with the error if the request fails or times out."
+  (unless (buffer-live-p forge-bot--request-buffer)
+    (let* ((target (current-buffer))
+           (callback (apply-partially #'forge-bot--refreshed target success failure)))
+      (condition-case error
+          (progn
+            (setq forge-bot--request-buffer (forge-bot--request path nil callback))
+            (unless forge-bot--request-buffer
+              (error "Could not reach forge-bot"))
+            (setq forge-bot--request-timer
+                  (run-at-time forge-bot-request-timeout nil #'forge-bot--timeout
+                               target forge-bot--request-buffer failure)))
+        (error (funcall failure error))))))
 
 (defun forge-bot-refresh ()
   "Refresh the current forge-bot buffer."
   (interactive)
   (unless forge-bot--view
     (user-error "This is not a forge-bot buffer"))
-  (unless (buffer-live-p forge-bot--request-buffer)
-    (let ((target (current-buffer)))
-      (condition-case error
-          (progn
-            (unless forge-bot--snapshot
-              (setq header-line-format " Loading forge-bot…"))
-            (setq forge-bot--request-buffer
-                  (forge-bot--request (forge-bot--path) nil
-                                      (apply-partially #'forge-bot--refreshed target)))
-            (unless forge-bot--request-buffer
-              (error "Could not reach forge-bot"))
-            (setq forge-bot--request-timer
-                  (run-at-time forge-bot-request-timeout nil
-                               #'forge-bot--timeout target forge-bot--request-buffer)))
-        (error (forge-bot--refresh-error error))))))
+  (unless forge-bot--snapshot
+    (setq header-line-format " Loading forge-bot…"))
+  (forge-bot--fetch-snapshot
+   (forge-bot--path) #'forge-bot--render
+   (lambda (error)
+     (if (eq (car error) 'forge-bot--missing-endpoint)
+         (forge-bot--missing-view error)
+       (forge-bot--refresh-error error)))))
 
 (defun forge-bot--refresh-visible (buffer)
   (when (and forge-bot-auto-refresh (get-buffer-window buffer t))
@@ -770,6 +783,103 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
           (forge-bot--button (if (string-empty-p repository) "Restore defaults" "Use bot defaults")
                              #'forge-bot--reset-settings id)
           (insert "\n"))))))
+
+;;; Forge post completion
+
+(defcustom forge-bot-mention-models nil
+  "Model IDs to offer for explicit --model= arguments in Forge posts."
+  :type '(repeat string))
+
+(defun forge-bot--post-options (previous)
+  "Return launch options still available after PREVIOUS tokens."
+  (let ((levels (alist-get 'effort_levels forge-bot--snapshot))
+        (case-fold-search nil)
+        used)
+    (when (cl-every
+           (lambda (token)
+             (cond
+              ((string-match-p (rx bos "--agent=" (+ (any alnum "_-")) eos) token)
+               (push 'agent used))
+              ((string-match-p (rx bos "--model=" (+ nonl) eos) token)
+               (push 'model used))
+              ((and (string-prefix-p "--effort=" token)
+                    (member (string-remove-prefix "--effort=" token) levels))
+               (push 'effort used))))
+           previous)
+      (append
+       (unless (memq 'agent used)
+         (mapcar (lambda (name) (concat "--agent=" name))
+                 (alist-get 'agents forge-bot--snapshot)))
+       (unless (memq 'model used)
+         (cons "--model=" (mapcar (lambda (id) (concat "--model=" id))
+                                  forge-bot-mention-models)))
+       (unless (memq 'effort used)
+         (mapcar (lambda (level) (concat "--effort=" level)) levels))))))
+
+(defun forge-bot-completion-at-point ()
+  "Complete agent mentions and their leading launch options in Forge posts."
+  (when-let* ((mentions (or (alist-get 'mentions forge-bot--snapshot)
+                            (when-let* ((trigger (alist-get 'mention forge-bot--snapshot)))
+                              (list trigger)))))
+    (save-excursion
+      (save-match-data
+        (let ((end (point)))
+          (when (re-search-backward
+                 (rx (or bol (not (any alnum "_.-"))) (group "@" (* (any alnum "_.-"))))
+                 (line-beginning-position) t)
+            (let ((after (match-end 1)))
+              (cond
+               ((= after end)
+                (list (match-beginning 1) end mentions :exclusive 'no))
+               ((and (member-ignore-case (match-string-no-properties 1) mentions)
+                     (memq (char-after after) '(?\s ?\t)))
+                (goto-char end)
+                (skip-chars-backward "^ \t" after)
+                (when (or (= (point) end) (eq (char-after) ?-))
+                  (when-let* ((tokens (buffer-substring-no-properties after (point)))
+                              (options (forge-bot--post-options (split-string tokens "[ \t]+" t))))
+                    (list (point) end options :exclusive 'no))))))))))))
+
+(defun forge-bot--post-hint ()
+  "Preview choices without inserting a mention on the user's behalf."
+  (when (memq (char-before) '(?@ ?- ?=))
+    (when-let* ((data (forge-bot-completion-at-point))
+                (prefix (buffer-substring-no-properties (car data) (point)))
+                (choices (all-completions prefix (nth 2 data))))
+      (let ((message-log-max nil))
+        (message "%s" (mapconcat #'identity choices "  "))))))
+
+(defun forge-bot--valid-post-summary-p (data)
+  "Check the JSON object and candidate types before installing post completion."
+  (and (proper-list-p data)
+       (cl-every (lambda (entry) (and (consp entry) (symbolp (car entry)))) data)
+       (or (alist-get 'mentions data) (stringp (alist-get 'mention data)))
+       (cl-every (lambda (key)
+                   (let ((values (alist-get key data)))
+                     (and (proper-list-p values) (cl-every #'stringp values))))
+                 '(mentions agents effort_levels))))
+
+(defun forge-bot--setup-post ()
+  "Load public completion data once for this Forge post."
+  (add-hook 'completion-at-point-functions #'forge-bot-completion-at-point nil t)
+  (add-hook 'post-self-insert-hook #'forge-bot--post-hint nil t)
+  (add-hook 'kill-buffer-hook #'forge-bot--cancel-request nil t)
+  (add-hook 'change-major-mode-hook #'forge-bot--cancel-request nil t)
+  ;; A missing or offline dashboard should never interfere with editing.
+  (when-let* ((server (ignore-errors (forge-bot--base-url forge-bot-url))))
+    (setq forge-bot--server server)
+    (forge-bot--fetch-snapshot
+     "/"
+     (lambda ()
+       (unless (forge-bot--valid-post-summary-p forge-bot--snapshot)
+         (setq forge-bot--snapshot nil))
+       ;; The user may already have typed @ while the request was in flight.
+       (when (eq (current-buffer) (window-buffer))
+         (forge-bot--post-hint)))
+     #'ignore)))
+
+(with-eval-after-load 'forge-post
+  (add-hook 'forge-post-mode-hook #'forge-bot--setup-post))
 
 (provide 'forge-bot)
 ;;; forge-bot.el ends here

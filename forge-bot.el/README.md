@@ -44,6 +44,24 @@ automatically. Set `forge-bot-auto-refresh` to `nil` for manual refresh.
 The inbox shows the server's retained notifications. Browser and mobile Web
 Push subscriptions are managed on the Web UI's Notifications page.
 
+## Completing mentions in Forge
+
+Load the client in your Emacs configuration with `(require 'forge-bot)`.
+In a post opened with `M-x forge-create-post`, type `@` to preview agent
+logins in the echo area. Type part of a name and press `M-TAB`
+(`completion-at-point`) to complete it. Automatic completion frontends can
+also use these candidates.
+
+After the login, type a space and `--` to see launch options. For example,
+complete `--agent=c` to `--agent=codex` if Codex is available. Options belong
+on the same line before the instructions. You can type any model ID after
+`--model=` or set `forge-bot-mention-models` to a list of IDs to suggest.
+
+Each Forge post fetches agent logins, adapters and effort levels once in the
+background from the dashboard's public JSON summary. Older servers provide
+only the legacy trigger and adapter names. Completion sends no post text
+and needs no operator token.
+
 ## Operator credentials
 
 When the server enables admin authentication, store the dedicated operator

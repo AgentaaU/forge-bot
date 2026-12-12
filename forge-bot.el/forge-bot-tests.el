@@ -27,7 +27,7 @@
              (request-size (+ separator 4 body-size)))
         (when (>= (length request) request-size)
           (process-put client 'request (substring request request-size))
-          (funcall handle client (substring headers 0 (string-search "\r\n" headers))))))))
+          (funcall handle client headers))))))
 
 (defun forge-bot-test--with-http-server (handle check)
   (let* ((clients nil)
@@ -424,5 +424,126 @@
           (redisplay t)
           (forge-bot-test--check-rendered-column top 7 "Thread" "thread-name")
           (forge-bot-test--check-rendered-column bottom 10 "Thread" "thread-name"))))))
+
+(ert-deftest forge-bot-post-completes-from-public-summary ()
+  (forge-bot-test--with-http-server
+   (lambda (client request)
+     (should (string-prefix-p "GET / " request))
+     (should-not (string-match-p "Authorization:" request))
+     (forge-bot-test--respond
+      client "200 OK"
+      "{\"mentions\":[\"@builder\",\"@review-bot\"],\"mention\":\"@legacy\",
+        \"agents\":[\"codex\",\"pi-rpc\"],\"effort_levels\":[\"high\",\"low\"]}"))
+   (lambda ()
+     (with-temp-buffer
+       (let ((forge-bot-mention-models '("vendor/model")))
+         (forge-bot--setup-post)
+         (insert "Please ")
+         (forge-bot-test--wait-for-refresh)
+         (should (equal (buffer-string) "Please "))
+         (let ((last-command-event ?@) hint)
+           (cl-letf (((symbol-function 'message)
+                      (lambda (fmt &rest args) (setq hint (apply #'format fmt args)))))
+             (self-insert-command 1))
+           (should (equal hint "@builder  @review-bot")))
+         (insert "rev")
+         (completion-at-point)
+         (should (equal (buffer-string) "Please @review-bot"))
+         (dolist (prefix '(" --agent=c" " --model=v" " --effort=h"))
+           (insert prefix)
+           (completion-at-point))
+         (should (equal (buffer-string)
+                        "Please @review-bot --agent=codex --model=vendor/model --effort=high"))
+         (insert " --")
+         (should-not (forge-bot-completion-at-point)))))))
+
+(ert-deftest forge-bot-post-does-not-answer-authentication-challenges ()
+  (let (requests prompts)
+    (forge-bot-test--with-http-server
+     (lambda (client headers)
+       (push headers requests)
+       (if (cdr requests)
+           (forge-bot-test--respond client "200 OK" "{\"mention\":\"@unexpected\"}")
+         (forge-bot-test--respond client "401 Unauthorized" "" nil
+                                  "WWW-Authenticate: Basic realm=\"private\"")))
+     (lambda ()
+       (with-temp-buffer
+         (cl-letf (((symbol-function 'auth-source-search)
+                    (lambda (&rest args)
+                      (when (equal (plist-get args :user) "operator")
+                        '((:secret "dummy-operator-token")))))
+                   ((symbol-function 'read-string)
+                    (lambda (&rest _) (push 'username prompts) "dummy"))
+                   ((symbol-function 'read-passwd)
+                    (lambda (&rest _) (push 'password prompts) "dummy")))
+           (forge-bot--setup-post)
+           (forge-bot-test--wait-for-refresh)
+           (should-not prompts)
+           (should (= 1 (length requests)))
+           (should (string-match-p "^Host:" (car requests)))
+           (should-not (string-match-p "^Authorization:" (car requests)))
+           (insert "@")
+           (should-not (forge-bot-completion-at-point))))))))
+
+(ert-deftest forge-bot-post-ignores-incompatible-summaries ()
+  (dolist (body '("{\"mentions\":42}" "42" "[\"@bot\"]" "{\"mention\":true}"
+                  "{\"mentions\":[\"@bot\",null]}"
+                  "{\"mentions\":[\"@bot\"],\"agents\":\"codex\"}"
+                  "{\"mention\":\"@bot\",\"effort_levels\":[1]}"))
+    (forge-bot-test--with-http-server
+     (lambda (client _headers)
+       (forge-bot-test--respond client "200 OK" body))
+     (lambda ()
+       (with-temp-buffer
+         (forge-bot--setup-post)
+         (forge-bot-test--wait-for-refresh)
+         (let ((last-command-event ?@))
+           (self-insert-command 1))
+         (should (equal (buffer-string) "@"))
+         (should-not (forge-bot-completion-at-point))
+         (insert "bot --")
+         (should-not (forge-bot-completion-at-point)))))))
+
+(ert-deftest forge-bot-post-accepts-legacy-summary ()
+  (forge-bot-test--with-http-server
+   (lambda (client _headers)
+     (forge-bot-test--respond client "200 OK" "{\"mention\":\"@bot\",\"agents\":[\"codex\"]}"))
+   (lambda ()
+     (with-temp-buffer
+       (forge-bot--setup-post)
+       (forge-bot-test--wait-for-refresh)
+       (insert "@b")
+       (completion-at-point)
+       (insert " --agent=c")
+       (completion-at-point)
+       (should (equal (buffer-string) "@bot --agent=codex"))))))
+
+(ert-deftest forge-bot-post-respects-mention-and-option-boundaries ()
+  (with-temp-buffer
+    (setq forge-bot--snapshot '((mention . "@bot") (agents "codex") (effort_levels "high")))
+    (dolist (text '("name@bot" "name@bot --" "@bot-other --" "@human --"
+                    "@bot fix --" "@bot\n--" "@bot --unknown=yes --"
+                    "@bot --agent= --" "@bot --effort=bad --"))
+      (erase-buffer)
+      (insert text)
+      (should-not (forge-bot-completion-at-point)))
+    (erase-buffer)
+    (insert "(@BOT\t--model=custom/one --")
+    (let ((data (forge-bot-completion-at-point)))
+      (should (equal (nth 2 data) '("--agent=codex" "--effort=high")))
+      (should (eq 'no (plist-get (nthcdr 3 data) :exclusive))))))
+
+(ert-deftest forge-bot-post-tolerates-unavailable-dashboard ()
+  (forge-bot-test--with-http-server
+   (lambda (client _request)
+     (forge-bot-test--respond client "503 Service Unavailable" "offline"))
+   (lambda ()
+     (with-temp-buffer
+       (forge-bot--setup-post)
+       (insert "@")
+       (forge-bot-test--wait-for-refresh)
+       (should-not (forge-bot-completion-at-point))
+       (should-not header-line-format)
+       (should (equal (buffer-string) "@"))))))
 
 ;;; forge-bot-tests.el ends here

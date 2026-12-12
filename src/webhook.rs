@@ -186,6 +186,11 @@ async fn root(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 "forges": state.adapters.keys().collect::<Vec<_>>(),
                 "agents": state.agents.names(),
                 "mention": state.config.trigger(),
+                "mentions": state.dispatcher.identities().users().iter()
+                    .filter(|user| user.is_agent())
+                    .map(|user| user.trigger())
+                    .collect::<Vec<_>>(),
+                "effort_levels": crate::agent::EFFORT_LEVELS,
                 "status": "/status",
                 "statistics": "/statistics",
                 "admin": "/admin",

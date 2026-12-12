@@ -1098,7 +1098,20 @@ async fn unknown_forge_returns_404() {
 #[tokio::test]
 async fn root_lists_forges_and_healthz_is_ok() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = harness(dir.path());
+    let harness = harness_with(dir.path(), |config| {
+        for (id, role) in [("reviewer", UserRole::Reviewer), ("alice", UserRole::Human)] {
+            config.users.insert(
+                id.into(),
+                UserConfig {
+                    role,
+                    host_user: id.into(),
+                    agent: None,
+                    agent_model: None,
+                    token: None,
+                },
+            );
+        }
+    });
 
     let root = harness
         .app
@@ -1120,6 +1133,16 @@ async fn root_lists_forges_and_healthz_is_ok() {
     assert!(text.contains("forge-bot"));
     assert!(text.contains("forgejo"));
     assert!(text.contains("custom"));
+
+    let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        summary["mentions"],
+        serde_json::json!(["@shylock-bot", "@reviewer"])
+    );
+    assert_eq!(
+        summary["effort_levels"],
+        serde_json::json!(forge_bot::agent::EFFORT_LEVELS)
+    );
 
     let health = harness
         .app
