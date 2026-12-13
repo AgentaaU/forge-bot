@@ -17,6 +17,7 @@ use crate::executor::Executor;
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
     login: String,
+    #[serde(default)]
     email: String,
     host_user: String,
 }
@@ -186,9 +187,10 @@ async fn provision(
         || name.bytes().any(|b| b.is_ascii_uppercase())
         || email.len() > 254
         || email.contains(char::is_whitespace)
-        || !email
-            .split_once('@')
-            .is_some_and(|(l, r)| !l.is_empty() && !r.is_empty() && !r.contains('@'))
+        || (!email.is_empty()
+            && !email
+                .split_once('@')
+                .is_some_and(|(l, r)| !l.is_empty() && !r.is_empty() && !r.contains('@')))
     {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -337,13 +339,23 @@ async fn create_forgejo_user(
         .build()
         .map_err(|_| failed)?;
     let password = format!("Aa1!{}", uuid::Uuid::new_v4());
+    // Forgejo requires an email even when the operator leaves it blank.
+    let email = if email.is_empty() {
+        format!("{login}@example.invalid")
+    } else {
+        email.to_owned()
+    };
+    let body = json!({
+        "username": login,
+        "email": email,
+        "password": password,
+        "must_change_password": false,
+        "send_notify": false,
+    });
     let response = client
         .post(format!("{base}/api/v1/admin/users"))
         .header("Authorization", format!("token {admin}"))
-        .json(
-            &json!({"username":login, "email":email, "password":password,
-                      "must_change_password":false, "send_notify":false}),
-        )
+        .json(&body)
         .send()
         .await
         .map_err(|_| failed)?;
@@ -405,6 +417,16 @@ mod tests {
         let mut req = request();
         req.host_user = "../root".into();
         let never = async |_, _| panic!("unexpected account creation");
+        assert_eq!(
+            provision(&Config::default(), req, "", Path::new("/home"), never)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut req = request();
+        req.email = "invalid".into();
         assert_eq!(
             provision(&Config::default(), req, "", Path::new("/home"), never)
                 .await
@@ -584,15 +606,22 @@ mod tests {
                 post(
                     async move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
                         assert_eq!(headers["authorization"], "token admin-secret");
-                        assert_eq!(body["username"], "review-bot");
-                        assert_eq!(body["email"], "review@example.org");
+                        let login = body["username"].as_str().unwrap();
+                        let Some(email) = body["email"].as_str().filter(|s| !s.is_empty()) else {
+                            return StatusCode::UNPROCESSABLE_ENTITY;
+                        };
+                        match login {
+                            "review-bot" => assert_eq!(email, "review@example.org"),
+                            "blank-bot" | "omitted-bot" => {
+                                assert_eq!(email, format!("{login}@example.invalid"))
+                            }
+                            _ => panic!("unexpected login {login}"),
+                        }
                         assert_eq!(body["must_change_password"], false);
                         assert!(body["password"].as_str().unwrap().len() >= 32);
                         let password = body["password"].as_str().unwrap();
-                        *auth.lock().unwrap() = format!(
-                            "Basic {}",
-                            STANDARD.encode(format!("review-bot:{password}"))
-                        );
+                        *auth.lock().unwrap() =
+                            format!("Basic {}", STANDARD.encode(format!("{login}:{password}")));
                         if first.swap(false, Ordering::Relaxed) {
                             std::fs::create_dir(&raced_home).unwrap();
                         }
@@ -601,7 +630,7 @@ mod tests {
                 ),
             )
             .route(
-                "/api/v1/users/review-bot/tokens",
+                "/api/v1/users/{login}/tokens",
                 post(
                     async move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
                         assert_eq!(headers["authorization"], expected.lock().unwrap().as_str());
@@ -635,7 +664,7 @@ mod tests {
             true,
         )
         .await;
-        assert_eq!(token_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(token_requests.load(Ordering::Relaxed), 4);
         assert_eq!(unexpected.load(Ordering::Relaxed), 0);
     }
 
@@ -705,25 +734,28 @@ mod tests {
         assert!(dir.join("forge_test_324").is_dir());
         std::fs::remove_dir(dir.join("forge_test_324")).unwrap();
         std::fs::remove_file(&passwd).unwrap();
-        let snippet = provision(
-            &config,
-            request(),
-            "admin-secret",
-            &dir,
-            async |name, home| {
-                assert_eq!(name, "forge_test_324");
-                assert_eq!(home, dir.join("forge_test_324"));
+        for input in [
+            json!({"login":"blank-bot", "email":"", "host_user":"forge_test_325"}),
+            json!({"login":"omitted-bot", "host_user":"forge_test_326"}),
+            json!({"login":"review-bot", "email":"review@example.org", "host_user":"forge_test_324"}),
+        ] {
+            let req: Request = serde_json::from_value(input).unwrap();
+            let login = req.login.clone();
+            let host_user = req.host_user.clone();
+            let snippet = provision(&config, req, "admin-secret", &dir, async |name, home| {
+                assert_eq!(name, host_user);
+                assert_eq!(home, dir.join(&host_user));
                 make_home(&passwd, &name, &home, 0o700);
                 true
-            },
-        )
-        .await
-        .unwrap();
-        let parsed: Config = toml::from_str(&snippet).unwrap();
-        let reviewer = &parsed.users["review-bot"];
-        assert_eq!(reviewer.role, UserRole::Reviewer);
-        assert_eq!(reviewer.host_user, "forge_test_324");
-        assert_eq!(reviewer.token.as_deref(), Some("reviewer-secret"));
+            })
+            .await
+            .unwrap();
+            let parsed: Config = toml::from_str(&snippet).unwrap();
+            let reviewer = &parsed.users[&login];
+            assert_eq!(reviewer.role, UserRole::Reviewer);
+            assert_eq!(reviewer.host_user, host_user);
+            assert_eq!(reviewer.token.as_deref(), Some("reviewer-secret"));
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(path.metadata().unwrap().ino(), inode);
         assert_eq!(std::fs::read_dir(&config_dir).unwrap().count(), 1);

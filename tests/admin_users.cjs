@@ -48,11 +48,12 @@ test('create accounts and retry on a conflict', async () => {
         await page.goto('http://admin.test/admin');
         page.on('dialog', dialog => dialog.accept());
         await page.getByLabel('Forgejo login').fill('new-bot');
-        await page.getByLabel('Email').fill('bot@example.org');
         await page.getByLabel('Linux username').fill('new_bot');
         const submit = page.getByRole('button', { name: 'Create agent user' });
         await submit.click();
         await page.getByText('Login taken').waitFor();
+        assert.equal(requests[0].email, '');
+        await page.getByLabel('Email').fill('bot@example.org');
         await page.getByLabel('Forgejo login').fill('other-bot');
         await submit.click();
         await page.getByText(/Created other-bot.*before restarting/).waitFor();

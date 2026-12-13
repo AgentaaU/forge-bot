@@ -509,9 +509,12 @@ To enable provisioning on a Linux gateway:
    sudo systemctl restart forge-bot
    ```
 
-3. Choose **Create agent user** and enter an unused Forgejo login, email
-   and Linux username. The equivalent `POST /admin/users` body is
-   `{"login":"review-bot","email":"review@example.org","host_user":"reviewer"}`.
+3. Choose **Create agent user** and enter an unused Forgejo login
+   and Linux username. Email is optional. If you leave it blank or omit it,
+   the gateway supplies Forgejo with the non-deliverable address
+   `<login>@example.invalid`. For example, this `POST /admin/users` request
+   with body `{"login":"review-bot","host_user":"reviewer"}` uses
+   `review-bot@example.invalid`.
    The gateway creates a Forgejo account with a random password and a Linux
    account with a private home in `/home`. After verifying the home, it uses
    the password to request a personal access token with `write:repository`,

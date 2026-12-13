@@ -37,7 +37,7 @@
 <p>Create Forgejo and Linux accounts. The reviewer configuration includes a private token shown only once.</p>
 <form id="create-user" method="post" data-setup-error="{provisioning_error}">
     <label>Forgejo login <input name="login" required maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"></label>
-    <label>Email <input name="email" type="email" required maxlength="254"></label>
+    <label>Email (optional) <input name="email" type="email" maxlength="254"></label>
     <label>Linux username <input name="host_user" required maxlength="32" pattern="[a-z][a-z0-9_\-]*"></label>
     <button>Create agent user</button>
 </form>
