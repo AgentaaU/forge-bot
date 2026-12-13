@@ -1,0 +1,134 @@
+WEBVTT
+
+00:00:00.849 --> 00:00:04.750
+With forge-bot, you can put a
+coding agent to work with a comment.
+
+00:00:06.726 --> 00:00:10.100
+Spend fifty dollars, and
+shipping should be free.
+
+00:00:10.100 --> 00:00:13.516
+So why the five-dollar fee?
+Let's ask our agent.
+
+00:00:14.853 --> 00:00:18.000
+The gateway checks the
+user and repository.
+
+00:00:18.000 --> 00:00:21.271
+Then the agent reads the
+discussion and the code.
+
+00:00:22.857 --> 00:00:25.110
+We'll use Codex for this fix.
+
+00:00:25.110 --> 00:00:29.170
+You can specify a model and
+reasoning effort before the task.
+
+00:00:30.859 --> 00:00:34.030
+There's the bug.
+We're missing an equals sign.
+
+00:00:34.030 --> 00:00:37.154
+Let's test a penny over
+fifty dollars, too.
+
+00:00:38.401 --> 00:00:42.340
+Both tests pass.
+The agent pushes the fix.
+
+00:00:42.340 --> 00:00:45.853
+The conversation continues
+on the linked pull request.
+
+00:00:46.799 --> 00:00:49.810
+Our reviewer asks,
+what about a penny under?
+
+00:00:49.810 --> 00:00:53.448
+Now all three tests pass.
+Time for another review.
+
+00:00:54.852 --> 00:00:57.310
+Different issues can
+run in parallel.
+
+00:00:57.310 --> 00:01:00.848
+Within each conversation,
+tasks run one at a time.
+
+00:01:02.858 --> 00:01:06.190
+Out of quota? The bot
+can try another adapter.
+
+00:01:06.190 --> 00:01:08.738
+If you pin a model, it stays put.
+
+00:01:10.542 --> 00:01:13.890
+Choose which repositories
+and authors to include.
+
+00:01:13.890 --> 00:01:17.707
+Failed builds and merge conflicts
+can then trigger a follow-up.
+
+00:01:18.852 --> 00:01:21.570
+Paste the issue link
+into the status page.
+
+00:01:21.570 --> 00:01:25.225
+Open the thread to see
+live updates and past runs.
+
+00:01:26.190 --> 00:01:30.640
+Compare token usage by model,
+repository, or thread.
+
+00:01:30.640 --> 00:01:33.940
+Here, three quarters
+of the input came from cache.
+
+00:01:34.851 --> 00:01:38.150
+On the admin page, you can
+reorder fallback agents,
+
+00:01:38.150 --> 00:01:41.327
+reset a cooldown,
+or stop a running task.
+
+00:01:42.855 --> 00:01:46.350
+One agent writes the code.
+Another reviews it.
+
+00:01:46.350 --> 00:01:49.352
+People step in when the
+agents need access.
+
+00:01:50.854 --> 00:01:53.350
+An access request can
+reach your phone.
+
+00:01:53.350 --> 00:01:57.175
+Or click a desktop pet alert
+to open the original comment.
+
+00:01:58.702 --> 00:02:02.600
+In Emacs, check progress
+and read notifications.
+
+00:02:02.600 --> 00:02:05.556
+Complete agent names and
+options as you type.
+
+00:02:06.574 --> 00:02:11.630
+On Linux, set up accounts,
+credentials, and trusted repositories.
+
+00:02:11.630 --> 00:02:13.673
+Then check your configuration.
+
+00:02:14.862 --> 00:02:18.394
+Follow the deployment guide
+and start with a single issue.

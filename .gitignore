@@ -10,3 +10,4 @@ forge-bot.toml
 .wrangler/
 # Large generated media is published to the Cloudflare CDN, not committed.
 /site/media/startup.mp4
+/site/media/startup-zh.mp4

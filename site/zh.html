@@ -89,20 +89,21 @@
       </section>
       <section class="wrap intro" aria-labelledby="intro-title">
         <h2 id="intro-title">了解 forge-bot 的主要功能</h2>
-        <p>跟随一次运费错误修复，了解从议题到代码审查的流程，再看看控制面板、Emacs 客户端和部署方式。视频时长 2 分 20 秒，配有背景音乐、英文画面文字和中文字幕。</p>
+        <p>跟随一次运费错误修复，了解从议题到代码审查的流程，再看看控制面板、Emacs 客户端和部署方式。视频时长 2 分 20 秒，配有 AI 合成的普通话解说、背景音乐和可选的中英文字幕。</p>
         <video controls playsinline preload="none" width="1920" height="1080"
           poster="./media/startup-poster.webp" aria-label="项目介绍"
           aria-describedby="intro-transcript">
-          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4" type="video/mp4" />
-          <source src="./media/startup.mp4" type="video/mp4" />
-          <track kind="subtitles" src="./media/startup-zh.vtt" srclang="zh-CN" label="简体中文" default />
+          <source src="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v6-zh.mp4" type="video/mp4" />
+          <source src="./media/startup-zh.mp4" type="video/mp4" />
+          <track kind="captions" src="./media/startup-zh.vtt" srclang="zh-CN" label="简体中文" default />
+          <track kind="subtitles" src="./media/startup-en.vtt" srclang="en" label="English" />
           <a
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v6-zh.mp4"
             >下载视频</a
           >
         </video>
         <details id="intro-transcript">
-          <summary>阅读视频文字稿</summary>
+          <summary>阅读分场景介绍</summary>
           <ol>
             <li><time datetime="PT0S">00:00</time> 在 Forgejo、GitHub 和 GitLab 的议题或拉取请求中，通过 forge-bot 启动编程智能体。</li>
             <li><time datetime="PT6S">00:06</time> 订单满 50 美元应当包邮，结账时却仍收取 5 美元运费。你在议题 #42 中评论 <code>@agent Fix the shipping rule.</code>，请智能体修复运费规则。</li>
@@ -117,7 +118,7 @@
             <li><time datetime="PT78S">01:18</time> 在状态页按链接查找讨论，打开详情查看实时进度和历史记录。脚本可查询 <code>/status.json</code>。</li>
             <li><time datetime="PT86S">01:26</time> 按模型、仓库或讨论查看提示词用量和缓存命中率。示例中 16,000 个输入词元有 12,000 个命中缓存。</li>
             <li><time datetime="PT94S">01:34</time> 在管理页查看剩余容量、调整候选适配器顺序、重置冷却时间或终止运行中的任务。</li>
-            <li><time datetime="PT102S">01:42</time> 默认智能体负责实现，审查智能体检查改动，需要授权时由人处理。各智能体使用独立的 Linux 账号、凭据、工作区和会话。在角色页查看提示词模板，在管理页为用户或仓库指定设置。</li>
+            <li><time datetime="PT102S">01:42</time> 默认智能体负责实现，审查智能体检查改动，需要授权时由人处理。示例中各智能体使用独立的 Linux 账号。也可以共用账号，分别保留各自的工作区和会话。在角色页查看提示词模板，在管理页为用户或仓库指定设置。</li>
             <li><time datetime="PT110S">01:50</time> 需要预发布环境权限时，可通过 Web Push 通知相关人员。点击可选的桌面宠物提醒即可打开原评论。</li>
             <li><time datetime="PT118S">01:58</time> 在 Emacs 中运行 <code>M-x forge-bot</code> 查看状态、统计、通知和管理选项。撰写 Forge 评论时按 <code>M-TAB</code> 补全智能体名称和启动参数。</li>
             <li><time datetime="PT126S">02:06</time> 按部署指南配置使用 cgroup v2 的 Linux 服务、可信仓库、智能体用户和命令行凭据。运行 <code>cargo run -- check</code> 验证 <code>forge-bot.toml</code>。</li>
@@ -127,7 +128,7 @@
         <p>
           <a
             class="text-link"
-            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4"
+            href="https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v6-zh.mp4"
             download
             >下载视频</a
           >

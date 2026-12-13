@@ -1,21 +1,23 @@
 # Cloudflare media CDN
 
 The project pages stream the startup video from a small Cloudflare Worker
-(`forge-bot-cdn`) that reads the asset from Workers KV and serves it with HTTP
+(`forge-bot-cdn`) that reads each asset from Workers KV and serves it with HTTP
 byte-range support. This directory is the deployable source for that Worker.
 
 - Worker URL — `https://forge-bot-cdn.forge-bot-media.workers.dev`
-- Video — `https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4`
-- Poster — `https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-poster-v5.webp`
 - KV namespace — `forge-bot-media` (`418b77163d444d4db0fb1a25b45521d8`)
-- KV keys — `media/startup-v5.mp4`, `media/startup-poster-v5.webp`
+- Shared poster — `media/startup-poster-v6.webp`
 
-The published MP4 is 17,079,368 bytes. Its SHA-256 digest is
-`f9d518ed98e788c8d84380256eebbe74dc621aa8c5d6950b9dcc326def6201a1`.
+| Narration | KV key | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| English | `media/startup-v6-en.mp4` | 17,640,808 | `f3dd8beb433bff6c43f30f3c39b45ec1c8bcd73041c4aae415b84637bbf89fb7` |
+| Mandarin | `media/startup-v6-zh.mp4` | 17,641,116 | `9593f7a9f77c02125e1984ed6cabf7096012ecd42fd086d614b9828ac98d0a49` |
 
-The private Cloudflare R2 archive holds the same files under `forge-bot/media/`.
-Pages serves a local copy of the poster. The deployment workflow downloads
-the MP4 from the Worker for fallback playback. Keep the generated MP4 out of Git.
+The private Cloudflare R2 archive holds the same files under `forge-bot/media/`,
+plus `startup-v6-en-voice.flac` and `startup-v6-zh-voice.flac` for remixing.
+The voice-only tracks stay private. Pages serves a local copy of the poster
+and downloads both MP4s for fallback playback. Keep generated audio and
+video out of Git.
 
 ## Working directory and CLI version
 
@@ -44,55 +46,65 @@ export CLOUDFLARE_ACCOUNT_ID=1d114c565b6f8f61e6626c21bb94f404
 
 ## Publishing a replacement
 
-Render the files using the [site guide](../../site/README.md#regenerating-the-walkthrough).
-The Worker marks assets immutable for one year. Pick a fresh version for
-both files before uploading. The following example uses `v6` after `v5`.
+Follow the [site guide](../../site/README.md#regenerating-the-walkthrough)
+to render the master and mix both languages. The Worker marks assets
+immutable for one year. Use fresh keys for every release. The example below
+uses `v7` after `v6`.
 
-First archive the files with an R2-scoped rclone remote named `r2` and set
-`R2_BUCKET` to the private bucket name. Verify each object by downloading it.
+Set `R2_BUCKET` to the private bucket name and configure an R2-scoped
+rclone remote named `r2`. Set `voice_dir` to the directory containing the
+two aligned tracks named `en.flac` and `zh.flac`.
 
 ```sh
 set -eu
-version=v6
+version=v7
 archive="r2:${R2_BUCKET}/forge-bot/media"
-video="startup-$version.mp4"
-poster="startup-poster-$version.webp"
-rclone copyto --immutable ../../site/media/startup.mp4 "$archive/$video"
-rclone copyto --immutable ../../site/media/startup-poster.webp "$archive/$poster"
-rclone cat "$archive/$video" | cmp - ../../site/media/startup.mp4
-rclone cat "$archive/$poster" | cmp - ../../site/media/startup-poster.webp
+archive_file() {
+  rclone copyto --immutable "$1" "$archive/$2"
+  rclone cat "$archive/$2" | cmp - "$1"
+}
+archive_file "$voice_dir/en.flac" "startup-$version-en-voice.flac"
+archive_file "$voice_dir/zh.flac" "startup-$version-zh-voice.flac"
+archive_file ../../site/media/startup.mp4 "startup-$version-en.mp4"
+archive_file ../../site/media/startup-zh.mp4 "startup-$version-zh.mp4"
+archive_file ../../site/media/startup-poster.webp "startup-poster-$version.webp"
 ```
 
-In the same shell, upload the identical files to production KV. The
-`--remote` flag selects production. The Worker already serves versioned
-`media/*.mp4` and `media/*.webp` keys, so a media update needs no redeploy.
+In the same shell, upload only the public files to production KV. The
+Worker already serves versioned MP4 and WebP keys without a redeploy.
 
 ```sh
-npx wrangler@4.147.0 kv key put "media/$video" \
-  --path ../../site/media/startup.mp4 \
-  --namespace-id 418b77163d444d4db0fb1a25b45521d8 --remote
-npx wrangler@4.147.0 kv key put "media/$poster" \
-  --path ../../site/media/startup-poster.webp \
-  --namespace-id 418b77163d444d4db0fb1a25b45521d8 --remote
+publish_file() {
+  npx wrangler@4.147.0 kv key put "media/$2" --path "$1" \
+    --namespace-id 418b77163d444d4db0fb1a25b45521d8 --remote
+}
+publish_file ../../site/media/startup.mp4 "startup-$version-en.mp4"
+publish_file ../../site/media/startup-zh.mp4 "startup-$version-zh.mp4"
+publish_file ../../site/media/startup-poster.webp "startup-poster-$version.webp"
 ```
 
 ## Verifying the upload
 
 Allow about a minute for KV propagation if a new key returns `404`.
-Compare both files against the local render and check the video headers.
+Check that each MP4 has the expected content length and returns `206` for
+the first range and `416` for the second.
 
 ```sh
 cdn=https://forge-bot-cdn.forge-bot-media.workers.dev/media
-curl -fsSL "$cdn/$video" | cmp - ../../site/media/startup.mp4
-curl -fsSL "$cdn/$poster" | cmp - ../../site/media/startup-poster.webp
-size=$(wc -c < ../../site/media/startup.mp4)
-curl -fsSI "$cdn/$video"
-curl -sS -o /dev/null -w 'range=%{http_code}\n' -r 0-1023 "$cdn/$video"
-curl -sS -o /dev/null -w 'out-of-range=%{http_code}\n' -r "$size-" "$cdn/$video"
+curl -fsSL "$cdn/startup-poster-$version.webp" | cmp - ../../site/media/startup-poster.webp
+verify_video() {
+  curl -fsSL "$cdn/$2" | cmp - "$1"
+  size=$(wc -c < "$1")
+  echo "Expected Content-Length $size"
+  curl -fsSI "$cdn/$2"
+  curl -sS -o /dev/null -w 'range=%{http_code}\n' -r 0-1023 "$cdn/$2"
+  curl -sS -o /dev/null -w 'out-of-range=%{http_code}\n' -r "$size-" "$cdn/$2"
+}
+verify_video ../../site/media/startup.mp4 "startup-$version-en.mp4"
+verify_video ../../site/media/startup-zh.mp4 "startup-$version-zh.mp4"
 ```
 
-Expect `Content-Length` to equal `$size`, `206` for the first range, and
-`416` for the second. Update both project pages to use the verified URL.
+Update each project page to use the verified URL for its language.
 
 ## Creating the namespace from scratch
 

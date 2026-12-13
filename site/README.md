@@ -51,21 +51,23 @@ a linked pull request and a second review. It covers agent selection, live
 follow-ups, scheduling, quota fallback and opt-in Forgejo automation. The
 second half shows the web dashboard, roles, notifications, Emacs and setup.
 
-The tour uses English on-screen text and an original instrumental score.
-Both pages have timestamped transcripts and a selectable Simplified Chinese
-subtitle track (`media/startup-zh.vtt`), enabled by default on `zh.html`.
-Keep the timestamps and cues aligned with the scene lengths in the renderer.
+The [English](https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v6-en.mp4)
+and [Mandarin](https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v6-zh.mp4)
+editions use AI-generated narration, the original score and the same English
+visuals. Both players offer English and Simplified Chinese text tracks.
+The Chinese page enables Chinese captions by default. The timed scene guides
+describe additional details visible on screen.
 
-The player uses native controls, inline playback and `preload="none"`. It shows
-the committed poster until playback. The primary MP4 streams from the
-[Cloudflare Worker](https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4)
-with HTTP byte ranges for seeking. The Worker reads from Workers KV. A private
-Cloudflare R2 bucket holds the same MP4 and poster for recovery.
+The players use native controls, inline playback, a shared local poster and
+`preload="none"`. The Cloudflare Worker serves the MP4s from KV with byte
+ranges for seeking. The [media guide](../contrib/cloudflare-media/README.md)
+lists the archived files and checksums.
 
-The generated MP4 stays out of Git. The Pages workflow reads the first source
-from `index.html` and downloads it to `site/media/startup.mp4` for the local
-fallback. A failed download stops deployment. For local fallback tests, render
-the file first and use a server that supports byte ranges for seeking.
+Keep generated media out of Git. The Pages workflow downloads each page's
+first source as its local fallback (`media/startup.mp4` for English and
+`media/startup-zh.mp4` for Mandarin). Either download failing stops deployment.
+For local playback tests, run the workflow's download step and use a server
+with byte-range support.
 
 ### Regenerating the walkthrough
 
@@ -86,17 +88,56 @@ renders the Status, session details, Statistics and Admin templates from
 or credentials are needed. Check the close-ups if the dashboard layout or
 system fonts change.
 
-The outputs are `site/media/startup-poster.webp` and `site/media/startup.mp4`
-(1920×1080, 30 fps, H.264 yuv420p, stereo AAC, MP4 fast start). The current
-cut has 4,200 frames. The video must fit in a single Workers KV value.
+The renderer writes `site/media/startup-poster.webp` and an **instrumental**
+`site/media/startup.mp4`. The v6 release uses the [published v5 MP4](https://forge-bot-cdn.forge-bot-media.workers.dev/media/startup-v5.mp4) as its
+instrumental master to preserve all 4,200 frames. For a new cut, use the
+rendered master. Move it aside before creating the English fallback.
+
+### Mixing narration
+
+The two voice-only tracks are mono 24 kHz FLACs in the private R2 archive.
+Each has 18 passages aligned to the walkthrough, including the opening and
+closing scenes. The v6 voices are `en-US-AndrewNeural` and
+`zh-CN-YunxiNeural`. The scripts are in `site/media/startup-{en,zh}.vtt`.
+When changing the timing, align the voice tracks and both WebVTT files with
+the new scenes. Supply voice tracks that span the full video, including
+pauses. The following mix lowers the original score by 14 dB and copies the
+video stream without re-encoding it.
+
+From the repository root, with the R2 remote and bucket from the media guide
+and the instrumental master in place, run
+
+```sh
+set -eu
+work=$(mktemp -d)
+mv site/media/startup.mp4 "$work/master.mp4"
+for lang in en zh; do
+  voice="startup-v6-$lang-voice.flac"
+  rclone copyto "r2:${R2_BUCKET}/forge-bot/media/$voice" "$work/$voice"
+  case "$lang" in
+    en) tag=eng; out=site/media/startup.mp4; title='English tour' ;;
+    zh) tag=zho; out=site/media/startup-zh.mp4; title='普通话介绍' ;;
+  esac
+  ffmpeg -i "$work/master.mp4" -i "$work/$voice" \
+    -filter_complex '[0:a]volume=-14dB[m];[1:a]pan=stereo|c0=c0|c1=c0[v];[m][v]amix=inputs=2:duration=shortest:normalize=0,alimiter=limit=0.8:level=false:latency=true[a]' \
+    -map 0:v -map '[a]' -c:v copy -c:a aac -b:a 160k \
+    -metadata:s:a:0 "language=$tag" -metadata "title=forge-bot | $title" \
+    -metadata 'comment=AI-generated narration, original instrumental score' \
+    -movflags +faststart -y "$out"
+  ffprobe -v error -show_entries stream=codec_name,duration,nb_frames:format=size "$out"
+  ffmpeg -v error -xerror -i "$out" -f null -
+done
+```
+
+Check that both streams run for 140 seconds in each v6 MP4. Each file must
+fit in a single Workers KV value (25 MiB).
 
 ### Publishing a replacement
 
-1. Review the render. Update the poster, both transcripts and the subtitle track.
-2. Follow the [media guide](../contrib/cloudflare-media/README.md) to store
-   and verify both files in R2 and KV. Use fresh keys for each release because
-   the Worker serves immutable URLs.
-3. Update the primary video source and both download links in `index.html`
-   and `zh.html`. Keep the local fallback path unchanged.
-4. Test playback and seeking on both pages, then block the CDN to check the
-   local fallback. Keep the previous version available through deployment.
+1. Review both cuts, the poster, scene guides and text tracks.
+2. Follow the [media guide](../contrib/cloudflare-media/README.md) to archive
+   and verify the files. Use fresh keys because the Worker serves immutable URLs.
+3. Update the primary source and both download links on each page to its own
+   language edition. Keep the local fallback paths unchanged.
+4. Test playback, seeking and captions on both pages, then block the CDN and
+   repeat. Keep the previous version available through deployment.
