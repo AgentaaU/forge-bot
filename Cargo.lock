@@ -807,6 +807,7 @@ dependencies = [
  "hmac 0.13.0",
  "libc",
  "once_cell",
+ "pet-alert",
  "pulldown-cmark",
  "reqwest",
  "rustix",
@@ -1749,6 +1750,15 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pet-alert"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "212da301c4c10b6aa4e43815737077292828f20fb1ef9c3dd8dbf7efb9ddbb57"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "phf"

@@ -16,7 +16,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+pub use pet_alert::{AlertRequest as PetAlert, Severity as PetSeverity};
+use pet_alert::{MAX_ALERT_BODY, MAX_ALERT_TITLE, MAX_ALERT_URL};
 use tokio::sync::mpsc;
 
 use crate::agent::AgentOutcome;
@@ -24,86 +25,63 @@ use crate::config::Config;
 use crate::forge::ForgeMessage;
 use crate::notify::Notification;
 
-/// The pet truncates titles to 80 characters and bodies to 1000, and accepts
-/// links only up to 2048 characters.
-const MAX_TITLE: usize = 80;
-const MAX_BODY: usize = 1_000;
-const MAX_URL: usize = 2_048;
-
 /// Bound the background queue; a flood of runs must not grow memory forever.
 const QUEUE_CAPACITY: usize = 64;
 
-/// Visual urgency understood by the pet alert API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PetSeverity {
-    Info,
-    Success,
-    Warning,
-    Error,
-}
-
-/// One alert posted to the pet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PetAlert {
-    pub title: String,
-    pub body: String,
-    pub severity: PetSeverity,
-    pub source: String,
-    /// Source forge comment, opened when the alert bubble is clicked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    pub ttl_seconds: u64,
-}
-
-impl PetAlert {
-    fn human(notification: &Notification, ttl_seconds: u64) -> Self {
-        let title = truncate(&format!("{} needs you", notification.recipient), MAX_TITLE);
-        let body = truncate(
-            &format!("{}\n\n{}", notification.repository, notification.message),
-            MAX_BODY,
-        );
-        Self {
-            title,
-            body,
-            severity: PetSeverity::Warning,
-            source: "forge-bot".into(),
-            url: alert_url(&notification.location),
-            ttl_seconds,
-        }
+fn human_alert(notification: &Notification, ttl_seconds: u64) -> PetAlert {
+    let title = truncate(
+        &format!("{} needs you", notification.recipient),
+        MAX_ALERT_TITLE,
+    );
+    let body = truncate(
+        &format!("{}\n\n{}", notification.repository, notification.message),
+        MAX_ALERT_BODY,
+    );
+    PetAlert {
+        title,
+        body,
+        severity: PetSeverity::Warning,
+        source: Some("forge-bot".into()),
+        url: alert_url(&notification.location),
+        ttl_seconds: Some(ttl_seconds),
     }
+}
 
-    fn run(message: &ForgeMessage, agent: &str, outcome: &AgentOutcome, ttl_seconds: u64) -> Self {
-        let (title, severity) = if outcome.success {
-            (
-                format!("Finished: {}", message.repository),
-                PetSeverity::Success,
-            )
-        } else {
-            (
-                format!("Failed: {}", message.repository),
-                PetSeverity::Error,
-            )
-        };
-        let status = if outcome.success {
-            "finished"
-        } else {
-            "failed"
-        };
-        let summary = outcome.summary.trim();
-        let mut body = format!("Agent {agent} {status} in {:?}.", outcome.duration);
-        if !summary.is_empty() {
-            body.push_str("\n\n");
-            body.push_str(summary);
-        }
-        Self {
-            title: truncate(&title, MAX_TITLE),
-            body: truncate(&body, MAX_BODY),
-            severity,
-            source: "forge-bot".into(),
-            url: alert_url(message.location.as_str()),
-            ttl_seconds,
-        }
+fn run_alert(
+    message: &ForgeMessage,
+    agent: &str,
+    outcome: &AgentOutcome,
+    ttl_seconds: u64,
+) -> PetAlert {
+    let (title, severity) = if outcome.success {
+        (
+            format!("Finished: {}", message.repository),
+            PetSeverity::Success,
+        )
+    } else {
+        (
+            format!("Failed: {}", message.repository),
+            PetSeverity::Error,
+        )
+    };
+    let status = if outcome.success {
+        "finished"
+    } else {
+        "failed"
+    };
+    let summary = outcome.summary.trim();
+    let mut body = format!("Agent {agent} {status} in {:?}.", outcome.duration);
+    if !summary.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(summary);
+    }
+    PetAlert {
+        title: truncate(&title, MAX_ALERT_TITLE),
+        body: truncate(&body, MAX_ALERT_BODY),
+        severity,
+        source: Some("forge-bot".into()),
+        url: alert_url(message.location.as_str()),
+        ttl_seconds: Some(ttl_seconds),
     }
 }
 
@@ -172,14 +150,14 @@ impl PetService {
     /// Queue an alert for a configured human an agent mentioned.
     pub fn enqueue_human(&self, notification: &Notification) {
         if self.notify_humans {
-            self.enqueue(PetAlert::human(notification, self.ttl_seconds));
+            self.enqueue(human_alert(notification, self.ttl_seconds));
         }
     }
 
     /// Queue an alert for a finished or failed agent run.
     pub fn enqueue_run(&self, message: &ForgeMessage, agent: &str, outcome: &AgentOutcome) {
         if self.notify_runs {
-            self.enqueue(PetAlert::run(message, agent, outcome, self.ttl_seconds));
+            self.enqueue(run_alert(message, agent, outcome, self.ttl_seconds));
         }
     }
 
@@ -255,7 +233,9 @@ pub fn alert_endpoint(value: &str) -> Result<String> {
 /// unusable links instead of letting the pet reject the whole alert.
 fn alert_url(value: &str) -> Option<String> {
     let value = value.trim();
-    if value.is_empty() || value.chars().count() > MAX_URL || value.chars().any(char::is_whitespace)
+    if value.is_empty()
+        || value.chars().count() > MAX_ALERT_URL
+        || value.chars().any(char::is_whitespace)
     {
         return None;
     }
@@ -263,7 +243,7 @@ fn alert_url(value: &str) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return None;
     }
-    (url.as_str().len() <= MAX_URL).then(|| url.into())
+    (url.as_str().len() <= MAX_ALERT_URL).then(|| url.into())
 }
 
 /// Truncate on a character boundary, matching the pet's own display limits.
@@ -356,10 +336,10 @@ mod tests {
 
     #[test]
     fn maps_human_and_run_events_to_bounded_alerts() {
-        let human = PetAlert::human(&notification(), 30);
+        let human = human_alert(&notification(), 30);
         assert_eq!(human.title, "alice needs you");
         assert_eq!(human.severity, PetSeverity::Warning);
-        assert_eq!(human.source, "forge-bot");
+        assert_eq!(human.source.as_deref(), Some("forge-bot"));
         assert_eq!(
             human.url.as_deref(),
             Some("https://forge.example/owner/repo/issues/3")
@@ -369,9 +349,11 @@ mod tests {
         assert!(human.body.contains("deployment token"));
 
         let success = AgentOutcome::success("all checks passed", Duration::from_secs(4));
-        let alert = PetAlert::run(&message(), "codex", &success, 30);
+        let alert = run_alert(&message(), "codex", &success, 30);
         assert_eq!(alert.title, "Finished: owner/repo");
         assert_eq!(alert.severity, PetSeverity::Success);
+        assert_eq!(alert.source.as_deref(), Some("forge-bot"));
+        assert_eq!(alert.ttl_seconds, Some(30));
         assert_eq!(
             alert.url.as_deref(),
             Some("https://forge.example/owner/repo/issues/3")
@@ -380,7 +362,7 @@ mod tests {
         assert!(alert.body.contains("all checks passed"));
 
         let failure = AgentOutcome::failure("build broke", Duration::from_secs(2));
-        let alert = PetAlert::run(&message(), "codex", &failure, 30);
+        let alert = run_alert(&message(), "codex", &failure, 30);
         assert_eq!(alert.title, "Failed: owner/repo");
         assert_eq!(alert.severity, PetSeverity::Error);
         assert_eq!(
@@ -389,20 +371,15 @@ mod tests {
         );
         assert!(alert.body.contains("build broke"));
 
-        assert_eq!(
-            truncate(&"x".repeat(MAX_TITLE + 10), MAX_TITLE)
-                .chars()
-                .count(),
-            MAX_TITLE
-        );
-        assert_eq!(
-            truncate(&"y".repeat(MAX_BODY + 10), MAX_BODY)
-                .chars()
-                .count(),
-            MAX_BODY
-        );
-        assert!(truncate(&"x".repeat(MAX_TITLE + 10), MAX_TITLE).ends_with('…'));
-        assert!(truncate(&"y".repeat(MAX_BODY + 10), MAX_BODY).ends_with('…'));
+        let mut long = notification();
+        long.recipient = "é".repeat(MAX_ALERT_TITLE);
+        long.message = "é".repeat(MAX_ALERT_BODY);
+        let alert = human_alert(&long, 15);
+        assert_eq!(alert.title.chars().count(), MAX_ALERT_TITLE);
+        assert_eq!(alert.body.chars().count(), MAX_ALERT_BODY);
+        assert!(alert.title.ends_with('…'));
+        assert!(alert.body.ends_with('…'));
+        assert_eq!(alert.ttl_seconds, Some(15));
     }
 
     #[test]
@@ -426,12 +403,12 @@ mod tests {
             assert_eq!(alert_url(invalid), None, "{invalid}");
         }
         let prefix = "https://forge.example/";
-        let max = format!("{prefix}{}", "x".repeat(MAX_URL - prefix.len()));
+        let max = format!("{prefix}{}", "x".repeat(MAX_ALERT_URL - prefix.len()));
         assert_eq!(alert_url(&max).as_deref(), Some(max.as_str()));
         let long = format!("{max}x");
         assert_eq!(alert_url(&long), None);
         // Percent encoding can push a short input past the delivery limit.
-        let encoded = format!("{prefix}{}", "é".repeat(MAX_URL / 4));
+        let encoded = format!("{prefix}{}", "é".repeat(MAX_ALERT_URL / 4));
         assert_eq!(alert_url(&encoded), None);
     }
 
@@ -522,7 +499,7 @@ mod tests {
         assert_eq!(received.body["url"], public);
         assert!(!received.body["body"].as_str().unwrap().contains("http"));
 
-        let mut without_url = PetAlert::run(
+        let mut without_url = run_alert(
             &message(),
             "codex",
             &AgentOutcome::success("done", Duration::from_secs(1)),
