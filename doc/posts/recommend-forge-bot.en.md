@@ -86,8 +86,8 @@ For example, an implementation account can propose a fix, a reviewer account
 can request a missing edge-case check, and the implementation account can
 update the branch and hand the new head back for review. Each handoff stays in
 the PR conversation. When the review is clear, the reviewer is instructed to
-rebase and squash to one commit, verify the final diff and checks, approve, and
-enable fast-forward auto-merge. These are agent instructions, so completion
+rebase and squash to one commit, verify the final diff and checks, enable fast-forward-only
+auto-merge, then approve the final head. These are agent instructions, so completion
 still depends on the agents' behavior, forge permissions, and merge checks.
 
 Forgejo also supports opt-in automatic work from signed webhook events:

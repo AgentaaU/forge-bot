@@ -324,8 +324,8 @@ For a review invoked by a comment, the reviewer is asked to send findings to
 the **caller** in a new top-level comment and ask for another review after
 fixes. For automatic events the reviewer prompt targets the **PR author**.
 On success the reviewer is asked to rebase and squash to one commit, verify
-the final diff and checks, approve that head, and enable fast-forward-only
-auto-merge. The reviewer's approval and completion messages should contain
+the final diff and checks, enable fast-forward-only auto-merge, then
+approve that head. The reviewer's approval and completion messages should contain
 no mentions to avoid another agent run. These steps depend on the agent
 following its prompt and on forge permissions.
 

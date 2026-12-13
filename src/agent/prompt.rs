@@ -178,7 +178,7 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
         prompt.push_str(
             "You are acting as a reviewer. When reviewing a pull request, inspect the current diff and run relevant checks. \
              Once findings are resolved and checks pass, rebase the branch onto the current base and squash it to one commit. \
-             Verify the final diff and checks. Only if both pass, approve the final head and enable auto-merge using fast-forward only.\n"
+             Verify the final diff and checks. Only if both pass, enable auto-merge using fast-forward only, then approve the final head.\n"
         );
     } else if let Some(reviewer) = &context.reviewer {
         prompt.push_str(&format!(
@@ -334,8 +334,9 @@ mod tests {
         assert!(prompt.contains("Mention only @alice"));
         assert!(prompt.contains("actionable findings in a new top-level PR conversation comment"));
         assert!(prompt.contains("squash it to one commit"));
-        assert!(prompt.contains("approve the final head"));
-        assert!(prompt.contains("fast-forward only"));
+        assert!(prompt.contains(
+            "Only if both pass, enable auto-merge using fast-forward only, then approve the final head."
+        ));
         assert!(!prompt.contains("mentioning only @review-bot"));
     }
 
