@@ -218,7 +218,8 @@ impl Dispatcher {
                 && agents.get(agent).is_ok()
         });
         let inner = Arc::new(Inner {
-            workspaces: WorkspaceManager::new(&config.workspace, executor.clone()),
+            workspaces: WorkspaceManager::new(&config.workspace, executor.clone())
+                .with_users(&identities),
             workspace_cleanup: tokio::sync::Mutex::new(()),
             config: config.clone(),
             agents,
@@ -2934,6 +2935,34 @@ mod tests {
             "shylock-reviewer"
         );
         assert!(dispatcher.inner.user_for(Some("ghost")).is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_host_roles_route_to_independent_checkouts() {
+        use crate::config::UserRole;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = explicit_config(dir.path());
+        let mut planner = config.users["shylock-reviewer"].clone();
+        planner.role = UserRole::Planner;
+        config.users.insert("planner".into(), planner);
+        let dispatcher = dispatcher_for(config, dir.path());
+        let checkout = |login: &str, role| {
+            let mut msg = message("o/r");
+            msg.body = format!("@{login} do it");
+            let user = dispatcher.inner.recipient_for(&msg);
+            assert_eq!(user.role, role);
+            assert_eq!(user.host_user, "reviewer");
+            let path = dispatcher.inner.workspaces.path_for_run(
+                &msg,
+                Some(&user.host_user),
+                Some(&user.id),
+            );
+            assert_eq!(path.parent().unwrap(), dir.path().join("home/reviewer"));
+            path
+        };
+        let review = checkout("shylock-reviewer", UserRole::Reviewer);
+        assert_ne!(review, checkout("planner", UserRole::Planner));
+        assert_eq!(review, checkout("shylock-reviewer", UserRole::Reviewer));
     }
 
     #[tokio::test]

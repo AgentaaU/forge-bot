@@ -245,7 +245,7 @@ def admin(d, t, screens):
 
 def roles(d, t):
     d.text(105, 221, 'Give each account a role.', 84, WHITE, True)
-    d.text(110, 330, 'Agents use separate Linux accounts, credentials, workspaces and sessions.', 43, MUTED)
+    d.text(110, 330, 'Agents can share a Linux account and keep separate workspaces and sessions.', 43, MUTED)
     for i, (role, title, action, color) in enumerate([
         ('Default', 'Implement', 'Push a fix', AQUA), ('Reviewer', 'Review', 'Check each update', IRIS),
         ('Human', 'Unblock', 'Grant access', PEACH),

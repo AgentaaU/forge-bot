@@ -295,12 +295,18 @@ agent_model = "gpt-fast"   # optional model passed to the agent
 
 [users.forge-planner]
 role = "planner"
-host_user = "forge-planner"
+host_user = "forge-reviewer"  # share the reviewer’s Linux account
 token = "..."
 
 [users.alice]
 role = "human"        # a person to notify, not an agent; no host_user needed
 ```
+
+The planner and reviewer above share one non-root Linux account. Each still
+has its own Forgejo login, token setting, working tree and conversation.
+Use separate Linux accounts when roles need different permissions or private
+files. Roles sharing an account can read each other's files and use the same
+CLI credentials stored in their home directory.
 
 Mention `@forge-planner` on an issue or PR to request a plan. Its prompt asks
 it to post the plan and validation steps without mentions, then link the plan
@@ -348,8 +354,10 @@ Every operation for a run uses the addressed user's identity:
   polling use that user's `token`. A non-default user never falls back to the
   legacy `[forgejo].token`, so `@forge-reviewer` replies as the reviewer.
 * **Workspace**: the checkout lives directly in the `host_user`'s home
-  (for example, `<home>/forgejo__<repository-hash>-<number>`), so users never share a working tree and the
-  dropped-privilege process creates and owns the directories it writes. The
+  (for example, `<home>/forgejo__<repository-hash>-<number>`). When agents
+  share a host account, the hash includes the user ID. Switching between
+  dedicated and shared accounts changes the checkout path and leaves the
+  previous checkout in place. The agent creates and owns its directories. The
   gateway never creates or changes ownership of workspace paths as root.
 * **Session**: job, thread and backend-session keys are prefixed with the
   `user_id`, and the `pi-rpc` pool only reuses a process for the same user and
@@ -385,8 +393,8 @@ Every spawn also requires successful attachment to its run cgroup; an open,
 write, or incomplete PID-write failure aborts execution.
 
 * The target account, UID and GID are resolved from `passwd_file` at startup;
-  an unknown account, UID 0, or two users sharing a UID is rejected before the
-  bot serves.
+  the bot rejects unknown accounts, UID 0 and different account names with
+  the same UID. To share an account, repeat the same `host_user` name.
 * Children start from a controlled environment (`HOME`, `USER`, `LOGNAME`,
   `PATH`, and `XDG_RUNTIME_DIR` when `/run/user/<uid>` exists) plus the
   adapter's `env` and that run's forge credentials. The caller's environment is

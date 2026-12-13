@@ -127,8 +127,10 @@ state survives a restart. Checkouts are not kept under `/var/lib`: each explicit
 `[users.*]` run checks out directly in its `host_user`'s home. Before starting,
 create the non-root accounts named in
 `host_user` and add at least one `[users.*]` table. The executor rejects unknown
-accounts, root, and duplicate UIDs at startup, and passes secrets in the child's
-environment rather than on a command line. The host must mount cgroup v2 at
+accounts, root and different account names with the same UID at startup.
+Multiple agents can use the same `host_user` if they can share files and
+permissions. Each gets its own checkout. The executor passes secrets in the
+child's environment rather than on a command line. The host must mount cgroup v2 at
 `/sys/fs/cgroup` (`forge-bot check` verifies the cgroup root; whole-cgroup
 cancellation needs `cgroup.kill`, Linux 5.14+). Agents are normal processes for
 their account and can run external commands with that user's permissions; run

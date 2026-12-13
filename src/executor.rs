@@ -238,13 +238,13 @@ impl Executor {
 
     /// Validate every configured user's `host_user` against the passwd file.
     ///
-    /// Rejects unknown accounts, UID 0, and two users resolving to the same
+    /// Rejects unknown accounts, UID 0, and different account names for one
     /// UID. A direct (test) executor has no accounts and is a no-op.
     pub fn validate_users(&self, identities: &Identities) -> Result<()> {
         if self.direct {
             return Ok(());
         }
-        let mut seen_uids: BTreeMap<u32, String> = BTreeMap::new();
+        let mut seen_uids = BTreeMap::new();
         for user in identities.users() {
             if user.host_user.is_empty() {
                 continue;
@@ -261,10 +261,12 @@ impl Executor {
                     user.id, user.host_user
                 )));
             }
-            if let Some(other) = seen_uids.insert(account.uid, user.id.clone()) {
+            if let Some(other) = seen_uids.insert(account.uid, &user.host_user)
+                && other != &user.host_user
+            {
                 return Err(BotError::Config(format!(
-                    "users `{other}` and `{}` map to the same UID {}",
-                    user.id, account.uid
+                    "Linux accounts `{other}` and `{}` map to the same UID {}",
+                    user.host_user, account.uid
                 )));
             }
         }
@@ -716,7 +718,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_users_rejects_unknown_root_and_duplicate_uids() {
+    fn validate_users_accepts_shared_non_root_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = systemd_executor(dir.path());
+        let identities = identities(&[("bot", "agent"), ("reviewer", "agent")]);
+        executor.validate_users(&identities).unwrap();
+    }
+
+    #[test]
+    fn validate_users_rejects_unknown_root_and_uid_aliases() {
         let dir = tempfile::tempdir().unwrap();
         let executor = systemd_executor(dir.path());
 

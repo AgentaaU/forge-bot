@@ -44,7 +44,9 @@ bot_username = "forge-bot"
 # Every run belongs to a configured `[users.*]` account; at least one table is
 # required. Each user is a real Forgejo account addressed by its own login
 # (`@user_id` for a non-default user; the default user logs in as
-# `forgejo.bot_username`) and runs as a separate, non-root Linux account.
+# `forgejo.bot_username`) and runs as a non-root Linux account.
+# Agents may share a host_user. They keep separate checkouts and sessions
+# but share Linux permissions, home files and CLI credentials.
 #
 # Exactly one user must have `role = "default"`. A user may pin an adapter
 # with `agent` and a model with `agent_model`. Each adapter uses its native

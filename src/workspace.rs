@@ -42,6 +42,7 @@ pub struct WorkspaceManager {
     git_author_email: String,
     /// Launches `git` through the same account boundary as the agents.
     executor: Arc<Executor>,
+    shared_hosts: HashSet<String>,
 }
 
 impl WorkspaceManager {
@@ -53,7 +54,18 @@ impl WorkspaceManager {
             git_author_name: config.git_author_name.clone(),
             git_author_email: config.git_author_email.clone(),
             executor,
+            shared_hosts: HashSet::new(),
         }
+    }
+
+    pub(crate) fn with_users(mut self, identities: &crate::identity::Identities) -> Self {
+        let mut seen = HashSet::new();
+        for user in identities.users().iter().filter(|user| user.is_agent()) {
+            if !seen.insert(&user.host_user) {
+                self.shared_hosts.insert(user.host_user.clone());
+            }
+        }
+        self
     }
 
     /// Path used for a message, whether or not it exists yet.
@@ -82,7 +94,13 @@ impl WorkspaceManager {
         user_id: Option<&str>,
     ) -> PathBuf {
         match host_user.and_then(|user| self.executor.account(user)) {
-            Some(account) => account.home.join(workspace_dir_name(message)),
+            Some(account) => {
+                // Preserve existing checkout names for dedicated accounts. On a
+                // shared host, scope the repository hash to the logical user so
+                // concurrent roles cannot reset each other's working tree.
+                let scope = user_id.filter(|_| self.shared_hosts.contains(&account.name));
+                account.home.join(scoped_workspace_dir_name(message, scope))
+            }
             None => self.path_for(message, user_id),
         }
     }
@@ -665,8 +683,18 @@ fn visit_directories(
 
 /// Name of the checkout directory for one message.
 pub(crate) fn workspace_dir_name(message: &ForgeMessage) -> String {
+    scoped_workspace_dir_name(message, None)
+}
+
+fn scoped_workspace_dir_name(message: &ForgeMessage, user_id: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
-    let project = hex::encode(Sha256::digest(message.repository.as_bytes()));
+    let mut hash = Sha256::new();
+    if let Some(id) = user_id {
+        hash.update(id.as_bytes());
+        hash.update([0]);
+    }
+    hash.update(message.repository.as_bytes());
+    let project = hex::encode(hash.finalize());
     // Linked PRs in this repository continue in the issue's checkout. A
     // cross-repository PR still needs its own repository's code and remote.
     let local_issue = message.linked_issue.as_ref().filter(|issue| {

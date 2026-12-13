@@ -124,7 +124,7 @@
             <li><time datetime="PT78S">01:18</time> Find a thread by URL on the Status page. Open its details for live updates and past runs. Scripts can query <code>/status.json</code>.</li>
             <li><time datetime="PT86S">01:26</time> Compare prompt and cached tokens by model, repository or thread. In the example, 12,000 of 16,000 prompt tokens came from cache.</li>
             <li><time datetime="PT94S">01:34</time> In Admin, check worker capacity, change fallback priority, reset cooldowns or stop a running thread.</li>
-            <li><time datetime="PT102S">01:42</time> Default agents implement changes, reviewers check them and humans handle requests for access. Agents have separate Linux accounts, credentials, workspaces and sessions. Read prompt templates in Roles and manage user or repository settings in Admin.</li>
+            <li><time datetime="PT102S">01:42</time> Default agents implement changes, reviewers check them and humans handle requests for access. Agents can share a Linux account and keep separate workspaces and sessions. Read prompt templates in Roles and manage user or repository settings in Admin.</li>
             <li><time datetime="PT110S">01:50</time> When an agent needs staging access, Web Push can alert a person on a phone or desktop. An optional desktop pet alert opens the source comment.</li>
             <li><time datetime="PT118S">01:58</time> In Emacs, use <code>M-x forge-bot</code> for status, statistics, notifications and administration. Complete mentions and launch options in Forge posts with <code>M-TAB</code>.</li>
             <li><time datetime="PT126S">02:06</time> Follow the deployment guide to set up the Linux service with cgroup v2, trusted repositories, agent users and CLI credentials. Validate <code>forge-bot.toml</code> with <code>cargo run -- check</code>.</li>
@@ -209,7 +209,7 @@
             <h3>Control who can run what</h3>
             <p>
               User and repository policies gate requests. Configured agent users
-              run as separate Linux accounts through the cgroup executor.
+              can use shared or dedicated Linux accounts through the cgroup executor.
             </p>
           </article>
         </div>
