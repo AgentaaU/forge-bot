@@ -1793,9 +1793,13 @@ impl Inner {
                     break;
                 }
             };
-            if context.explicit_effort && !agent.supports_effort() {
+            if let Some(level) = job.mention.effort.as_deref()
+                && (!agent.supports_effort() || !crate::agent::effort_levels(name).contains(&level))
+            {
                 let outcome = AgentOutcome::failure(
-                    format!("agent `{name}` does not support the explicitly requested effort"),
+                    format!(
+                        "agent `{name}` does not support the explicitly requested effort `{level}`"
+                    ),
                     Default::default(),
                 );
                 failures.push(format!("**{name}**: {}", truncate(&outcome.summary, 1000)));

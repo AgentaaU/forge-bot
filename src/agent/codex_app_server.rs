@@ -1099,7 +1099,7 @@ mod tests {
         let agent = agent(config, Arc::clone(&sessions));
 
         let mut ctx = context(dir.path());
-        for effort in ["max", "ultra"] {
+        for effort in ["max", "ultra", "persistent"] {
             ctx.effort = Some(effort.into());
             let outcome = agent.run(&request(), &ctx).await.unwrap();
             assert!(outcome.success);
@@ -1110,11 +1110,12 @@ mod tests {
         assert!(agent.run(&request(), &ctx).await.unwrap().success);
 
         let turns = turn_params(&log);
-        assert_eq!(turns.len(), 3, "{turns:?}");
+        assert_eq!(turns.len(), 4, "{turns:?}");
         assert_eq!(ctx.reported_effort.lock().unwrap().as_deref(), Some("low"));
         assert_eq!(turns[0]["effort"], "max");
         assert_eq!(turns[1]["effort"], "ultra");
-        assert_eq!(turns[2]["effort"], "low", "{turns:?}");
+        assert_eq!(turns[2]["effort"], "persistent");
+        assert_eq!(turns[3]["effort"], "low", "{turns:?}");
     }
 
     #[tokio::test]

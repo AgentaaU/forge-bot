@@ -15,8 +15,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 
+use crate::agent::AgentRegistry;
 use crate::agent::catalog::ModelCatalog;
-use crate::agent::{AgentRegistry, CODEX_EFFORT_LEVELS, EFFORT_LEVELS};
 use crate::config::Config;
 use crate::error::BotError;
 use crate::forge::ForgeAdapter;
@@ -820,11 +820,7 @@ fn admin_effort_levels(agents: &AgentRegistry, name: &str) -> &'static [&'static
     if !agents.get(name).is_ok_and(|agent| agent.supports_effort()) {
         return &[];
     }
-    if name == "codex" {
-        CODEX_EFFORT_LEVELS
-    } else {
-        EFFORT_LEVELS
-    }
+    crate::agent::effort_levels(name)
 }
 
 /// `<option>`s for the effort select. The empty choice keeps the agent's own

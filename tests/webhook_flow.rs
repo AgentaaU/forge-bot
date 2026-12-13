@@ -3400,7 +3400,7 @@ async fn admin_sets_each_agent_users_model_and_effort() {
         let response = post(h.app.clone(), Body::from(body.to_string()), true).await;
         assert_eq!(response.status(), expected, "{body}");
     }
-    for effort in ["max", "ultra"] {
+    for effort in ["max", "ultra", "persistent"] {
         let body = json!({"user": "reviewer", "agent": "codex", "effort": effort});
         let response = post(h.app.clone(), Body::from(body.to_string()), true).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT, "{body}");

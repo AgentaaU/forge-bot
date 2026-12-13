@@ -597,7 +597,7 @@ recipients are omitted). For each user an operator can set:
   or workspace changes) make discovery unsupported. Saved/configured/reported
   choices and **Custom model** remain usable if discovery fails or an adapter has no catalog protocol.
 * **Effort** can be `low`, `medium`, `high` or `xhigh`, with
-  `max` and `ultra` also available for Codex. When a selected Codex model
+  `max`, `ultra`, and `persistent` also available for Codex. When a selected Codex model
   supplies effort options in the catalog, the menu shows the supported choices.
   For agent defaults, custom models, or unavailable catalog data, Codex checks
   compatibility at run time. The default leaves the effort choice to the agent.
@@ -882,7 +882,8 @@ mention. Colon selector forms are no longer accepted.
 
 Leading `--agent=`, `--model=`, and `--effort=` options may appear in any
 order. The last repeated option wins. Model IDs are passed through exactly;
-effort must be one of `low`, `medium`, `high`, or `xhigh`.
+effort can be `low`, `medium`, `high`, or `xhigh`. Codex also accepts `max`,
+`ultra`, and `persistent` when supported by the selected model.
 Explicit agent, model, and effort choices override configured and admin defaults
 and are remembered for later calls to the same bot in that conversation,
 including a PR whose description closes/fixes/resolves or addresses the issue.

@@ -405,7 +405,9 @@ impl SessionStore {
             .mention
             .effort
             .as_ref()
-            .filter(|_| supports_effort)
+            .filter(|level| {
+                supports_effort && crate::agent::effort_levels(&agent).contains(&level.as_str())
+            })
             .cloned()
             .or_else(|| previous_for_agent.and_then(|selection| selection.effort.clone()));
         // A recovered value has unknown provenance: use it only as a fallback
@@ -1398,6 +1400,35 @@ mod tests {
                 .recovered_effort,
             None
         );
+    }
+
+    #[test]
+    fn codex_only_efforts_are_inherited_only_for_codex() {
+        for agent in ["codex", "claude"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SessionStore::open(dir.path()).unwrap();
+            for level in ["max", "ultra", "persistent"] {
+                let mut explicit = job();
+                let body =
+                    format!("@agent --agent={agent} --model=gpt-6.3-astra --effort={level} do it");
+                explicit.mention = crate::mention::extract_mention(&body, "@agent").unwrap();
+                assert_eq!(explicit.mention.message, "do it");
+                store
+                    .select_conversation(&mut explicit, |_| Ok(true))
+                    .unwrap();
+                assert_eq!(explicit.mention.effort.as_deref(), Some(level));
+
+                let mut follow_up = job();
+                store
+                    .select_conversation(&mut follow_up, |_| Ok(true))
+                    .unwrap();
+                assert_eq!(follow_up.agent, agent);
+                assert_eq!(
+                    follow_up.mention.effort.as_deref(),
+                    (agent == "codex").then_some(level)
+                );
+            }
+        }
     }
 
     #[test]

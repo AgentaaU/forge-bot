@@ -39,11 +39,28 @@ pub use registry::{AgentRegistry, UnavailableReason};
 
 /// Reasoning effort levels shared by the supported adapters.
 pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
-pub const CODEX_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+pub const CODEX_EFFORT_LEVELS: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 
-/// Whether `value` is one of [`EFFORT_LEVELS`].
+/// Known levels for an adapter that supports effort selection.
+pub fn effort_levels(agent: &str) -> &'static [&'static str] {
+    if agent == "codex" {
+        CODEX_EFFORT_LEVELS
+    } else {
+        EFFORT_LEVELS
+    }
+}
+
+/// Mentions can specify effort before the adapter is selected or inherited.
 pub fn is_effort_level(value: &str) -> bool {
-    EFFORT_LEVELS.contains(&value)
+    CODEX_EFFORT_LEVELS.contains(&value) || EFFORT_LEVELS.contains(&value)
 }
 
 /// The only thing the gateway sends to an agent, exactly as in the design:
