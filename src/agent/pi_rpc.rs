@@ -112,9 +112,8 @@ pub struct PiRpcClient {
     lines: Lines<BufReader<ChildStdout>>,
     next_id: u64,
     workspace: PathBuf,
-    /// The run's cgroup. Killed with the client, and removed when the client
-    /// is dropped. `None` for the test-only direct executor.
-    cgroup: Option<crate::executor::CgroupGuard>,
+    /// Keep the cgroup and scratch directory for the lifetime of this child.
+    guard: crate::executor::RunGuard,
 }
 
 /// A cloneable handle for injecting commands into a live `pi --mode rpc`
@@ -349,7 +348,7 @@ impl PiRpcClient {
         };
         let Prepared {
             command: mut cmd,
-            cgroup,
+            guard,
         } = executor.command(&spec).map_err(|error| BotError::Agent {
             name: "pi-rpc".into(),
             reason: error.to_string(),
@@ -402,7 +401,7 @@ impl PiRpcClient {
             lines: BufReader::new(stdout).lines(),
             next_id: 1,
             workspace: workspace.to_path_buf(),
-            cgroup,
+            guard,
         })
     }
 
@@ -427,9 +426,7 @@ impl PiRpcClient {
     /// Terminate the child and every process in its cgroup.
     pub fn kill(&mut self) {
         let _ = self.child.start_kill();
-        if let Some(cgroup) = &self.cgroup {
-            cgroup.kill();
-        }
+        self.guard.kill();
     }
 
     fn next_request_id(&mut self) -> String {
@@ -946,6 +943,7 @@ fn or_dot(path: &str) -> &str {
 /// State of the pool.
 #[derive(Default)]
 struct PoolState {
+    reaping: bool,
     agents: Vec<PoolEntry>,
     /// Conversation (issue / pull request) key -> last agent id. Prefer that
     /// agent when idle, while allowing another one to handle a busy thread.
@@ -992,10 +990,44 @@ struct PoolInner {
 }
 
 impl PoolInner {
+    fn ttl(&self) -> Duration {
+        Duration::from_secs(self.config.idle_ttl_secs.max(1))
+    }
+
+    /// Start one timer on the first idle return. Later returns cannot have
+    /// earlier deadlines. Never hold the pool alive while sleeping.
+    fn schedule_reap(self: &Arc<Self>, state: &mut PoolState) {
+        if state.reaping {
+            return;
+        }
+        state.reaping = true;
+        let pool = Arc::downgrade(self);
+        let mut delay = self.ttl();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(delay).await;
+                let Some(pool) = pool.upgrade() else { return };
+                let mut state = pool.state.lock().expect("pi pool mutex poisoned");
+                pool.reap(&mut state);
+                let Some(oldest) = state
+                    .agents
+                    .iter()
+                    .filter(|e| !e.busy)
+                    .map(|e| e.last_used)
+                    .min()
+                else {
+                    state.reaping = false;
+                    return;
+                };
+                delay = pool.ttl().saturating_sub(oldest.elapsed());
+            }
+        });
+    }
+
     /// Drop dead or expired idle agents, and any conversation mapping whose
     /// agent no longer exists. Callers hold the state lock.
     fn reap(&self, state: &mut PoolState) {
-        let ttl = Duration::from_secs(self.config.idle_ttl_secs.max(1));
+        let ttl = self.ttl();
         state.agents.retain_mut(|entry| {
             if entry.busy {
                 return true;
@@ -1291,7 +1323,9 @@ impl Drop for PoolGuard {
                         false
                     }
                 };
-                if !kept {
+                if kept {
+                    self.inner.schedule_reap(&mut state);
+                } else {
                     state.agents.retain(|entry| entry.id != self.id);
                     state.conversations.retain(|_, id| *id != self.id);
                 }
@@ -1778,6 +1812,84 @@ mod tests {
     fn release(mut guard: PoolGuard) {
         guard.completed = true;
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn idle_timer_preserves_busy_client_then_reclaims_scratch_and_resumes() {
+        use crate::agent::wire::test_support::wait_until_exited;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("scratch");
+        let sessions = dir.path().join("sessions");
+        let mut config = PiRpcConfig {
+            command: fake_pi_command(),
+            idle_ttl_secs: 1,
+            ..Default::default()
+        };
+        config
+            .env
+            .insert("FAKE_PI_SCRATCH_LOG".into(), log.display().to_string());
+        config
+            .env
+            .insert("FAKE_PI_SESSION_LOG".into(), sessions.display().to_string());
+        let agent = PiPoolAgent::new(&config, store(), 1);
+        let request = AgentRequest {
+            location: "http://forge.local/o/r/issues/1".parse().unwrap(),
+            message: "go".into(),
+        };
+        let context = AgentContext {
+            workspace: dir.path().to_owned(),
+            repository: "o/r".into(),
+            issue_number: Some(1),
+            ..Default::default()
+        };
+        assert!(agent.run(&request, &context).await.unwrap().success);
+        let scratch = PathBuf::from(&read_sessions(&log)[0]);
+        let key = conversation_key(&context);
+        let id = agent.conversation_binding(&key).unwrap();
+        let busy = agent
+            .inner
+            .acquire(
+                &key,
+                dir.path(),
+                &[],
+                &context.executor,
+                None,
+                LaunchSettings::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy.id, id);
+        let pid = busy.client.as_ref().unwrap().pid().unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(agent.live_agents(), 1);
+        assert!(scratch.exists());
+        release(busy);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while agent.live_agents() != 0 || scratch.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        wait_until_exited(pid).await;
+        assert!(agent.conversation_binding(&key).is_none());
+        assert!(agent.run(&request, &context).await.unwrap().success);
+        let ids = read_sessions(&sessions);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1]);
+        let next = PathBuf::from(&read_sessions(&log)[1]);
+        assert_ne!(scratch, next);
+        assert!(next.exists());
+        let weak = Arc::downgrade(&agent.inner);
+        drop(agent);
+        assert!(weak.upgrade().is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while next.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -501,6 +501,14 @@ impl WorkspaceTrash {
     }
 }
 
+/// Purge a pinned scratch directory only if its entire tree is on this mount.
+pub(crate) fn purge_scratch_contents(dir: &File) -> io::Result<()> {
+    if has_mount_at_or_below(dir, &read_mounts()?)? {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    remove_directory_contents(dir)
+}
+
 fn remove_directory_contents(dir: &File) -> io::Result<()> {
     for entry in fs::read_dir(directory_path(dir))? {
         let entry = entry?;
@@ -612,7 +620,7 @@ fn checkout_path_within_root(root: &File, checkout: &File) -> io::Result<Option<
     Ok(checkout.strip_prefix(root).ok().map(Path::to_owned))
 }
 
-fn directory_identity(metadata: &Metadata) -> (u64, u64) {
+pub(crate) fn directory_identity(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
@@ -620,7 +628,7 @@ fn is_checkout_suffix(suffix: &str) -> bool {
     suffix == "latest" || (!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn open_child_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(crate) fn open_child_directory(parent: &File, name: &OsStr) -> io::Result<File> {
     let child = File::from(openat(
         parent,
         name,
@@ -649,7 +657,7 @@ fn mount_id(dir: &File) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing mount ID"))
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
+pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -658,7 +666,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
 
 // Keep parent directories open during the walk. A rename or symlink swap
 // cannot redirect a subsequent lookup through a different parent.
-fn directory_path(dir: &File) -> PathBuf {
+pub(crate) fn directory_path(dir: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
@@ -791,7 +799,7 @@ async fn run_git_with_credentials(
     let spec = git_spec(host_user, cwd, args, credentials);
     let Prepared {
         command: mut cmd,
-        cgroup: _cgroup,
+        guard: _guard,
     } = executor
         .command(&spec)
         .map_err(|error| BotError::Other(anyhow::anyhow!(error.to_string())))?;

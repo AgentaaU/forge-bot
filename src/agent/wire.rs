@@ -157,9 +157,8 @@ pub struct WireProcess {
     /// Set once the reader task sees EOF, so a request that arrives after the
     /// process is gone fails immediately instead of waiting forever.
     exited: Arc<AtomicBool>,
-    /// The run's cgroup. Killed with the process, and removed once the process
-    /// is dropped.
-    cgroup: Option<crate::executor::CgroupGuard>,
+    /// Keep the cgroup and scratch directory for the lifetime of this child.
+    guard: crate::executor::RunGuard,
 }
 
 impl WireProcess {
@@ -172,7 +171,7 @@ impl WireProcess {
     ) -> Result<Arc<Self>> {
         let Prepared {
             command: mut cmd,
-            cgroup,
+            guard,
         } = executor.command(spec).map_err(|error| BotError::Agent {
             name: label.to_owned(),
             reason: error.to_string(),
@@ -243,7 +242,7 @@ impl WireProcess {
             events,
             closed,
             exited,
-            cgroup,
+            guard,
         }))
     }
 
@@ -440,9 +439,7 @@ impl WireProcess {
             .lock()
             .expect("wire child mutex poisoned")
             .start_kill();
-        if let Some(cgroup) = &self.cgroup {
-            cgroup.kill();
-        }
+        self.guard.kill();
     }
 
     fn forget(&self, id: &str) {

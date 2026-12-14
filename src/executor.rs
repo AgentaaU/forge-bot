@@ -18,6 +18,8 @@
 //! `cgroup.kill`, which stops the run's whole cgroup, not just the direct
 //! child.
 
+mod scratch;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,81 +80,81 @@ pub struct ExecSpec {
     pub host_user: Option<String>,
 }
 
-/// A command ready to be spawned, plus the cgroup that must outlive it.
+/// A command ready to be spawned. Keep its guard until the child exits.
 pub struct Prepared {
     pub command: Command,
-    /// Guard that kills the run's whole cgroup when dropped. It must stay alive
-    /// until the child exits; cancelling a run drops it and stops every
-    /// descendant, not just the direct child.
-    pub cgroup: Option<CgroupGuard>,
+    pub guard: RunGuard,
 }
 
 impl std::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Prepared")
-            .field("has_cgroup", &self.cgroup.is_some())
+            .field("has_cgroup", &self.guard.cgroup.is_some())
             .finish()
     }
 }
 
-/// Stops a run's cgroup when the run ends.
-///
-/// Killing the direct child is not enough: an agent can fork descendants (build
-/// tools, language servers, git hooks). Writing `1` to `cgroup.kill` (cgroup
-/// v2, Linux 5.14+) stops every process in the run's cgroup. The directory is
-/// then removed; if the kernel has not reaped the processes yet the removal is
-/// left to a later attempt.
-#[derive(Debug)]
-pub struct CgroupGuard {
-    path: PathBuf,
+/// Outlives the child, including when cancellation drops the running future.
+pub struct RunGuard {
+    cgroup: Option<PathBuf>,
+    scratch: Option<scratch::Scratch>,
 }
 
-impl CgroupGuard {
-    /// cgroup directory for this run.
-    pub fn path(&self) -> &Path {
-        &self.path
+impl RunGuard {
+    // Most executor unit tests use ordinary directories as mock cgroups.
+    fn group(&self) -> Option<&Path> {
+        self.cgroup
+            .as_deref()
+            .filter(|path| !cfg!(test) || is_cgroup_root(path))
     }
 
-    /// Stop every process in the run's cgroup now, without waiting for the
-    /// guard to be dropped. Used when a run is cancelled while its agent is
-    /// still alive.
     pub fn kill(&self) {
-        if cfg!(test) {
-            return;
+        if let Some(path) = self.group() {
+            kill_cgroup(path);
         }
-        let _ = std::fs::write(self.path.join("cgroup.kill"), "1");
     }
 }
 
-impl Drop for CgroupGuard {
+fn kill_cgroup(path: &Path) {
+    if let Err(error) = std::fs::write(path.join("cgroup.kill"), "1") {
+        tracing::warn!(%error, path = %path.display(), "failed to stop run cgroup");
+    }
+}
+
+// Tokio may discard queued blocking work when the runtime shuts down.
+// Keep ownership in the closure so both execution and cancellation run the
+// same cleanup exactly once, even if the closure body never starts.
+struct Cleanup {
+    group: Option<PathBuf>,
+    scratch: Option<scratch::Scratch>,
+}
+
+impl Drop for Cleanup {
     fn drop(&mut self) {
-        // Tests use a plain temporary directory that is not a cgroup; do not
-        // touch the host's cgroup filesystem from a test binary.
-        if cfg!(test) {
-            return;
+        if let Err(error) = scratch::cleanup(self.group.as_deref(), self.scratch.take()) {
+            tracing::warn!(%error, group = ?self.group, "run cleanup failed");
         }
-        cleanup_cgroup(&self.path);
     }
 }
 
-/// Kill everything in `path` and remove the cgroup directory.
-///
-/// The removal is retried in a background thread when a just-killed descendant
-/// has not been reaped yet, so the async runtime thread is not blocked.
-fn cleanup_cgroup(path: &Path) {
-    let _ = std::fs::write(path.join("cgroup.kill"), "1");
-    if std::fs::remove_dir(path).is_ok() {
-        return;
-    }
-    let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        for _ in 0..40 {
-            if std::fs::remove_dir(&path).is_ok() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.kill();
+        let cleanup = Cleanup {
+            group: self.group().map(Path::to_owned),
+            scratch: self.scratch.take(),
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || drop(cleanup));
         }
-    });
+    }
+}
+
+pub(crate) fn initialize_scratch(config: &ExecutorConfig) -> Result<()> {
+    if !config.direct {
+        scratch::initialize(crate::config::expand_tilde(&config.cgroup_root))?;
+    }
+    Ok(())
 }
 
 /// Launches child processes for the gateway.
@@ -288,7 +290,7 @@ impl Executor {
         };
         let Prepared {
             mut command,
-            cgroup: _cgroup,
+            guard: _guard,
         } = self.command(&spec)?;
         let output = command.output().await?;
         if !output.status.success() {
@@ -308,9 +310,14 @@ impl Executor {
     /// executor spawns the program as-is.
     pub fn command(&self, spec: &ExecSpec) -> Result<Prepared> {
         if self.direct {
+            let mut command = self.direct_command(spec);
+            let scratch = scratch::Scratch::create(&mut command, None)?;
             return Ok(Prepared {
-                command: self.direct_command(spec),
-                cgroup: None,
+                command,
+                guard: RunGuard {
+                    cgroup: None,
+                    scratch: Some(scratch),
+                },
             });
         }
         let has_host_user = spec
@@ -365,7 +372,7 @@ impl Executor {
             .cgroup_root
             .join(&account.name)
             .join(format!("run-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&cgroup).map_err(|error| {
+        std::fs::create_dir_all(cgroup.parent().unwrap()).map_err(|error| {
             BotError::Config(format!(
                 "cannot create cgroup {}: {error}",
                 cgroup.display()
@@ -411,10 +418,14 @@ impl Executor {
                 Ok(())
             });
         }
-        Ok(Prepared {
-            command,
-            cgroup: Some(CgroupGuard { path: cgroup }),
-        })
+        std::fs::create_dir(&cgroup)?;
+        let mut guard = RunGuard {
+            cgroup: Some(cgroup),
+            scratch: None,
+        };
+        let owner = (!cfg!(test)).then(|| (account, guard.cgroup.as_deref().unwrap()));
+        guard.scratch = Some(scratch::Scratch::create(&mut command, owner)?);
+        Ok(Prepared { command, guard })
     }
 
     /// Environment the cgroup backend starts with: a controlled base plus the
@@ -601,13 +612,13 @@ mod tests {
 
         // The test-only direct executor ignores host_user.
         let prepared = Executor::direct().command(&spec(None)).unwrap();
-        assert!(prepared.cgroup.is_none());
+        assert!(prepared.guard.cgroup.is_none());
 
         // A production executor with a host_user uses the cgroup backend and a
         // stoppable per-run cgroup.
         let prepared = executor.command(&spec(Some("agent"))).unwrap();
-        assert!(prepared.cgroup.is_some());
-        let cgroup = prepared.cgroup.as_ref().unwrap().path();
+        assert!(prepared.guard.cgroup.is_some());
+        let cgroup = prepared.guard.cgroup.as_ref().unwrap();
         assert!(cgroup.starts_with(dir.path().join("cgroup/agent")));
         assert!(cgroup.exists(), "the run cgroup directory is created");
     }
@@ -627,7 +638,7 @@ mod tests {
     fn direct_command_preserves_program_args_and_cwd() {
         let executor = Executor::direct();
         let prepared = executor.command(&spec(None)).unwrap();
-        assert!(prepared.cgroup.is_none());
+        assert!(prepared.guard.cgroup.is_none());
     }
 
     #[test]
@@ -820,7 +831,14 @@ mod tests {
     fn default_executor_is_direct() {
         let executor = Executor::default();
         assert!(executor.account("agent").is_none());
-        assert!(executor.command(&spec(None)).unwrap().cgroup.is_none());
+        assert!(
+            executor
+                .command(&spec(None))
+                .unwrap()
+                .guard
+                .cgroup
+                .is_none()
+        );
     }
 
     #[test]
@@ -850,13 +868,11 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_cgroup_writes_the_kill_marker() {
+    fn kill_cgroup_writes_the_kill_marker() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run-x");
         std::fs::create_dir(&path).unwrap();
-        cleanup_cgroup(&path);
-        // A plain directory is not a cgroup, so `rmdir` keeps failing and the
-        // marker file remains; the call must still return without blocking.
+        kill_cgroup(&path);
         assert_eq!(
             std::fs::read_to_string(path.join("cgroup.kill")).unwrap(),
             "1"

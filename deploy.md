@@ -162,6 +162,38 @@ the user's configured adapter (or the registry default when omitted); other
 adapters keep their own model defaults. Cancelling a run writes `cgroup.kill` to stop the whole run
 cgroup.
 
+### Scratch storage
+
+The gateway creates `/tmp/forge-bot-scratch` as root with mode `0711`. Keep
+`/tmp` root-owned with the sticky bit when shared. Both `serve` and `poll`
+verify the root and test write access before accepting jobs. If startup reports
+a scratch root conflict, inspect the entry without following symlinks.
+
+```bash
+stat -c '%F uid=%u mode=%a %n' -- /tmp/forge-bot-scratch
+```
+
+Expect a directory with UID `0` and mode `711`. An existing private directory
+such as UID `945` with mode `700` belongs to another account. Leave it intact
+until its owner has identified its contents and arranged to relocate it safely.
+Do not change permissions or ownership to make an unknown entry pass the check.
+Once the path is free, restart the gateway to create its own root.
+
+Each process gets a unique `0700` directory owned by its
+Linux account. `TMPDIR`, `TMP` and `TEMP` point there. Space is charged to
+the filesystem backing `/tmp`, including memory when it is a tmpfs.
+
+The gateway removes scratch after the run cgroup empties. Pooled Pi clients
+retain it until exit or eviction, including automatic eviction after
+`[pi_rpc] idle_ttl_secs` idle seconds. At startup the gateway retries
+interrupted cleanup only with an unlocked gateway record, a matching directory
+and a verifiably empty cgroup. It skips uncertain entries and nested mounts.
+Check the logs for cleanup failures before investigating leftovers.
+
+Use the checkout for work needed by later requests. Session and workspace
+retention policies still apply independently. Files written directly to
+shared paths, account homes or caches bypass scratch cleanup.
+
 ## 5. Verify
 
 ```bash

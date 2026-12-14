@@ -513,6 +513,21 @@ plan: per-target polling cursors (the poller currently polls as the default
 user), ownership/cleanup of the workspace tree, and a D-Bus helper so secrets
 are never materialised as a file at all.
 
+### Temporary files
+
+Each agent process, Git command and executor helper gets a private directory
+under `/tmp/forge-bot-scratch`. Use `"$TMPDIR"` for temporary files. `TMP` and
+`TEMP` point to the same directory. When the process finishes or is cancelled,
+the gateway stops remaining descendants and removes the scratch tree once
+the cgroup is empty. A pooled Pi process keeps its scratch across requests,
+including reuse by other conversations. It expires after `[pi_rpc] idle_ttl_secs`
+of inactivity even if no further work arrives.
+
+Keep resumable work in the checkout and commit changes you want to retain.
+Workspace and session retention settings are unchanged. Tools that write
+directly to shared paths such as `/tmp` bypass these variables. The gateway
+does not sweep shared temporary files, home directories or tool caches.
+
 ## Wiring a Forgejo webhook
 
 See [`doc/forgejo-webhook.md`](doc/forgejo-webhook.md) for the full guide

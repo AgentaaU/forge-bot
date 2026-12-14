@@ -29,6 +29,9 @@ stream_text = os.environ.get("FAKE_PI_STREAM_TEXT")
 prompt_log = os.environ.get("FAKE_PI_PROMPT_LOG")
 command_log = os.environ.get("FAKE_PI_COMMAND_LOG")
 session_log = os.environ.get("FAKE_PI_SESSION_LOG")
+if scratch_log := os.environ.get("FAKE_PI_SCRATCH_LOG"):
+    with open(scratch_log, "a") as handle:
+        handle.write(os.environ["TMPDIR"] + "\n")
 pid_file = os.environ.get("FAKE_PI_PID_FILE")
 if pid_file:
     with open(pid_file, "w") as handle:
