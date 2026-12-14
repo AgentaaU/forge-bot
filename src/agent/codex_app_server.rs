@@ -589,7 +589,9 @@ async fn turn_effort(
         .lock()
         .expect("model mutex poisoned")
         .clone();
-    default_effort(process, &context.workspace, model.as_deref(), deadline).await
+    default_effort(process, &context.workspace, model.as_deref(), deadline)
+        .await
+        .map(|level| super::shifted_effort("codex", level, context.effort_offset()))
 }
 
 /// The reasoning effort a thread uses without an override: the configured
@@ -1255,6 +1257,17 @@ mod tests {
         let turns = turn_params(&log);
         assert_eq!(turns[1]["effort"], "low", "{turns:?}");
         assert_eq!(turns[2]["effort"], "low", "{turns:?}");
+        ctx.ascension = 2;
+        for _ in 0..2 {
+            let outcome = agent.run(&request(), &ctx).await.unwrap();
+            assert_eq!(outcome.effort.as_deref(), Some("high"));
+        }
+        let turns = turn_params(&log);
+        assert_eq!(turns[3]["effort"], "high");
+        assert_eq!(turns[4]["effort"], "high");
+        ctx.orchestrator_target = Some("worker".into());
+        assert!(agent.run(&request(), &ctx).await.unwrap().success);
+        assert_eq!(turn_params(&log)[5]["effort"], "low");
         // The conversation itself was kept.
         assert_eq!(
             sessions.get("codex", "forgejo:o/r:1").as_deref(),

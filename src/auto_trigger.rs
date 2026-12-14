@@ -377,6 +377,7 @@ impl AutoTrigger {
         pr_author: &str,
     ) -> Result<usize> {
         let mention = Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: None,

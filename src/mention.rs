@@ -20,6 +20,9 @@ pub struct Mention {
     /// Explicit effort; the dispatcher also snapshots an inherited conversation effort here.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Signed workflow offset. Admission snapshots the inherited value here.
+    #[serde(default)]
+    pub ascension: Option<i8>,
     /// The instruction left after removing the trigger.
     pub message: String,
 }
@@ -109,6 +112,7 @@ pub(crate) fn parse_options(
     let mut agent = None;
     let mut model = None;
     let mut effort = None;
+    let mut ascension = None;
     let mut rest = after;
     // Only consume a leading run of recognized, nonempty options. Once
     // prose (or an unknown/invalid option) starts, preserve it verbatim.
@@ -142,6 +146,19 @@ pub(crate) fn parse_options(
             {
                 agent = Some(value.to_owned())
             }
+            "--ascension"
+                if value.starts_with(['+', '-'])
+                    && value.len() > 1
+                    && value[1..].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                ascension = Some(value.parse().unwrap_or_else(|_| {
+                    if value.starts_with('-') {
+                        i8::MIN
+                    } else {
+                        i8::MAX
+                    }
+                }));
+            }
             "--model" => model = Some(value.to_owned()),
             "--effort" if crate::agent::is_effort_level(value) => effort = Some(value.to_owned()),
             _ => break,
@@ -154,6 +171,7 @@ pub(crate) fn parse_options(
         agent,
         model,
         effort,
+        ascension,
         message: message.trim().to_owned(),
     })
 }
@@ -265,6 +283,30 @@ fn code_ranges(body: &str) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascension_requires_signed_decimal_prefix_options() {
+        for (value, expected) in [
+            ("+2", 2),
+            ("-3", -3),
+            ("-0", 0),
+            ("+0", 0),
+            ("+99999999999999999999999", i8::MAX),
+            ("-99999999999999999999999", i8::MIN),
+        ] {
+            let body =
+                format!("@agent --ascension=-1 --model=x --ascension={value} do --ascension=-1");
+            let m = extract_mention(&body, "@agent").unwrap();
+            assert_eq!(m.ascension, Some(expected));
+            assert_eq!(m.message, "do --ascension=-1");
+        }
+        for value in ["", "2", "+", "-", "-+1", "+2a", "+1.5", "−2"] {
+            let instruction = format!("--ascension={value} --model=x do");
+            let m = extract_mention(&format!("@agent {instruction}"), "@agent").unwrap();
+            assert_eq!(m.ascension, None);
+            assert_eq!(m.message, instruction);
+        }
+    }
 
     #[test]
     fn extracts_inline_launch_options() {
@@ -523,9 +565,10 @@ mod navigator_tests {
             "--min_round=2 --agent=codex --max_round=3 --model=m --effort=high",
             "--effort=high --max_round=3 --model=m --min_round=2 --agent=codex",
         ] {
-            let body = format!("@nav {prefix} do this --max_round=0");
+            let body = format!("@nav --ascension=-1 {prefix} do this --max_round=0");
             let mut options = RoundOptions::default();
             let mention = parse_options(&body, 0..4, Some(&mut options)).unwrap();
+            assert_eq!(mention.ascension, Some(-1));
             assert!(options.valid());
             assert_eq!((options.min, options.max), (Some(2), Some(3)));
             assert_eq!(mention.message, "do this --max_round=0");

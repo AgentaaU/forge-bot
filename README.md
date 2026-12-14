@@ -352,8 +352,8 @@ product exercise. Forge-bot publishes findings on each issue and links
 progress and recommendations on the parent. The orchestrator can use those
 recommendations to plan implementation.
 
-Only leading options count. Combine round bounds with `--agent`, `--model`
-and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
+Only leading options count. Combine round bounds with `--agent`, `--model`,
+`--ascension` and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
 and may occur once. The minimum defaults to one and cannot exceed the maximum.
 With `--max_round=2` the scheduler runs exactly two full rounds (eight runs)
 even if the Navigator recommends stopping early. Without a maximum, step
@@ -966,7 +966,7 @@ is absent from the sequence. Agents not listed are not tried as fallbacks.
 Keep the space before `--agent` so Forgejo renders `@agent` as a clickable
 mention. Colon selector forms are no longer accepted.
 
-Leading `--agent=`, `--model=`, and `--effort=` options may appear in any
+Leading `--agent=`, `--model=`, `--effort=` and `--ascension=` options may appear in any
 order. The last repeated option wins. Model IDs are passed through exactly;
 effort can be `low`, `medium`, `high`, or `xhigh`. Codex also accepts `max`,
 `ultra`, and `persistent` when supported by the selected model.
@@ -992,6 +992,31 @@ interface, without adding settings instructions to the task prompt.
 A follow-up with inline settings queues a new turn rather
 than steering a turn with different launch settings. An adapter without effort
 support fails an explicit effort request instead of silently ignoring it.
+
+Use **Ascension** to shift reasoning effort by a signed number of levels.
+For example, `@agent --ascension=+1 --effort=medium investigate` runs at
+`high` and remembers `medium` as this agent's baseline. A reviewer starting at
+`low` on the linked PR runs at `medium`. A later `--ascension=-2` replaces
+the offset. Use `@agent --ascension=+0 retry` or `--ascension=-0` to clear it.
+The sign and at least one decimal digit are required.
+
+The default agent, reviewer and planner each shift their own baseline once
+per run. The baseline comes from inline or remembered effort, then applicable
+admin settings, then recovered effort, then a known adapter default. The
+ordered levels are `low`, `medium`, `high` and `xhigh`, followed by `max` and
+`ultra` on Codex. Shifts stop at either end. Pi RPC uses only the levels from
+`low` through `xhigh` that the active model supports. It starts with the
+unshifted effort and restores it after the prompt so retries use the same
+baseline. Codex's `persistent` mode, unknown defaults and adapters without
+effort support stay unchanged.
+Ascension leaves model selection alone.
+
+The issue and its linked PRs share the offset across roles and restarts.
+Queued jobs keep the value they received. Changing it starts a new turn.
+Orchestrator and Navigator carry the offset to child issues without
+changing their own effort. Each child then has its own setting. For a
+separate PR without a known issue link, include the signed option in the
+handoff. A comment that simply references another issue inherits nothing.
 
 The mention is matched case-insensitively and only at a word boundary, so
 `foo@agent.com` does not trigger it. Self-mentions are ignored to avoid loops.

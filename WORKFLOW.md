@@ -29,6 +29,21 @@ conversation comment for each handoff and mention only the intended agent.
 Agents have separate conversations, so link the plan, task or PR the next
 agent needs.
 
+## Adjust reasoning effort across a workflow
+
+Put a signed offset immediately after the mention or among the other leading
+options. For example, `@forge-planner --ascension=+1 plan the migration`
+raises a medium planning run to high. A worker with a low baseline runs at
+medium, including on retries. Each role uses its own explicit or remembered
+effort first, then admin settings, recovered effort or a known adapter default.
+
+The setting follows the issue and linked PRs. Orchestrator and Navigator keep
+their own effort and pass the offset to child issues. For a manual dispatch
+or a handoff to an unlinked PR, include the option in the new comment, as in
+`@forge-bot --ascension=+1 implement the first step`. Later changes apply to
+that conversation. Use `@forge-bot --ascension=-1 retry` to replace the shift
+or `@forge-bot --ascension=+0 retry` to restore normal effort.
+
 ## Default and reviewer · implement and check one change
 
 On an issue or PR, give the default agent a change and a way to verify it.

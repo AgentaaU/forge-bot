@@ -35,6 +35,7 @@ pub struct Job {
     pub auto_key: Option<String>,
     pub id: Uuid,
     pub message: ForgeMessage,
+    /// Includes the workflow ascension captured at admission, even after restart.
     pub mention: Mention,
     /// Resolved agent name.
     pub agent: String,

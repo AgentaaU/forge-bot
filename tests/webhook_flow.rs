@@ -673,6 +673,118 @@ async fn planner_hands_off_to_effective_default_login_without_calling_itself_bac
 }
 
 #[tokio::test]
+async fn ascension_shifts_each_roles_own_effort_once_across_linked_pr_retries() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("claude");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+IFS= read -r prompt || exit 2
+printf '{"type":"result","result":"%s"}\n' "$*"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = harness_with(dir.path(), |config| {
+        add_planner(config, "plan-bot");
+        let mut reviewer = config.users["plan-bot"].clone();
+        reviewer.role = UserRole::Reviewer;
+        reviewer.host_user = "reviewer".into();
+        config.users.insert("review-bot".into(), reviewer);
+        config.agent_sequence = vec!["claude".into()];
+        config.agents.overrides.insert(
+            "claude".into(),
+            AgentConfig {
+                command: Some(script.display().to_string()),
+                ..Default::default()
+            },
+        );
+    });
+    for (id, number, user, body, expected) in [
+        (
+            80,
+            5,
+            "plan-bot",
+            "@plan-bot --effort=medium --ascension=+1 plan",
+            "high",
+        ),
+        (
+            81,
+            6,
+            "default",
+            "@shylock-bot --ascension=-1 --effort=medium other",
+            "low",
+        ),
+        (
+            82,
+            7,
+            "default",
+            "@shylock-bot --effort=medium see #5",
+            "medium",
+        ),
+        (
+            83,
+            5,
+            "default",
+            "@shylock-bot --effort=high implement",
+            "xhigh",
+        ),
+        (84, 6, "default", "@shylock-bot again", "low"),
+        (
+            85,
+            5,
+            "review-bot",
+            "@review-bot --effort=low review",
+            "medium",
+        ),
+        (86, 5, "review-bot", "@review-bot retry", "medium"),
+        (87, 5, "default", "@shylock-bot fix", "xhigh"),
+        (
+            88,
+            5,
+            "default",
+            "@shylock-bot --ascension=-0 reset",
+            "high",
+        ),
+        (89, 5, "review-bot", "@review-bot retry", "low"),
+    ] {
+        let (event, payload) = if id >= 85 {
+            let mut payload: Value = serde_json::from_str(REVIEW_PAYLOAD).unwrap();
+            payload["review"]["id"] = json!(id);
+            payload["review"]["content"] = json!(body);
+            ("pull_request_comment", payload)
+        } else {
+            let url = format!("http://forge.local:3000/shylock/forge-bot/issues/{number}");
+            let mut payload = plan_bot_comment(&url, id, body);
+            payload["issue"]["number"] = json!(number);
+            if id != 83 {
+                payload["comment"]["user"]["login"] = json!("shylock");
+                payload["sender"]["login"] = json!("shylock");
+            }
+            ("issue_comment", payload)
+        };
+        assert_eq!(
+            accepted(&h.app, event, &payload.to_string()).await,
+            1,
+            "{body}"
+        );
+        wait_for_jobs(&h.sessions).await;
+        let session = h
+            .sessions
+            .get(&format!(
+                "user:{user}:forgejo:shylock/forge-bot:issue:{number}"
+            ))
+            .unwrap();
+        let run = session.runs.last().unwrap();
+        assert_eq!(run.effort.as_deref(), Some(expected), "{body}");
+        let args = run.summary.as_deref().unwrap();
+        assert!(args.contains(&format!("--effort {expected}")), "{args}");
+        assert!(!args.contains("--model"));
+    }
+}
+
+#[tokio::test]
 async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness_with(dir.path(), |config| {
@@ -693,15 +805,36 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
     });
 
     for (id, number, author, body, user) in [
-        (77, 1, "shylock", "@lead-bot coordinate this", "lead-bot"),
+        (
+            77,
+            1,
+            "shylock",
+            "@lead-bot --ascension=+1 coordinate this",
+            "lead-bot",
+        ),
         (
             78,
             2,
             "lead-bot",
-            "@shylock-bot implement for #1",
+            "@shylock-bot --ascension=+1 implement for #1",
+            "default",
+        ),
+        (
+            80,
+            3,
+            "lead-bot",
+            "@shylock-bot --ascension=+1 second task",
             "default",
         ),
         (79, 1, "shylock-bot", "@lead-bot completed #2", "lead-bot"),
+        (
+            81,
+            4,
+            "lead-bot",
+            "@shylock-bot --ascension=+1 later wave",
+            "default",
+        ),
+        (82, 2, "shylock", "@shylock-bot retry", "default"),
     ] {
         let url = format!("http://forge.local:3000/shylock/forge-bot/issues/{number}");
         let event = json!({
@@ -724,13 +857,25 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             ))
             .unwrap();
         let prompt = session.runs.last().unwrap().summary.as_ref().unwrap();
-        assert!(prompt.contains(body.split_once(' ').unwrap().1));
+        assert!(
+            prompt.contains(
+                body.split_once(' ')
+                    .unwrap()
+                    .1
+                    .trim_start_matches("--ascension=+1 ")
+            )
+        );
         if user == "default" {
+            assert!(prompt.contains("@review-bot --ascension=+1"));
+            if id == 82 {
+                continue;
+            }
             assert!(prompt.contains("linked parent thread mentioning only @lead-bot"));
             assert!(prompt.contains("mentioning only @review-bot"));
             assert!(!prompt.contains("request a review from the caller"));
         } else {
             assert!(prompt.contains("acting as an orchestrator"));
+            assert!(prompt.contains("@shylock-bot --ascension=+1"));
             assert!(prompt.contains("mentioning only @shylock-bot"));
             assert!(!prompt.contains("@review-bot"));
             assert!(!prompt.contains("commit/push"));
@@ -3327,6 +3472,7 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
             reply_target: Default::default(),
         },
         mention: Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: None,
@@ -4787,7 +4933,7 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
         let dir = tempfile::tempdir().unwrap();
         let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
         let h = navigator_harness(dir.path(), api.clone(), mode);
-        let payload = nav_payload(bounds);
+        let payload = nav_payload(&format!("--ascension=-2 {bounds}"));
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
         wait_for_jobs(&h.sessions).await;
@@ -4838,6 +4984,26 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
         let restart = navigator_harness(dir.path(), api.clone(), mode);
         assert_eq!(accepted(&restart.app, "issue_comment", &payload).await, 0);
         assert!(restart.sessions.pending_jobs().unwrap().is_empty());
+        if bounds == "--max_round=2" {
+            for n in [101, 108] {
+                let url = format!("http://forge.local:3000/shylock/forge-bot/issues/{n}");
+                let mut event: Value = serde_json::from_str(PAYLOAD).unwrap();
+                event["issue"]["number"] = json!(n);
+                event["issue"]["html_url"] = json!(url);
+                event["comment"]["id"] = json!(n);
+                event["comment"]["html_url"] = json!(format!("{url}#issuecomment-{n}"));
+                assert_eq!(
+                    accepted(&restart.app, "issue_comment", &event.to_string()).await,
+                    1
+                );
+                wait_for_jobs(&restart.sessions).await;
+                assert!(
+                    std::fs::read_to_string(dir.path().join(n.to_string()))
+                        .unwrap()
+                        .contains("--ascension=-2")
+                );
+            }
+        }
     }
 }
 
@@ -5131,4 +5297,103 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
         }
     }
     server.abort();
+}
+
+fn pi_ascension_harness(dir: &std::path::Path, levels: &str) -> Harness {
+    harness_with(dir, |config| {
+        config.agent_sequence = vec!["pi-rpc".into()];
+        config.pi_rpc.command =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_pi_rpc.py").into();
+        config.pi_rpc.env.insert(
+            "FAKE_PI_THINKING_LOG".into(),
+            dir.join("thinking").display().to_string(),
+        );
+        config
+            .pi_rpc
+            .env
+            .insert("FAKE_PI_LEVELS".into(), levels.into());
+    })
+}
+
+async fn pi_prompt(h: &Harness, dir: &std::path::Path, id: usize, options: &str, expected: &str) {
+    let mut event: Value = serde_json::from_str(PAYLOAD).unwrap();
+    event["comment"]["id"] = json!(id);
+    event["comment"]["body"] = json!(format!("@shylock-bot {options} run"));
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &event.to_string()).await,
+        1
+    );
+    wait_for_jobs(&h.sessions).await;
+    let session = h
+        .sessions
+        .get("user:default:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    let run = session.runs.last().unwrap();
+    assert_eq!(run.success, Some(true), "{:?}", run.summary);
+    let trace = std::fs::read_to_string(dir.join("thinking")).unwrap();
+    let session_id = trace.split_whitespace().next().unwrap();
+    assert_eq!(trace.lines().count(), id);
+    assert_eq!(
+        trace.lines().last().unwrap(),
+        format!("{session_id} {expected}")
+    );
+    assert_eq!(run.effort.as_deref(), Some(expected));
+    assert_eq!(run.model.as_deref(), Some("test/fake-pi"));
+}
+
+#[tokio::test]
+async fn pi_ascension_uses_the_session_default_once_and_resets_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || pi_ascension_harness(dir.path(), "low medium high xhigh");
+    let mut h = start();
+    for (id, options, expected) in [
+        (1, "--agent=pi-rpc --ascension=+1", "high"),
+        (2, "", "high"),
+        (3, "", "high"),
+        (4, "--ascension=-0", "medium"),
+    ] {
+        if id == 3 {
+            h = start();
+        }
+        pi_prompt(&h, dir.path(), id, options, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn pi_ascension_clamps_to_model_levels_and_restores_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = pi_ascension_harness(dir.path(), "off minimal low medium high");
+    pi_prompt(&h, dir.path(), 1, "--ascension=+2", "high").await;
+    let trace = std::fs::read_to_string(dir.path().join("thinking")).unwrap();
+    let id = trace.split_whitespace().next().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(format!("thinking.{id}"))).unwrap(),
+        "medium"
+    );
+    pi_prompt(&h, dir.path(), 2, "--ascension=-99", "low").await;
+}
+
+#[tokio::test]
+async fn pi_ascension_admin_effort_does_not_become_the_resumed_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || pi_ascension_harness(dir.path(), "low medium high xhigh");
+    let h = start();
+    h.dispatcher
+        .set_user_settings(
+            "default",
+            forge_bot::session::UserAgentSettings {
+                agent: Some("pi-rpc".into()),
+                effort: Some("medium".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    pi_prompt(&h, dir.path(), 1, "--ascension=+1", "high").await;
+    h.dispatcher
+        .set_user_settings("default", Default::default())
+        .unwrap();
+    drop(h);
+    let h = start();
+    pi_prompt(&h, dir.path(), 2, "", "high").await;
+    pi_prompt(&h, dir.path(), 3, "--ascension=-0", "medium").await;
 }

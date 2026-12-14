@@ -59,6 +59,37 @@ pub fn effort_levels(agent: &str) -> &'static [&'static str] {
     }
 }
 
+/// Shift a known baseline once. Persistent is a mode outside the ordered levels.
+pub(crate) fn shifted_effort(agent: &str, baseline: String, offset: i8) -> String {
+    let levels = effort_levels(agent);
+    let ladder = levels.strip_suffix(&["persistent"]).unwrap_or(levels);
+    shift_on_ladder(ladder, baseline, offset)
+}
+
+fn shift_on_ladder(ladder: &[&str], baseline: String, offset: i8) -> String {
+    let Some(index) = ladder.iter().position(|level| *level == baseline) else {
+        return baseline;
+    };
+    let shifted = index.saturating_add_signed(offset.into());
+    ladder[shifted.min(ladder.len() - 1)].into()
+}
+
+#[test]
+fn ascension_clamps_known_levels_only() {
+    for (agent, level, n, expected) in [
+        ("codex", "xhigh", 1, "max"),
+        ("codex", "low", i8::MAX, "ultra"),
+        ("codex", "ultra", i8::MIN, "low"),
+        ("codex", "persistent", -1, "persistent"),
+        ("claude", "medium", 0, "medium"),
+        ("claude", "high", 4, "xhigh"),
+        ("pi-rpc", "high", -1, "medium"),
+        ("codex", "unknown", 2, "unknown"),
+    ] {
+        assert_eq!(shifted_effort(agent, level.into(), n), expected);
+    }
+}
+
 /// Mentions can specify effort before the adapter is selected or inherited.
 pub fn is_effort_level(value: &str) -> bool {
     CODEX_EFFORT_LEVELS.contains(&value) || EFFORT_LEVELS.contains(&value)
@@ -142,6 +173,8 @@ pub struct AgentContext {
     pub explicit_model: bool,
     /// The caller selected this effort in the current or an earlier mention.
     pub explicit_effort: bool,
+    /// Workflow offset retained for dispatch and late adapter defaults.
+    pub ascension: i8,
     /// Reasoning effort from a mention, the saved conversation choice, `/admin`,
     /// or recovered history behind those choices. `None` leaves the agent's own
     /// default. Only adapters reporting [`Agent::supports_effort`] apply it.
@@ -170,6 +203,14 @@ impl LiveOutput {
 }
 
 impl AgentContext {
+    pub(crate) fn effort_offset(&self) -> i8 {
+        if self.navigator.is_some() || self.orchestrator_target.is_some() {
+            0
+        } else {
+            self.ascension
+        }
+    }
+
     /// Whether the triggering mention came from an issue rather than a pull request.
     pub fn is_issue(&self) -> bool {
         !self.is_pull_request
@@ -421,6 +462,7 @@ mod tests {
         let ctx = AgentContext {
             explicit_model: false,
             explicit_effort: false,
+            ascension: 0,
             workspace: PathBuf::from("/tmp/ws"),
             forge: Some(ForgeKind::Forgejo),
             repository: "o/r".into(),

@@ -44,6 +44,26 @@ if not session_id:
 session_file = os.environ.get(
     "FAKE_PI_SESSION_FILE", f"/tmp/fake-pi-{session_id}.jsonl"
 )
+thinking_log = os.environ.get("FAKE_PI_THINKING_LOG")
+levels = os.environ.get("FAKE_PI_LEVELS", "off minimal low medium high xhigh").split()
+default_level = os.environ.get("FAKE_PI_THINKING", "medium")
+if "--thinking" in argv:
+    default_level = argv[argv.index("--thinking") + 1]
+
+
+def read_level():
+    if thinking_log:
+        path = f"{thinking_log}.{session_id}"
+        if os.path.exists(path):
+            with open(path) as handle:
+                return handle.read()
+        # Pi records the initial launch level when creating a session.
+        with open(path, "w") as handle:
+            handle.write(default_level)
+    return default_level
+
+
+level = read_level()
 cancel_once = {name for name in os.environ.get("FAKE_PI_CANCEL_ONCE", "").split(",") if name}
 canceled = set()
 
@@ -98,6 +118,9 @@ for line in sys.stdin:
             with open(prompt_log, "a") as handle:
                 handle.write("received\n")
         log_session()
+        if thinking_log:
+            with open(thinking_log, "a") as handle:
+                handle.write(f"{session_id} {level}\n")
         time.sleep(delay)
         if terminal != "prompt" or "reject this steer after" in message.get("message", ""):
             print(
@@ -173,13 +196,22 @@ for line in sys.stdin:
             ),
             flush=True,
         )
+    elif kind == "get_available_thinking_levels":
+        print(json.dumps({"type": "response", "id": request_id, "success": True,
+                          "data": {"levels": levels}}), flush=True)
+    elif kind == "set_thinking_level":
+        level = message["level"] if message["level"] in levels else levels[-1]
+        if thinking_log:
+            with open(f"{thinking_log}.{session_id}", "w") as handle:
+                handle.write(level)
+        print(json.dumps({"type": "response", "id": request_id, "success": True}), flush=True)
     elif kind == "get_state":
         gate = os.environ.get("FAKE_PI_STATE_GATE")
         while gate and not os.path.exists(gate):
             time.sleep(0.01)
         print(json.dumps({"type": "response", "id": request_id, "success": True,
                           "data": {"model": {"provider": "test", "id": "fake-pi"},
-                                   "thinkingLevel": "medium",
+                                   "thinkingLevel": level,
                                    "sessionId": session_id,
                                    "sessionFile": session_file}}), flush=True)
     elif kind == "new_session":
@@ -194,6 +226,7 @@ for line in sys.stdin:
         # change so a test can tell that the pool reset the conversation.
         session_id = str(uuid.uuid4())
         session_file = f"/tmp/fake-pi-{session_id}.jsonl"
+        level = read_level()
         log_command("new_session")
         print(json.dumps({"type": "response", "id": request_id,
                           "command": "new_session", "success": True,
@@ -214,6 +247,7 @@ for line in sys.stdin:
         if restored:
             session_id = restored
             session_file = path
+        level = read_level()
         log_command("switch_session", path)
         print(json.dumps({"type": "response", "id": request_id,
                           "command": "switch_session", "success": True,

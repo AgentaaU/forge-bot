@@ -1417,6 +1417,7 @@ impl Inner {
         job: &Job,
         settings: &UserAgentSettings,
         name: &str,
+        offset: i8,
     ) -> (Option<String>, Option<String>) {
         let owns_admin_settings = settings.agent.as_deref() == Some(name);
         let model = job.mention.model.clone().or_else(|| {
@@ -1438,6 +1439,19 @@ impl Inner {
                     .then(|| job.recovered_effort.clone())
                     .flatten()
             });
+        // Pi persists --thinking in the session. Launch with the baseline and
+        // let Pi RPC shift it against the active model's supported levels.
+        let effort = if offset != 0
+            && name != "pi-rpc"
+            && self
+                .agents
+                .get(name)
+                .is_ok_and(|agent| agent.supports_effort())
+        {
+            effort.map(|level| crate::agent::shifted_effort(name, level, offset))
+        } else {
+            effort
+        };
         (model, effort)
     }
 
@@ -1484,14 +1498,17 @@ impl Inner {
             return false;
         }
 
-        if context.explicit_model || context.explicit_effort {
+        if context.explicit_model
+            || context.explicit_effort
+            || context.ascension != job.mention.ascension.unwrap_or_default()
+        {
             return false;
         }
         let Ok(user) = self.user_for(job.user_id.as_deref()) else {
             return false;
         };
         let settings = self.run_settings(job, &user);
-        let (model, effort) = self.launch_settings(job, &settings, &name);
+        let (model, effort) = self.launch_settings(job, &settings, &name, context.effort_offset());
         // A live process cannot adopt another adapter or launch settings.
         // Queue this mention so the next run uses the saved admin choices.
         // An implicit follow-up may join the fallback chosen for the same
@@ -1718,6 +1735,7 @@ impl Inner {
         let mut context = AgentContext {
             explicit_model: false,
             explicit_effort: false,
+            ascension: job.mention.ascension.unwrap_or_default(),
             workspace,
             forge: Some(job.message.forge),
             repository: job.message.repository.clone(),
@@ -1784,7 +1802,8 @@ impl Inner {
             context.explicit_model = job.mention.model.is_some();
             context.explicit_effort = job.mention.effort.is_some();
             // Inline or inherited model requirements pin this invocation to its adapter.
-            (context.model, context.effort) = self.launch_settings(&job, &settings, name);
+            (context.model, context.effort) =
+                self.launch_settings(&job, &settings, name, context.effort_offset());
             if self.config.reply.ack {
                 notices.retain(|notice| !notice.starts_with("Model: "));
                 notices.push(execution_settings_notice(None, None));
@@ -2732,6 +2751,7 @@ mod tests {
             id: Uuid::new_v4(),
             message: message("o/r"),
             mention: Mention {
+                ascension: None,
                 agent: None,
                 model: None,
                 effort: None,
@@ -3080,6 +3100,7 @@ mod tests {
             id: Uuid::new_v4(),
             message: auto.clone(),
             mention: Mention {
+                ascension: None,
                 model: None,
                 effort: None,
                 agent: None,
@@ -3109,6 +3130,7 @@ mod tests {
             id: Uuid::new_v4(),
             message: removed.clone(),
             mention: Mention {
+                ascension: None,
                 model: None,
                 effort: None,
                 agent: None,
@@ -3157,6 +3179,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("custom".into()),
@@ -3203,6 +3226,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("custom".into()),
@@ -3298,6 +3322,7 @@ mod tests {
             .submit(
                 message,
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("custom".into()),
@@ -3347,6 +3372,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("custom".into()),
@@ -3396,6 +3422,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("pi-rcp".into()),
@@ -3449,6 +3476,7 @@ mod tests {
             id: Uuid::new_v4(),
             message: message("o/r"),
             mention: Mention {
+                ascension: None,
                 model: None,
                 effort: None,
                 agent: None,
@@ -3487,6 +3515,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,
@@ -3711,6 +3740,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,
@@ -3724,6 +3754,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,
@@ -3801,6 +3832,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("steering".into()),
@@ -3840,6 +3872,9 @@ mod tests {
         assert!(!dispatcher.inner.try_merge_follow_up(&settings_job).await);
         assert!(steering.steers().is_empty());
         settings_job.mention.effort = None;
+        settings_job.mention.ascension = Some(1);
+        assert!(!dispatcher.inner.try_merge_follow_up(&settings_job).await);
+        settings_job.mention.ascension = None;
         for repository in ["", "o/r"] {
             for (model, effort) in [(Some("new-admin-model"), None), (None, Some("high"))] {
                 let settings = UserAgentSettings {
@@ -3895,6 +3930,7 @@ mod tests {
             .submit(
                 follow_up,
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("steering".into()),
@@ -3974,6 +4010,7 @@ mod tests {
             .submit(
                 first_message,
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,
@@ -4004,6 +4041,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,
@@ -4065,6 +4103,7 @@ mod tests {
         let blocked = dir.path().join("auto-triggers.json.tmp");
         std::fs::create_dir(&blocked).unwrap();
         let mention = Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: None,
@@ -4132,6 +4171,7 @@ mod tests {
             first.location.set_fragment(None);
         }
         let mention = Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: Some("steering".into()),
@@ -4180,6 +4220,7 @@ mod tests {
         auto.comment_id = None;
         auto.location.set_fragment(None);
         let resolve = Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: Some("steering".into()),
@@ -4267,6 +4308,7 @@ mod tests {
                 reply_target: Default::default(),
             },
             mention: Mention {
+                ascension: None,
                 model: None,
                 effort: None,
                 agent: None,
@@ -4334,6 +4376,7 @@ mod tests {
             id: Uuid::new_v4(),
             message: message("o/r"),
             mention: Mention {
+                ascension: None,
                 model: None,
                 effort: None,
                 agent: Some("plain".into()),
@@ -4491,6 +4534,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("capacity-agent".into()),
@@ -4555,6 +4599,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -4651,6 +4696,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("cooldown-agent".into()),
@@ -4692,6 +4738,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("overloaded-agent".into()),
@@ -4748,6 +4795,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("codex".into()),
@@ -4795,6 +4843,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("broken-agent".into()),
@@ -4873,6 +4922,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("primary".into()),
@@ -4901,6 +4951,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("secondary".into()),
@@ -4983,6 +5034,7 @@ mod tests {
                         id: Uuid::new_v4(),
                         message: message_at("o/r", number),
                         mention: Mention {
+                            ascension: None,
                             model: None,
                             effort: None,
                             agent: Some(agent.into()),
@@ -5088,6 +5140,7 @@ mod tests {
             id: Uuid::new_v4(),
             message: message_at("o/r", 1),
             mention: Mention {
+                ascension: None,
                 model: None,
                 effort: None,
                 agent: Some("recorder".into()),
@@ -5115,7 +5168,7 @@ mod tests {
         )
         .unwrap();
 
-        // Accept the plain job first, then a later explicit-low mention. The
+        // Shift recovered high down one, then explicit low up two. The
         // explicit mention clears the shared recovered value, but it must not
         // change the first job's persisted snapshot.
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
@@ -5123,6 +5176,7 @@ mod tests {
         first.id = Uuid::new_v4();
         first.message = message_at("o/r", 1);
         first.mention = Mention {
+            ascension: Some(-1),
             model: None,
             effort: None,
             agent: None,
@@ -5141,6 +5195,7 @@ mod tests {
         second.id = Uuid::new_v4();
         second.message = message_at("o/r", 1);
         second.mention = Mention {
+            ascension: Some(2),
             model: None,
             effort: Some("low".into()),
             agent: None,
@@ -5171,7 +5226,7 @@ mod tests {
         wait_for_drain(&sessions).await;
         assert_eq!(
             *recorder.seen.lock().unwrap(),
-            vec![(None, Some("high".into())), (None, Some("low".into()))],
+            vec![(None, Some("medium".into())), (None, Some("high".into()))],
             "each replayed job must launch with its own accepted settings"
         );
     }
@@ -5261,6 +5316,7 @@ mod tests {
                     .submit(
                         message_at("o/r", 1),
                         Mention {
+                            ascension: None,
                             model: None,
                             effort: None,
                             agent: Some("blocking".into()),
@@ -5275,6 +5331,7 @@ mod tests {
                     .submit(
                         message_at("o/r", 2),
                         Mention {
+                            ascension: None,
                             model: None,
                             effort: None,
                             agent: None,
@@ -5290,6 +5347,7 @@ mod tests {
                     .submit(
                         message_at("o/r", 3),
                         Mention {
+                            ascension: None,
                             model: None,
                             effort: None,
                             agent: Some("secondary".into()),
@@ -5627,6 +5685,7 @@ mod tests {
                     .submit(
                         message_at("o/r", number),
                         Mention {
+                            ascension: None,
                             model: None,
                             effort: None,
                             agent: None,
@@ -5692,6 +5751,7 @@ mod tests {
                 .submit(
                     message_at("o/r", 2),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("recorder".into()),
@@ -5778,6 +5838,7 @@ mod tests {
                 .submit(
                     scoped_message,
                     Mention {
+                        ascension: None,
                         agent: Some("recorder".into()),
                         model: Some("explicit-model".into()),
                         effort: supports_effort.then(|| "high".into()),
@@ -5812,6 +5873,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 message: message("o/r"),
                 mention: Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,
@@ -5956,6 +6018,7 @@ mod tests {
                 .submit(
                     message,
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: None,
@@ -6110,6 +6173,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("codex".into()),
@@ -6206,6 +6270,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("pi-rpc".into()),
@@ -6273,6 +6338,7 @@ mod tests {
                 .submit(
                     message.clone(),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("pi-rpc".into()),
@@ -6334,6 +6400,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("broken-agent".into()),
@@ -6418,6 +6485,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: Some("high".into()),
                         agent: Some("first".into()),
@@ -6513,6 +6581,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some(name.into()),
@@ -6711,6 +6780,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("agy".into()),
@@ -6766,6 +6836,7 @@ mod tests {
                 .submit(
                     message("o/r"),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: Some("capacity-agent".into()),
@@ -6828,6 +6899,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -6901,6 +6973,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -6958,6 +7031,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("good-agent".into()),
@@ -7011,6 +7085,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -7073,6 +7148,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -7128,6 +7204,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -7193,6 +7270,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -7250,6 +7328,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("missing-agent".into()),
@@ -7298,6 +7377,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -7364,6 +7444,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -7436,6 +7517,7 @@ mod tests {
             .submit(
                 review,
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -7492,6 +7574,7 @@ mod tests {
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("custom".into()),
@@ -7653,6 +7736,7 @@ echo "end:$token" >> "$AGENT_LOG"
             .submit(
                 message_at(repo, number),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("gate".into()),
@@ -7687,6 +7771,7 @@ echo "end:$token" >> "$AGENT_LOG"
             .submit(
                 message("o/r"),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("capacity-agent".into()),
@@ -7859,6 +7944,7 @@ echo "end:$token" >> "$AGENT_LOG"
                         .submit(
                             message,
                             Mention {
+                                ascension: None,
                                 agent: Some("gate".into()),
                                 model: None,
                                 effort: None,
@@ -7936,6 +8022,7 @@ echo "end:$token" >> "$AGENT_LOG"
             .submit(
                 message_at("o/r", 1),
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("steering".into()),
@@ -7960,6 +8047,7 @@ echo "end:$token" >> "$AGENT_LOG"
             .submit(
                 pr,
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("steering".into()),
@@ -8014,6 +8102,7 @@ echo "end:$token" >> "$AGENT_LOG"
         pr.is_pull_request = true;
         pr.location = Url::parse("http://forge.local/o/r/pulls/4#issuecomment-4").unwrap();
         let mention = |token: &str| Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: Some("gate".into()),
@@ -8088,6 +8177,7 @@ echo "end:$token" >> "$AGENT_LOG"
         pr.is_pull_request = true;
         pr.location = Url::parse("http://forge.local/o/r/pulls/4#issuecomment-4").unwrap();
         let mention = |token: &str| Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: Some("gate".into()),
@@ -8177,6 +8267,7 @@ echo "end:$token" >> "$AGENT_LOG"
         )
         .unwrap();
         let mention = |text: &str| Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: Some("steering".into()),
@@ -8395,6 +8486,7 @@ echo "end:$token" >> "$AGENT_LOG"
         .unwrap();
 
         let mention = |text: &str| Mention {
+            ascension: None,
             model: None,
             effort: None,
             agent: Some("blocking".into()),
@@ -8474,6 +8566,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 id: Uuid::new_v4(),
                 message: message_at("o/r", number),
                 mention: Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("gate".into()),
@@ -8893,6 +8986,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 .submit_auto(
                     message_at(repo, 9),
                     Mention {
+                        ascension: None,
                         model: None,
                         effort: None,
                         agent: None,
@@ -8916,6 +9010,7 @@ echo "end:$token" >> "$AGENT_LOG"
             .submit_auto(
                 message,
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,
@@ -8977,6 +9072,7 @@ echo "end:$token" >> "$AGENT_LOG"
             .submit_auto(
                 message,
                 Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,
@@ -9062,6 +9158,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 id: Uuid::new_v4(),
                 message: message_at("o/r", 7),
                 mention: Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: Some("gate".into()),
@@ -9226,6 +9323,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 id: Uuid::new_v4(),
                 message: pull_request,
                 mention: Mention {
+                    ascension: None,
                     model: None,
                     effort: None,
                     agent: None,

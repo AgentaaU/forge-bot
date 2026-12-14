@@ -103,14 +103,34 @@ fn planner_guidance(target: &str) -> String {
     )
 }
 
+fn append_pr_handoff(prompt: &mut String, context: &AgentContext) {
+    if context.ascension != 0 && !context.is_reviewer {
+        let option = format!("--ascension={:+}", context.ascension);
+        prompt.push_str(&format!(
+            "For a handoff on a separate PR without a known issue link, put {option} immediately after the recipient mention."
+        ));
+        if let Some(reviewer) = &context.reviewer {
+            prompt.push_str(&format!(
+                " Start the review request with @{reviewer} {option}."
+            ));
+        }
+        prompt.push('\n');
+    }
+}
+
 fn coordination_guidance(context: &AgentContext) -> Option<String> {
     if let Some(target) = &context.orchestrator_target {
+        let dispatch = if context.ascension == 0 {
+            format!("@{target}")
+        } else {
+            format!("@{target} --ascension={:+}", context.ascension)
+        };
         return Some(format!(
             "You are acting as an orchestrator. Use this thread as the parent. Read the original goal, plan and progress before acting. \
              Post or update a plan with acceptance checks. Keep plans, issue bodies and progress updates free of mentions. Split the job into linked child issues with scope, validation steps and explicit dependencies. \
              Use native dependency links where available and list prerequisites by issue number. Reuse existing issues and avoid duplicate dispatches.\n\
              Dispatch only ready tasks after verifying their prerequisites are complete, including any required merges. \
-             On each ready child issue post a new top-level comment mentioning only @{target}, linking the parent and asking for implementation, validation and a report back to you on the parent.\n\
+             On each ready child issue post a new top-level comment mentioning only {dispatch}, linking the parent and asking for implementation, validation and a report back to you on the parent.\n\
              Check progress against child issues, PRs and checks. Monitor pending merges. On each report or follow-up, reconcile the plan, resolve blockers, create refinement issues as needed and dispatch newly ready tasks. \
              Repeat until the whole job meets the original acceptance checks. Keep a progress checklist on the parent and post a final summary with links and validation results without mentions. \
              Delegate implementation. Do not edit code, commit, push or open PRs yourself.\n"
@@ -254,6 +274,7 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
              mentioning only @{reviewer}. Request review of the current head and include changes and validation results.\n"
         ));
     }
+    append_pr_handoff(&mut prompt, context);
     append_reply_guidance(&mut prompt, context, false);
     append_human_guidance(&mut prompt, context);
     append_inline_guidance(&mut prompt, context);
@@ -286,6 +307,7 @@ pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
     if let Some(guidance) = coordination_guidance(context) {
         prompt.push_str(&guidance);
     } else {
+        append_pr_handoff(&mut prompt, context);
         append_reply_guidance(&mut prompt, context, true);
     }
     append_human_guidance(&mut prompt, context);
@@ -312,6 +334,22 @@ mod tests {
         let prompt = build_follow_up_prompt(&request, &context);
         assert!(prompt.contains(HANDOFF_GUIDANCE));
         assert!(!prompt.contains("@plan-bot"));
+    }
+
+    #[test]
+    fn ascension_follows_later_dispatches_and_separate_pr_handoffs() {
+        let (request, mut context) = sample();
+        context.ascension = -2;
+        context.orchestrator_target = Some("worker".into());
+        for prompt in [
+            build_prompt(&request, &context),
+            build_follow_up_prompt(&request, &context),
+        ] {
+            assert!(prompt.contains("@worker --ascension=-2"));
+        }
+        context.orchestrator_target = None;
+        context.reviewer = Some("reviewer".into());
+        assert!(build_follow_up_prompt(&request, &context).contains("@reviewer --ascension=-2"));
     }
 
     fn sample() -> (AgentRequest, AgentContext) {

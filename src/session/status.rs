@@ -667,6 +667,7 @@ mod tests {
                 reply_target: Default::default(),
             },
             mention: Mention {
+                ascension: None,
                 model: None,
                 effort: None,
                 agent: None,

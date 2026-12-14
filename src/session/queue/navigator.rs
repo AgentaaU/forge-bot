@@ -384,6 +384,7 @@ impl Inner {
             .await
             .map_err(|_| BotError::Other(anyhow::anyhow!("queue closed")))?;
         let _cleanup = self.workspace_cleanup.lock().await;
+        self.sessions.inherit_ascension(job)?;
         self.sessions.save_job(job)?;
         self.waiting_jobs.fetch_add(1, Ordering::SeqCst);
         permit.send(job.clone());
@@ -460,7 +461,7 @@ mod tests {
             config.users.get_mut("shylock-reviewer").unwrap().role = UserRole::Navigator;
             let user = "shylock-reviewer";
             let mut parent = message("o/r");
-            parent.body = format!("@{user} --agent=custom goal");
+            parent.body = format!("@{user} --agent=custom --ascension=-2 goal");
             let id = Navigation::sequence_id(user, &delivery_key(&parent));
             assert_ne!(id, Navigation::sequence_id("other", &delivery_key(&parent)));
             let mut nav = Navigation::new(id, parent.clone(), RoundOptions::default());
@@ -505,6 +506,17 @@ mod tests {
             // match stops after one recovered conversation.
             assert_eq!(sessions.list().len(), usize::from(copies == 1));
             assert_eq!(api.issues().len(), copies);
+            if copies == 1 {
+                let mut worker = job.clone();
+                worker.navigator = None;
+                worker.user_id = Some("default".into());
+                worker.message.number = Some(101);
+                worker.mention.ascension = None;
+                sessions
+                    .select_conversation(&mut worker, |_| Ok(false))
+                    .unwrap();
+                assert_eq!(worker.mention.ascension, Some(-2));
+            }
             assert!(sessions.navigation_exists(id).unwrap());
             parent.event = "issue_comment".into();
             let (mention, agent) = dispatcher.route(&parent).unwrap().unwrap();

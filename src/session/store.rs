@@ -138,6 +138,16 @@ pub struct ConversationSelection {
 
 const CONVERSATION_SELECTIONS_FILE: &str = "conversation-selections.json";
 
+/// Keep offsets in the same atomic snapshot as the per-user selections.
+/// Flattening preserves the existing on-disk keys and reads older snapshots.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Selections {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ascensions: BTreeMap<String, i8>,
+    #[serde(flatten)]
+    users: BTreeMap<String, ConversationSelection>,
+}
+
 /// Persists sessions and pending jobs under a directory.
 pub struct SessionStore {
     dir: PathBuf,
@@ -145,7 +155,7 @@ pub struct SessionStore {
     live_output: Mutex<HashMap<Uuid, LiveOutput>>,
     user_settings: Mutex<BTreeMap<String, StoredUserSettings>>,
     repository_settings: Mutex<BTreeMap<String, UserAgentSettings>>,
-    conversation_selections: Mutex<BTreeMap<String, ConversationSelection>>,
+    conversation_selections: Mutex<Selections>,
 }
 
 /// Read the saved overrides. A missing file means none; an unreadable one is
@@ -210,7 +220,7 @@ impl SessionStore {
         }
         let conversation_selections = match std::fs::read(&selection_path) {
             Ok(raw) => serde_json::from_slice(&raw)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Selections::default(),
             Err(error) => return Err(error.into()),
         };
         let store = Self {
@@ -322,6 +332,26 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Navigator creates fresh conversations without a worker mention.
+    pub(super) fn inherit_ascension(&self, job: &Job) -> Result<()> {
+        let Some(offset) = job.mention.ascension else {
+            return Ok(());
+        };
+        let mut selections = self
+            .conversation_selections
+            .lock()
+            .expect("selection mutex poisoned");
+        let mut next = selections.clone();
+        next.ascensions
+            .insert(Self::key(&job.message, None), offset);
+        let path = self.dir.join(CONVERSATION_SELECTIONS_FILE);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
+        std::fs::rename(tmp, path)?;
+        *selections = next;
+        Ok(())
+    }
+
     pub fn conversation_selection(
         &self,
         message: &ForgeMessage,
@@ -330,6 +360,7 @@ impl SessionStore {
         self.conversation_selections
             .lock()
             .expect("selection mutex poisoned")
+            .users
             .get(&Self::selection_key(message, user_id))
             .cloned()
     }
@@ -384,7 +415,10 @@ impl SessionStore {
             .conversation_selections
             .lock()
             .expect("selection mutex poisoned");
-        let previous = selections.get(&key);
+        let previous = selections.users.get(&key);
+        let workflow = Self::key(&job.message, None);
+        let offset = selections.ascensions.get(&workflow).copied();
+        job.mention.ascension = job.mention.ascension.or(offset).filter(|n| *n != 0);
         let explicit_agent = job.mention.agent.as_deref().filter(|name| !name.is_empty());
         let agent = explicit_agent
             .map(str::to_owned)
@@ -448,7 +482,7 @@ impl SessionStore {
         let staged = self.dir.join("jobs").join(format!("{}.selection", job.id));
         let auto_key = job.auto_key.as_deref().filter(|_| persist_job);
         let mut rollback = None;
-        let next = if previous != Some(&selection) {
+        let next = if previous != Some(&selection) || offset != job.mention.ascension {
             // Prepare the previous snapshot before admission. A failed event
             // checkpoint may mean there is no space left to write one.
             if auto_key.is_some() && path.try_exists()? {
@@ -457,7 +491,12 @@ impl SessionStore {
                 rollback = Some(backup);
             }
             let mut next = selections.clone();
-            next.insert(key, selection);
+            next.users.insert(key, selection);
+            if let Some(n) = job.mention.ascension {
+                next.ascensions.insert(workflow, n);
+            } else {
+                next.ascensions.remove(&workflow);
+            }
             let tmp = if persist_job {
                 staged.clone()
             } else {
@@ -963,6 +1002,7 @@ mod tests {
                 reply_target: Default::default(),
             },
             mention: Mention {
+                ascension: None,
                 model: None,
                 effort: None,
                 agent: None,
@@ -982,12 +1022,14 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         let path = dir.path().join(CONVERSATION_SELECTIONS_FILE);
         let mut older = job();
+        older.mention.ascension = Some(-2);
         older.mention.model = Some("older".into());
         store
             .accept_job(&mut older, |_| Ok(true), |_| Ok(()))
             .unwrap();
         let before = std::fs::read(&path).unwrap();
         let mut current = job();
+        current.mention.ascension = Some(1);
         current.mention.model = Some("current".into());
         store
             .accept_job(&mut current, |_| Ok(true), |_| Ok(()))
@@ -1005,7 +1047,9 @@ mod tests {
         let mut plain = job();
         store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
         assert_eq!(plain.mention.model.as_deref(), Some("current"));
+        assert_eq!(plain.mention.ascension, Some(1));
         let mut latest = job();
+        latest.mention.ascension = Some(0);
         latest.mention.model = Some("latest".into());
         store
             .accept_job(&mut latest, |_| Ok(true), |_| Ok(()))
@@ -1016,7 +1060,15 @@ mod tests {
         let mut plain = job();
         store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
         assert_eq!(plain.mention.model.as_deref(), Some("latest"));
-        assert_eq!(store.pending_jobs().unwrap().len(), 2);
+        assert_eq!(plain.mention.ascension, None);
+        let mut offsets: Vec<_> = store
+            .pending_jobs()
+            .unwrap()
+            .iter()
+            .map(|job| job.mention.ascension)
+            .collect();
+        offsets.sort();
+        assert_eq!(offsets, [Some(-2), Some(1)]);
     }
 
     #[test]
@@ -1025,10 +1077,12 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         let mut first = job();
         first.mention.model = Some("original".into());
+        first.mention.ascension = Some(1);
         first.mention.effort = Some("high".into());
         store.select_conversation(&mut first, |_| Ok(true)).unwrap();
         let expected = store.conversation_selection(&first.message, None).unwrap();
         let mut rejected = job();
+        rejected.mention.ascension = Some(-2);
         rejected.auto_key = Some("ci:a/b:88:2".into());
         rejected.mention.agent = Some("custom".into());
         let result = store.accept_job(
@@ -1043,6 +1097,11 @@ mod tests {
                 store.conversation_selection(&first.message, None).as_ref(),
                 Some(&expected)
             );
+            let mut follow_up = job();
+            store
+                .select_conversation(&mut follow_up, |_| Ok(true))
+                .unwrap();
+            assert_eq!(follow_up.mention.ascension, Some(1));
             assert!(store.pending_jobs().unwrap().is_empty());
         }
     }
@@ -1480,7 +1539,12 @@ mod tests {
         let restored: Job = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(restored.model_agent.as_deref(), Some("primary"));
         value.as_object_mut().unwrap().remove("model_agent");
+        value["mention"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ascension");
         let legacy: Job = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.mention.ascension, None);
         assert_eq!(legacy.model_agent, None);
         assert!(legacy.navigator.is_none());
     }

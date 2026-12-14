@@ -58,6 +58,27 @@ impl SessionStore {
         self.persist(&ids);
     }
 
+    /// Pi can persist a temporary thinking level in the session itself.
+    /// Keep the original alongside the session mappings until restoration,
+    /// including across cancellation or a gateway restart.
+    pub(super) fn pi_baseline(&self, session: &str) -> Option<String> {
+        self.get("pi-rpc-baseline", session)
+    }
+
+    pub(super) fn set_pi_baseline(&self, session: &str, baseline: Option<&str>) {
+        let mut ids = self.ids.lock().expect("session store poisoned");
+        let key = Self::slot("pi-rpc-baseline", session);
+        match baseline {
+            Some(level) => {
+                ids.insert(key, level.to_owned());
+            }
+            None => {
+                ids.remove(&key);
+            }
+        }
+        self.persist(&ids);
+    }
+
     /// A stable UUID for a conversation, for CLIs that want to be handed their
     /// own id and create the session when it does not exist yet (`claude`).
     pub fn deterministic_id(&self, agent: &str, key: &str) -> String {

@@ -237,6 +237,42 @@ impl PiRpcClient {
         })
     }
 
+    async fn shifted_thinking_level(&mut self, baseline: &str, offset: i8) -> Result<String> {
+        if offset == 0 {
+            return Ok(baseline.to_owned());
+        }
+        let response = self
+            .command(json!({"type": "get_available_thinking_levels"}))
+            .await?;
+        let available = response["data"]["levels"]
+            .as_array()
+            .ok_or_else(|| BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: "Pi did not return a list of thinking levels".into(),
+            })?;
+        // Keep Ascension's ordering and bounds even if Pi also offers off,
+        // minimal or max. Some models support only a subset of this ladder.
+        let ladder: Vec<_> = super::EFFORT_LEVELS
+            .iter()
+            .copied()
+            .filter(|level| available.iter().any(|value| value.as_str() == Some(*level)))
+            .collect();
+        Ok(super::shift_on_ladder(&ladder, baseline.into(), offset))
+    }
+
+    async fn set_thinking_level(&mut self, level: &str) -> Result<()> {
+        self.command(json!({"type": "set_thinking_level", "level": level}))
+            .await?;
+        // A successful response alone doesn't tell us which level Pi applied.
+        if self.session_state().await?.effort.as_deref() != Some(level) {
+            return Err(BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: format!("Pi did not apply thinking level {level}"),
+            });
+        }
+        Ok(())
+    }
+
     /// Start a fresh session in this process, discarding the previous
     /// conversation's context. Used when a new thread is assigned to an already
     /// running pooled agent.
@@ -1340,17 +1376,11 @@ impl Agent for PiPoolAgent {
             guard.session_ready = true;
         }
 
-        let state = guard
+        let mut state = guard
             .client_mut()?
             .session_state()
             .await
             .unwrap_or_default();
-        *context
-            .reported_effort
-            .lock()
-            .expect("effort mutex poisoned") = state.effort.clone();
-        let model = state.model.clone();
-        *context.reported_model.lock().expect("model mutex poisoned") = model.clone();
         // Remember the exact session the conversation is on so a later process
         // can resume it and a later reuse of this one can switch back to it.
         if let Some(id) = &state.id {
@@ -1365,12 +1395,59 @@ impl Agent for PiPoolAgent {
                 .insert(key.clone(), file.clone());
         }
 
+        // Pi starts with the unshifted launch effort or its session default.
+        // After interruption the session may still hold our temporary level.
+        let sessions = &self.inner.sessions;
+        let session = state.id.as_deref().unwrap_or(&key);
+        let mut restore = None;
+        if let Some(current) = state.effort.as_deref()
+            && super::EFFORT_LEVELS.contains(&current)
+        {
+            let saved = sessions.pi_baseline(session);
+            let baseline = if context.effort.is_some() {
+                current
+            } else {
+                saved.as_deref().unwrap_or(current)
+            };
+            let target = guard
+                .client_mut()?
+                .shifted_thinking_level(baseline, context.effort_offset())
+                .await?;
+            if target != baseline {
+                sessions.set_pi_baseline(session, Some(baseline));
+                restore = Some(baseline.to_owned());
+            }
+            if target != current {
+                guard.client_mut()?.set_thinking_level(&target).await?;
+                state.effort = Some(target);
+            }
+            if restore.is_none() && saved.is_some() {
+                sessions.set_pi_baseline(session, None);
+            }
+        }
+        *context
+            .reported_effort
+            .lock()
+            .expect("effort mutex poisoned") = state.effort.clone();
+        let model = state.model.clone();
+        *context.reported_model.lock().expect("model mutex poisoned") = model.clone();
         match guard
             .client_mut()?
             .prompt_with_output(&prompt, timeout, context.live_output.as_ref())
             .await
         {
             Ok((text, usage)) => {
+                // Restore before returning the process to the pool. A cleanup
+                // failure must not replay a prompt that already completed.
+                if let Some(level) = restore {
+                    match guard.client_mut()?.set_thinking_level(&level).await {
+                        Ok(()) => sessions.set_pi_baseline(session, None),
+                        Err(error) => {
+                            tracing::warn!(%error, "could not restore Pi thinking level");
+                            guard.invalidate();
+                        }
+                    }
+                }
                 guard.completed = true;
                 let mut outcome = AgentOutcome::success(text, started.elapsed());
                 outcome.model = model;
@@ -1854,6 +1931,83 @@ mod tests {
         assert_eq!(agent.live_agents(), 2);
         assert_eq!(agent.conversation_binding("thread"), Some(other_id));
         release(bound);
+    }
+
+    #[tokio::test]
+    async fn interrupted_pi_shift_recovers_the_original_baseline_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("thinking");
+        let mut config = PiRpcConfig {
+            command: fake_pi_command(),
+            ..Default::default()
+        };
+        config
+            .env
+            .insert("FAKE_PI_THINKING_LOG".into(), log.display().to_string());
+        config
+            .env
+            .insert("FAKE_PI_WAIT_FOR_STEER".into(), "1".into());
+        let request = AgentRequest {
+            location: "http://forge.local/o/r/issues/1".parse().unwrap(),
+            message: "go".into(),
+        };
+        let mut context = AgentContext {
+            workspace: dir.path().to_path_buf(),
+            repository: "o/r".into(),
+            issue_number: Some(1),
+            ascension: 1,
+            ..Default::default()
+        };
+        {
+            let agent = PiPoolAgent::new(&config, Arc::new(SessionStore::load(dir.path())), 1);
+            tokio::select! {
+                result = agent.run(&request, &context) => panic!("unexpected completion: {result:?}"),
+                _ = async {
+                    while std::fs::read_to_string(&log).unwrap_or_default().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => (),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("prompt never arrived"),
+            }
+        }
+        config.env.remove("FAKE_PI_WAIT_FOR_STEER");
+        let sessions = Arc::new(SessionStore::load(dir.path()));
+        let id = sessions.get("pi-rpc", &conversation_key(&context)).unwrap();
+        assert_eq!(sessions.pi_baseline(&id).as_deref(), Some("medium"));
+        let agent = PiPoolAgent::new(&config, sessions.clone(), 1);
+        assert!(agent.run(&request, &context).await.unwrap().success);
+        assert_eq!(sessions.pi_baseline(&id), None);
+        context.orchestrator_target = Some("worker".into());
+        assert!(agent.run(&request, &context).await.unwrap().success);
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            format!("{id} high\n{id} high\n{id} medium\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn pi_leaves_unknown_effort_alone_and_shifts_launch_effort_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = PiRpcConfig {
+            command: fake_pi_command(),
+            ..Default::default()
+        };
+        config.env.insert("FAKE_PI_THINKING".into(), "off".into());
+        let agent = PiPoolAgent::new(&config, store(), 1);
+        let request = AgentRequest {
+            location: "http://forge.local/o/r/issues/1".parse().unwrap(),
+            message: "go".into(),
+        };
+        let mut context = AgentContext {
+            workspace: dir.path().to_path_buf(),
+            ascension: 1,
+            ..Default::default()
+        };
+        for (launch, expected) in [(None, "off"), (Some("high"), "xhigh")] {
+            context.effort = launch.map(str::to_owned);
+            let outcome = agent.run(&request, &context).await.unwrap();
+            assert_eq!(outcome.effort.as_deref(), Some(expected));
+        }
     }
 
     #[tokio::test]
