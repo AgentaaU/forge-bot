@@ -75,6 +75,27 @@ pub fn extract_mention(body: &str, trigger: &str) -> Option<Mention> {
 
 /// Parse launch arguments after an already resolved mention in the original body.
 pub fn extract_mention_at(body: &str, range: Range<usize>) -> Option<Mention> {
+    parse_options(body, range, None)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RoundOptions {
+    pub min: Option<u32>,
+    pub max: Option<u32>,
+    invalid: bool,
+}
+
+impl RoundOptions {
+    pub fn valid(&self) -> bool {
+        !self.invalid && self.min.unwrap_or(1) <= self.max.unwrap_or(u32::MAX)
+    }
+}
+
+pub(crate) fn parse_options(
+    body: &str,
+    range: Range<usize>,
+    mut rounds: Option<&mut RoundOptions>,
+) -> Option<Mention> {
     let after = &body[range.end..];
 
     // Reject the old colon selector rather than treating it as a default-agent request.
@@ -95,9 +116,21 @@ pub fn extract_mention_at(body: &str, range: Range<usize>) -> Option<Mention> {
         let argument = rest.trim_start_matches([' ', '\t']);
         let end = argument.find(char::is_whitespace).unwrap_or(argument.len());
         let token = &argument[..end];
-        let Some((key, value)) = token.split_once('=') else {
-            break;
-        };
+        let (key, value) = token.split_once('=').unwrap_or((token, ""));
+        if let Some(bounds) = rounds.as_deref_mut()
+            && matches!(key, "--min_round" | "--max_round")
+        {
+            let slot = if key == "--min_round" {
+                &mut bounds.min
+            } else {
+                &mut bounds.max
+            };
+            let number = value.parse::<u32>().ok().filter(|v| *v != 0);
+            bounds.invalid |= slot.is_some() || number.is_none() || value.starts_with('+');
+            *slot = number;
+            rest = &argument[end..];
+            continue;
+        }
         if value.is_empty() {
             break;
         }
@@ -477,5 +510,54 @@ mod tests {
         let stripped = strip_code("@a review `quoted\n***\n@b please`");
         assert!(stripped.contains("@a"));
         assert!(stripped.contains("@b"));
+    }
+}
+
+#[cfg(test)]
+mod navigator_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_mix_with_launch_options_only_in_the_navigator_prefix() {
+        for prefix in [
+            "--min_round=2 --agent=codex --max_round=3 --model=m --effort=high",
+            "--effort=high --max_round=3 --model=m --min_round=2 --agent=codex",
+        ] {
+            let body = format!("@nav {prefix} do this --max_round=0");
+            let mut options = RoundOptions::default();
+            let mention = parse_options(&body, 0..4, Some(&mut options)).unwrap();
+            assert!(options.valid());
+            assert_eq!((options.min, options.max), (Some(2), Some(3)));
+            assert_eq!(mention.message, "do this --max_round=0");
+            assert_eq!(mention.agent.as_deref(), Some("codex"));
+            assert_eq!(mention.model.as_deref(), Some("m"));
+            assert_eq!(mention.effort.as_deref(), Some("high"));
+            assert!(
+                extract_mention_at(&body, 0..4)
+                    .unwrap()
+                    .message
+                    .contains("--max_round=3")
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_or_repeated_bounds_are_invalid() {
+        for option in [
+            "--min_round",
+            "--max_round=",
+            "--min_round=-1",
+            "--max_round=+1",
+            "--min_round=abc",
+            "--max_round=0",
+            "--min_round=4294967296",
+            "--min_round=2 --min_round=2",
+            "--max_round=5 --max_round=4",
+            "--max_round=1 --min_round=2",
+        ] {
+            let mut bounds = RoundOptions::default();
+            parse_options(&format!("@nav {option} go"), 0..4, Some(&mut bounds));
+            assert!(!bounds.valid(), "{option}");
+        }
     }
 }

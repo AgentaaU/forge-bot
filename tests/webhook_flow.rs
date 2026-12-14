@@ -1391,7 +1391,8 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     let (default, rest) = roles.split_once("<h2>Reviewer</h2>").unwrap();
     let (reviewer, rest) = rest.split_once("<h2>Planner</h2>").unwrap();
     let (planner, rest) = rest.split_once("<h2>Orchestrator</h2>").unwrap();
-    let (orchestrator, human) = rest.split_once("<h2>Human</h2>").unwrap();
+    let (orchestrator, rest) = rest.split_once("<h2>Navigator</h2>").unwrap();
+    let (navigator, human) = rest.split_once("<h2>Human</h2>").unwrap();
     assert!(default.contains("Reply to the caller (@{caller})"));
     assert!(default.contains("mentioning only @{reviewer}"));
     assert!(!default.contains("acting as a reviewer"));
@@ -1417,6 +1418,8 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
         assert!(role.contains("mentioning only @{human}"));
         assert!(role.contains("A follow-up comment arrived"));
     }
+    assert_eq!(navigator.matches("acting as a Navigator").count(), 2);
+    assert!(!navigator.contains('@'));
     assert!(human.contains("no prompt template"));
     assert!(!human.contains("<pre>"));
 
@@ -1427,12 +1430,13 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert_eq!(response.status(), StatusCode::OK);
     let data: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
     let roles = data["roles"].as_array().unwrap();
-    assert_eq!(roles.len(), 5);
+    assert_eq!(roles.len(), 6);
     for (role, (name, section)) in roles.iter().zip([
         ("Default", default),
         ("Reviewer", reviewer),
         ("Planner", planner),
         ("Orchestrator", orchestrator),
+        ("Navigator", navigator),
         ("Human", human),
     ]) {
         assert_eq!(role["name"], name);
@@ -1615,9 +1619,15 @@ async fn duplicate_deliveries_are_ignored() {
 
 #[tokio::test]
 async fn webhook_and_poller_accept_one_job_for_the_same_comment() {
-    for poll_first in [false, true] {
+    for (poll_first, navigator) in [(false, false), (true, false), (false, true), (true, true)] {
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let payload = if navigator {
+            nav_payload("--max_round=1").replace("--model=chosen", "")
+        } else {
+            PAYLOAD.into()
+        };
         let dir = tempfile::tempdir().unwrap();
-        let mut comment = serde_json::from_str::<Value>(PAYLOAD).unwrap()["comment"].clone();
+        let mut comment = serde_json::from_str::<Value>(&payload).unwrap()["comment"].clone();
         comment["issue_url"] = json!("http://forge.local/shylock/forge-bot/issues/1");
         comment["created_at"] = json!(chrono::Utc::now().to_rfc3339());
         let mock = Router::new().route(
@@ -1628,23 +1638,35 @@ async fn webhook_and_poller_accept_one_job_for_the_same_comment() {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
         let mut poll_config = None;
-        let harness = harness_with(dir.path(), |config| {
-            config.forges.forgejo.as_mut().unwrap().base_url = base;
-            config.poller.repositories = vec!["shylock/forge-bot".into()];
-            poll_config = Some(Arc::new(config.clone()));
-        });
+        let harness = harness_with_api(
+            dir.path(),
+            |config| {
+                if navigator {
+                    let mut nav = config.users["default"].clone();
+                    nav.role = UserRole::Navigator;
+                    nav.token = Some("nav-token".into());
+                    config.users.insert("nav".into(), nav);
+                }
+                config.forges.forgejo.as_mut().unwrap().base_url = base;
+                config.poller.repositories = vec!["shylock/forge-bot".into()];
+                poll_config = Some(Arc::new(config.clone()));
+            },
+            api.clone(),
+        );
         let poller =
             forge_bot::poller::Poller::new(poll_config.unwrap(), harness.dispatcher.clone())
                 .unwrap();
         if poll_first {
             poller.tick().await.unwrap();
-            assert_eq!(accepted(&harness.app, "issue_comment", PAYLOAD).await, 0);
+            assert_eq!(accepted(&harness.app, "issue_comment", &payload).await, 0);
         } else {
-            assert_eq!(accepted(&harness.app, "issue_comment", PAYLOAD).await, 1);
+            assert_eq!(accepted(&harness.app, "issue_comment", &payload).await, 1);
             poller.tick().await.unwrap();
         }
         wait_for_jobs(&harness.sessions).await;
         assert_eq!(harness.sessions.list()[0].runs.len(), 1);
+        // The echo fixture halts Navigator at the first malformed report.
+        assert_eq!(api.issues().len(), usize::from(navigator));
         server.abort();
     }
 }
@@ -3281,6 +3303,7 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
         );
     });
     let mut job = Job {
+        navigator: None,
         auto_key: None,
         recovered_effort: None,
         model_agent: None,
@@ -4696,6 +4719,416 @@ async fn admin_scope_uses_all_agent_credentials_but_saves_use_selected_user() {
                 .is_some(),
             user == "reviewer"
         );
+    }
+    server.abort();
+}
+
+fn navigator_harness(
+    dir: &std::path::Path,
+    api: Arc<dyn forge_bot::forge_api::ForgeApi>,
+    mode: &str,
+) -> Harness {
+    harness_with_api(
+        dir,
+        |config| {
+            config.session.queue_capacity = 1;
+            config.users.insert(
+                "nav".into(),
+                UserConfig {
+                    role: UserRole::Navigator,
+                    host_user: "planner".into(),
+                    agent: Some("custom".into()),
+                    agent_model: Some("configured".into()),
+                    token: Some("nav-token".into()),
+                },
+            );
+            let agent = config.agents.overrides.get_mut("custom").unwrap();
+            agent.command = Some("sh".into());
+            agent.env.insert("TRACE".into(), dir.display().to_string());
+            agent.env.insert("MODE".into(), mode.into());
+            agent.args=Some(vec!["-c".into(),r#"
+            set -eu
+            n=$FORGE_BOT_ISSUE_NUMBER
+            cat > "$TRACE/$n"
+            echo "$n $FORGEJO_TOKEN $* $FIXTURE_HOST_USER $FIXTURE_CONVERSATION" >> "$TRACE/sequence"
+            case $MODE in
+                cancel) exec sleep 30;;
+                fail) exit 1;;
+            esac
+            decision=''
+            if [ $((n % 4)) = 0 ] && [ "$MODE" != missing ]; then
+                decision=',"decision":"enough"'
+                if [ "$MODE" = continue ] && [ "$n" = 104 ]; then decision=',"decision":"continue"'; fi
+            fi
+            printf '{"findings":"finding %s","next_action":"try %s","evidence":"source","limitations":"small sample"%s}' "$n" "$n" "$decision"
+        "#.into(),"script".into()]);
+        },
+        api,
+    )
+}
+
+fn nav_payload(options: &str) -> String {
+    PAYLOAD.replace(
+        "@shylock-bot --agent=custom please do the thing",
+        &format!("@nav --model=chosen {options} --agent=custom improve setup"),
+    )
+}
+
+#[tokio::test]
+async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision() {
+    for (bounds, mode, count, stop) in [
+        ("--max_round=2", "enough", 8, "maximum rounds reached"),
+        ("--min_round=2", "enough", 8, "decided enough"),
+        ("", "enough", 4, "decided enough"),
+        ("", "continue", 8, "decided enough"),
+        ("", "missing", 4, "missing decision"),
+        ("", "fail", 1, "Agent failed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let h = navigator_harness(dir.path(), api.clone(), mode);
+        let payload = nav_payload(bounds);
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
+        wait_for_jobs(&h.sessions).await;
+        let issues = api.issues();
+        assert_eq!(issues.len(), count, "{mode} {:?}", api.comments());
+        assert_eq!(h.sessions.list().len(), count);
+        let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+        assert_eq!(trace.lines().count(), count);
+        for (i, (title, body)) in issues.iter().enumerate() {
+            let n = i + 101;
+            assert_eq!(
+                trace.lines().nth(i).unwrap(),
+                format!(
+                    "{n} nav-token --model chosen planner user:nav:forgejo:shylock/forge-bot:{n}"
+                )
+            );
+            assert!(body.contains("/issues/1#issuecomment-77"));
+            assert!(body.contains("forge-bot:navigator:"));
+            assert!(!body.contains('@'));
+            let step = format!("{}, step {}", i / 4 + 1, i % 4 + 1);
+            assert!(title.contains(&step));
+            let prompt = std::fs::read_to_string(dir.path().join(n.to_string())).unwrap();
+            assert!(prompt.contains(&step));
+            assert!(prompt.contains("improve setup"));
+            assert!(prompt.contains("initial plan"));
+            assert!(!prompt.contains("request a review"));
+            if i > 0 {
+                assert!(prompt.contains(&format!("try {}", n - 1)));
+            }
+            let session = h
+                .sessions
+                .get(&format!("user:nav:forgejo:shylock/forge-bot:issue:{n}"))
+                .unwrap();
+            assert_eq!(session.runs.len(), 1);
+            assert_eq!(
+                session.runs[0].success,
+                Some(i + 1 != count || !matches!(mode, "fail" | "missing"))
+            );
+        }
+        let comments = api.comments();
+        assert!(comments.iter().all(|(_, text)| !text.contains('@')));
+        assert!(
+            comments
+                .iter()
+                .any(|(url, text)| url.path().ends_with("/issues/1") && text.contains(stop)),
+            "{comments:?}"
+        );
+        let restart = navigator_harness(dir.path(), api.clone(), mode);
+        assert_eq!(accepted(&restart.app, "issue_comment", &payload).await, 0);
+        assert!(restart.sessions.pending_jobs().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn navigator_invalid_bounds_are_reported_once_and_cancel_halts() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+    let h = navigator_harness(dir.path(), api.clone(), "cancel");
+    let invalid = nav_payload("--min_round=3 --max_round=2");
+    for _ in 0..2 {
+        assert_eq!(accepted(&h.app, "issue_comment", &invalid).await, 0);
+    }
+    assert_eq!(api.comments().len(), 1);
+    assert!(api.issues().is_empty());
+    assert_eq!(
+        accepted(
+            &h.app,
+            "issue_comment",
+            &nav_payload("").replace("77", "78")
+        )
+        .await,
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dir.path().join("sequence").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        h.dispatcher
+            .terminate("user:nav:forgejo:shylock/forge-bot:issue:101")
+    );
+    wait_for_jobs(&h.sessions).await;
+    assert_eq!(api.issues().len(), 1);
+    assert!(
+        api.comments()
+            .iter()
+            .any(|(_, body)| body.contains("cancelled"))
+    );
+}
+
+#[tokio::test]
+async fn navigator_creation_denied_reports_on_parent_without_starting_an_agent() {
+    #[derive(Default)]
+    struct Denied(std::sync::Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl forge_bot::forge_api::ForgeApi for Denied {
+        async fn create_issue(
+            &self,
+            _: &forge_bot::forge::ForgeMessage,
+            _: &str,
+            _: &str,
+        ) -> forge_bot::error::Result<u64> {
+            Err(forge_bot::error::BotError::ForgePermissionDenied(
+                "issues disabled".into(),
+            ))
+        }
+        async fn post_comment(&self, url: &url::Url, body: &str) -> forge_bot::error::Result<()> {
+            assert!(url.path().ends_with("/issues/1"));
+            self.0.lock().unwrap().push(body.into());
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(Denied::default());
+    let h = navigator_harness(dir.path(), api.clone(), "enough");
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+    wait_for_jobs(&h.sessions).await;
+    assert!(h.sessions.list().is_empty());
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 0);
+    let replies = api.0.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].contains("permission denied"));
+}
+
+#[tokio::test]
+async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hostname() {
+    use axum::http::{HeaderMap, Uri};
+    use forge_bot::forge_api::HttpForgeApi;
+    use std::sync::Mutex;
+
+    for mode in ["items", "deltas", "invalid"] {
+        let dir = tempfile::tempdir().unwrap();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut cfg = Config::default();
+        let mut servers = Vec::new();
+        for forge in ["github", "forgejo"] {
+            let log = writes.clone();
+            let mock = Router::new().fallback(post(
+                move |uri: Uri, headers: HeaderMap, Json(data): Json<Value>| async move {
+                    let mut log = log.lock().unwrap();
+                    let number = 101 + log.len() / 3;
+                    log.push((
+                        forge,
+                        uri.path().to_owned(),
+                        headers["authorization"].to_str().unwrap().to_owned(),
+                        data,
+                    ));
+                    Json(json!({"number":number}))
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            if forge == "github" {
+                cfg.forges.github = Some(forge_bot::config::GithubConfig {
+                    base_url,
+                    token: Some("github-token".into()),
+                    ..Default::default()
+                });
+            } else {
+                cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+                    base_url,
+                    token: Some("global-token".into()),
+                    ..Default::default()
+                });
+            }
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, mock).await.unwrap()
+            }));
+        }
+        let api = HttpForgeApi::with_forgejo_token(cfg, Some("navigator-token".into())).unwrap();
+        let h = harness_with_api(
+            dir.path(),
+            |config| {
+                config.users.insert(
+                    "nav".into(),
+                    UserConfig {
+                        role: UserRole::Navigator,
+                        host_user: "planner".into(),
+                        agent: Some("codex".into()),
+                        agent_model: None,
+                        token: Some("navigator-token".into()),
+                    },
+                );
+                config.agents.overrides.insert(
+                    "codex".into(),
+                    AgentConfig {
+                        command: Some(
+                            concat!(
+                                env!("CARGO_MANIFEST_DIR"),
+                                "/tests/fixtures/fake_codex_app_server.py"
+                            )
+                            .into(),
+                        ),
+                        env: [("FAKE_CODEX_NAVIGATOR".into(), mode.into())].into(),
+                        ..Default::default()
+                    },
+                );
+            },
+            Arc::new(api),
+        );
+        let payload = nav_payload("--max_round=1")
+            .replace("--agent=custom", "--agent=codex")
+            .replace("forge.local:3000", "github-mirror.internal.test");
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+        wait_for_jobs(&h.sessions).await;
+        for server in servers {
+            server.abort();
+        }
+        let writes = writes.lock().unwrap();
+        for (forge, _, auth, _) in writes.iter() {
+            assert_eq!(*forge, "forgejo");
+            assert_eq!(auth, "token navigator-token");
+        }
+        if mode == "invalid" {
+            assert_eq!(writes.len(), 2, "{writes:?}");
+            assert!(
+                writes[1].3["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Invalid Navigator result")
+            );
+            continue;
+        }
+        assert_eq!(writes.len(), 12, "{mode}: {writes:?}");
+        for (i, group) in writes.as_chunks::<3>().0.iter().enumerate() {
+            let issues = "/api/v1/repos/shylock/forge-bot/issues";
+            assert_eq!(group[0].1, issues);
+            assert_eq!(group[1].1, format!("{issues}/{}/comments", 101 + i));
+            assert_eq!(group[2].1, format!("{issues}/1/comments"));
+            assert!(
+                !group[1].3["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Checking setup.")
+            );
+        }
+        assert!(h.sessions.list().iter().all(|session| {
+            session.runs[0]
+                .summary
+                .as_ref()
+                .unwrap()
+                .contains("Checking setup.")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn navigator_reconciles_child_and_parent_posts_independently_after_restart() {
+    use axum::{extract::Path, http::HeaderMap};
+    use forge_bot::forge_api::HttpForgeApi;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Capture the durable job while the server has the comment but the
+    // dispatcher hasn't received its response. Restore both sides of that
+    // boundary for the final child report and the parent stop summary.
+    let dir = tempfile::tempdir().unwrap();
+    let current = Arc::new(Mutex::new(SessionStore::open(dir.path()).unwrap()));
+    let store = current.clone();
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let accepted_posts = posts.clone();
+    let visible = posts.clone();
+    let next = Arc::new(std::sync::atomic::AtomicU64::new(101));
+    let counter = next.clone();
+    let create = post(move || {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { Json(json!({"number": n})) }
+    });
+    let publish = post(move |Path(number): Path<u64>, Json(data): Json<Value>| {
+        let job = store.lock().unwrap().pending_jobs().unwrap().pop().unwrap();
+        let body = data["body"].as_str().unwrap().to_owned();
+        accepted_posts.lock().unwrap().push((number, body, job));
+        async { Json(json!({})) }
+    });
+    // Forgejo returns every comment on this endpoint, ignoring any page
+    // parameter. Even a missing report has a nonempty list with a copied marker.
+    let copied = Arc::new(Mutex::new(String::new()));
+    let spoof = copied.clone();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let requests = reads.clone();
+    let comments = publish.get(move |Path(number): Path<u64>, headers: HeaderMap| {
+        assert_eq!(headers["authorization"], "token nav-token");
+        requests.fetch_add(1, Ordering::SeqCst);
+        let other = spoof.lock().unwrap().clone();
+        let mut list = vec![json!({"id":1,"user":{"login":"other"},"body":other})];
+        for (i, (n, body, _)) in visible.lock().unwrap().iter().enumerate() {
+            if *n == number {
+                list.push(json!({"id":i+2,"user":{"login":"NAV"},"body":body}));
+            }
+        }
+        async move { Json(list) }
+    });
+    let mock = Router::new()
+        .route("/api/v1/repos/shylock/forge-bot/issues", create)
+        .route(
+            "/api/v1/repos/shylock/forge-bot/issues/{number}/comments",
+            comments,
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::default();
+    cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        ..Default::default()
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let api = Arc::new(HttpForgeApi::with_forgejo_token(cfg, Some("nav-token".into())).unwrap());
+    let h = navigator_harness(dir.path(), api.clone(), "enough");
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+    wait_for_jobs(&h.sessions).await;
+    let original = posts.lock().unwrap().clone();
+    assert_eq!(original.len(), 8);
+    assert!(original[6].1.contains(":1:4:child -->"));
+    assert!(original[7].1.contains(":1:4:parent -->"));
+    for index in [6, 7] {
+        *copied.lock().unwrap() = original[index].1.clone();
+        for accepted_by_forge in [true, false] {
+            let resume = tempfile::tempdir().unwrap();
+            *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
+            current
+                .lock()
+                .unwrap()
+                .save_job(&original[index].2)
+                .unwrap();
+            *posts.lock().unwrap() = original[..index + usize::from(accepted_by_forge)].to_vec();
+            reads.store(0, Ordering::SeqCst);
+            let restarted = navigator_harness(resume.path(), api.clone(), "enough");
+            tokio::time::timeout(Duration::from_secs(2), wait_for_jobs(&restarted.sessions))
+                .await
+                .expect("recovery stalled on an unpaginated comment list");
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert!(restarted.sessions.list().is_empty());
+            assert_eq!(next.load(std::sync::atomic::Ordering::SeqCst), 105);
+            let actual = posts.lock().unwrap();
+            assert_eq!(actual.len(), 8);
+            for ((number, body, _), (expected, report, _)) in actual.iter().zip(&original) {
+                assert_eq!((number, body), (expected, report));
+            }
+        }
     }
     server.abort();
 }

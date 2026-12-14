@@ -17,6 +17,34 @@ use crate::location::{ForgeKind, ForgeLocation};
 /// Minimal forge API used by the gateway.
 #[async_trait]
 pub trait ForgeApi: Send + Sync {
+    async fn create_issue(&self, _parent: &ForgeMessage, _title: &str, _body: &str) -> Result<u64> {
+        Err(BotError::ForgeApi("issue creation unavailable".into()))
+    }
+    /// Recover a POST whose response may have been lost. Never retry that POST.
+    async fn recover_issue(
+        &self,
+        _parent: &ForgeMessage,
+        _login: &str,
+        _marker: &str,
+    ) -> Result<u64> {
+        Err(BotError::ForgeApi("issue recovery unavailable".into()))
+    }
+
+    /// Post to the original issue or PR conversation, even for an inline trigger.
+    async fn post_issue_comment(&self, message: &ForgeMessage, body: &str) -> Result<()> {
+        self.post_comment(&message.location, body).await
+    }
+
+    /// Check for an accepted write before replaying an interrupted publication.
+    async fn has_issue_comment(
+        &self,
+        _message: &ForgeMessage,
+        _login: &str,
+        _marker: &str,
+    ) -> Result<bool> {
+        Err(BotError::ForgeApi("comment recovery unavailable".into()))
+    }
+
     /// Whether a repository is visible on a configured forge. Fail closed when
     /// validation is unavailable rather than persisting an unchecked scope.
     async fn repository_exists(&self, _repository: &str) -> Result<bool> {
@@ -94,6 +122,46 @@ impl HttpForgeApi {
             config,
             forgejo_token: token,
         })
+    }
+
+    fn comments_request(
+        &self,
+        message: &ForgeMessage,
+        method: reqwest::Method,
+    ) -> Result<reqwest::RequestBuilder> {
+        let number = message
+            .number
+            .filter(|n| *n > 0)
+            .ok_or_else(|| BotError::ForgeApi("missing issue number".into()))?;
+        self.issues_request(message, method, &format!("/{number}/comments"))
+    }
+
+    fn issues_request(
+        &self,
+        parent: &ForgeMessage,
+        method: reqwest::Method,
+        suffix: &str,
+    ) -> Result<reqwest::RequestBuilder> {
+        let cfg = self
+            .config
+            .forges
+            .forgejo
+            .as_ref()
+            .filter(|_| matches!(parent.forge, ForgeKind::Forgejo | ForgeKind::Gitea))
+            .ok_or_else(|| BotError::ForgeApi("Navigator needs Forgejo or Gitea".into()))?;
+        let token = self
+            .forgejo_token
+            .as_ref()
+            .ok_or_else(|| BotError::ForgeApi("Navigator token missing".into()))?;
+        let url = format!(
+            "{}/api/v1/repos/{}/issues{suffix}",
+            cfg.base_url.trim_end_matches('/'),
+            parent.repository
+        );
+        Ok(self
+            .client
+            .request(method, url)
+            .header("Authorization", format!("token {token}")))
     }
 
     /// Replace the body of a Forgejo issue comment.
@@ -345,6 +413,112 @@ impl HttpForgeApi {
 
 #[async_trait]
 impl ForgeApi for HttpForgeApi {
+    async fn post_issue_comment(&self, message: &ForgeMessage, body: &str) -> Result<()> {
+        let request = self.comments_request(message, reqwest::Method::POST)?;
+        send(request.json(&serde_json::json!({"body":body}))).await
+    }
+
+    async fn has_issue_comment(
+        &self,
+        message: &ForgeMessage,
+        login: &str,
+        marker: &str,
+    ) -> Result<bool> {
+        let mut page = 1u64;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let response = self
+                .comments_request(message, reqwest::Method::GET)?
+                .query(&[("page", page)])
+                .send()
+                .await?
+                .error_for_status()?;
+            let next = next_comment_page(&response)?;
+            let total = response
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            let comments: Vec<serde_json::Value> = response.json().await?;
+            if comments
+                .iter()
+                .any(|comment| authored_marker(comment, login, marker))
+            {
+                return Ok(true);
+            }
+            if comments.is_empty() {
+                return Ok(false);
+            }
+
+            // Forgejo can ignore page and return the entire conversation.
+            // A nonempty response alone is not evidence of another page.
+            let previous = seen.len();
+            for comment in comments {
+                seen.insert(comment.get("id").cloned().unwrap_or(comment));
+            }
+            let Some(candidate) = next.or_else(|| {
+                total
+                    .filter(|count| *count > seen.len())
+                    .and_then(|_| page.checked_add(1))
+            }) else {
+                return Ok(false);
+            };
+            if candidate <= page || seen.len() == previous {
+                // An incomplete scan cannot establish that a POST is safe.
+                return Err(BotError::ForgeApi(
+                    "comment pagination made no progress".into(),
+                ));
+            }
+            page = candidate;
+        }
+    }
+
+    async fn create_issue(&self, parent: &ForgeMessage, title: &str, body: &str) -> Result<u64> {
+        let response = self
+            .issues_request(parent, reqwest::Method::POST, "")?
+            .json(&serde_json::json!({"title":title,"body":body}))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(forge_error(response.status(), "issue creation failed"));
+        }
+        let issue: serde_json::Value = response.json().await?;
+        issue["number"]
+            .as_u64()
+            .ok_or_else(|| BotError::ForgeApi("missing issue number".into()))
+    }
+
+    async fn recover_issue(&self, parent: &ForgeMessage, login: &str, marker: &str) -> Result<u64> {
+        let mut found = None;
+        let ambiguous = || BotError::ForgeApi("could not uniquely recover Navigator issue".into());
+        for page in 1.. {
+            let issues: Vec<serde_json::Value> = self
+                .issues_request(parent, reqwest::Method::GET, "")?
+                .query(&[
+                    ("state", "all"),
+                    ("type", "issues"),
+                    ("created_by", login),
+                    ("page", &page.to_string()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if issues.is_empty() {
+                break;
+            }
+            for issue in issues {
+                if authored_marker(&issue, login, marker) {
+                    if found.is_some() {
+                        return Err(ambiguous());
+                    }
+                    found = Some(issue["number"].as_u64().ok_or_else(ambiguous)?);
+                }
+            }
+        }
+        found.ok_or_else(ambiguous)
+    }
+
     async fn repository_exists(&self, repository: &str) -> Result<bool> {
         let mut requests = Vec::new();
         if let Some(cfg) = &self.config.forges.forgejo {
@@ -538,12 +712,17 @@ impl ForgeApi for NoopForgeApi {
 /// A [`ForgeApi`] that records every posted comment, for tests.
 #[derive(Debug, Default)]
 pub struct RecordingForgeApi {
+    issues: std::sync::Mutex<Vec<(String, String)>>,
     comments: std::sync::Mutex<Vec<(Url, String)>>,
 }
 
 impl RecordingForgeApi {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn issues(&self) -> Vec<(String, String)> {
+        self.issues.lock().unwrap().clone()
     }
 
     /// Snapshot of the comments posted so far, oldest first.
@@ -557,6 +736,42 @@ impl RecordingForgeApi {
 
 #[async_trait]
 impl ForgeApi for RecordingForgeApi {
+    async fn has_issue_comment(
+        &self,
+        message: &ForgeMessage,
+        _login: &str,
+        marker: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .comments()
+            .iter()
+            .any(|(url, body)| url == &message.location && body.lines().any(|line| line == marker)))
+    }
+
+    async fn create_issue(&self, _parent: &ForgeMessage, title: &str, body: &str) -> Result<u64> {
+        let mut issues = self.issues.lock().unwrap();
+        issues.push((title.to_owned(), body.to_owned()));
+        Ok(100 + issues.len() as u64)
+    }
+    async fn recover_issue(
+        &self,
+        _parent: &ForgeMessage,
+        _login: &str,
+        marker: &str,
+    ) -> Result<u64> {
+        let matches: Vec<_> = self
+            .issues()
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, body))| body.contains(marker))
+            .map(|(i, _)| 101 + i as u64)
+            .collect();
+        match matches.as_slice() {
+            [number] => Ok(*number),
+            _ => Err(BotError::ForgeApi("ambiguous issue".into())),
+        }
+    }
+
     async fn post_comment(&self, location: &Url, body: &str) -> Result<()> {
         self.comments
             .lock()
@@ -564,6 +779,51 @@ impl ForgeApi for RecordingForgeApi {
             .push((location.clone(), body.to_owned()));
         Ok(())
     }
+}
+
+/// Extract only the page number so the authenticated request stays on the
+/// configured forge and the original repository and issue.
+fn next_comment_page(response: &reqwest::Response) -> Result<Option<u64>> {
+    let invalid = || BotError::ForgeApi("invalid next comment page".into());
+    for header in response.headers().get_all(reqwest::header::LINK) {
+        for link in header.to_str().map_err(|_| invalid())?.split(',') {
+            let mut fields = link.split(';');
+            let target = fields.next().unwrap_or_default().trim();
+            if fields.any(|field| matches!(field.trim(), "rel=\"next\"" | "rel=next")) {
+                let url = response
+                    .url()
+                    .join(target.trim_matches(['<', '>']))
+                    .map_err(|_| invalid())?;
+                let page = url
+                    .query_pairs()
+                    .find(|(key, _)| key == "page")
+                    .and_then(|(_, value)| value.parse().ok())
+                    .ok_or_else(invalid)?;
+                return Ok(Some(page));
+            }
+        }
+    }
+    response
+        .headers()
+        .get("x-next-page")
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(invalid)
+        })
+        .transpose()
+}
+
+fn authored_marker(item: &serde_json::Value, login: &str, marker: &str) -> bool {
+    item["user"]["login"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(login))
+        && item["body"]
+            .as_str()
+            .is_some_and(|body| body.lines().any(|line| line == marker))
 }
 
 /// Percent-encode a string for use inside a URL path segment.
@@ -990,6 +1250,158 @@ mod tests {
         assert!(matches!(error, BotError::ForgePermissionDenied(_)));
         assert!(server.await.unwrap().starts_with("POST "));
     }
+    #[tokio::test]
+    async fn navigator_issue_creation_and_marker_recovery_use_only_the_addressed_account() {
+        use axum::{Json, Router, extract::Query, http::HeaderMap, routing::post};
+        let create = post(
+            |headers: HeaderMap, Json(issue): Json<serde_json::Value>| async move {
+                assert_eq!(headers["authorization"], "token navigator-token");
+                assert_eq!(issue["body"], "marker");
+                if issue["title"] == "denied" {
+                    return Err(axum::http::StatusCode::FORBIDDEN);
+                }
+                Ok(Json(serde_json::json!({"number": 42})))
+            },
+        );
+        let routes = create.get(
+            |headers: HeaderMap,
+             Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                assert_eq!(headers["authorization"], "token navigator-token");
+                Json(match params["page"].as_str() {
+                    "1" => serde_json::json!([
+                        {"number":41,"body":"marker","user":{"login":"other"}},
+                        {"number":42,"body":"goal\nmarker","user":{"login":"nav"}}
+                    ]),
+                    "2" => serde_json::json!([{"number":43,"body":"goal","user":{"login":"nav"}}]),
+                    _ => serde_json::json!([]),
+                })
+            },
+        );
+        let app = Router::new().route("/api/v1/repos/a/b/issues", routes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut cfg = Config::default();
+        cfg.forges.forgejo = Some(ForgejoConfig {
+            base_url: format!("http://{addr}"),
+            token: Some("global".into()),
+            ..Default::default()
+        });
+        let api = HttpForgeApi::with_forgejo_token(cfg, Some("navigator-token".into())).unwrap();
+        let parent = issue_message();
+        assert_eq!(
+            api.create_issue(&parent, "new", "marker").await.unwrap(),
+            42
+        );
+        assert!(
+            api.create_issue(&parent, "denied", "marker")
+                .await
+                .unwrap_err()
+                .is_permission_denied()
+        );
+        assert_eq!(
+            api.recover_issue(&parent, "nav", "marker").await.unwrap(),
+            42
+        );
+        for marker in ["goal", "missing"] {
+            assert!(api.recover_issue(&parent, "nav", marker).await.is_err());
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn navigator_follows_explicit_comment_pages_and_rejects_repeated_ids() {
+        use axum::{
+            Json, Router,
+            extract::{Path, Query},
+            routing::get,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let comments = get(
+            move |Path(issue): Path<u64>, Query(query): Query<HashMap<String, u64>>| {
+                let page = query["page"];
+                log.lock().unwrap().push((issue, page));
+                async move {
+                    let header = match (issue, page) {
+                        (22, 1) => (
+                            "link",
+                            r#"<https://other.test/?page=9>; rel="last", <?page=3>; rel="next""#,
+                        ),
+                        (22, 3) => ("x-next-page", "4"),
+                        (23, _) => ("x-total-count", "2"),
+                        (24, _) => ("x-total-count", "5"),
+                        _ => ("x-total-count", "1"),
+                    };
+                    let id = if issue == 24 { 1 } else { page };
+                    let login = if page == 1 { "other" } else { "nav" };
+                    (
+                        [header],
+                        Json(
+                            serde_json::json!([{"id":id,"user":{"login":login},"body":format!("marker-{page}")}]),
+                        ),
+                    )
+                }
+            },
+        );
+        let app = Router::new().route("/api/v1/repos/a/b/issues/{issue}/comments", comments);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.forges.forgejo = Some(ForgejoConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: Some("navigator".into()),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = HttpForgeApi::new(config).unwrap();
+        let mut message = issue_message();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(
+                api.has_issue_comment(&message, "nav", "marker-4")
+                    .await
+                    .unwrap()
+            );
+            message.number = Some(23);
+            assert!(
+                api.has_issue_comment(&message, "nav", "marker-2")
+                    .await
+                    .unwrap()
+            );
+            message.number = Some(24);
+            assert!(matches!(
+                api.has_issue_comment(&message, "nav", "missing").await,
+                Err(BotError::ForgeApi(_))
+            ));
+            message.number = Some(25);
+            assert!(
+                !api.has_issue_comment(&message, "nav", "marker-1")
+                    .await
+                    .unwrap()
+            );
+        })
+        .await
+        .expect("comment pagination stalled");
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                (22, 1),
+                (22, 3),
+                (22, 4),
+                (23, 1),
+                (23, 2),
+                (24, 1),
+                (24, 2),
+                (25, 1)
+            ]
+        );
+        server.abort();
+    }
+
     fn issue_message() -> ForgeMessage {
         ForgeMessage {
             forge: ForgeKind::Forgejo,

@@ -12,6 +12,7 @@ mod claude_stream;
 pub mod codex_app_server;
 pub mod pi_rpc;
 mod prompt;
+
 pub use prompt::build_prompt;
 #[cfg(test)]
 pub(crate) mod fixtures {
@@ -71,6 +72,15 @@ pub struct AgentRequest {
     pub message: String,
 }
 
+/// Goal and recent recommendations carried into a fresh feedback issue.
+#[derive(Clone, Debug)]
+pub struct NavigatorContext {
+    pub parent: String,
+    pub round: u32,
+    pub step: u8,
+    pub decisions: String,
+}
+
 /// Additional, non-authoritative context handed to an adapter. It is kept
 /// separate from [`AgentRequest`] because the request is the stable contract,
 /// while this is convenience metadata.
@@ -91,6 +101,7 @@ pub struct AgentContext {
     pub planner_target: Option<String>,
     /// Effective default login for dispatching orchestrated tasks.
     pub orchestrator_target: Option<String>,
+    pub navigator: Option<NavigatorContext>,
     /// Role of the current comment author, when configured.
     pub requester_role: Option<crate::config::UserRole>,
     /// Human logins in configuration order. The first receives requests for help.
@@ -281,6 +292,10 @@ pub struct AgentOutcome {
     pub follow_up_failure: Option<FollowUpFailure>,
     pub success: bool,
     pub summary: String,
+    /// The complete final assistant item for protocols whose summary also
+    /// contains progress. An empty answer must not fall back to commentary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_answer: Option<String>,
     pub duration: Duration,
     /// Model reported by the agent, when its protocol exposes one.
     #[serde(default)]
@@ -298,6 +313,7 @@ impl AgentOutcome {
             replay_unsafe: false,
             original_turn: OriginalTurn::Completed,
             success: true,
+            final_answer: None,
             summary: summary.into(),
             duration,
             model: None,
@@ -312,6 +328,7 @@ impl AgentOutcome {
             replay_unsafe: false,
             original_turn: OriginalTurn::Unconfirmed,
             success: false,
+            final_answer: None,
             summary: summary.into(),
             duration,
             model: None,
@@ -413,6 +430,7 @@ mod tests {
             is_reviewer: false,
             planner_target: None,
             orchestrator_target: None,
+            navigator: None,
             requester_role: None,
             humans: Vec::new(),
             pull_request_author: None,

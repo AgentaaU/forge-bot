@@ -27,6 +27,9 @@ pub use store::{RunRecord, Session, SessionStore, UserAgentSettings};
 /// One unit of work handed to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
+    /// One durable cursor for all jobs in a feedback sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigator: Option<Box<queue::navigator::Navigation>>,
     /// Deduplication key for automatic events, including across recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_key: Option<String>,

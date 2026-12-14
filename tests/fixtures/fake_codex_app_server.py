@@ -7,6 +7,7 @@ Notifications carry ``method``/``params`` with no ``id``.
 
 Environment:
 
+* ``FAKE_CODEX_NAVIGATOR`` emits commentary and a structured answer (items, deltas or invalid).
 * ``FAKE_CODEX_LOG`` writes every request line as JSON.
 * ``FAKE_CODEX_THREADS`` persists distinct thread ids across processes.
 * ``FAKE_CODEX_OMIT_MODEL=1`` omits model metadata from thread responses.
@@ -206,6 +207,24 @@ for line in sys.stdin:
                       "item": {"type": "commandExecution"}}})
             sys.exit(0)
         time.sleep(delay)
+        mode = os.environ.get("FAKE_CODEX_NAVIGATOR")
+        if mode:
+            report = dict(findings="setup", evidence="test", limitations="local", next_action="document")
+            if "step 4 of 4" in params["input"][0]["text"]:
+                report["decision"] = "enough"
+            answer = json.dumps(report)
+            if mode == "invalid":
+                answer += " trailing prose"
+            items = []
+            for phase, text in [("commentary", "Checking setup."), ("final_answer", answer)]:
+                item = {"type": "agentMessage", "id": phase, "phase": phase, "text": text}
+                items.append(item)
+                for chunk in [text[:5], text[5:]]:
+                    send({"method": "item/agentMessage/delta",
+                          "params": {"turnId": "turn-1", "itemId": phase, "delta": chunk}})
+            send({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {
+                "id": "turn-1", "status": "completed", "items": [] if mode == "deltas" else items}}})
+            continue
         if os.environ.get("FAKE_CODEX_PROGRESS"):
             def emit(method, **data):
                 send({"method": method, "params": {

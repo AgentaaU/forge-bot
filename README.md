@@ -252,7 +252,7 @@ most important options:
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
 | `[agents.<name>]` | Protocol executable (`command`), `enabled`, `timeout_secs`, `env` for Codex, AGY and Claude. Use `[pi_rpc]` for Pi. |
-| `[users.<id>]` | Required agent users: `role` (`default`, `planner`, `orchestrator` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
+| `[users.<id>]` | Required agent users: `role` (`default`, `planner`, `orchestrator`, `navigator` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
 | `[executor]` | cgroup executor settings: `cgroup_root`, `passwd_file`. |
 
 Configuration is loaded from `FORGE_BOT_CONFIG` (or `--config`), falling back to
@@ -303,6 +303,11 @@ role = "orchestrator"
 host_user = "forge-orchestrator"
 token = "..."
 
+[users.forge-navigator]
+role = "navigator"
+host_user = "forge-navigator"
+token = "..."
+
 [users.alice]
 role = "human"        # a person to notify, not an agent; no host_user needed
 ```
@@ -331,6 +336,28 @@ more work until it can verify the original goal and summarize the outcome.
 Coordination runs through agent prompts and forge comments. If a run ends
 while waiting for a merge and no further report arrives, mention the
 orchestrator again on the parent to resume from the checklist.
+
+Use a Forgejo issue or PR as the goal record and mention
+`@forge-navigator --min_round=2 assess onboarding for first-time users`.
+Give this account read access to the repository and checks, permission to
+create and list issues and comment on issues and PRs, and access to public
+sources for research. Each round uses four fresh issues in order for project
+status, user feedback on comparable products, expert research and a safe
+product exercise. Forge-bot publishes findings on each issue and links
+progress and recommendations on the parent. The orchestrator can use those
+recommendations to plan implementation.
+
+Only leading options count. Combine round bounds with `--agent`, `--model`
+and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
+and may occur once. The minimum defaults to one and cannot exceed the maximum.
+With `--max_round=2` the scheduler runs exactly two full rounds (eight runs)
+even if the Navigator recommends stopping early. Without a maximum, step
+four must return `enough` after the minimum or explicitly choose `continue`.
+An early `enough` starts another round until the minimum is met. Cancellation,
+failed runs, malformed results and uncertain issue creation halt the sequence.
+With session recovery enabled, forge-bot checks the saved marker before
+resuming an interrupted creation. Check the parent and existing children
+before starting a new sequence with a new comment.
 
 When the default agent submits or updates a PR, its prompt asks it to post a
 new top-level PR comment requesting review of the current head, with a summary
@@ -697,7 +724,7 @@ no model was available.
 The JSON snapshot includes `model` as a nullable field.
 
 `GET /role` shows the initial and follow-up prompt templates for the default,
-planner, orchestrator and reviewer roles using example comments and placeholder values. The human
+planner, orchestrator, navigator and reviewer roles using example comments and placeholder values. The human
 role receives notifications and has no agent prompt. The same templates and
 role descriptions are available at `GET /role.json` and in `M-x forge-bot-role`.
 

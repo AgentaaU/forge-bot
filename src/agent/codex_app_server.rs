@@ -275,6 +275,7 @@ impl CodexAppServerAgent {
             *live.active_turn.lock().expect("codex turn mutex poisoned") = Some(turn_id.clone());
 
             let mut text = String::new();
+            let mut answer = AssistantAnswer::default();
             let mut progress = TurnProgress::default();
             let mut tool_started = false;
             let mut usage = TokenUsage::default();
@@ -317,10 +318,11 @@ impl CodexAppServerAgent {
                     }
                 };
                 let method = event["method"].as_str().unwrap_or_default();
-                if let Some(output) = &context.live_output
-                    && event["params"]["turnId"].as_str() == Some(&turn_id)
-                {
-                    progress.update(output, method, &event["params"]);
+                if event["params"]["turnId"].as_str() == Some(&turn_id) {
+                    answer.update(method, &event["params"]);
+                    if let Some(output) = &context.live_output {
+                        progress.update(output, method, &event["params"]);
+                    }
                 }
                 match method {
                     "turn/completed" => {
@@ -357,8 +359,9 @@ impl CodexAppServerAgent {
             };
             *live.active_turn.lock().expect("codex turn mutex poisoned") = None;
 
-            // The completed turn carries the authoritative final message.
-            let final_text = turn
+            // Preserve the full transcript for history and capacity detection.
+            // Navigator validates only the last answer, never a JSON substring.
+            let summary = turn
                 .get("items")
                 .and_then(Value::as_array)
                 .map(|items| {
@@ -374,7 +377,9 @@ impl CodexAppServerAgent {
 
             let status = turn["status"].as_str().unwrap_or("failed");
             let mut outcome = if status == "completed" {
-                AgentOutcome::success(final_text, started.elapsed())
+                let mut outcome = AgentOutcome::success(summary, started.elapsed());
+                outcome.final_answer = Some(answer.finish(&turn));
+                outcome
             } else {
                 // Preserve codes for classification, but keep provider text outside
                 // JSON so punctuation at the end of reset times remains parseable.
@@ -643,6 +648,70 @@ fn report_model(context: &AgentContext, response: &Value) {
         .map(str::to_owned);
 }
 
+/// Some app-server versions omit turn.items. Keep the current assistant
+/// item separate from earlier streamed commentary even without live output.
+#[derive(Default)]
+struct AssistantAnswer {
+    id: String,
+    text: String,
+    commentary: bool,
+}
+
+impl AssistantAnswer {
+    fn update(&mut self, method: &str, params: &Value) {
+        let item = &params["item"];
+        match method {
+            "item/started" | "item/completed" if item["type"] == "agentMessage" => {
+                let id = item["id"].as_str().unwrap_or_default();
+                if method == "item/started" || id != self.id {
+                    self.text.clear();
+                    self.id = id.to_owned();
+                    self.commentary = false;
+                }
+                if let Some(phase) = item["phase"].as_str() {
+                    self.commentary = phase == "commentary";
+                }
+                if method == "item/completed"
+                    && let Some(text) = item["text"].as_str()
+                {
+                    self.text = text.to_owned();
+                }
+            }
+            "item/agentMessage/delta" => {
+                let id = params["itemId"].as_str().unwrap_or_default();
+                if id != self.id {
+                    self.id = id.to_owned();
+                    self.text.clear();
+                    self.commentary = false;
+                }
+                if let Some(delta) = params["delta"].as_str() {
+                    self.text.push_str(delta);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self, turn: &Value) -> String {
+        if let Some(item) = turn["items"].as_array().and_then(|items| {
+            items
+                .iter()
+                .rev()
+                .find(|item| item["type"] == "agentMessage")
+        }) {
+            if item["phase"] == "commentary" {
+                return String::new();
+            }
+            return item["text"].as_str().unwrap_or_default().to_owned();
+        }
+        if self.commentary {
+            String::new()
+        } else {
+            self.text
+        }
+    }
+}
+
 /// Keep display-only activity separate from the assistant reply and retry logic.
 #[derive(Default)]
 struct TurnProgress {
@@ -824,6 +893,39 @@ mod tests {
             ctx.reported_model.lock().unwrap().as_deref(),
             Some("effective")
         );
+    }
+
+    #[test]
+    fn final_answer_preserves_item_boundaries_and_completed_revisions() {
+        let mut answer = AssistantAnswer::default();
+        answer.update(
+            "item/started",
+            &json!({"item":{"type":"agentMessage","id":"a","phase":"commentary"}}),
+        );
+        answer.update(
+            "item/agentMessage/delta",
+            &json!({"itemId":"a","delta":"{}"}),
+        );
+        assert_eq!(answer.finish(&json!({"items":[]})), "");
+
+        let mut answer = AssistantAnswer::default();
+        answer.update(
+            "item/agentMessage/delta",
+            &json!({"itemId":"a","delta":"draft"}),
+        );
+        answer.update(
+            "item/completed",
+            &json!({"item":{"type":"agentMessage","id":"a","text":"complete"}}),
+        );
+        assert_eq!(answer.finish(&json!({})), "complete");
+
+        let mut answer = AssistantAnswer::default();
+        answer.update(
+            "item/agentMessage/delta",
+            &json!({"itemId":"a","delta":"{}"}),
+        );
+        let turn = json!({"items":[{"type":"agentMessage","text":"{}"},{"type":"agentMessage","text":"invalid final"}]});
+        assert_eq!(answer.finish(&turn), "invalid final");
     }
 
     #[tokio::test]

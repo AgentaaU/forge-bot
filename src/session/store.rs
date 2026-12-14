@@ -861,9 +861,32 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Persist a pending job.
+    /// Includes completed sequences and rejected deliveries across restarts.
+    pub(crate) fn navigation_exists(&self, id: Uuid) -> Result<bool> {
+        let path = self.dir.join("jobs").join(format!("{id}.json"));
+        Ok(path.try_exists()? || path.with_extension("done").try_exists()?)
+    }
+
+    pub(crate) fn reject_navigation(&self, id: Uuid) -> Result<bool> {
+        let path = self.dir.join("jobs").join(format!("{id}.done"));
+        match std::fs::File::create_new(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn archive_navigation(&self, id: Uuid) -> Result<()> {
+        let path = self.dir.join("jobs").join(format!("{id}.json"));
+        std::fs::rename(&path, path.with_extension("done"))?;
+        Ok(())
+    }
+
+    // Replace the sequence cursor atomically. Individual agent runs still
+    // have distinct IDs, but only one step can ever be pending on disk.
     pub fn save_job(&self, job: &Job) -> Result<()> {
-        let path = self.dir.join("jobs").join(format!("{}.json", job.id));
+        let id = job.navigator.as_ref().map_or(job.id, |nav| nav.id);
+        let path = self.dir.join("jobs").join(format!("{id}.json"));
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(job)?)?;
         std::fs::rename(tmp, path)?;
@@ -918,6 +941,7 @@ mod tests {
 
     fn job() -> Job {
         Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -1458,6 +1482,7 @@ mod tests {
         value.as_object_mut().unwrap().remove("model_agent");
         let legacy: Job = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.model_agent, None);
+        assert!(legacy.navigator.is_none());
     }
 
     #[test]

@@ -82,6 +82,14 @@ bot_username = "forge-bot"
 # host_user = "forge-orchestrator"
 # token = "change-me-orchestrator"
 #
+# Optional. Allow reading checks, creating/listing issues and commenting on issues/PRs.
+# @forge-navigator --max_round=2 assess onboarding runs eight linked issues.
+# Without a maximum, stop on "enough" after --min_round (default 1).
+# [users.forge-navigator]
+# role = "navigator"
+# host_user = "forge-navigator"
+# token = "change-me-navigator"
+#
 # [users.forge-reviewer]
 # role = "reviewer"
 # host_user = "forge-reviewer"

@@ -23,19 +23,22 @@ use crate::agent::{
     UnavailableReason,
 };
 use crate::auto_trigger::{AUTO_TRIGGER_AUTHOR, AutoTrigger};
-use crate::config::Config;
+use crate::config::{Config, UserRole};
 use crate::error::{BotError, Result};
 use crate::executor::Executor;
 use crate::forge::ForgeMessage;
 use crate::forge_api::{ForgeApi, HttpForgeApi};
 use crate::identity::Identities;
-use crate::mention::{Mention, extract_mention_at};
+use crate::mention::{Mention, RoundOptions, parse_options};
 use crate::notify::{Notifier, RecentComments, delivery_key};
 use crate::pet::PetService;
 use crate::policy::Policy;
 use crate::session::status::{self, ThreadStatus};
 use crate::session::{Job, SessionStore, UserAgentSettings};
 use crate::workspace::WorkspaceManager;
+
+pub mod navigator;
+use navigator::Navigation;
 
 /// Routes jobs from webhooks to agents.
 pub struct Dispatcher {
@@ -383,7 +386,29 @@ impl Dispatcher {
             .agent
             .clone()
             .unwrap_or_else(|| self.inner.agents.default_name());
+        let mut id = Uuid::new_v4();
+        let mut navigator = None;
+        if user.role == UserRole::Navigator
+            && let Some(key) = &delivery
+        {
+            // Re-read the original prefix after authorization. The generic
+            // Mention returned by route contains only adapter options and prose.
+            let mut bounds = RoundOptions::default();
+            if let Some(range) = crate::mention::find_user_mention(&message.body, &user.login) {
+                parse_options(&message.body, range, Some(&mut bounds));
+            }
+            id = Navigation::sequence_id(&user.id, key);
+            if !bounds.valid() {
+                if self.inner.sessions.reject_navigation(id)? {
+                    let error = "Invalid Navigator bounds. Supply each of --min_round and --max_round at most once, as positive integers up to 4294967295, with minimum <= maximum.";
+                    self.inner.reply(&message, error, user_id.as_deref()).await;
+                }
+                return Ok(None);
+            }
+            navigator = Some(Box::new(Navigation::new(id, message.clone(), bounds)));
+        }
         let mut job = Job {
+            navigator,
             auto_key,
             recovered_effort: None,
             configured_model_agent: Some(configured_agent),
@@ -393,7 +418,7 @@ impl Dispatcher {
                     .or_else(|| user.agent.clone())
                     .unwrap_or_else(|| self.inner.agents.default_name()),
             ),
-            id: Uuid::new_v4(),
+            id,
             message,
             mention,
             agent: agent_name.to_owned(),
@@ -415,7 +440,9 @@ impl Dispatcher {
         let saved = {
             let _cleanup = self.inner.workspace_cleanup.lock().await;
             let mut accepted = self.inner.accepted.lock().expect("delivery mutex poisoned");
-            if delivery.as_ref().is_some_and(|key| accepted.contains(key)) {
+            if delivery.as_ref().is_some_and(|key| accepted.contains(key))
+                || (job.navigator.is_some() && self.inner.sessions.navigation_exists(id)?)
+            {
                 return Ok(None);
             }
             // Serialize the check and durable acceptance with other deliveries.
@@ -465,7 +492,9 @@ impl Dispatcher {
         let inner = self.inner.clone();
         inner.waiting_jobs.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
-            inner.acknowledge(&mut job).await;
+            if job.navigator.is_none() {
+                inner.acknowledge(&mut job).await;
+            }
             tracing::info!(job = %id, agent = %job.agent, repo = %job.message.repository, "job queued");
             permit.send(job);
         })
@@ -586,7 +615,12 @@ impl Dispatcher {
                 )));
             }
         };
-        let Some(mention) = extract_mention_at(&message.body, range) else {
+        let mut rounds = RoundOptions::default();
+        let Some(mention) = parse_options(
+            &message.body,
+            range,
+            (recipient.role == UserRole::Navigator).then_some(&mut rounds),
+        ) else {
             return Ok(None);
         };
         let agent = mention
@@ -1414,6 +1448,9 @@ impl Inner {
     /// queue the job. An adapter with no live process
     /// returns `None`, keeping the existing "queue the next turn" behaviour.
     async fn try_merge_follow_up(&self, job: &Job) -> bool {
+        if job.navigator.is_some() {
+            return false;
+        }
         // Steering an existing turn cannot change its launch settings.
         if job.mention.model.is_some() || job.mention.effort.is_some() {
             return false;
@@ -1547,6 +1584,19 @@ impl Inner {
             }
         };
 
+        if let Some(nav) = &job.navigator
+            && (user.role != UserRole::Navigator || !nav.active())
+        {
+            if self.claim_outcome(&job) {
+                if user.role == UserRole::Navigator {
+                    self.drive_navigation(job).await;
+                } else {
+                    self.stop_navigation(&job, "Navigator identity changed")
+                        .await;
+                }
+            }
+            return;
+        }
         // The acknowledgement and every fallback notice share one status
         // comment. When `submit` tracked the acknowledgement we edit it in
         // place; otherwise the notices are buffered here and posted once when
@@ -1694,6 +1744,7 @@ impl Inner {
             is_reviewer: user.role == crate::config::UserRole::Reviewer,
             planner_target: (user.role == crate::config::UserRole::Planner)
                 .then(|| self.identities.default_user().login.clone()),
+            navigator: job.navigator.as_deref().map(Navigation::context),
             orchestrator_target: (user.role == crate::config::UserRole::Orchestrator)
                 .then(|| self.identities.default_user().login.clone()),
             requester_role: self.requester_role(&job.message),
@@ -2166,6 +2217,10 @@ impl Inner {
         if !self.claim_outcome(job) {
             return;
         }
+        if job.navigator.is_some() {
+            self.finish_navigation(job, agent, outcome).await;
+            return;
+        }
         self.persist_outcome(key, job, agent, outcome);
 
         if let Some(failure) = outcome.follow_up_failure {
@@ -2244,6 +2299,10 @@ impl Inner {
         let message = no_available_agent_message(&self.agents.unavailable_agents());
         let details = format!("{message}\n\n{}", failures.join("\n\n"));
         let outcome = AgentOutcome::failure(&details, Default::default());
+        if job.navigator.is_some() {
+            self.finish_navigation(job, &job.agent, &outcome).await;
+            return;
+        }
         self.persist_outcome(key, job, &job.agent, &outcome);
         self.reply(&job.message, &message, job.user_id.as_deref())
             .await;
@@ -2281,7 +2340,9 @@ impl Inner {
         {
             self.workspaces.record_use(&workspace);
         }
-        if let Err(error) = self.sessions.remove_job(job.id) {
+        if job.navigator.is_none()
+            && let Err(error) = self.sessions.remove_job(job.id)
+        {
             tracing::warn!(%error, "failed to remove persisted job");
         }
     }
@@ -2303,6 +2364,10 @@ impl Inner {
             })
             .unwrap_or_else(|| job.agent.clone());
         let outcome = AgentOutcome::failure("terminated by an administrator", Default::default());
+        if job.navigator.is_some() {
+            self.stop_navigation(job, "cancelled by administrator")
+                .await;
+        }
         self.persist_outcome(&key, job, &agent, &outcome);
         let body = format!("🛑 Run terminated by an administrator. Agent **{agent}** was stopped.");
         self.reply(&job.message, &body, job.user_id.as_deref())
@@ -2661,6 +2726,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher = dispatcher_for(test_config(dir.path()), dir.path());
         let job = Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             id: Uuid::new_v4(),
@@ -2733,7 +2799,7 @@ mod tests {
         );
     }
 
-    fn message(repo: &str) -> ForgeMessage {
+    pub(super) fn message(repo: &str) -> ForgeMessage {
         static COMMENT_ID: std::sync::atomic::AtomicI64 =
             std::sync::atomic::AtomicI64::new(100_000);
         ForgeMessage {
@@ -2768,7 +2834,7 @@ mod tests {
         .unwrap()
     }
 
-    fn explicit_config(dir: &std::path::Path) -> Config {
+    pub(super) fn explicit_config(dir: &std::path::Path) -> Config {
         let mut config = test_config(dir);
         config.users.clear();
         config.forges.forgejo = Some(crate::config::ForgejoConfig {
@@ -3006,6 +3072,7 @@ mod tests {
         // earlier human mention with `--agent=custom` would have.
         let user = dispatcher.inner.recipient_for(&auto);
         let job = Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -3034,6 +3101,7 @@ mod tests {
         removed.number = Some(2);
         let user = dispatcher.inner.recipient_for(&removed);
         let job = Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -3373,6 +3441,7 @@ mod tests {
     #[test]
     fn permission_failure_is_user_facing() {
         let job = Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -3750,6 +3819,7 @@ mod tests {
         assert_eq!(steering.runs(), 1);
 
         let mut settings_job = Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             model_agent: Some("steering".into()),
@@ -4175,6 +4245,7 @@ mod tests {
     #[test]
     fn merged_notice_names_the_trigger() {
         let auto_job = |event: &str| Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -4255,6 +4326,7 @@ mod tests {
         .unwrap();
 
         let job = Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -4292,7 +4364,7 @@ mod tests {
         assert!(!dispatcher.inner.try_merge_follow_up(&job).await);
     }
 
-    async fn wait_for_drain(sessions: &SessionStore) {
+    pub(super) async fn wait_for_drain(sessions: &SessionStore) {
         for _ in 0..200 {
             if sessions.pending_jobs().unwrap().is_empty() {
                 break;
@@ -4905,6 +4977,7 @@ mod tests {
                 }
                 for (number, agent) in [(1, "secondary"), (2, "primary")] {
                     let pending = Job {
+                        navigator: None,
                         auto_key: None,
                         recovered_effort: None,
                         id: Uuid::new_v4(),
@@ -5007,6 +5080,7 @@ mod tests {
         // the shape produced before effort inheritance had a source marker.
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let seed = Job {
+            navigator: None,
             auto_key: None,
             recovered_effort: None,
             model_agent: Some("recorder".into()),
@@ -5732,6 +5806,7 @@ mod tests {
                 .set_user_settings("default", UserAgentSettings::default())
                 .unwrap();
             let pending = Job {
+                navigator: None,
                 auto_key: None,
                 recovered_effort: None,
                 id: Uuid::new_v4(),
@@ -8391,6 +8466,7 @@ echo "end:$token" >> "$AGENT_LOG"
 
         for (number, token) in [(1, "TOKEN_A"), (2, "TOKEN_B"), (3, "TOKEN_C")] {
             let job = Job {
+                navigator: None,
                 auto_key: Some(format!("ci:o/r:88:{number}")),
                 recovered_effort: None,
                 model_agent: None,
@@ -8978,6 +9054,7 @@ echo "end:$token" >> "$AGENT_LOG"
         // restart with a job still in flight would.
         for (index, token) in ["TOKEN_A", "TOKEN_B"].into_iter().enumerate() {
             let mut job = Job {
+                navigator: None,
                 auto_key: None,
                 recovered_effort: None,
                 model_agent: None,
@@ -9159,6 +9236,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 created_at: Utc::now(),
                 status_comment: None,
                 waiting: true,
+                navigator: None,
                 auto_key: None,
                 recovered_effort: None,
                 configured_model_agent: None,

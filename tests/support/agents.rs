@@ -37,6 +37,14 @@ impl Agent for Fixture {
         cmd.args(self.2.args.iter().flatten())
             .envs(&self.2.env)
             .envs(ctx.environment(request));
+        cmd.env(
+            "FIXTURE_CONVERSATION",
+            forge_bot::agent::conversation_key(ctx),
+        )
+        .env(
+            "FIXTURE_HOST_USER",
+            ctx.host_user.as_deref().unwrap_or_default(),
+        );
         if let Some(model) = &ctx.model {
             cmd.arg("--model").arg(model);
         }
