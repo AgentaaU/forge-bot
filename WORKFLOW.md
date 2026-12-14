@@ -1,0 +1,135 @@
+# Agent workflow
+
+Start with the smallest scope that fits the request. For a clear fix, mention
+the default agent directly. For a larger goal, choose a role based on the
+decision you need help with.
+
+```text
+                              navigator
+                       What should we improve?
+                   ┌──────────────┴──────────────┐
+             Several tasks                   One task
+                   │                             │
+             orchestrator                        │
+          What can start now?                    │
+         ┌─────────┴─────────┐           planner (optional)
+      Child A             Child B      How do we build and test it?
+         │                   │                   │
+ default ⇄ reviewer  default ⇄ reviewer  default ⇄ reviewer
+```
+
+The tree shows how a goal breaks down. **You choose where to start.**
+Navigator publishes recommendations. A separate mention starts work on a
+recommendation. The orchestrator dispatches ready tasks directly to the
+default agent, even when a planner is configured.
+
+The examples use the [sample account names](README.md#agent-users). Exactly
+one `default` is required. All other roles are optional. Use a new top-level
+conversation comment for each handoff and mention only the intended agent.
+Agents have separate conversations, so link the plan, task or PR the next
+agent needs.
+
+## Default and reviewer · implement and check one change
+
+On an issue or PR, give the default agent a change and a way to verify it.
+
+```text
+@forge-bot Fix the broken quick-start link and check every link in that section.
+```
+
+1. The default agent inspects the repository, makes the change, runs checks
+   and opens or updates a PR as needed.
+2. On submission and **every PR update**, the default agent requests review
+   of the current head in a new top-level PR comment. It includes the changes
+   and validation results and mentions only the selected reviewer. Forge-bot
+   picks the first eligible reviewer in user ID order, excluding the running
+   account. With no reviewer configured, it skips this instruction.
+3. The reviewer checks the diff and runs relevant tests. If changes are
+   needed, it posts actionable findings in a new top-level PR comment and
+   asks the caller to fix them and request review again. For an automatic
+   event, feedback goes to the PR author. Configured humans receive routine
+   feedback without mentions.
+4. Once findings are resolved and checks pass, the reviewer rebases onto the
+   current base, squashes to one commit and verifies the final diff and
+   checks again. Only then does it enable fast-forward-only auto-merge and
+   approve the final head. Approval and completion carry no mentions.
+
+These are [agent instructions](src/agent/prompt.rs). The reviewer needs
+permission to update the branch, enable auto-merge and approve the PR.
+
+## Planner · prepare one task for implementation
+
+Use the optional planner when the outcome is clear but the approach or
+validation needs work.
+
+```text
+@forge-planner Plan a quick-start test for a fresh account with no saved credentials.
+```
+
+On the same issue or PR, the planner posts an implementation plan with
+validation steps and no mentions. It then posts a second comment linking
+the plan and asking only the default agent to implement and test it. The
+planner stops there. The default agent follows the usual PR review process
+and reports the result without calling the planner back.
+
+**A planner request includes the handoff.** For a plan you want to inspect
+before implementation, ask the default agent to plan only and stop.
+
+## Orchestrator · coordinate dependent tasks
+
+Use a parent issue or PR to record the goal and acceptance checks.
+
+```text
+@forge-orchestrator Make the quick start reproducible. Verify the example
+config first, then update the guide and test it from a clean checkout.
+```
+
+| Where | What happens |
+| --- | --- |
+| Parent | The orchestrator maintains a plan, acceptance checks and a progress checklist. It creates or reuses linked child issues with scope, validation steps and prerequisites by issue number. |
+| Ready child | After verifying prerequisites, including required merges, the orchestrator mentions only the default agent. It links the parent and asks for implementation, validation and a report there. |
+| Child's PR | The default agent requests normal review. The orchestrator does not review the PR or implement the task. |
+| Parent | The default agent mentions only the orchestrator and reports the task, PR, checks and remaining work or blockers. |
+
+On each report or follow-up, the orchestrator checks the issues, PRs and
+results against the plan. For example, if the guide needs a config fix on
+the default branch, the orchestrator waits for that PR to merge before
+dispatching the guide update.
+The orchestrator can add follow-up issues and dispatch newly ready work.
+Once the original checks pass, it summarizes the outcome with links and
+validation results without mentions.
+
+This loop relies on comments. If a run ends while waiting for a merge and
+no report follows, mention the orchestrator again on the parent to resume
+from the checklist.
+
+## Navigator · decide what to improve
+
+When the priority itself is uncertain, start on a Forgejo issue or PR that
+records the goal.
+
+```text
+@forge-navigator --max_round=1 Find where first-time users get stuck during setup.
+```
+
+Forge-bot [schedules each round](src/session/queue/navigator.rs) as four
+successive runs, each on a fresh linked issue.
+
+1. Compare project status, open issues, PRs and checks with the goal.
+2. Research public user feedback on comparable products and cite sources.
+3. Research relevant expert or academic work and cite sources.
+4. Exercise the product safely, compare expected and observed behavior and
+   decide whether the evidence is sufficient.
+
+Navigator returns findings, evidence, limitations and a next action.
+Forge-bot publishes the full report on each child and links a summary on
+the parent. These issues record research. To act on the findings, mention
+the orchestrator on the parent for a coordinated effort, or send a single
+task to the planner or default agent.
+
+Place round options before the request. Without a maximum, step four can
+stop with `enough` once `--min_round` is met (default one), or choose
+`continue`. Setting `--max_round=2` schedules exactly two rounds (eight
+runs), even after an early `enough`. Cancellation, failure, an invalid report
+or uncertain issue creation can halt the sequence. Check the parent and
+existing children before starting a new sequence.

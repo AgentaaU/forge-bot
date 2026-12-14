@@ -11,6 +11,9 @@ Mention the bot in a comment on an issue or pull request:
 and it will route the request to a coding agent (Codex, Antigravity CLI, Pi RPC, or Claude Code), which reads the surrounding context, changes code,
 runs tests, pushes, and replies.
 
+See the [agent workflow](WORKFLOW.md) for a tree of the roles, when to
+involve each one, and how work moves between issues and PRs.
+
 The design keeps a hard boundary:
 
 ```text
