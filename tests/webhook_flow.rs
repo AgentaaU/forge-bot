@@ -4917,17 +4917,21 @@ fn navigator_harness(
                 fail) exit 1;;
             esac
             decision=''
+            next_action="try $n"
             if [ $((n % 4)) = 0 ] && [ "$MODE" != missing ]; then
                 scope=default
                 case $MODE in
                     planner|orchestrator|none|invalid) scope=$MODE;;
                     fallback|bare) scope=orchestrator;;
                 esac
+                if [ "$scope" = orchestrator ] || [ "$scope" = none ]; then
+                    next_action='1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller.'
+                fi
                 decision=',"decision":"enough"'
                 if [ "$MODE" = continue ] && [ "$n" = 104 ]; then decision=',"decision":"continue"'; fi
                 decision=$decision',"scope":"'$scope'"'
             fi
-            printf '{"findings":"finding %s","next_action":"try %s","evidence":"source","limitations":"small sample"%s}' "$n" "$n" "$decision"
+            printf '{"findings":"finding %s","next_action":"%s","evidence":"source","limitations":"small sample"%s}' "$n" "$next_action" "$decision"
         "#.into(),"script".into()]);
         },
         api,
@@ -5074,6 +5078,82 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
     }
 }
 
+async fn deliver_navigator_handoff_twice(h: &Harness, mut event: Value, body: &str) {
+    event["comment"]["body"] = json!(body);
+    event["comment"]["id"] = json!(78);
+    event["comment"]["html_url"] = json!(format!(
+        "{}#issuecomment-78",
+        event["issue"]["html_url"].as_str().unwrap()
+    ));
+    event["comment"]["user"]["login"] = json!("nav");
+    event["sender"]["login"] = json!("nav");
+    for expected in [1, 0] {
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &event.to_string()).await,
+            expected
+        );
+    }
+    wait_for_jobs(&h.sessions).await;
+}
+
+#[tokio::test]
+async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
+    for (mode, login) in [
+        ("orchestrator", Some("lead-bot")),
+        ("fallback", Some("plan-bot")),
+        ("bare", Some("shylock-bot")),
+        ("none", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let h = navigator_harness(dir.path(), api.clone(), mode);
+        let goal = if mode == "none" {
+            "research only"
+        } else {
+            "investigate and fix the movement bugs"
+        };
+        let payload = nav_payload("").replace("improve setup", goal);
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+        wait_for_jobs(&h.sessions).await;
+        let step_four = std::fs::read_to_string(dir.path().join("104")).unwrap();
+        assert!(
+            step_four.contains(r#"list every actionable item in priority order in "next_action""#)
+        );
+
+        let comments = api.comments();
+        assert_eq!(comments.len(), 8 + usize::from(login.is_some()));
+        let (parent, summary) = &comments[7];
+        assert!(parent.path().ends_with("/issues/1"));
+        assert!(summary.contains("Navigator finished"));
+        assert!(comments[..8].iter().all(|(_, body)| !body.contains('@')));
+        let Some(login) = login else {
+            assert_eq!(h.sessions.list().len(), 4);
+            continue;
+        };
+        let (url, body) = &comments[8];
+        assert_eq!(url, parent);
+        assert!(body.starts_with(&format!("@{login} ")));
+        assert_eq!(body.matches('@').count(), 1);
+        deliver_navigator_handoff_twice(&h, serde_json::from_str(&payload).unwrap(), body).await;
+
+        let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
+        assert!(prompt.contains("/issues/1#issuecomment-77"));
+        assert!(prompt.contains("#101, #102, #103, #104"));
+        assert!(prompt.contains(
+            "1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller."
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sequence"))
+                .unwrap()
+                .lines()
+                .count(),
+            5
+        );
+        assert_eq!(api.issues().len(), 4);
+        assert_eq!(api.comments().len(), 9);
+    }
+}
+
 #[tokio::test]
 async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
     for (mode, login, id, action) in [
@@ -5115,18 +5195,7 @@ async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
         assert_eq!(body.matches('@').count(), 1);
         assert!(body.contains("/pulls/1#issuecomment-77"));
         assert!(body.contains("#101, #102, #103, #104"));
-        event["comment"]["body"] = json!(body);
-        event["comment"]["id"] = json!(78);
-        event["comment"]["html_url"] = json!(url.as_str().replace("comment-77", "comment-78"));
-        event["comment"]["user"]["login"] = json!("nav");
-        event["sender"]["login"] = json!("nav");
-        for expected in [1, 0] {
-            assert_eq!(
-                accepted(&h.app, "issue_comment", &event.to_string()).await,
-                expected
-            );
-        }
-        wait_for_jobs(&h.sessions).await;
+        deliver_navigator_handoff_twice(&h, event, body).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
         assert_eq!(trace.lines().count(), 5);
         let worker = trace.lines().last().unwrap();

@@ -188,7 +188,8 @@ const NAVIGATOR_STEPS: [&str; 4] = [
     "Compare project status, open issues, PRs and checks with the original goal.",
     "Research public user feedback on comparable products and cite the original sources.",
     "Research relevant expert or academic articles and cite the original sources.",
-    "Exercise the product in a safe reproducible scenario. Compare expected and observed behavior, then decide whether the evidence is enough or to continue.",
+    "Exercise the product in a safe reproducible scenario. Compare expected and observed behavior, then decide whether the evidence is enough or to continue. \
+     If an implementation goal has multiple outstanding tasks, choose \"orchestrator\" and list every actionable item in priority order in \"next_action\" so one recipient gets the full list.",
 ];
 
 fn navigation_prompt(request: &AgentRequest, nav: &super::NavigatorContext) -> String {

@@ -164,3 +164,18 @@ stop with `enough` once `--min_round` is met (default one), or choose
 runs), even after an early `enough`. Cancellation, failure, an invalid report
 or uncertain issue creation can halt the sequence. Check the parent and
 existing children before starting a new sequence.
+
+### Acting on a report from before the upgrade
+
+Completed Navigator runs stay archived. Upgrading does not replay them.
+To act on an earlier report, check the original issue or PR for existing
+work, then post a new top-level comment there. Mention one agent from the
+table above, link the final report and list the remaining tasks in priority
+order. For two fixes, a request to the orchestrator might look like this.
+Replace `REPORT_URL` with the link to the original report.
+
+```text
+@forge-orchestrator Use the findings in [the final report](REPORT_URL).
+First fix the broken setup link, then correct the installation instructions.
+Verify both fixes by following the setup guide from a fresh checkout.
+```
