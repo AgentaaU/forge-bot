@@ -87,12 +87,13 @@ Validate:
 
 ## 3. Register the webhook
 
-The helper defaults to a **user-level** hook — every repository owned by the
-token's user:
+The helper uses the login saved by `fj` (Forgejo CLI 0.7 on Linux), plus
+`jq` and `curl`. The default **user-level** hook covers every repository
+owned by that account. The bot's runtime credentials are separate.
 
 ```bash
 export FORGEJO_URL=http://127.0.0.1:3000
-export FORGEJO_TOKEN=...              # token with write:user
+fj --host "$FORGEJO_URL" auth add-token  # once, with write:user
 export FORGEJO_WEBHOOK_SECRET=...
 ./contrib/register-webhook.sh
 ```

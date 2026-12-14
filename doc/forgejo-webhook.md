@@ -74,10 +74,24 @@ Copy `FORGEJO_WEBHOOK_SECRET` into the bot config/EnvironmentFile as well.
 ## Helper script
 
 [`contrib/register-webhook.sh`](../contrib/register-webhook.sh) creates hooks
-for any scope. It defaults to a **user-level** hook:
+for any scope. It uses `fj` (Forgejo CLI 0.7 on Linux), `jq` and `curl`.
+Set `FORGEJO_URL` with an explicit `https://` or `http://` scheme, including
+any non-default port and the case-sensitive base path. Log in once with
+`fj --host "$FORGEJO_URL" auth add-token` using the required scope
+(`write:user` for the default user hook, `write:organization` for an org).
+
+For instances at the site root, you can also use `fj --host "$FORGEJO_URL"
+auth login` where OAuth is supported. For instances under a path such as
+`/Team`, use `auth add-token`. The helper rejects OAuth there because fj 0.7
+sends account and refresh requests to the site root.
+
+The helper reads that login from fj's `forgejo-cli/keys.json` under
+`$XDG_DATA_HOME` (default `~/.local/share`). It builds its own request
+from `FORGEJO_WEBHOOK_SECRET`, `BOT_URL` and the optional JSON array
+`EVENTS`. Only the manual API examples need `HOOK_BODY` and `TOKEN`.
 
 ```bash
-# user-level: every repository owned by the token's user (default)
+# user-level: every repository owned by the fj user (default)
 ./contrib/register-webhook.sh
 
 # a single repository (REPO defaults to the current git remote)
@@ -95,8 +109,7 @@ rejects the request. Set `HOOK_ID=<id>` to `PATCH` an existing hook instead of
 creating a new one (useful after changing `EVENTS`):
 
 ```bash
-# list hooks to find the id, then update it
-curl -s -H "Authorization: token $TOKEN" "$FORGEJO_URL/api/v1/user/hooks"
+# Use the hook ID from the webhook settings page.
 HOOK_ID=3 ./contrib/register-webhook.sh
 ```
 
