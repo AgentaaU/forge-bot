@@ -348,9 +348,12 @@ Give this account read access to the repository and checks, permission to
 create and list issues and comment on issues and PRs, and access to public
 sources for research. Each round uses four fresh issues in order for project
 status, user feedback on comparable products, expert research and a safe
-product exercise. Forge-bot publishes findings on each issue and links
-progress and recommendations on the parent. After the final summary, Navigator posts
-one separate handoff on the original issue or PR. Long or multi-task work
+product exercise. On resumable backends, the four steps share one conversation
+and checkout. Each new round starts a fresh conversation with the original
+goal and up to four recent decision summaries. Forge-bot publishes findings
+on each issue and links progress and recommendations on the parent. After
+the final summary, Navigator posts one separate handoff on the original
+issue or PR. Long or multi-task work
 goes to the orchestrator, a change needing design or validation planning
 goes to the planner, and a straightforward change goes to the default agent.
 Missing roles fall back from orchestrator to planner to default, with the

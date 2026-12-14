@@ -128,7 +128,10 @@ records the goal.
 ```
 
 Forge-bot [schedules each round](src/session/queue/navigator.rs) as four
-successive runs, each on a fresh linked issue.
+successive runs. Each step has its own linked issue, history and report.
+All four steps use the same checkout and resume the same backend conversation
+when supported. The next round starts fresh with the goal and up to four
+recent decision summaries.
 
 1. Compare project status, open issues, PRs and checks with the goal.
 2. Research public user feedback on comparable products and cite sources.

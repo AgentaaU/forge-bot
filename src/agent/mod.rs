@@ -106,6 +106,7 @@ pub struct AgentRequest {
 /// Goal and recent recommendations carried into a fresh feedback issue.
 #[derive(Clone, Debug)]
 pub struct NavigatorContext {
+    pub sequence_id: uuid::Uuid,
     pub parent: String,
     pub round: u32,
     pub step: u8,
@@ -272,7 +273,13 @@ impl AgentContext {
 /// references one, so both threads share a routing key and backend session. This
 /// is internal routing data and is deliberately never rendered into a prompt.
 pub fn conversation_key(context: &AgentContext) -> String {
-    let base = if context.repository.is_empty() {
+    let base = if let Some(nav) = &context.navigator {
+        let forge = context.forge.map(ForgeKind::as_str).unwrap_or_default();
+        format!(
+            "{forge}:{}:navigator:{}:{}",
+            context.repository, nav.sequence_id, nav.round
+        )
+    } else if context.repository.is_empty() {
         context.workspace.to_string_lossy().into_owned()
     } else {
         crate::forge::backend_conversation_key(

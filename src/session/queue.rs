@@ -1153,12 +1153,14 @@ fn evict_stale_workspaces(inner: &Inner) -> Result<()> {
         for job in inner.sessions.pending_jobs()? {
             // Protect both checkout layouts for persisted work that might
             // have been queued before the switch to account homes.
-            protected.insert(inner.workspaces.path_for(&job.message, None));
-            protected.insert(
-                inner
-                    .workspaces
-                    .path_for(&job.message, job.user_id.as_deref()),
-            );
+            for user in [None, job.user_id.as_deref()] {
+                protected.insert(inner.workspaces.path_for_run(
+                    &job.message,
+                    None,
+                    user,
+                    job.navigator.as_deref().map(Navigation::workspace_round),
+                ));
+            }
             protected.extend(inner.job_workspace(&job));
         }
         let retention = Duration::from_secs(inner.config.workspace.retention_secs);
@@ -1345,6 +1347,7 @@ impl Inner {
             &job.message,
             Some(&user.host_user),
             job.user_id.as_deref(),
+            job.navigator.as_deref().map(Navigation::workspace_round),
         ))
     }
 
@@ -1497,6 +1500,7 @@ impl Inner {
             &job.message,
             context.host_user.as_deref(),
             job.user_id.as_deref(),
+            None,
         );
         if context.repository != job.message.repository || context.workspace != workspace {
             return false;
@@ -1663,11 +1667,12 @@ impl Inner {
         let host_user = (!user.host_user.is_empty()).then(|| user.host_user.clone());
         let workspace = match self
             .workspaces
-            .prepare(
+            .prepare_for_run(
                 &job.message,
                 &credentials,
                 host_user.as_deref(),
                 user_id.as_deref(),
+                job.navigator.as_deref().map(Navigation::workspace_round),
             )
             .await
         {
@@ -3070,6 +3075,7 @@ mod tests {
                 &msg,
                 Some(&user.host_user),
                 Some(&user.id),
+                None,
             );
             assert_eq!(path.parent().unwrap(), dir.path().join("home/reviewer"));
             path

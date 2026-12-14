@@ -103,8 +103,13 @@ impl Navigation {
         matches!(self.phase, Phase::Active)
     }
 
+    pub(super) fn workspace_round(&self) -> (Uuid, u32) {
+        (self.id, self.round)
+    }
+
     pub(super) fn context(&self) -> NavigatorContext {
         NavigatorContext {
+            sequence_id: self.id,
             parent: format!(
                 "{} ({})",
                 self.parent.location,
@@ -529,6 +534,37 @@ mod tests {
         }
         assert!(api.comments().is_empty());
         assert!(api.issues().is_empty());
+    }
+
+    #[test]
+    fn navigator_backend_isolates_requests_on_the_same_parent_and_other_users() {
+        use crate::agent::conversation_key;
+        let parent = message("o/r");
+        let request = |delivery| {
+            Navigation::new(
+                Navigation::sequence_id("nav", delivery),
+                parent.clone(),
+                RoundOptions::default(),
+            )
+            .context()
+        };
+        let mut context = AgentContext {
+            forge: Some(parent.forge),
+            repository: parent.repository.clone(),
+            issue_number: Some(101),
+            user_id: Some("nav".into()),
+            navigator: Some(request("first")),
+            ..Default::default()
+        };
+        let first = conversation_key(&context);
+        context.navigator = Some(request("second"));
+        assert_ne!(first, conversation_key(&context));
+        context.navigator = Some(request("first"));
+        context.user_id = Some("other".into());
+        assert_ne!(first, conversation_key(&context));
+        context.user_id = Some("nav".into());
+        context.navigator = None;
+        assert_ne!(first, conversation_key(&context));
     }
 
     #[test]

@@ -71,7 +71,7 @@ impl WorkspaceManager {
     /// Path used for a message, whether or not it exists yet.
     ///
     /// This is the legacy/test path, rooted at `[workspace].root`. Explicit
-    /// `[users.*]` runs use [`Self::dir_for`], which roots the checkout at the
+    /// `[users.*]` runs use [`Self::path_for_run`], which roots the checkout at the
     /// account's home instead.
     pub fn path_for(&self, message: &ForgeMessage, user_id: Option<&str>) -> PathBuf {
         let name = workspace_dir_name(message);
@@ -87,34 +87,25 @@ impl WorkspaceManager {
     /// `host_user`'s home. That is the only directory the dropped-privilege
     /// process is guaranteed to own end to end, so no root-owned intermediate
     /// directory can block `git clone`.
-    fn dir_for(
-        &self,
-        message: &ForgeMessage,
-        host_user: Option<&str>,
-        user_id: Option<&str>,
-    ) -> PathBuf {
-        match host_user.and_then(|user| self.executor.account(user)) {
-            Some(account) => {
-                // Preserve existing checkout names for dedicated accounts. On a
-                // shared host, scope the repository hash to the logical user so
-                // concurrent roles cannot reset each other's working tree.
-                let scope = user_id.filter(|_| self.shared_hosts.contains(&account.name));
-                account.home.join(scoped_workspace_dir_name(message, scope))
-            }
-            None => self.path_for(message, user_id),
-        }
-    }
-
-    /// Checkout directory a run with this context will use. Follow-up steering
-    /// compares it with the live context so a linked PR cannot inherit another
-    /// repository's working copy.
     pub(crate) fn path_for_run(
         &self,
         message: &ForgeMessage,
         host_user: Option<&str>,
         user_id: Option<&str>,
+        navigation: Option<(Uuid, u32)>,
     ) -> PathBuf {
-        self.dir_for(message, host_user, user_id)
+        let (root, scope) = match host_user.and_then(|user| self.executor.account(user)) {
+            Some(account) => {
+                // Shared accounts need separate working trees for each logical user.
+                let scope = user_id.filter(|_| self.shared_hosts.contains(&account.name));
+                (account.home.clone(), scope)
+            }
+            None => (
+                user_id.map_or_else(|| self.root.clone(), |id| self.root.join(id)),
+                None,
+            ),
+        };
+        root.join(scoped_workspace_dir_name(message, scope, navigation))
     }
 
     /// Refresh the idle timer before a job stops protecting this checkout.
@@ -211,7 +202,19 @@ impl WorkspaceManager {
         host_user: Option<&str>,
         user_id: Option<&str>,
     ) -> Result<PathBuf> {
-        let dir = self.dir_for(message, host_user, user_id);
+        self.prepare_for_run(message, credentials, host_user, user_id, None)
+            .await
+    }
+
+    pub(crate) async fn prepare_for_run(
+        &self,
+        message: &ForgeMessage,
+        credentials: &[(String, String)],
+        host_user: Option<&str>,
+        user_id: Option<&str>,
+        navigation: Option<(Uuid, u32)>,
+    ) -> Result<PathBuf> {
+        let dir = self.path_for_run(message, host_user, user_id, navigation);
         self.executor.create_dir_all(&dir, host_user).await?;
 
         if !self.enabled {
@@ -683,10 +686,14 @@ fn visit_directories(
 
 /// Name of the checkout directory for one message.
 pub(crate) fn workspace_dir_name(message: &ForgeMessage) -> String {
-    scoped_workspace_dir_name(message, None)
+    scoped_workspace_dir_name(message, None, None)
 }
 
-fn scoped_workspace_dir_name(message: &ForgeMessage, user_id: Option<&str>) -> String {
+fn scoped_workspace_dir_name(
+    message: &ForgeMessage,
+    user_id: Option<&str>,
+    navigation: Option<(Uuid, u32)>,
+) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     if let Some(id) = user_id {
@@ -694,13 +701,23 @@ fn scoped_workspace_dir_name(message: &ForgeMessage, user_id: Option<&str>) -> S
         hash.update([0]);
     }
     hash.update(message.repository.as_bytes());
+    // Keep the working directory stable for adapters that resume by cwd.
+    // Hash the sequence into the project so the numeric round suffix remains
+    // compatible with checkout retention on all forges.
+    if let Some((id, _)) = navigation {
+        hash.update(b"\0navigator\0");
+        hash.update(id.as_bytes());
+    }
     let project = hex::encode(hash.finalize());
     // Linked PRs in this repository continue in the issue's checkout. A
     // cross-repository PR still needs its own repository's code and remote.
     let local_issue = message.linked_issue.as_ref().filter(|issue| {
         message.is_pull_request && issue.repository_or(&message.repository) == message.repository
     });
-    let number = local_issue.map(|issue| issue.number).or(message.number);
+    let number = navigation
+        .map(|(_, round)| u64::from(round))
+        .or_else(|| local_issue.map(|issue| issue.number))
+        .or(message.number);
     let suffix = number
         .map(|n| format!("-{n}"))
         .unwrap_or_else(|| "-latest".to_owned());
@@ -1398,12 +1415,12 @@ mod tests {
         // The configured root is ignored for an explicit account: the checkout
         // is rooted in that account's home so it owns every path component.
         assert_eq!(
-            manager.dir_for(&msg(), Some("agent"), Some("forge-bot")),
+            manager.path_for_run(&msg(), Some("agent"), Some("forge-bot"), None),
             PathBuf::from("/home/agent").join(workspace_dir_name(&msg()))
         );
         // No `host_user` keeps the legacy root.
         assert_eq!(
-            manager.dir_for(&msg(), None, None),
+            manager.path_for_run(&msg(), None, None, None),
             PathBuf::from("/tmp/ws").join(workspace_dir_name(&msg()))
         );
     }

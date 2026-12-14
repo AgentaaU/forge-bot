@@ -4946,7 +4946,7 @@ fn nav_payload(options: &str) -> String {
 }
 
 #[tokio::test]
-async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision() {
+async fn navigator_shares_each_round_across_independent_issues_until_the_bound_or_decision() {
     for (bounds, mode, count, stop) in [
         ("--max_round=2", "enough", 8, "maximum rounds reached"),
         (
@@ -4975,13 +4975,20 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
         assert_eq!(h.sessions.list().len(), count);
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
         assert_eq!(trace.lines().count(), count);
+        let keys: Vec<_> = trace
+            .lines()
+            .map(|line| line.split_whitespace().last().unwrap())
+            .collect();
+        if count == 8 {
+            assert_ne!(keys[0], keys[4]);
+        }
         for (i, (title, body)) in issues.iter().enumerate() {
             let n = i + 101;
+            let key = keys[i / 4 * 4];
+            assert!(key.starts_with("user:nav:forgejo:shylock/forge-bot:navigator:"));
             assert_eq!(
                 trace.lines().nth(i).unwrap(),
-                format!(
-                    "{n} nav-token --model chosen planner user:nav:forgejo:shylock/forge-bot:{n}"
-                )
+                format!("{n} nav-token --model chosen planner {key}")
             );
             assert!(body.contains("/issues/1#issuecomment-77"));
             assert!(body.contains("forge-bot:navigator:"));
@@ -4990,6 +4997,10 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
             assert!(title.contains(&step));
             let prompt = std::fs::read_to_string(dir.path().join(n.to_string())).unwrap();
             assert!(prompt.contains(&step));
+            assert!(prompt.contains(&format!(
+                "Current issue: http://forge.local:3000/shylock/forge-bot/issues/{n}\n"
+            )));
+            assert!(!prompt.contains(key));
             assert!(prompt.contains("improve setup"));
             assert!(prompt.contains("why no implementation handoff is planned"));
             assert!(prompt.contains("initial plan"));
@@ -5016,6 +5027,12 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
         );
         if dispatch || mode == "none" {
             assert_eq!(comments.len(), 2 * count + usize::from(dispatch));
+            for (i, posts) in comments[..2 * count].as_chunks::<2>().0.iter().enumerate() {
+                assert!(posts[0].0.path().ends_with(&format!("/issues/{}", 101 + i)));
+                assert!(posts[0].1.contains(&format!("finding {}", 101 + i)));
+                assert!(posts[1].0.path().ends_with("/issues/1"));
+                assert!(posts[1].1.contains(&format!("/issues/{})", 101 + i)));
+            }
             for (round, posts) in comments[..2 * count].as_chunks::<8>().0.iter().enumerate() {
                 let recommendation = if mode == "continue" && round == 0 {
                     "Navigator recommends more research."
@@ -5044,7 +5061,9 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
             assert!(url.path().ends_with("/issues/1"));
             assert!(body.starts_with("@shylock-bot --ascension=-2 Implement"));
             assert!(body.contains(&format!("try {}", 100 + count)));
-            assert!(body.contains(&format!("#{}", 100 + count)));
+            for i in 0..count {
+                assert_eq!(body.contains(&format!("#{}", 101 + i)), i >= count - 4);
+            }
         }
         assert!(
             comments
@@ -5282,6 +5301,154 @@ async fn navigator_creation_denied_reports_on_parent_without_starting_an_agent()
     assert!(replies[0].contains("permission denied"));
 }
 
+fn navigator_codex_harness(
+    dir: &std::path::Path,
+    api: Arc<dyn forge_bot::forge_api::ForgeApi>,
+    mode: &str,
+) -> Harness {
+    harness_with_api(
+        dir,
+        |config| {
+            config.users.insert(
+                "nav".into(),
+                UserConfig {
+                    role: UserRole::Navigator,
+                    host_user: "planner".into(),
+                    agent: Some("codex".into()),
+                    agent_model: None,
+                    token: Some("navigator-token".into()),
+                },
+            );
+            config.agents.overrides.insert(
+                "codex".into(),
+                AgentConfig {
+                    command: Some(
+                        concat!(
+                            env!("CARGO_MANIFEST_DIR"),
+                            "/tests/fixtures/fake_codex_app_server.py"
+                        )
+                        .into(),
+                    ),
+                    env: [
+                        ("FAKE_CODEX_NAVIGATOR".into(), mode.into()),
+                        (
+                            "FAKE_CODEX_THREADS".into(),
+                            dir.join("threads.json").display().to_string(),
+                        ),
+                        (
+                            "FAKE_CODEX_LOG".into(),
+                            dir.join("rpc.log").display().to_string(),
+                        ),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+            );
+        },
+        api,
+    )
+}
+
+#[test]
+fn navigator_codex_resumes_each_round_across_restart() {
+    use forge_bot::error::Result;
+    use forge_bot::forge::ForgeMessage;
+    use forge_bot::forge_api::{ForgeApi, RecordingForgeApi};
+
+    // Lose the response to the third creation after the forge accepts it.
+    struct Interrupted(Arc<RecordingForgeApi>);
+    #[async_trait::async_trait]
+    impl ForgeApi for Interrupted {
+        async fn create_issue(
+            &self,
+            parent: &ForgeMessage,
+            title: &str,
+            body: &str,
+        ) -> Result<u64> {
+            let n = self.0.create_issue(parent, title, body).await?;
+            if n == 103 {
+                std::future::pending().await
+            } else {
+                Ok(n)
+            }
+        }
+        async fn post_comment(&self, location: &url::Url, body: &str) -> Result<()> {
+            self.0.post_comment(location, body).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(RecordingForgeApi::new());
+    let payload = nav_payload("--max_round=2").replace("--agent=custom", "--agent=codex");
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    runtime().block_on(async {
+        let h = navigator_codex_harness(dir.path(), Arc::new(Interrupted(api.clone())), "items");
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while api.issues().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(api.comments().len(), 4);
+    });
+    runtime().block_on(async {
+        let h = navigator_codex_harness(dir.path(), api.clone(), "items");
+        wait_for_jobs(&h.sessions).await;
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
+        assert_eq!(h.sessions.list().len(), 8);
+    });
+    assert_eq!(api.issues().len(), 8);
+    let posts = api.comments();
+    assert_eq!(posts.len(), 17);
+    for (i, pair) in posts.as_chunks::<2>().0.iter().enumerate() {
+        assert!(pair[0].0.path().ends_with(&format!("/issues/{}", 101 + i)));
+        assert!(
+            pair[1]
+                .1
+                .contains(&format!(":{}:{}:parent -->", i / 4 + 1, i % 4 + 1))
+        );
+    }
+    assert!(posts[16].1.contains(":2:4:handoff -->"));
+
+    let threads: Vec<String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("threads.json")).unwrap()).unwrap();
+    assert_eq!(threads.len(), 2);
+    assert_ne!(threads[0], threads[1]);
+    let calls: Vec<Value> = std::fs::read_to_string(dir.path().join("rpc.log"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|call| {
+            matches!(
+                call["method"].as_str(),
+                Some("thread/start" | "thread/resume" | "turn/start")
+            )
+        })
+        .collect();
+    assert_eq!(calls.len(), 16);
+    let (steps, _) = calls.as_chunks::<2>();
+    assert_ne!(steps[0][0]["params"]["cwd"], steps[4][0]["params"]["cwd"]);
+    for (i, [thread, turn]) in steps.iter().enumerate() {
+        let id = &threads[i / 4];
+        if i % 4 == 0 {
+            assert_eq!(thread["method"], "thread/start");
+        } else {
+            assert_eq!(thread["method"], "thread/resume");
+            assert_eq!(thread["params"]["threadId"], *id);
+            assert_eq!(thread["params"]["cwd"], steps[i - 1][0]["params"]["cwd"]);
+        }
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["threadId"], *id);
+    }
+}
+
 #[tokio::test]
 async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hostname() {
     use axum::http::{HeaderMap, Uri};
@@ -5328,36 +5495,7 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
             }));
         }
         let api = HttpForgeApi::with_forgejo_token(cfg, Some("navigator-token".into())).unwrap();
-        let h = harness_with_api(
-            dir.path(),
-            |config| {
-                config.users.insert(
-                    "nav".into(),
-                    UserConfig {
-                        role: UserRole::Navigator,
-                        host_user: "planner".into(),
-                        agent: Some("codex".into()),
-                        agent_model: None,
-                        token: Some("navigator-token".into()),
-                    },
-                );
-                config.agents.overrides.insert(
-                    "codex".into(),
-                    AgentConfig {
-                        command: Some(
-                            concat!(
-                                env!("CARGO_MANIFEST_DIR"),
-                                "/tests/fixtures/fake_codex_app_server.py"
-                            )
-                            .into(),
-                        ),
-                        env: [("FAKE_CODEX_NAVIGATOR".into(), mode.into())].into(),
-                        ..Default::default()
-                    },
-                );
-            },
-            Arc::new(api),
-        );
+        let h = navigator_codex_harness(dir.path(), Arc::new(api), mode);
         let payload = nav_payload("--max_round=1")
             .replace("--agent=custom", "--agent=codex")
             .replace("forge.local:3000", "github-mirror.internal.test");

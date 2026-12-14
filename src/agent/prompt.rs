@@ -169,6 +169,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         planner_target: (role == UserRole::Planner).then(|| "{default}".into()),
         orchestrator_target: (role == UserRole::Orchestrator).then(|| "{default}".into()),
         navigator: (role == UserRole::Navigator).then(|| super::NavigatorContext {
+            sequence_id: uuid::Uuid::nil(),
             parent: "{parent}".into(),
             round: 1,
             step: 1,
