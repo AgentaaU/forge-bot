@@ -717,12 +717,15 @@ their most recent result. Each row names the agent. `GET /status.json`
 returns the same snapshot as JSON for dashboards or scripts, and `GET /`
 reports the enabled forges and agents.
 
-**Context** shows the percentage of the model’s context window occupied at
-the latest reported call in the active run, or in the last finished run when
-idle or queued. Codex app-server and Pi RPC report token counts and window
-sizes. The percentage can decrease after compaction. Until both values are
-known and the window size is positive, the page shows **—** and
-`/status.json` returns `null` for the numeric `context_percent` field.
+**Context** shows the percentage of the model’s context window in use.
+Running threads show the latest reading, which can decrease after compaction.
+Idle threads show the highest percentage reached during the most recent
+finished run. Queued threads and older runs without a saved peak show the
+last recorded reading. Each fallback agent starts with a fresh set of readings.
+
+Codex app-server and Pi RPC report token counts and window sizes. When no
+valid reading is available, the page shows **—** and `/status.json` returns
+`null` for the numeric `context_percent` field.
 
 Paste an issue, pull request or comment URL into the **Status** search box.
 For example, `https://forgejo.example.com/owner/repo/pulls/460#issuecomment-10561`

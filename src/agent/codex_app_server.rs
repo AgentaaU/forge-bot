@@ -186,7 +186,7 @@ impl CodexAppServerAgent {
                 .await
         };
         if let Ok(outcome) = &mut result {
-            outcome.context_usage = context.context_usage();
+            outcome.capture_context(context);
             outcome.effort = context
                 .reported_effort
                 .lock()
@@ -948,6 +948,7 @@ mod tests {
             assert!(outcome.success);
             assert_eq!(outcome.context_usage, None);
             assert_eq!(ctx.context_usage(), None);
+            assert_eq!(outcome.peak_context_percent, Some(75.0));
             assert_eq!(outcome.usage.unwrap().hit_rate(), Some(75.0));
         }
     }
@@ -978,6 +979,7 @@ mod tests {
         assert_eq!(usage.hit_rate(), Some(75.0));
         assert_eq!(outcome.context_usage, ctx.context_usage());
         assert_eq!(outcome.context_usage.unwrap().percent(), Some(25.125));
+        assert_eq!(outcome.peak_context_percent, Some(75.0));
         // The thread id was persisted for the next comment.
         assert_eq!(
             sessions.get("codex", "forgejo:o/r:1").as_deref(),

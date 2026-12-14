@@ -37,6 +37,9 @@ pub struct RunRecord {
     pub cache: Option<TokenUsage>,
     #[serde(default)]
     pub context_usage: Option<ContextUsage>,
+    /// Highest occupancy reported during this attempt, absent in older runs.
+    #[serde(default)]
+    pub peak_context_percent: Option<f64>,
 }
 
 impl RunRecord {
@@ -595,6 +598,7 @@ impl SessionStore {
             effort: None,
             cache: None,
             context_usage: None,
+            peak_context_percent: None,
         });
 
         self.persist_locked(session)?;
@@ -649,6 +653,7 @@ impl SessionStore {
             run.effort = outcome.effort.clone();
             run.cache = outcome.usage;
             run.context_usage = outcome.context_usage;
+            run.peak_context_percent = outcome.peak_context_percent;
         }
         session.agent = agent.to_owned();
         session.updated_at = Utc::now();
@@ -1650,6 +1655,7 @@ mod tests {
 
         let mut outcome = AgentOutcome::success("done", Duration::from_millis(5));
         outcome.model = Some("test/example".into());
+        outcome.peak_context_percent = Some(75.0);
         outcome.context_usage = Some(ContextUsage {
             used: 1005,
             capacity: 4000,
@@ -1677,11 +1683,20 @@ mod tests {
             reopened.get(&key).unwrap().runs[0].context_usage,
             outcome.context_usage
         );
+        assert_eq!(
+            reopened.get(&key).unwrap().runs[0].peak_context_percent,
+            Some(75.0)
+        );
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("peak_context_percent");
         legacy.as_object_mut().unwrap().remove("context_usage");
         legacy.as_object_mut().unwrap().remove("effort");
         let legacy = serde_json::from_value::<RunRecord>(legacy).unwrap();
         assert_eq!(legacy.effort, None);
         assert_eq!(legacy.context_usage, None);
+        assert_eq!(legacy.peak_context_percent, None);
     }
 
     #[test]

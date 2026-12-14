@@ -47,8 +47,9 @@ headings and actions use your theme's faces. Use `M-x customize-group RET
 forge-bot RET` to adjust them.
 
 In thread status, **Context** shows the percentage of the model’s context
-window occupied at the latest reported call. A dash (—) means the reading
-is unavailable, including when the server predates this field.
+window in use. Idle rows show the peak from the most recent finished run.
+Running and queued rows show the latest reading, as do older runs without
+a saved peak. A dash (—) means no reading is available.
 
 Visible status, active run details, statistics, and inbox buffers refresh
 automatically. Set `forge-bot-auto-refresh` to `nil` for manual refresh.

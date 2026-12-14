@@ -72,7 +72,7 @@ pub struct ThreadStatus {
     pub effort: Option<String>,
     /// Prompt-cache usage reported by the active or most recent run.
     pub cache: Option<TokenUsage>,
-    /// Share of the model window occupied at the latest reported call.
+    /// Peak occupancy for idle threads, latest occupancy otherwise.
     pub context_percent: Option<f64>,
     /// Follow-up mentions waiting behind the current run.
     pub queued: usize,
@@ -197,9 +197,13 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
         model: running.or(last).and_then(|run| run.model.clone()),
         effort: running.or(last).and_then(|run| run.effort.clone()),
         cache: running.or(last).and_then(|run| run.cache),
-        context_percent: running
-            .or(last)
-            .and_then(|run| run.context_usage?.percent()),
+        context_percent: running.or(last).and_then(|run| {
+            let latest = run.context_usage.and_then(|usage| usage.percent());
+            match state {
+                ThreadState::Idle => run.peak_context_percent.or(latest),
+                ThreadState::Running | ThreadState::Queued => latest,
+            }
+        }),
         queued,
         runs: session.runs.len(),
         created_at: session.created_at,
@@ -702,6 +706,7 @@ mod tests {
             summary: Some("done".into()),
             model: Some("openai/test-model".into()),
             effort: Some("high".into()),
+            peak_context_percent: Some(75.0),
             context_usage: Some(crate::agent::ContextUsage {
                 used: 1005,
                 capacity: 4000,
@@ -726,6 +731,7 @@ mod tests {
             effort: None,
             cache: None,
             context_usage: None,
+            peak_context_percent: None,
         }
     }
 
@@ -784,16 +790,16 @@ mod tests {
             assert_eq!(json.get("context_percent"), Some(&serde_json::Value::Null));
             assert!(render_html(&threads, None).contains("<td>—</td><td>—</td><td>"));
         }
-        for pending in [vec![], queued()] {
+        for (pending, percent, display) in [(vec![], 75.0, "75.0%"), (queued(), 25.125, "25.1%")] {
             let threads = snapshot(vec![session(key, vec![finished(true)])], pending);
             assert_eq!(threads.len(), 1);
             assert_eq!(
                 serde_json::to_value(&threads[0]).unwrap()["context_percent"],
-                25.125
+                percent
             );
             let html = render_html(&threads, None);
             assert!(html.contains("<th>Cache</th><th>Context</th>"));
-            assert!(html.contains("<td>90.0%</td><td>25.1%</td>"));
+            assert!(html.contains(&format!("<td>90.0%</td><td>{display}</td>")));
         }
         let mut active = running();
         active.context_usage = Some(crate::agent::ContextUsage {
@@ -806,6 +812,21 @@ mod tests {
             0.0
         );
         assert!(render_html(&threads, None).contains("<td>—</td><td>0.0%</td>"));
+    }
+
+    #[test]
+    fn idle_context_uses_only_the_last_run_and_supports_legacy_readings() {
+        let key = "forgejo:owner/repo:issue:1";
+        let idle = |run| {
+            snapshot(vec![session(key, vec![finished(true), run])], vec![])[0].context_percent
+        };
+        let mut run = finished(false);
+        run.peak_context_percent = None;
+        assert_eq!(idle(run.clone()), Some(25.125));
+        run.context_usage = None;
+        assert_eq!(idle(run.clone()), None);
+        run.peak_context_percent = Some(0.0);
+        assert_eq!(idle(run), Some(0.0));
     }
 
     #[test]

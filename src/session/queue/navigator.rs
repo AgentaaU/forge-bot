@@ -301,12 +301,10 @@ impl Inner {
         if let Err(error) = self.sessions.save_job(&next) {
             tracing::error!(%error,"could not checkpoint Navigator result");
             self.stop_navigation(job, "Could not save result").await;
-            self.persist_outcome(
-                &job.session_key(),
-                job,
-                agent,
-                &AgentOutcome::failure("Could not save result", outcome.duration),
-            );
+            let mut failed = outcome.clone();
+            failed.success = false;
+            failed.summary = "Could not save result".into();
+            self.persist_outcome(&job.session_key(), job, agent, &failed);
             return;
         }
         self.persist_outcome(&job.session_key(), job, agent, outcome);
@@ -394,7 +392,7 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{explicit_config, message, wait_for_drain};
+    use super::super::tests::{dispatcher_for, explicit_config, message, wait_for_drain};
     use super::*;
     use crate::forge_api::RecordingForgeApi;
 
@@ -452,6 +450,65 @@ mod tests {
         }
     }
 
+    fn navigator_job(nav: Navigation, user: &str) -> Job {
+        Job {
+            id: nav.id,
+            message: nav.parent.clone(),
+            mention: crate::mention::extract_mention(&nav.parent.body, &format!("@{user}"))
+                .unwrap(),
+            navigator: Some(Box::new(nav)),
+            agent: "custom".into(),
+            user_id: Some(user.into()),
+            waiting: false,
+            created_at: Utc::now(),
+            auto_key: None,
+            model_agent: None,
+            configured_model_agent: None,
+            recovered_effort: None,
+            status_comment: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn navigator_checkpoint_failure_preserves_context_peak() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = "shylock-reviewer";
+        let mut config = explicit_config(dir.path());
+        config.users.get_mut(user).unwrap().role = UserRole::Navigator;
+        let dispatcher = dispatcher_for(config, dir.path());
+        let sessions = &dispatcher.inner.sessions;
+        let mut parent = message("o/r");
+        parent.body = format!("@{user} goal");
+        let id = Uuid::new_v4();
+        let mut nav = Navigation::new(id, parent, RoundOptions::default());
+        nav.phase = Phase::Active;
+        let job = navigator_job(nav, user);
+        sessions.begin(&job).unwrap();
+        std::fs::create_dir(dir.path().join(format!("jobs/{id}.json.tmp"))).unwrap();
+
+        let context = AgentContext::default();
+        for used in [3000, 1000] {
+            context.report_context(Some(used), Some(4000));
+        }
+        let mut outcome = AgentOutcome::success(
+            r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d"}"#,
+            Duration::ZERO,
+        );
+        outcome.capture_context(&context);
+        dispatcher
+            .inner
+            .finish_navigation(&job, &job.agent, &outcome)
+            .await;
+
+        let session = sessions.get(&job.session_key()).unwrap();
+        assert!(!session.is_running());
+        let run = &session.runs[0];
+        assert_eq!(run.success, Some(false));
+        assert_eq!(run.summary.as_deref(), Some("Could not save result"));
+        assert_eq!(run.context_usage, outcome.context_usage);
+        assert_eq!(dispatcher.threads().unwrap()[0].context_percent, Some(75.0));
+    }
+
     #[tokio::test]
     async fn restart_reconciles_only_one_matching_child_and_never_reposts() {
         for copies in 0..=2 {
@@ -472,22 +529,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let job = Job {
-                id,
-                navigator: Some(Box::new(nav)),
-                message: parent.clone(),
-                mention: crate::mention::extract_mention(&parent.body, &format!("@{user}"))
-                    .unwrap(),
-                agent: "custom".into(),
-                user_id: Some(user.into()),
-                waiting: false,
-                created_at: Utc::now(),
-                auto_key: None,
-                model_agent: None,
-                configured_model_agent: None,
-                recovered_effort: None,
-                status_comment: None,
-            };
+            let job = navigator_job(nav, user);
             SessionStore::open(dir.path())
                 .unwrap()
                 .save_job(&job)

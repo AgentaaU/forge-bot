@@ -1475,7 +1475,7 @@ impl Agent for PiPoolAgent {
                 }
                 guard.completed = true;
                 let mut outcome = AgentOutcome::success(text, started.elapsed());
-                outcome.context_usage = context.context_usage();
+                outcome.capture_context(context);
                 outcome.model = model;
                 outcome.effort = state.effort.clone();
                 outcome.usage = (usage.prompt_tokens > 0).then_some(usage);
@@ -1484,7 +1484,7 @@ impl Agent for PiPoolAgent {
             Err(error) => {
                 guard.invalidate();
                 let mut outcome = AgentOutcome::failure(error.to_string(), started.elapsed());
-                outcome.context_usage = context.context_usage();
+                outcome.capture_context(context);
                 outcome.model = model;
                 outcome.effort = state.effort.clone();
                 Ok(outcome)
@@ -2764,6 +2764,7 @@ mod tests {
         let outcome = agent.run(&request, &context).await.unwrap();
         assert_eq!(outcome.context_usage, context.context_usage());
         assert_eq!(outcome.context_usage.unwrap().percent(), Some(7.75));
+        assert_eq!(outcome.peak_context_percent, Some(17.75));
         let usage = outcome.usage.expect("pi reports prompt usage");
         assert_eq!(usage.prompt_tokens, 1_000);
         assert_eq!(usage.cached_tokens, 900);

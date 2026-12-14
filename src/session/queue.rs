@@ -1234,8 +1234,11 @@ fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::Unbounde
                 std::future::pending::<()>().await;
             }
         };
+        // Keep the current attempt's readings after cancellation drops the
+        // handler and its RunningGuard. Early cancellation may have no context.
+        let mut context = None;
         let finished = tokio::select! {
-            () = inner.handle(job) => true,
+            () = inner.handle(job, &mut context) => true,
             () = cancel => false,
         };
         // Settle under the lock that `terminate` uses. Removing our entry here
@@ -1249,7 +1252,7 @@ fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::Unbounde
             !finished || cancel_rx.try_recv().is_ok()
         };
         if cancelled {
-            inner.terminated(&terminated).await;
+            inner.terminated(&terminated, context.as_ref()).await;
         }
     });
 }
@@ -1583,7 +1586,7 @@ impl Inner {
         }
     }
 
-    async fn handle(&self, job: Job) {
+    async fn handle(&self, job: Job, active_context: &mut Option<AgentContext>) {
         let key = job.session_key();
         let user_id = job.user_id.clone();
 
@@ -1736,7 +1739,7 @@ impl Inner {
             } else {
                 None
             };
-        let mut context = AgentContext {
+        let context = active_context.insert(AgentContext {
             explicit_model: false,
             explicit_effort: false,
             ascension: job.mention.ascension.unwrap_or_default(),
@@ -1778,7 +1781,7 @@ impl Inner {
                 .map(|human| human.login.clone())
                 .collect(),
             pull_request_author,
-        };
+        });
 
         // The requested agent first, then every other available agent. The
         // requested agent is tried even if it is cooling down, so a stale
@@ -1913,7 +1916,7 @@ impl Inner {
             // starts with reported_model cleared above.
             let agent_failure = |error: &BotError| {
                 let mut outcome = permission_aware_failure(&job, error);
-                outcome.context_usage = context.context_usage();
+                outcome.capture_context(context);
                 outcome.model = context
                     .reported_model
                     .lock()
@@ -1927,7 +1930,7 @@ impl Inner {
                 outcome
             };
 
-            let run = agent.run(&request, &context);
+            let run = agent.run(&request, context);
             tokio::pin!(run);
             let mut refresh = tokio::time::interval(Duration::from_millis(100));
             let mut last_settings = execution_settings_notice(None, None);
@@ -1981,7 +1984,7 @@ impl Inner {
                 Err(error) => agent_failure(&error),
             };
 
-            outcome.context_usage = outcome.context_usage.or_else(|| context.context_usage());
+            outcome.capture_context(context);
             outcome.effort = outcome.effort.or_else(|| {
                 context
                     .reported_effort
@@ -2394,7 +2397,7 @@ impl Inner {
 
     /// Record and announce a run stopped by [`Dispatcher::terminate`]. The
     /// agent process is already gone when this runs.
-    async fn terminated(&self, job: &Job) {
+    async fn terminated(&self, job: &Job, context: Option<&AgentContext>) {
         let key = job.session_key();
         let agent = self
             .sessions
@@ -2408,7 +2411,11 @@ impl Inner {
                     .map(|run| run.agent.clone())
             })
             .unwrap_or_else(|| job.agent.clone());
-        let outcome = AgentOutcome::failure("terminated by an administrator", Default::default());
+        let mut outcome =
+            AgentOutcome::failure("terminated by an administrator", Default::default());
+        if let Some(context) = context {
+            outcome.capture_context(context);
+        }
         if job.navigator.is_some() {
             self.stop_navigation(job, "cancelled by administrator")
                 .await;
@@ -2867,7 +2874,7 @@ mod tests {
 
     /// Build a dispatcher without touching the network. The scheduler loop is
     /// started but stays idle because no job is submitted.
-    fn dispatcher_for(config: Config, dir: &std::path::Path) -> Arc<Dispatcher> {
+    pub(super) fn dispatcher_for(config: Config, dir: &std::path::Path) -> Arc<Dispatcher> {
         let config = Arc::new(config);
         let sessions = Arc::new(SessionStore::open(dir).unwrap());
         Dispatcher::new(
@@ -6845,7 +6852,9 @@ mod tests {
                 "capacity-agent"
             }
             async fn run(&self, _: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
+                context.report_context(Some(1000), Some(4000));
                 context.report_context(Some(3000), Some(4000));
+                context.report_context(Some(4000), Some(8000));
                 Ok(AgentOutcome::failure(
                     "You have hit your usage limit",
                     Duration::ZERO,
@@ -7860,6 +7869,7 @@ echo "end:$token" >> "$AGENT_LOG"
         assert_eq!(snapshot[0].context_percent, None);
         wait_for_drain(&sessions).await;
         assert_eq!(sessions.list()[0].runs[0].context_usage, None);
+        assert_eq!(dispatcher.threads().unwrap()[0].context_percent, None);
     }
 
     /// Comments on different issues must not be serialized behind each other
@@ -8405,6 +8415,23 @@ echo "end:$token" >> "$AGENT_LOG"
         submit_token(&dispatcher, "o/r", 8, "TOKEN_B").await;
         wait_for_log(&log, "start:TOKEN_A").await;
 
+        {
+            let running = dispatcher.inner.running.lock().unwrap();
+            for used in [3000, 1000] {
+                running[&key].context.report_context(Some(used), Some(4000));
+            }
+        }
+        let context_percent = || {
+            dispatcher
+                .threads()
+                .unwrap()
+                .into_iter()
+                .find(|thread| thread.key == key)
+                .unwrap()
+                .context_percent
+        };
+        assert_eq!(context_percent(), Some(25.0));
+
         assert!(dispatcher.terminate(&key));
         assert!(
             !dispatcher.terminate(&key),
@@ -8426,6 +8453,11 @@ echo "end:$token" >> "$AGENT_LOG"
             run.summary.as_deref(),
             Some("terminated by an administrator")
         );
+        assert_eq!(
+            run.context_usage.and_then(|usage| usage.percent()),
+            Some(25.0)
+        );
+        assert_eq!(context_percent(), Some(75.0));
         let contents = std::fs::read_to_string(&log).unwrap();
         assert!(!contents.contains("end:TOKEN_A"), "{contents}");
     }

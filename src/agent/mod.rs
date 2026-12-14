@@ -158,8 +158,8 @@ pub struct AgentContext {
     pub reported_model: Arc<Mutex<Option<String>>>,
     /// Effective reasoning effort observed by the adapter, when known.
     pub reported_effort: Arc<Mutex<Option<String>>>,
-    /// Latest model call in this attempt, shared with the live status page.
-    pub reported_context: Arc<Mutex<Option<ContextUsage>>>,
+    /// Context readings for this attempt, shared with the live status page.
+    pub reported_context: Arc<Mutex<ContextReadings>>,
     /// Launches this run's child process (cgroup executor).
     pub executor: Arc<crate::executor::Executor>,
     /// Linux account the agent runs as. Always set in production; only a
@@ -214,19 +214,26 @@ impl AgentContext {
     }
 
     pub(crate) fn report_context(&self, used: Option<u64>, capacity: Option<u64>) {
-        *self
+        let mut readings = self
             .reported_context
             .lock()
-            .expect("context mutex poisoned") = used
+            .expect("context mutex poisoned");
+        readings.latest = used
             .zip(capacity.filter(|&size| size > 0))
             .map(|(used, capacity)| ContextUsage { used, capacity });
+        // Compaction and missing updates can lower or clear the live value.
+        if let Some(percent) = readings.latest.and_then(ContextUsage::percent)
+            && readings.peak_percent.is_none_or(|peak| percent > peak)
+        {
+            readings.peak_percent = Some(percent);
+        }
     }
 
     pub(crate) fn context_usage(&self) -> Option<ContextUsage> {
-        *self
-            .reported_context
+        self.reported_context
             .lock()
             .expect("context mutex poisoned")
+            .latest
     }
 
     /// Whether the triggering mention came from an issue rather than a pull request.
@@ -316,6 +323,13 @@ impl TokenUsage {
     }
 }
 
+/// Per-attempt context telemetry. Window sizes may change between calls.
+#[derive(Debug, Default)]
+pub struct ContextReadings {
+    latest: Option<ContextUsage>,
+    peak_percent: Option<f64>,
+}
+
 /// Tokens occupied at the latest model call, independent of prompt cache totals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
@@ -380,8 +394,19 @@ pub struct AgentOutcome {
     pub usage: Option<TokenUsage>,
     #[serde(default)]
     pub context_usage: Option<ContextUsage>,
+    #[serde(default)]
+    pub peak_context_percent: Option<f64>,
 }
 impl AgentOutcome {
+    pub(crate) fn capture_context(&mut self, context: &AgentContext) {
+        let readings = context
+            .reported_context
+            .lock()
+            .expect("context mutex poisoned");
+        self.context_usage = self.context_usage.or(readings.latest);
+        self.peak_context_percent = self.peak_context_percent.or(readings.peak_percent);
+    }
+
     pub fn success(summary: impl Into<String>, duration: Duration) -> Self {
         Self {
             replay_unsafe: false,
@@ -394,6 +419,7 @@ impl AgentOutcome {
             effort: None,
             usage: None,
             context_usage: None,
+            peak_context_percent: None,
             follow_up_failure: None,
         }
     }
@@ -410,6 +436,7 @@ impl AgentOutcome {
             effort: None,
             usage: None,
             context_usage: None,
+            peak_context_percent: None,
             follow_up_failure: None,
         }
     }
