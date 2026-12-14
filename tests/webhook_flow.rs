@@ -673,6 +673,72 @@ async fn planner_hands_off_to_effective_default_login_without_calling_itself_bac
 }
 
 #[tokio::test]
+async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness_with(dir.path(), |config| {
+        config.policy.allow_all = false;
+        config.policy.allowed_users = vec!["shylock".into()];
+        config.policy.allowed_repos = vec!["shylock/forge-bot".into()];
+        config.users.insert(
+            "lead-bot".into(),
+            toml::from_str(
+                r#"role = "orchestrator"
+               host_user = "planner""#,
+            )
+            .unwrap(),
+        );
+        let mut reviewer = config.users["default"].clone();
+        reviewer.role = UserRole::Reviewer;
+        config.users.insert("review-bot".into(), reviewer);
+    });
+
+    for (id, number, author, body, user) in [
+        (77, 1, "shylock", "@lead-bot coordinate this", "lead-bot"),
+        (
+            78,
+            2,
+            "lead-bot",
+            "@shylock-bot implement for #1",
+            "default",
+        ),
+        (79, 1, "shylock-bot", "@lead-bot completed #2", "lead-bot"),
+    ] {
+        let url = format!("http://forge.local:3000/shylock/forge-bot/issues/{number}");
+        let event = json!({
+            "action": "created",
+            "issue": {"number": number, "html_url": url},
+            "comment": {"id": id, "body": body, "user": {"login": author},
+                        "html_url": format!("{url}#issuecomment-{id}")},
+            "repository": {"full_name": "shylock/forge-bot"},
+            "sender": {"login": author}
+        });
+        assert_eq!(
+            accepted(&harness.app, "issue_comment", &event.to_string()).await,
+            1
+        );
+        wait_for_jobs(&harness.sessions).await;
+        let session = harness
+            .sessions
+            .get(&format!(
+                "user:{user}:forgejo:shylock/forge-bot:issue:{number}"
+            ))
+            .unwrap();
+        let prompt = session.runs.last().unwrap().summary.as_ref().unwrap();
+        assert!(prompt.contains(body.split_once(' ').unwrap().1));
+        if user == "default" {
+            assert!(prompt.contains("linked parent thread mentioning only @lead-bot"));
+            assert!(prompt.contains("mentioning only @review-bot"));
+            assert!(!prompt.contains("request a review from the caller"));
+        } else {
+            assert!(prompt.contains("acting as an orchestrator"));
+            assert!(prompt.contains("mentioning only @shylock-bot"));
+            assert!(!prompt.contains("@review-bot"));
+            assert!(!prompt.contains("commit/push"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn explicit_users_route_by_login() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness_with(dir.path(), |config| {
@@ -1324,7 +1390,8 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     let (_, roles) = html.split_once("<h2>Default</h2>").unwrap();
     let (default, rest) = roles.split_once("<h2>Reviewer</h2>").unwrap();
     let (reviewer, rest) = rest.split_once("<h2>Planner</h2>").unwrap();
-    let (planner, human) = rest.split_once("<h2>Human</h2>").unwrap();
+    let (planner, rest) = rest.split_once("<h2>Orchestrator</h2>").unwrap();
+    let (orchestrator, human) = rest.split_once("<h2>Human</h2>").unwrap();
     assert!(default.contains("Reply to the caller (@{caller})"));
     assert!(default.contains("mentioning only @{reviewer}"));
     assert!(!default.contains("acting as a reviewer"));
@@ -1333,7 +1400,19 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert_eq!(planner.matches("mentioning only @{default}").count(), 2);
     assert!(!planner.contains("Reply to the caller"));
     assert!(!planner.contains("@{reviewer}"));
-    for role in [default, reviewer, planner] {
+    for instruction in [
+        "linked child issues",
+        "explicit dependencies",
+        "Dispatch only ready tasks",
+        "mentioning only @{default}",
+        "create refinement issues",
+        "original acceptance checks",
+    ] {
+        assert_eq!(orchestrator.matches(instruction).count(), 2);
+    }
+    assert!(!orchestrator.contains("Reply to the caller"));
+    assert!(!orchestrator.contains("@{reviewer}"));
+    for role in [default, reviewer, planner, orchestrator] {
         assert!(role.contains("Requested work:\n{message}"));
         assert!(role.contains("mentioning only @{human}"));
         assert!(role.contains("A follow-up comment arrived"));
@@ -1348,11 +1427,12 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert_eq!(response.status(), StatusCode::OK);
     let data: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
     let roles = data["roles"].as_array().unwrap();
-    assert_eq!(roles.len(), 4);
+    assert_eq!(roles.len(), 5);
     for (role, (name, section)) in roles.iter().zip([
         ("Default", default),
         ("Reviewer", reviewer),
         ("Planner", planner),
+        ("Orchestrator", orchestrator),
         ("Human", human),
     ]) {
         assert_eq!(role["name"], name);

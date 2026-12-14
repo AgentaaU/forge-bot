@@ -1187,6 +1187,7 @@ async fn status_json(State(state): State<AppState>, Query(query): Query<StatusQu
 const DEFAULT_DESCRIPTION: &str =
     "Responds to an issue comment with a reviewer and a human available.";
 const PLANNER_DESCRIPTION: &str = "Posts a plan and asks the default agent to implement it.";
+const ORCHESTRATOR_DESCRIPTION: &str = "Plans dependent issues, dispatches ready tasks to the default agent and tracks the job through completion.";
 const REVIEWER_DESCRIPTION: &str = "Responds to a review request on a pull request.";
 const HUMAN_DESCRIPTION: &str = "Humans receive notifications and can help when an agent needs assistance. This role runs no agent and has no prompt template.";
 
@@ -1195,6 +1196,8 @@ async fn role_json() -> Response {
         crate::agent::role_prompts(crate::config::UserRole::Default);
     let (planner_prompt, planner_follow_up) =
         crate::agent::role_prompts(crate::config::UserRole::Planner);
+    let (orchestrator_prompt, orchestrator_follow_up) =
+        crate::agent::role_prompts(crate::config::UserRole::Orchestrator);
     let (reviewer_prompt, reviewer_follow_up) =
         crate::agent::role_prompts(crate::config::UserRole::Reviewer);
     fresh(Json(json!({
@@ -1211,6 +1214,10 @@ async fn role_json() -> Response {
                 "name": "Planner", "description": PLANNER_DESCRIPTION,
                 "prompt": planner_prompt, "follow_up": planner_follow_up,
             },
+            {
+                "name": "Orchestrator", "description": ORCHESTRATOR_DESCRIPTION,
+                "prompt": orchestrator_prompt, "follow_up": orchestrator_follow_up,
+            },
             { "name": "Human", "description": HUMAN_DESCRIPTION },
         ]
     })))
@@ -1221,6 +1228,8 @@ async fn role_page() -> Response {
         crate::agent::role_prompts(crate::config::UserRole::Default);
     let (planner_prompt, planner_follow_up) =
         crate::agent::role_prompts(crate::config::UserRole::Planner);
+    let (orchestrator_prompt, orchestrator_follow_up) =
+        crate::agent::role_prompts(crate::config::UserRole::Orchestrator);
     let (reviewer_prompt, reviewer_follow_up) =
         crate::agent::role_prompts(crate::config::UserRole::Reviewer);
     fresh_html(format!(
@@ -1230,6 +1239,9 @@ async fn role_page() -> Response {
         planner_description = PLANNER_DESCRIPTION,
         planner_prompt = status::escape_html(&planner_prompt),
         planner_follow_up = status::escape_html(&planner_follow_up),
+        orchestrator_description = ORCHESTRATOR_DESCRIPTION,
+        orchestrator_prompt = status::escape_html(&orchestrator_prompt),
+        orchestrator_follow_up = status::escape_html(&orchestrator_follow_up),
         human_description = HUMAN_DESCRIPTION,
         default_prompt = status::escape_html(&default_prompt),
         default_follow_up = status::escape_html(&default_follow_up),

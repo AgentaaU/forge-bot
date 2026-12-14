@@ -1694,6 +1694,8 @@ impl Inner {
             is_reviewer: user.role == crate::config::UserRole::Reviewer,
             planner_target: (user.role == crate::config::UserRole::Planner)
                 .then(|| self.identities.default_user().login.clone()),
+            orchestrator_target: (user.role == crate::config::UserRole::Orchestrator)
+                .then(|| self.identities.default_user().login.clone()),
             requester_role: self.requester_role(&job.message),
             humans: self
                 .identities

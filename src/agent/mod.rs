@@ -89,6 +89,8 @@ pub struct AgentContext {
     pub is_reviewer: bool,
     /// Effective default login, present only for a planner run.
     pub planner_target: Option<String>,
+    /// Effective default login for dispatching orchestrated tasks.
+    pub orchestrator_target: Option<String>,
     /// Role of the current comment author, when configured.
     pub requester_role: Option<crate::config::UserRole>,
     /// Human logins in configuration order. The first receives requests for help.
@@ -410,6 +412,7 @@ mod tests {
             reviewer: None,
             is_reviewer: false,
             planner_target: None,
+            orchestrator_target: None,
             requester_role: None,
             humans: Vec::new(),
             pull_request_author: None,

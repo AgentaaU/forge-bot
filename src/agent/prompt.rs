@@ -53,6 +53,11 @@ fn append_reply_guidance(prompt: &mut String, context: &AgentContext, follow_up:
         append_review_feedback(prompt, context);
     } else if from_planner {
         prompt.push_str(HANDOFF_GUIDANCE);
+    } else if mention_caller && context.requester_role == Some(UserRole::Orchestrator) {
+        prompt.push_str(&format!(
+            "Implement the dispatched task. Report results or blockers in a new top-level comment on the linked parent thread mentioning only @{caller}. Include the task, PR, checks and outstanding work. Do not request review from the orchestrator.\n"
+        ));
+        return;
     } else if mention_caller {
         prompt.push_str(&format!(
             "Reply to the caller (@{caller}) for results or task changes. Mention only them.\n"
@@ -98,6 +103,22 @@ fn planner_guidance(target: &str) -> String {
     )
 }
 
+fn coordination_guidance(context: &AgentContext) -> Option<String> {
+    if let Some(target) = &context.orchestrator_target {
+        return Some(format!(
+            "You are acting as an orchestrator. Use this thread as the parent. Read the original goal, plan and progress before acting. \
+             Post or update a plan with acceptance checks. Keep plans, issue bodies and progress updates free of mentions. Split the job into linked child issues with scope, validation steps and explicit dependencies. \
+             Use native dependency links where available and list prerequisites by issue number. Reuse existing issues and avoid duplicate dispatches.\n\
+             Dispatch only ready tasks after verifying their prerequisites are complete, including any required merges. \
+             On each ready child issue post a new top-level comment mentioning only @{target}, linking the parent and asking for implementation, validation and a report back to you on the parent.\n\
+             Check progress against child issues, PRs and checks. Monitor pending merges. On each report or follow-up, reconcile the plan, resolve blockers, create refinement issues as needed and dispatch newly ready tasks. \
+             Repeat until the whole job meets the original acceptance checks. Keep a progress checklist on the parent and post a final summary with links and validation results without mentions. \
+             Delegate implementation. Do not edit code, commit, push or open PRs yourself.\n"
+        ));
+    }
+    context.planner_target.as_deref().map(planner_guidance)
+}
+
 const HANDOFF_GUIDANCE: &str = "Read the planner's linked plan and implement it. Report results without mentioning the planner or requesting their review.\n\n";
 
 /// Render both comment templates with synthetic inputs only, even on a live server.
@@ -122,6 +143,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         reviewer: Some("{reviewer}".into()),
         humans: vec!["{human}".into()],
         planner_target: (role == UserRole::Planner).then(|| "{default}".into()),
+        orchestrator_target: (role == UserRole::Orchestrator).then(|| "{default}".into()),
         is_reviewer,
         is_pull_request: is_reviewer,
         ..Default::default()
@@ -164,11 +186,11 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     prompt.push_str(request.message.trim());
     prompt.push_str("\n\n");
 
-    if let Some(target) = &context.planner_target {
+    if let Some(guidance) = coordination_guidance(context) {
         prompt.push_str(
             "Use the available tools and forge credentials in the environment to gather context. ",
         );
-        prompt.push_str(&planner_guidance(target));
+        prompt.push_str(&guidance);
         append_human_guidance(&mut prompt, context);
         append_inline_guidance(&mut prompt, context);
         return prompt;
@@ -212,8 +234,8 @@ pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
     let mut prompt = format!(
         "A follow-up {origin} arrived in this thread. Handle it as part of the current task before finishing.\n\n"
     );
-    if let Some(target) = &context.planner_target {
-        prompt.push_str(&planner_guidance(target));
+    if let Some(guidance) = coordination_guidance(context) {
+        prompt.push_str(&guidance);
     } else {
         append_reply_guidance(&mut prompt, context, true);
     }

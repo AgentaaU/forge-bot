@@ -252,7 +252,7 @@ most important options:
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
 | `[agents.<name>]` | Protocol executable (`command`), `enabled`, `timeout_secs`, `env` for Codex, AGY and Claude. Use `[pi_rpc]` for Pi. |
-| `[users.<id>]` | Required agent users: `role` (`default`, `planner` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
+| `[users.<id>]` | Required agent users: `role` (`default`, `planner`, `orchestrator` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
 | `[executor]` | cgroup executor settings: `cgroup_root`, `passwd_file`. |
 
 Configuration is loaded from `FORGE_BOT_CONFIG` (or `--config`), falling back to
@@ -298,6 +298,11 @@ role = "planner"
 host_user = "forge-reviewer"  # share the reviewer’s Linux account
 token = "..."
 
+[users.forge-orchestrator]
+role = "orchestrator"
+host_user = "forge-orchestrator"
+token = "..."
+
 [users.alice]
 role = "human"        # a person to notify, not an agent; no host_user needed
 ```
@@ -313,6 +318,19 @@ it to post the plan and validation steps without mentions, then link the plan
 in a separate top-level comment asking only the default agent to implement it.
 The planner stops there. The default agent reports results without mentioning
 the planner again. Direct requests to the default agent bypass the planner.
+
+Mention `@forge-orchestrator` on a parent issue or PR to coordinate a larger
+job. Give this account permission to create issues and comment on them.
+Its prompt asks it to keep a plan and checklist on the parent, link child
+issues with their prerequisites, and call the default agent on each ready
+issue. The worker reports results or blockers back to the orchestrator on
+the parent. Each report prompts another check of dependencies, PRs and
+validation results. The orchestrator can add follow-up issues and dispatch
+more work until it can verify the original goal and summarize the outcome.
+
+Coordination runs through agent prompts and forge comments. If a run ends
+while waiting for a merge and no further report arrives, mention the
+orchestrator again on the parent to resume from the checklist.
 
 When the default agent submits or updates a PR, its prompt asks it to post a
 new top-level PR comment requesting review of the current head, with a summary
@@ -679,7 +697,7 @@ no model was available.
 The JSON snapshot includes `model` as a nullable field.
 
 `GET /role` shows the initial and follow-up prompt templates for the default,
-planner and reviewer roles using example comments and placeholder values. The human
+planner, orchestrator and reviewer roles using example comments and placeholder values. The human
 role receives notifications and has no agent prompt. The same templates and
 role descriptions are available at `GET /role.json` and in `M-x forge-bot-role`.
 

@@ -31,7 +31,7 @@ Start with `M-x forge-bot` (or directly open a view with
 | --- | --- | --- |
 | `s` | `forge-bot` | Open thread status |
 | `S` | `forge-bot-statistics` | Open token and cache statistics |
-| `r` | `forge-bot-role` | Show Default and Reviewer prompts, follow-ups, and the Human role |
+| `r` | `forge-bot-role` | Show agent prompts, follow-ups, and the Human role |
 | `n` | `forge-bot-notifications` | Open the notification inbox |
 | `a` | `forge-bot-admin` | Open operator controls |
 | `g` | `forge-bot-refresh` | Refresh the current view |

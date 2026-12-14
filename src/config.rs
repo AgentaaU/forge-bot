@@ -293,7 +293,9 @@ impl Config {
                 .filter(|login| !login.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| user_id.to_owned()),
-            UserRole::Reviewer | UserRole::Planner | UserRole::Human => user_id.to_owned(),
+            UserRole::Reviewer | UserRole::Planner | UserRole::Orchestrator | UserRole::Human => {
+                user_id.to_owned()
+            }
         }
     }
 
@@ -426,6 +428,8 @@ pub enum UserRole {
     Default,
     /// Posts an implementation plan and hands it to the default account.
     Planner,
+    /// Coordinates dependent issues through the default account.
+    Orchestrator,
     /// Reviews pull requests and reports findings.
     Reviewer,
     /// A human recipient, not an agent. It never runs a process; an agent
