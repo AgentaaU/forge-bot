@@ -186,6 +186,7 @@ impl CodexAppServerAgent {
                 .await
         };
         if let Ok(outcome) = &mut result {
+            outcome.context_usage = context.context_usage();
             outcome.effort = context
                 .reported_effort
                 .lock()
@@ -346,7 +347,12 @@ impl CodexAppServerAgent {
                     }
                     "thread/tokenUsage/updated" => {
                         if event["params"]["turnId"].as_str() == Some(turn_id.as_str()) {
-                            let last = &event["params"]["tokenUsage"]["last"];
+                            let tokens = &event["params"]["tokenUsage"];
+                            let last = &tokens["last"];
+                            context.report_context(
+                                last["totalTokens"].as_u64(),
+                                tokens["modelContextWindow"].as_u64(),
+                            );
                             usage = TokenUsage {
                                 prompt_tokens: last["inputTokens"].as_u64().unwrap_or(0),
                                 cached_tokens: last["cachedInputTokens"].as_u64().unwrap_or(0),
@@ -931,6 +937,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_or_zero_window_replaces_previous_reading() {
+        for window in ["null", "0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = base_config(&dir.path().join("log.jsonl"));
+            config.env.insert("FAKE_CODEX_WINDOW".into(), window.into());
+            let agent = agent(config, Arc::new(SessionStore::load(dir.path())));
+            let ctx = context(dir.path());
+            let outcome = agent.run(&request(), &ctx).await.unwrap();
+            assert!(outcome.success);
+            assert_eq!(outcome.context_usage, None);
+            assert_eq!(ctx.context_usage(), None);
+            assert_eq!(outcome.usage.unwrap().hit_rate(), Some(75.0));
+        }
+    }
+
+    #[tokio::test]
     async fn runs_a_turn_and_reports_text_usage_and_model() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log.jsonl");
@@ -953,6 +975,9 @@ mod tests {
         let usage = outcome.usage.expect("usage");
         assert_eq!(usage.prompt_tokens, 1_000);
         assert_eq!(usage.cached_tokens, 750);
+        assert_eq!(usage.hit_rate(), Some(75.0));
+        assert_eq!(outcome.context_usage, ctx.context_usage());
+        assert_eq!(outcome.context_usage.unwrap().percent(), Some(25.125));
         // The thread id was persisted for the next comment.
         assert_eq!(
             sessions.get("codex", "forgejo:o/r:1").as_deref(),

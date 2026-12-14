@@ -158,6 +158,8 @@ pub struct AgentContext {
     pub reported_model: Arc<Mutex<Option<String>>>,
     /// Effective reasoning effort observed by the adapter, when known.
     pub reported_effort: Arc<Mutex<Option<String>>>,
+    /// Latest model call in this attempt, shared with the live status page.
+    pub reported_context: Arc<Mutex<Option<ContextUsage>>>,
     /// Launches this run's child process (cgroup executor).
     pub executor: Arc<crate::executor::Executor>,
     /// Linux account the agent runs as. Always set in production; only a
@@ -209,6 +211,22 @@ impl AgentContext {
         } else {
             self.ascension
         }
+    }
+
+    pub(crate) fn report_context(&self, used: Option<u64>, capacity: Option<u64>) {
+        *self
+            .reported_context
+            .lock()
+            .expect("context mutex poisoned") = used
+            .zip(capacity.filter(|&size| size > 0))
+            .map(|(used, capacity)| ContextUsage { used, capacity });
+    }
+
+    pub(crate) fn context_usage(&self) -> Option<ContextUsage> {
+        *self
+            .reported_context
+            .lock()
+            .expect("context mutex poisoned")
     }
 
     /// Whether the triggering mention came from an issue rather than a pull request.
@@ -298,6 +316,19 @@ impl TokenUsage {
     }
 }
 
+/// Tokens occupied at the latest model call, independent of prompt cache totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub capacity: u64,
+}
+
+impl ContextUsage {
+    pub fn percent(self) -> Option<f64> {
+        (self.capacity > 0).then(|| 100.0 * self.used as f64 / self.capacity as f64)
+    }
+}
+
 /// The original prompt can finish before the rest of a streaming run.
 /// Keep the provider's reset message even if the stream later disappears.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -347,6 +378,8 @@ pub struct AgentOutcome {
     /// Provider prompt-cache accounting, when the adapter can read it.
     #[serde(default)]
     pub usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub context_usage: Option<ContextUsage>,
 }
 impl AgentOutcome {
     pub fn success(summary: impl Into<String>, duration: Duration) -> Self {
@@ -360,6 +393,7 @@ impl AgentOutcome {
             model: None,
             effort: None,
             usage: None,
+            context_usage: None,
             follow_up_failure: None,
         }
     }
@@ -375,6 +409,7 @@ impl AgentOutcome {
             model: None,
             effort: None,
             usage: None,
+            context_usage: None,
             follow_up_failure: None,
         }
     }
@@ -485,6 +520,7 @@ mod tests {
             live_output: None,
             reported_model: Default::default(),
             reported_effort: Default::default(),
+            reported_context: Default::default(),
             executor: Default::default(),
             host_user: None,
             user_id: None,

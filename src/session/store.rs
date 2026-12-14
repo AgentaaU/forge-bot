@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::agent::{AgentOutcome, LiveOutput, TokenUsage};
+use crate::agent::{AgentOutcome, ContextUsage, LiveOutput, TokenUsage};
 use crate::error::Result;
 use crate::forge::ForgeMessage;
 use crate::session::Job;
@@ -35,6 +35,8 @@ pub struct RunRecord {
     /// Provider prompt-cache accounting, when the adapter reported it.
     #[serde(default)]
     pub cache: Option<TokenUsage>,
+    #[serde(default)]
+    pub context_usage: Option<ContextUsage>,
 }
 
 impl RunRecord {
@@ -592,6 +594,7 @@ impl SessionStore {
             model: None,
             effort: None,
             cache: None,
+            context_usage: None,
         });
 
         self.persist_locked(session)?;
@@ -645,6 +648,7 @@ impl SessionStore {
             run.model = outcome.model.clone();
             run.effort = outcome.effort.clone();
             run.cache = outcome.usage;
+            run.context_usage = outcome.context_usage;
         }
         session.agent = agent.to_owned();
         session.updated_at = Utc::now();
@@ -1646,6 +1650,10 @@ mod tests {
 
         let mut outcome = AgentOutcome::success("done", Duration::from_millis(5));
         outcome.model = Some("test/example".into());
+        outcome.context_usage = Some(ContextUsage {
+            used: 1005,
+            capacity: 4000,
+        });
         outcome.effort = Some("high".into());
         outcome.usage = Some(TokenUsage {
             prompt_tokens: 1_000,
@@ -1665,11 +1673,15 @@ mod tests {
         assert_eq!(reopened.get(&key).unwrap().runs[0].effort, outcome.effort);
         assert_eq!(reopened.get(&key).unwrap().runs[0].cache, outcome.usage);
         let mut legacy = serde_json::to_value(&stored.runs[0]).unwrap();
-        legacy.as_object_mut().unwrap().remove("effort");
         assert_eq!(
-            serde_json::from_value::<RunRecord>(legacy).unwrap().effort,
-            None
+            reopened.get(&key).unwrap().runs[0].context_usage,
+            outcome.context_usage
         );
+        legacy.as_object_mut().unwrap().remove("context_usage");
+        legacy.as_object_mut().unwrap().remove("effort");
+        let legacy = serde_json::from_value::<RunRecord>(legacy).unwrap();
+        assert_eq!(legacy.effort, None);
+        assert_eq!(legacy.context_usage, None);
     }
 
     #[test]

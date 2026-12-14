@@ -133,14 +133,19 @@ def finish_turn(turn_status=None):
     send({"method": "item/agentMessage/delta",
           "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "i1",
                      "delta": "REPLY"}})
-    send({"method": "thread/tokenUsage/updated",
-          "params": {"threadId": thread_id, "turnId": "turn-1",
-                     "tokenUsage": {"last": {"inputTokens": 1000, "cachedInputTokens": 750,
-                                             "outputTokens": 5, "reasoningOutputTokens": 0,
-                                             "totalTokens": 1005},
-                                    "total": {"inputTokens": 1000, "cachedInputTokens": 750,
-                                              "outputTokens": 5, "reasoningOutputTokens": 0,
-                                              "totalTokens": 1005}}}})
+    # A smaller latest call after compaction, then an unrelated turn.
+    for turn_id, used, window in [
+        ("turn-1", 3000, 4000),
+        ("turn-1", 1005, json.loads(os.getenv("FAKE_CODEX_WINDOW", "4000"))),
+        ("other", 20, 4000),
+    ]:
+        tokens = {"last": {"inputTokens": used - 5, "cachedInputTokens": min(750, used - 5),
+                           "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": used},
+                  "total": {"totalTokens": 4005}}
+        if window is not None:
+            tokens["modelContextWindow"] = window
+        send({"method": "thread/tokenUsage/updated",
+              "params": {"threadId": thread_id, "turnId": turn_id, "tokenUsage": tokens}})
     turn = {"id": "turn-1", "status": final, "items": [
         {"type": "agentMessage", "id": "i1", "text": text}]}
     if final == "failed":

@@ -46,6 +46,10 @@ the contents. The status counts follow the active search. State labels,
 headings and actions use your theme's faces. Use `M-x customize-group RET
 forge-bot RET` to adjust them.
 
+In thread status, **Context** shows the percentage of the model’s context
+window occupied at the latest reported call. A dash (—) means the reading
+is unavailable, including when the server predates this field.
+
 Visible status, active run details, statistics, and inbox buffers refresh
 automatically. Set `forge-bot-auto-refresh` to `nil` for manual refresh.
 The inbox shows the server's retained notifications. Browser and mobile Web

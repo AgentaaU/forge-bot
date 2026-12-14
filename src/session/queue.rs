@@ -711,6 +711,10 @@ impl Dispatcher {
                     .lock()
                     .expect("model mutex poisoned")
                     .clone();
+                thread.context_percent = entry
+                    .context
+                    .context_usage()
+                    .and_then(|usage| usage.percent());
                 thread.effort = entry
                     .context
                     .reported_effort
@@ -1750,6 +1754,7 @@ impl Inner {
             live_output: self.sessions.live_output(job.id),
             reported_model: Default::default(),
             reported_effort: Default::default(),
+            reported_context: Default::default(),
             executor: self.executor.clone(),
             host_user,
             user_id: user_id.clone(),
@@ -1799,6 +1804,7 @@ impl Inner {
         let settings = self.run_settings(&job, &user);
 
         for (index, name) in candidates.iter().enumerate() {
+            context.reported_context = Default::default();
             context.explicit_model = job.mention.model.is_some();
             context.explicit_effort = job.mention.effort.is_some();
             // Inline or inherited model requirements pin this invocation to its adapter.
@@ -1907,6 +1913,7 @@ impl Inner {
             // starts with reported_model cleared above.
             let agent_failure = |error: &BotError| {
                 let mut outcome = permission_aware_failure(&job, error);
+                outcome.context_usage = context.context_usage();
                 outcome.model = context
                     .reported_model
                     .lock()
@@ -1974,6 +1981,7 @@ impl Inner {
                 Err(error) => agent_failure(&error),
             };
 
+            outcome.context_usage = outcome.context_usage.or_else(|| context.context_usage());
             outcome.effort = outcome.effort.or_else(|| {
                 context
                     .reported_effort
@@ -2081,7 +2089,7 @@ impl Inner {
         }
 
         let Some(mut outcome) = last_outcome else {
-            self.finish_no_agent(&key, &job, &failures).await;
+            self.finish_no_agent(&key, &job, &failures, None).await;
             return;
         };
 
@@ -2096,7 +2104,8 @@ impl Inner {
             && !outcome.replay_unsafe
             && unavailable_hits == candidates.len()
         {
-            self.finish_no_agent(&key, &job, &failures).await;
+            self.finish_no_agent(&key, &job, &failures, Some((&used_agent, outcome)))
+                .await;
         } else {
             if !outcome.success && failures.len() > 1 {
                 outcome.summary = truncate(&failures.join("\n\n"), 5500);
@@ -2311,18 +2320,35 @@ impl Inner {
     /// error, so it is always posted even when result replies are disabled.
     /// The reply names the reason each configured agent is out of rotation
     /// when the registry knows it (issue #94).
-    async fn finish_no_agent(&self, key: &str, job: &Job, failures: &[String]) {
+    async fn finish_no_agent(
+        &self,
+        key: &str,
+        job: &Job,
+        failures: &[String],
+        last: Option<(&str, AgentOutcome)>,
+    ) {
         if !self.claim_outcome(job) {
             return;
         }
         let message = no_available_agent_message(&self.agents.unavailable_agents());
         let details = format!("{message}\n\n{}", failures.join("\n\n"));
-        let outcome = AgentOutcome::failure(&details, Default::default());
+        // Keep the final attempt's telemetry with the agent that reported it.
+        let (agent, outcome) = match last {
+            Some((agent, mut outcome)) => {
+                outcome.success = false;
+                outcome.summary = details;
+                (agent, outcome)
+            }
+            None => (
+                job.agent.as_str(),
+                AgentOutcome::failure(details, Duration::ZERO),
+            ),
+        };
         if job.navigator.is_some() {
-            self.finish_navigation(job, &job.agent, &outcome).await;
+            self.finish_navigation(job, agent, &outcome).await;
             return;
         }
-        self.persist_outcome(key, job, &job.agent, &outcome);
+        self.persist_outcome(key, job, agent, &outcome);
         self.reply(&job.message, &message, job.user_id.as_deref())
             .await;
     }
@@ -2741,7 +2767,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn threads_show_live_effort() {
+    async fn threads_show_live_effort_and_context() {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher = dispatcher_for(test_config(dir.path()), dir.path());
         let job = Job {
@@ -2797,6 +2823,7 @@ mod tests {
         );
         let context = AgentContext::default();
         *context.reported_effort.lock().unwrap() = Some("high".into());
+        let live = context.clone();
         dispatcher.inner.running.lock().unwrap().insert(
             job.session_key(),
             RunningAgent {
@@ -2806,17 +2833,16 @@ mod tests {
                 context,
             },
         );
-        assert_eq!(
-            dispatcher
-                .threads()
-                .unwrap()
+        for (used, percent) in [(3000, 75.0), (1005, 25.125)] {
+            live.report_context(Some(used), Some(4000));
+            let threads = dispatcher.threads().unwrap();
+            let thread = threads
                 .iter()
                 .find(|thread| thread.key == job.session_key())
-                .unwrap()
-                .effort
-                .as_deref(),
-            Some("high")
-        );
+                .unwrap();
+            assert_eq!(thread.effort.as_deref(), Some("high"));
+            assert_eq!(thread.context_percent, Some(percent));
+        }
     }
 
     pub(super) fn message(repo: &str) -> ForgeMessage {
@@ -6811,6 +6837,29 @@ mod tests {
         }
     }
 
+    fn registry_with_limited_agent(config: &Config, keep: &[&str]) -> Arc<AgentRegistry> {
+        struct Limited;
+        #[async_trait::async_trait]
+        impl Agent for Limited {
+            fn name(&self) -> &str {
+                "capacity-agent"
+            }
+            async fn run(&self, _: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
+                context.report_context(Some(3000), Some(4000));
+                Ok(AgentOutcome::failure(
+                    "You have hit your usage limit",
+                    Duration::ZERO,
+                ))
+            }
+        }
+
+        let mut registry = isolated_registry(config, keep);
+        Arc::get_mut(&mut registry)
+            .unwrap()
+            .insert_for_test("capacity-agent", Arc::new(Limited));
+        registry
+    }
+
     #[tokio::test]
     async fn exhausted_fallbacks_preserve_each_failure() {
         for names in [
@@ -6821,7 +6870,7 @@ mod tests {
             let mut config = capacity_config(dir.path());
             config.reply.result = false;
             let config = Arc::new(config);
-            let registry = isolated_registry(&config, &names);
+            let registry = registry_with_limited_agent(&config, &names);
             let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
             let api = Arc::new(RecordingApi::default());
             let dispatcher = Dispatcher::new(
@@ -6871,6 +6920,8 @@ mod tests {
                 .get(&SessionStore::key(&message("o/r"), Some("default")))
                 .unwrap();
             assert_eq!(session.runs[0].success, Some(false));
+            assert_eq!(session.runs[0].agent, names[1]);
+            assert_eq!(session.runs[0].context_usage, None);
             let summary = session.runs[0].summary.as_deref().unwrap();
             assert!(
                 summary.contains("usage limit") && summary.contains(expected),
@@ -6883,7 +6934,7 @@ mod tests {
     async fn reports_no_available_agent_when_capacity_is_exhausted() {
         let dir = tempfile::tempdir().unwrap();
         let config = Arc::new(capacity_config(dir.path()));
-        let registry = isolated_registry(&config, &["capacity-agent"]);
+        let registry = registry_with_limited_agent(&config, &["capacity-agent"]);
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let api = Arc::new(RecordingApi::default());
         let dispatcher = Dispatcher::new(
@@ -6916,6 +6967,7 @@ mod tests {
             .get(&SessionStore::key(&message("o/r"), Some("default")))
             .unwrap();
         assert_eq!(session.runs[0].success, Some(false));
+        assert_eq!(dispatcher.threads().unwrap()[0].context_percent, Some(75.0));
         assert!(
             session.runs[0]
                 .summary
@@ -7759,9 +7811,10 @@ echo "end:$token" >> "$AGENT_LOG"
         config.agent_sequence = vec!["capacity-agent".into(), "gate".into()];
         let config = Arc::new(config);
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+        let registry = registry_with_limited_agent(&config, &["capacity-agent", "gate"]);
         let dispatcher = Dispatcher::new(
             config.clone(),
-            isolated_registry(&config, &["capacity-agent", "gate"]),
+            registry,
             sessions.clone(),
             Arc::new(NoopForgeApi),
             Policy::new(&config.policy),
@@ -7783,8 +7836,7 @@ echo "end:$token" >> "$AGENT_LOG"
             .unwrap();
         wait_for_log(&log, "start:TOKEN_A").await;
 
-        let snapshot =
-            super::super::status::snapshot(sessions.list(), sessions.pending_jobs().unwrap());
+        let snapshot = dispatcher.threads().unwrap();
         let path = std::fs::read_dir(dir.path().join("sessions"))
             .unwrap()
             .next()
@@ -7805,7 +7857,9 @@ echo "end:$token" >> "$AGENT_LOG"
         assert_eq!(snapshot[0].queued, 0);
         assert_eq!(persisted.agent, "gate");
         assert_eq!(persisted.runs[0].agent, "gate");
+        assert_eq!(snapshot[0].context_percent, None);
         wait_for_drain(&sessions).await;
+        assert_eq!(sessions.list()[0].runs[0].context_usage, None);
     }
 
     /// Comments on different issues must not be serialized behind each other

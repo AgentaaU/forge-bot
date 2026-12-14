@@ -365,6 +365,25 @@
                     (worker . "worker-name")))))
   (forge-bot--render))
 
+(ert-deftest forge-bot-status-context-is-independent-of-cache ()
+  (with-temp-buffer
+    (forge-bot-table-mode)
+    (setq forge-bot--view 'status)
+    (dolist (case '((((context_percent . 25.125)) "25.1%")
+                    (((context_percent . 0)) "0.0%")
+                    (((context_percent)) "—")
+                    (nil "—")))
+      (setq forge-bot--snapshot
+            `((threads ((key . "a") (state . "running") (repository . "one")
+                        (cache (prompt_tokens . 1000) (cached_tokens . 750))
+                        ,@(car case) (queued . 2)))))
+      (forge-bot--render)
+      (should (equal (car (aref tabulated-list-format 7)) "Context"))
+      (let ((row (tabulated-list-get-entry)))
+        (should (equal (aref row 6) "75.0%"))
+        (should (equal (aref row 7) (cadr case)))
+        (should (equal (aref row 8) "2"))))))
+
 (ert-deftest forge-bot-status-styles-survive-refresh-and-keep-selection ()
   (save-window-excursion
     (with-temp-buffer
@@ -449,7 +468,7 @@
       (set-window-buffer nil (current-buffer))
       ;; Exercise the native header format for this Emacs release.
       (let ((source forge-bot--header-source)
-            (tail " Agent Model Effort Cache hit Queued Runs Updated Last result"))
+            (tail " Agent Model Effort Cache hit Context Queued Runs Updated Last result"))
         (dolist (case '((10 . "Thread Worker")
                         (13 . "ead Worker")
                         (47 . "Worker")))

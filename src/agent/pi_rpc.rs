@@ -164,6 +164,8 @@ impl PiRpcWriter {
 /// Backend session state reported by the live process.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SessionState {
+    /// Window size of the selected model, in tokens.
+    pub context_window: Option<u64>,
     /// Reasoning effort returned by get_state.
     pub effort: Option<String>,
     /// Model selected by the agent, `provider/id` when the protocol names both.
@@ -227,6 +229,7 @@ impl PiRpcClient {
             _ => None,
         };
         Ok(SessionState {
+            context_window: data["model"]["contextWindow"].as_u64(),
             effort: data["thinkingLevel"]
                 .as_str()
                 .filter(|value| !value.trim().is_empty())
@@ -537,7 +540,7 @@ impl PiRpcClient {
         &mut self,
         message: &str,
         timeout: Option<Duration>,
-        live_output: Option<&LiveOutput>,
+        telemetry: Option<(&AgentContext, Option<u64>)>,
     ) -> Result<(String, TokenUsage)> {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let request_id = self.next_request_id();
@@ -549,7 +552,7 @@ impl PiRpcClient {
         .await?;
 
         let _active = ActivePrompt::start(&self.steering);
-        let result = self.drive_prompt(request_id, deadline, live_output).await;
+        let result = self.drive_prompt(request_id, deadline, telemetry).await;
         // A terminal error can be immediately followed by a steer rejection.
         // Keep the responders alive until the existing deadlines on every exit.
         self.steering
@@ -564,8 +567,9 @@ impl PiRpcClient {
         &mut self,
         mut request_id: String,
         deadline: Option<Instant>,
-        live_output: Option<&LiveOutput>,
+        telemetry: Option<(&AgentContext, Option<u64>)>,
     ) -> Result<(String, TokenUsage)> {
+        let live_output = telemetry.and_then(|(context, _)| context.live_output.as_ref());
         let mut streamed = String::new();
         let mut usage = TokenUsage::default();
         let mut streamed_usage = TokenUsage::default();
@@ -637,6 +641,14 @@ impl PiRpcClient {
                 "message_end" => {
                     let message = &record["message"];
                     if message["role"] == "assistant" {
+                        if let Some((context, window)) = telemetry {
+                            // Pi emits empty usage even when a failed call never reached the model.
+                            let failed =
+                                matches!(message["stopReason"].as_str(), Some("error" | "aborted"));
+                            let used = assistant_tokens(&message["usage"])
+                                .filter(|&tokens| !failed || tokens > 0);
+                            context.report_context(used, window);
+                        }
                         assistant_error = if message["stopReason"] == "error" {
                             Some(
                                 message["errorMessage"]
@@ -804,6 +816,19 @@ fn is_text_tool_call(text: &str) -> bool {
             call["name"].as_str().is_some_and(|name| !name.is_empty())
                 && call["arguments"].is_object()
         })
+}
+
+/// Pi can supply zero when the provider omits its total. Reconstruct it
+/// from complete counters, including cache reads and writes exactly once.
+fn assistant_tokens(usage: &Value) -> Option<u64> {
+    let total = usage["totalTokens"].as_u64();
+    let counters = ["input", "output", "cacheRead", "cacheWrite"];
+    if total.is_some_and(|n| n > 0) || counters.iter().all(|key| usage.get(*key).is_none()) {
+        return total;
+    }
+    counters
+        .into_iter()
+        .try_fold(0u64, |sum, key| sum.checked_add(usage[key].as_u64()?))
 }
 
 /// Read one pi usage object (`input` = cache miss, `cacheRead` = cache hit).
@@ -1433,7 +1458,7 @@ impl Agent for PiPoolAgent {
         *context.reported_model.lock().expect("model mutex poisoned") = model.clone();
         match guard
             .client_mut()?
-            .prompt_with_output(&prompt, timeout, context.live_output.as_ref())
+            .prompt_with_output(&prompt, timeout, Some((context, state.context_window)))
             .await
         {
             Ok((text, usage)) => {
@@ -1450,6 +1475,7 @@ impl Agent for PiPoolAgent {
                 }
                 guard.completed = true;
                 let mut outcome = AgentOutcome::success(text, started.elapsed());
+                outcome.context_usage = context.context_usage();
                 outcome.model = model;
                 outcome.effort = state.effort.clone();
                 outcome.usage = (usage.prompt_tokens > 0).then_some(usage);
@@ -1458,6 +1484,7 @@ impl Agent for PiPoolAgent {
             Err(error) => {
                 guard.invalidate();
                 let mut outcome = AgentOutcome::failure(error.to_string(), started.elapsed());
+                outcome.context_usage = context.context_usage();
                 outcome.model = model;
                 outcome.effort = state.effort.clone();
                 Ok(outcome)
@@ -1534,6 +1561,22 @@ mod tests {
 
     fn store() -> Arc<SessionStore> {
         Arc::new(SessionStore::default())
+    }
+
+    #[test]
+    fn pi_context_requires_a_total_or_complete_counters() {
+        assert_eq!(assistant_tokens(&json!({"totalTokens": 0})), Some(0));
+        assert_eq!(assistant_tokens(&json!({"input": 10})), None);
+        assert_eq!(
+            assistant_tokens(
+                &json!({"totalTokens": 0, "input": u64::MAX, "output": 1, "cacheRead": 0, "cacheWrite": 0})
+            ),
+            None
+        );
+        assert_eq!(
+            assistant_tokens(&json!({"input": 10, "cacheRead": 80, "cacheWrite": 10, "output": 5})),
+            Some(105)
+        );
     }
 
     #[test]
@@ -2604,6 +2647,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pi_context_distinguishes_missing_totals_and_failed_calls() {
+        for (reason, input, expected) in [
+            ("stop", 30, Some(7.75)),
+            ("stop", 0, Some(0.0)),
+            ("error", 0, None),
+            ("aborted", 0, None),
+            ("error", 30, Some(7.75)),
+        ] {
+            let (outcome, _) = run_rpc_events(json!([
+                {"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": reason,
+                    "usage": {"totalTokens": 0, "input": input, "cacheRead": input * 9,
+                              "cacheWrite": 0, "output": input / 3}
+                }},
+                {"type": "agent_settled"}
+            ]))
+            .await;
+            assert_eq!(
+                outcome.context_usage.and_then(|usage| usage.percent()),
+                expected,
+                "{reason} with {input} input tokens"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn settled_assistant_error_is_not_success() {
         let (outcome, _) = run_rpc_events(json!([
             {"type": "message_end", "message": {
@@ -2693,6 +2762,8 @@ mod tests {
         };
 
         let outcome = agent.run(&request, &context).await.unwrap();
+        assert_eq!(outcome.context_usage, context.context_usage());
+        assert_eq!(outcome.context_usage.unwrap().percent(), Some(7.75));
         let usage = outcome.usage.expect("pi reports prompt usage");
         assert_eq!(usage.prompt_tokens, 1_000);
         assert_eq!(usage.cached_tokens, 900);

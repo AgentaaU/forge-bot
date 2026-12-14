@@ -83,19 +83,12 @@ def log_session():
 
 
 def emit_usage():
-    """Report one assistant message's prompt-cache accounting."""
-    print(
-        json.dumps(
-            {
-                "type": "message_end",
-                "message": {
-                    "role": "assistant",
-                    "usage": {"input": 100, "cacheRead": 900, "output": 10},
-                },
-            }
-        ),
-        flush=True,
-    )
+    """Two calls with 1,000 prompt tokens in aggregate and a smaller last call."""
+    for tokens in [700, 300]:
+        usage = {"input": tokens // 10, "cacheRead": tokens * 9 // 10,
+                 "cacheWrite": 0, "output": 10, "totalTokens": tokens + 10}
+        print(json.dumps({"type": "message_end",
+                          "message": {"role": "assistant", "usage": usage}}), flush=True)
 
 
 terminal = os.environ.get("FAKE_PI_TERMINAL_ON_STEER")
@@ -210,7 +203,7 @@ for line in sys.stdin:
         while gate and not os.path.exists(gate):
             time.sleep(0.01)
         print(json.dumps({"type": "response", "id": request_id, "success": True,
-                          "data": {"model": {"provider": "test", "id": "fake-pi"},
+                          "data": {"model": {"provider": "test", "id": "fake-pi", "contextWindow": 4000},
                                    "thinkingLevel": level,
                                    "sessionId": session_id,
                                    "sessionFile": session_file}}), flush=True)

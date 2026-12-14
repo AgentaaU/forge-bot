@@ -273,6 +273,7 @@ mod tests {
             summary: None,
             model: model.map(str::to_owned),
             effort: None,
+            context_usage: None,
             cache: usage.map(|(prompt_tokens, cached_tokens)| TokenUsage {
                 prompt_tokens,
                 cached_tokens,

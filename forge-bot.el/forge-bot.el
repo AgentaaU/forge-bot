@@ -551,7 +551,7 @@ Call FAILURE with the error if the request fails or times out."
   (list
    [("State" 9 t) ("Thread" 36 t) ("Worker" 16 t) ("Agent" 12 t)
     ("Model" 20 t) ("Effort" 9 t) ("Cache hit" 9 nil :right-align t)
-    ("Queued" 7 nil :right-align t) ("Runs" 5 nil :right-align t)
+    ("Context" 8 nil :right-align t) ("Queued" 7 nil :right-align t) ("Runs" 5 nil :right-align t)
     ("Updated" 24 t) ("Last result" 12 t)]
    (mapcar
     (lambda (thread)
@@ -564,6 +564,9 @@ Call FAILURE with the error if the request fails or times out."
              (forge-bot--cell (alist-get 'model thread))
              (forge-bot--cell (alist-get 'effort thread))
              (forge-bot--cell (forge-bot--cache-rate (alist-get 'cache thread)))
+             (forge-bot--cell
+              (when-let* ((percent (alist-get 'context_percent thread)))
+                (format "%.1f%%" percent)))
              (forge-bot--cell (alist-get 'queued thread))
              (forge-bot--cell (alist-get 'runs thread))
              (forge-bot--cell (alist-get 'updated_at thread) 'shadow)
