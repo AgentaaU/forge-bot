@@ -30,19 +30,39 @@ enum Command {
     Poll,
     /// Validate the configuration and print a summary.
     Check,
+    /// Estimate host load without loading service configuration.
+    Load {
+        /// Print the decision and readings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    forge_bot::init_tracing();
-
-    let config = Config::load(cli.config.as_deref())?;
-
+    let config = || {
+        forge_bot::init_tracing();
+        Config::load(cli.config.as_deref())
+    };
     match cli.command.unwrap_or(Command::Serve) {
-        Command::Serve => forge_bot::serve(config).await?,
-        Command::Poll => forge_bot::poll(config).await?,
-        Command::Check => print_summary(&config)?,
+        Command::Serve => forge_bot::serve(config()?).await?,
+        Command::Poll => forge_bot::poll(config()?).await?,
+        Command::Check => print_summary(&config()?)?,
+        Command::Load { json } => {
+            let report = forge_bot::load::sample().evaluate();
+            if !report.warnings.is_empty() {
+                eprintln!(
+                    "Missing or invalid readings: {}",
+                    report.warnings.join(", ")
+                );
+            }
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        }
     }
 
     Ok(())

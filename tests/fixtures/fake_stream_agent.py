@@ -92,6 +92,14 @@ if agent == "agy":
             reply(second, stopReason="end_turn")
         else:
             reply(second, stopReason="cancelled")
+    elif mode in ("hold_first", "hold_last"):
+        marker = '{"defer":"host_load"}'
+        chunk(marker if mode == "hold_first" else "original answer")
+        reply(first, stopReason="end_turn")
+        final = marker if mode == "hold_last" else "finished"
+        chunk(final[:4])
+        chunk(final[4:])
+        reply(second, stopReason="end_turn")
     elif mode == "busy":
         deadline = time.monotonic() + 0.85
         while True:

@@ -111,7 +111,7 @@ impl AgyAgent {
         let mut pending: HashMap<String, Option<Ack>> = HashMap::new();
         pending.insert(prompt(build_prompt(request, ctx))?, None);
         let mut text = String::new();
-        let mut response_start = 0;
+        let mut last_response = 0..0;
         let mut usage = None;
         let mut follow_up_failure = None;
         while !pending.is_empty() {
@@ -172,9 +172,9 @@ impl AgyAgent {
             }
             // The server can return end_turn even for quota failures. Check
             // only the response it just closed, including split text chunks.
-            let response = text[response_start..].trim_start();
+            last_response = last_response.end..text.len();
+            let response = text[last_response.clone()].trim_start();
             let limited = response.starts_with("⚠ Individual quota reached");
-            response_start = text.len();
             if let Some(ack) = ack {
                 let receipt = if limited {
                     follow_up_failure = Some(FollowUpFailure::Quota);
@@ -204,6 +204,9 @@ impl AgyAgent {
         if follow_up_failure == Some(FollowUpFailure::LateRejection) {
             text.push_str("\n\nThe agent rejected a follow-up after the delivery notice. It was not replayed.");
         }
+        // Steering can complete several prompts in one stream. Keep the full
+        // transcript for history, but only the last end_turn for structured output.
+        let final_answer = text[last_response].to_owned();
         let mut outcome = if matches!(original, OriginalTurn::Quota(_))
             || follow_up_failure == Some(FollowUpFailure::Quota)
         {
@@ -211,6 +214,7 @@ impl AgyAgent {
         } else {
             AgentOutcome::success(text, started.elapsed())
         };
+        outcome.final_answer = Some(final_answer);
         outcome.follow_up_failure = follow_up_failure;
         outcome.model = model;
         outcome.usage = usage;

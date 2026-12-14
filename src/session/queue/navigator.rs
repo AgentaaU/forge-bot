@@ -486,6 +486,12 @@ impl Inner {
         self.sessions.inherit_ascension(job)?;
         self.sessions.save_job(job)?;
         self.waiting_jobs.fetch_add(1, Ordering::SeqCst);
+        self.admissions
+            .lock()
+            .unwrap()
+            .entry(job.session_key())
+            .or_default()
+            .push_back(job.id);
         permit.send(job.clone());
         Ok(())
     }
@@ -612,6 +618,7 @@ mod tests {
             }
             let job = Job {
                 id,
+                load_recheck: None,
                 navigator: Some(Box::new(nav)),
                 message: parent.clone(),
                 mention: crate::mention::extract_mention(&parent.body, &format!("@{user}"))

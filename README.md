@@ -433,6 +433,40 @@ Every operation for a run uses the addressed user's identity:
 * **Recovery**: `user_id` is persisted with the job, so a restarted bot resumes
   the job under the same account and refuses an id that no longer exists.
 
+### Host load before dispatch
+
+Run `forge-bot load --json` as the orchestrator account. The command needs
+no configuration or forge credentials. For example, a busy CPU produces
+
+```json
+{
+  "readings": {"cpu_busy": 93.0, "memory_available": 35.0, "io_some_avg10": 1.2},
+  "limits": {"cpu_busy_max": 90.0, "memory_available_min": 10.0, "io_some_avg10_max": 20.0},
+  "decision": "hold",
+  "reasons": ["cpu_busy"],
+  "warnings": [],
+  "retry_seconds": 15
+}
+```
+
+All values in `readings` and `limits` are percentages. Any of these Linux
+signals triggers a hold, including equality.
+
+- CPU busy reaches 90% over a one-second `/proc/stat` delta, excluding idle and I/O wait.
+- `MemAvailable` falls to 10% of `MemTotal` in `/proc/meminfo`.
+- I/O stall time reaches 20% on the `some avg10` line of `/proc/pressure/io`.
+
+Missing or invalid signals appear as `null` and are listed in `warnings`.
+With no valid signals the decision is `dispatch` and the worker cap still applies.
+
+The orchestrator checks before each child comment. On hold it records
+outstanding tasks on the parent and returns `{"defer":"host_load"}`.
+Forge-bot saves a recheck, releases the slot and samples every 15 seconds.
+Once clear, it resumes the parent automatically, even without another
+comment. Pending checks survive restart when session recovery is enabled.
+The scheduler checks again before starting an orchestrator-dispatched
+default worker. Held jobs stay queued while unrelated work can proceed.
+
 ### Process isolation (the cgroup executor)
 
 forge-bot runs as the root-controlled system service. Every run is forked

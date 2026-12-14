@@ -199,3 +199,26 @@ role = "human"
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("alice="), "{stdout}");
 }
+
+#[test]
+fn load_json_works_without_config_or_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_forge-bot"))
+        .env_clear()
+        .current_dir(dir.path())
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+        .env("FORGE_BOT_CONFIG", dir.path().join("missing.toml"))
+        .args(["load", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(matches!(
+        report["decision"].as_str(),
+        Some("hold" | "dispatch")
+    ));
+    assert_eq!(report["retry_seconds"], 15);
+    assert_eq!(report["limits"]["cpu_busy_max"], 90.);
+    assert_eq!(report["readings"].as_object().unwrap().len(), 3);
+    assert!(report["reasons"].is_array() && report["warnings"].is_array());
+}

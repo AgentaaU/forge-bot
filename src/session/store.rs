@@ -928,7 +928,7 @@ impl SessionStore {
     // Replace the sequence cursor atomically. Individual agent runs still
     // have distinct IDs, but only one step can ever be pending on disk.
     pub fn save_job(&self, job: &Job) -> Result<()> {
-        let id = job.navigator.as_ref().map_or(job.id, |nav| nav.id);
+        let id = job.pending_id();
         let path = self.dir.join("jobs").join(format!("{id}.json"));
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(job)?)?;
@@ -984,6 +984,7 @@ mod tests {
 
     fn job() -> Job {
         Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,

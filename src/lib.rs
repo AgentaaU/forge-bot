@@ -20,6 +20,7 @@ pub mod executor;
 pub mod forge;
 pub mod forge_api;
 pub mod identity;
+pub mod load;
 pub mod location;
 pub mod mention;
 pub mod notify;

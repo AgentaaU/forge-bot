@@ -114,7 +114,19 @@ The orchestrator can add follow-up issues and dispatch newly ready work.
 Once the original checks pass, it summarizes the outcome with links and
 validation results without mentions.
 
-This loop relies on comments. If a run ends while waiting for a merge and
+Before each dispatch comment, after checking prerequisites and merges, the
+orchestrator runs the installed `forge-bot load --json`. On `hold` it records
+the remaining children on the parent checklist, leaves them undispatched and
+returns only `{"defer":"host_load"}` as its final answer. Forge-bot rechecks
+every 15 seconds without occupying a worker. When load clears, the orchestrator
+rereads the checklist, issue states and dispatch comments, skips closed or
+already dispatched children and checks prerequisites and load again. A parent
+update can trigger this reassessment sooner. The same rules apply to follow-ups.
+
+Forge-bot also checks load before launching a dispatched worker. Independent
+children can start together when load and the worker limit permit.
+
+Waiting for a merge still relies on comments. If a run ends before a merge and
 no report follows, mention the orchestrator again on the parent to resume
 from the checklist.
 

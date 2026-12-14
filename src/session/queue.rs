@@ -38,6 +38,7 @@ use crate::session::{Job, SessionStore, UserAgentSettings};
 use crate::workspace::WorkspaceManager;
 
 pub mod navigator;
+mod pressure;
 use navigator::Navigation;
 
 /// Routes jobs from webhooks to agents.
@@ -76,6 +77,11 @@ struct Inner {
     /// Active adapter choices, initialized from explicitly saved defaults.
     user_agents: Mutex<HashMap<String, String>>,
     tx: mpsc::Sender<Job>,
+    /// Checkpoints handed back to the scheduler when the worker releases its slot.
+    deferred: Mutex<HashMap<String, Job>>,
+    /// Durable acceptance order until the scheduler receives each job. Forge
+    /// acknowledgements may finish out of order within a conversation.
+    admissions: Mutex<HashMap<String, VecDeque<Uuid>>>,
     /// Conversation key -> agent currently running for it, so a follow-up can
     /// be delivered into the live run instead of queueing a second one.
     running: Mutex<HashMap<String, RunningAgent>>,
@@ -177,6 +183,18 @@ impl Dispatcher {
         api: Arc<dyn ForgeApi>,
         policy: Policy,
     ) -> Result<Arc<Self>> {
+        Self::with_sampler(config, agents, sessions, api, policy, crate::load::sample)
+    }
+
+    /// Construct a dispatcher with a blocking host sampler.
+    pub fn with_sampler(
+        config: Arc<Config>,
+        agents: Arc<AgentRegistry>,
+        sessions: Arc<SessionStore>,
+        api: Arc<dyn ForgeApi>,
+        policy: Policy,
+        sampler: impl Fn() -> crate::load::Readings + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
         let capacity = config.session.queue_capacity.max(1);
         let (tx, rx) = mpsc::channel(capacity);
 
@@ -239,6 +257,8 @@ impl Dispatcher {
             accepted: Mutex::new(RecentComments::new(1024)),
             user_agents: Mutex::new(user_agents),
             tx,
+            deferred: Mutex::default(),
+            admissions: Mutex::default(),
             running: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             busy_workers: AtomicUsize::new(0),
@@ -249,13 +269,47 @@ impl Dispatcher {
         // Start the consumer before feeding persisted jobs. Recovery can exceed
         // the bounded channel capacity, so await space instead of dropping jobs.
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        tokio::spawn(scheduler_loop(inner.clone(), rx, done_tx, done_rx));
+        tokio::spawn(scheduler_loop(
+            inner.clone(),
+            rx,
+            done_tx,
+            done_rx,
+            pressure::Gate::new(sampler),
+        ));
         if config.session.recover {
             match inner.sessions.pending_jobs() {
-                Ok(jobs) if !jobs.is_empty() => {
+                Ok(mut jobs) if !jobs.is_empty() => {
+                    // A real parent update supersedes the timer, even if both
+                    // records survived a crash before the scheduler saw them.
+                    let mut updated: HashSet<_> = jobs
+                        .iter()
+                        .filter(|j| j.load_recheck.is_none())
+                        .map(Job::session_key)
+                        .collect();
+                    jobs.retain(|job| {
+                        if job.load_recheck.is_none() {
+                            return true;
+                        }
+                        if !inner
+                            .user_for(job.user_id.as_deref())
+                            .is_ok_and(|user| user.role == UserRole::Orchestrator)
+                            || !updated.insert(job.session_key())
+                        {
+                            inner.discard_recheck(job);
+                            return false;
+                        }
+                        true
+                    });
                     {
                         let mut accepted = inner.accepted.lock().expect("delivery mutex poisoned");
+                        let mut admissions = inner.admissions.lock().unwrap();
                         for job in &jobs {
+                            if job.load_recheck.is_none() {
+                                admissions
+                                    .entry(job.session_key())
+                                    .or_default()
+                                    .push_back(job.id);
+                            }
                             if let Some(key) = &job.auto_key {
                                 auto.remember(key)?;
                             } else if !is_auto_trigger(&job.message) {
@@ -381,7 +435,8 @@ impl Dispatcher {
         // run already in flight instead of starting, so say that rather than
         // claiming the agent is running.
         let key = SessionStore::key(&message, user_id.as_deref());
-        let waiting = self.inner.thread_is_busy(&key);
+        let waiting =
+            self.inner.child_dispatch(&message, user.role) || self.inner.thread_is_busy(&key);
         let configured_agent = user
             .agent
             .clone()
@@ -408,6 +463,7 @@ impl Dispatcher {
             navigator = Some(Box::new(Navigation::new(id, message.clone(), bounds)));
         }
         let mut job = Job {
+            load_recheck: None,
             navigator,
             auto_key,
             recovered_effort: None,
@@ -454,6 +510,9 @@ impl Dispatcher {
             {
                 return Ok(None);
             }
+            let mut admissions = self.inner.admissions.lock().unwrap();
+            // Recovery sorts by this timestamp, so stamp under the same lock.
+            job.created_at = Utc::now();
             let saved = self.inner.sessions.accept_job(
                 &mut job,
                 |name| {
@@ -464,10 +523,11 @@ impl Dispatcher {
                 },
                 |key| self.auto.remember(key).map(|_| ()),
             );
-            if saved.is_ok()
-                && let Some(key) = delivery
-            {
-                accepted.insert(&key);
+            if saved.is_ok() {
+                admissions.entry(key).or_default().push_back(job.id);
+                if let Some(key) = delivery {
+                    accepted.insert(&key);
+                }
             }
             saved
         };
@@ -1004,8 +1064,48 @@ fn settle_dependencies(
             continue;
         }
         blocked.remove(&key);
-        if !running.contains(&key) && queues.get(&key).is_some_and(|queue| !queue.is_empty()) {
+        if !running.contains(&key)
+            && queues.get(&key).is_some_and(|queue| !queue.is_empty())
+            && !ready.contains(&key)
+        {
             ready.push_back(key);
+        }
+    }
+}
+
+/// Buffer only acknowledgements that overtook an earlier delivery. Keep
+/// draining the bounded channel so other conversations can make progress.
+#[derive(Default)]
+struct OrderedInbox {
+    early: HashMap<Uuid, Job>,
+    next: Option<Job>,
+}
+
+impl OrderedInbox {
+    async fn recv(&mut self, inner: &Inner, rx: &mut mpsc::Receiver<Job>) -> Option<Job> {
+        loop {
+            let job = match self.next.take() {
+                Some(job) => job,
+                None => rx.recv().await?,
+            };
+            // Synthetic wakeups yield to real updates in Gate::eligibility.
+            if job.load_recheck.is_some() {
+                return Some(job);
+            }
+            let key = job.session_key();
+            let mut admissions = inner.admissions.lock().unwrap();
+            let order = admissions.get_mut(&key).expect("accepted job");
+            if order.front() != Some(&job.id) {
+                self.early.insert(job.id, job);
+                continue;
+            }
+            order.pop_front();
+            if let Some(id) = order.front() {
+                self.next = self.early.remove(id);
+            } else {
+                admissions.remove(&key);
+            }
+            return Some(job);
         }
     }
 }
@@ -1023,7 +1123,9 @@ async fn scheduler_loop(
     mut rx: mpsc::Receiver<Job>,
     done_tx: mpsc::UnboundedSender<String>,
     mut done_rx: mpsc::UnboundedReceiver<String>,
+    mut gate: pressure::Gate,
 ) {
+    let mut inbox = OrderedInbox::default();
     let concurrency = inner.config.session.workers.max(1);
     tracing::info!(concurrency, "agent worker pool started");
 
@@ -1046,7 +1148,10 @@ async fn scheduler_loop(
     let mut retry = tokio::time::interval(Duration::from_millis(100));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        // Only the pass receiving a fresh sample can launch gated jobs.
+        let mut clear = false;
         tokio::select! {
+            allowed = gate.result(), if gate.sampling() => clear = allowed,
             _ = retry.tick(), if !queues.is_empty() => {
                 let keys: Vec<_> = queues.keys()
                     .filter(|key| running.contains(*key) && !blocked.contains_key(*key))
@@ -1063,9 +1168,15 @@ async fn scheduler_loop(
                     }
                 }
             }
-            incoming = rx.recv() => {
+            incoming = inbox.recv(&inner, &mut rx) => {
                 let Some(job) = incoming else { break };
                 let key = job.session_key();
+                // A fresh update can beat the recovery producer to the channel.
+                if job.load_recheck.is_some() && (running.contains(&key) || queues.contains_key(&key)) {
+                    inner.discard_recheck(&job);
+                    inner.waiting_jobs.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
                 // Register the old PR dependency before deciding whether this
                 // job can steer or start. The issue may already have a run, in
                 // which case its queue would otherwise bypass the old PR work.
@@ -1074,7 +1185,16 @@ async fn scheduler_loop(
                     blocked.entry(key.clone()).or_default().insert(old_key);
                 }
                 let is_blocked = blocked.get(&key).is_some_and(|deps| !deps.is_empty());
-                if running.contains(&key) {
+                // A parent report already asks for a full reassessment. Drop
+                // the synthetic wakeup while preserving every real message.
+                if let Some(queue) = queues.get_mut(&key)
+                    && queue.front().is_some_and(|j| j.load_recheck.is_some())
+                {
+                    inner.discard_recheck(&queue.pop_front().unwrap());
+                    inner.waiting_jobs.fetch_sub(1, Ordering::SeqCst);
+                    // Keep the existing ready position for the replacement.
+                    queue.push_back(job);
+                } else if running.contains(&key) {
                     // The conversation is busy: try to deliver the follow-up
                     // into the live run before queueing another one.
                     // A job waiting on old PR work must not steer into the
@@ -1085,9 +1205,6 @@ async fn scheduler_loop(
                     {
                         queues.entry(key).or_default().push_back(job);
                     }
-                } else if !is_blocked && running.len() < concurrency {
-                    running.insert(key.clone());
-                    spawn_job(&inner, job, key, &done_tx);
                 } else {
                     let queue = queues.entry(key.clone()).or_default();
                     if !is_blocked && queue.is_empty() {
@@ -1098,6 +1215,14 @@ async fn scheduler_loop(
             }
             Some(key) = done_rx.recv() => {
                 running.remove(&key);
+                if let Some(check) = inner.deferred.lock().unwrap().remove(&key) {
+                    if queues.contains_key(&key) {
+                        inner.discard_recheck(&check);
+                    } else {
+                        inner.waiting_jobs.fetch_add(1, Ordering::SeqCst);
+                        queues.entry(key.clone()).or_default().push_back(check);
+                    }
+                }
                 // A PR may have been linked while its old key was busy. Only
                 // release linked work once every job under that old key has
                 // settled, then fold the old history into the issue session.
@@ -1114,12 +1239,32 @@ async fn scheduler_loop(
         // that are already running is a no-op defence: they never enter
         // `ready` while running.
         while running.len() < concurrency {
-            let Some(position) = ready
-                .iter()
-                .position(|key| !running.contains(key) && !blocked.contains_key(key))
-            else {
-                break;
-            };
+            // Older candidates awaiting a fresh sample get first claim on
+            // free slots. A confirmed hold leaves every slot available.
+            let mut free = concurrency - running.len();
+            let mut selected = None;
+            for (position, key) in ready.iter().enumerate() {
+                if running.contains(key) || blocked.contains_key(key) {
+                    continue;
+                }
+                let Some(job) = queues.get(key).and_then(|queue| queue.front()) else {
+                    continue;
+                };
+                match gate.eligibility(&inner, key, job, clear) {
+                    pressure::Eligibility::Ready => {
+                        selected = Some(position);
+                        break;
+                    }
+                    pressure::Eligibility::Held => continue,
+                    pressure::Eligibility::Sampling => {
+                        free -= 1;
+                        if free == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(position) = selected else { break };
             let key = ready.remove(position).expect("position is valid");
             let Some(mut queue) = queues.remove(&key) else {
                 continue;
@@ -1129,7 +1274,6 @@ async fn scheduler_loop(
             };
             if !queue.is_empty() {
                 queues.insert(key.clone(), queue);
-                ready.push_back(key.clone());
             }
             running.insert(key.clone());
             spawn_job(&inner, job, key, &done_tx);
@@ -1293,7 +1437,12 @@ impl Inner {
         if !self.config.reply.ack {
             return;
         }
-        let ack = if job.waiting && !is_auto_trigger(&job.message) {
+        let ack = if self
+            .user_for(job.user_id.as_deref())
+            .is_ok_and(|user| self.child_dispatch(&job.message, user.role))
+        {
+            "🤖 Waiting for host capacity and a worker.".to_owned()
+        } else if job.waiting && !is_auto_trigger(&job.message) {
             WAITING_ACK.to_owned()
         } else {
             running_headline(&job.message, &job.agent)
@@ -1469,7 +1618,7 @@ impl Inner {
     /// queue the job. An adapter with no live process
     /// returns `None`, keeping the existing "queue the next turn" behaviour.
     async fn try_merge_follow_up(&self, job: &Job) -> bool {
-        if job.navigator.is_some() {
+        if job.navigator.is_some() || job.load_recheck.is_some() {
             return false;
         }
         // Steering an existing turn cannot change its launch settings.
@@ -2254,7 +2403,12 @@ impl Inner {
             self.finish_navigation(job, agent, outcome).await;
             return;
         }
-        self.persist_outcome(key, job, agent, outcome);
+        let deferred = self.defer_for_load(job, outcome);
+        if deferred {
+            self.record_outcome(key, job, agent, outcome);
+        } else {
+            self.persist_outcome(key, job, agent, outcome);
+        }
 
         if let Some(failure) = outcome.follow_up_failure {
             let notice = match failure {
@@ -2286,7 +2440,7 @@ impl Inner {
         // cannot reply, so failures are always surfaced; otherwise the thread
         // would go silent. This mirrors `finish_no_agent`, which is likewise
         // posted unconditionally.
-        if outcome.success && !self.config.reply.result {
+        if deferred || (outcome.success && !self.config.reply.result) {
             return;
         }
 
@@ -2359,6 +2513,15 @@ impl Inner {
     }
 
     fn persist_outcome(&self, key: &str, job: &Job, agent: &str, outcome: &AgentOutcome) {
+        self.record_outcome(key, job, agent, outcome);
+        if job.navigator.is_none()
+            && let Err(error) = self.sessions.remove_job(job.pending_id())
+        {
+            tracing::warn!(%error, "failed to remove persisted job");
+        }
+    }
+
+    fn record_outcome(&self, key: &str, job: &Job, agent: &str, outcome: &AgentOutcome) {
         if !outcome.success {
             tracing::warn!(job = %job.id, agent, summary = %outcome.summary, "agent run failed");
         }
@@ -2389,11 +2552,6 @@ impl Inner {
             && let Some(workspace) = self.job_workspace(job)
         {
             self.workspaces.record_use(&workspace);
-        }
-        if job.navigator.is_none()
-            && let Err(error) = self.sessions.remove_job(job.id)
-        {
-            tracing::warn!(%error, "failed to remove persisted job");
         }
     }
 
@@ -2776,6 +2934,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher = dispatcher_for(test_config(dir.path()), dir.path());
         let job = Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3124,6 +3283,7 @@ mod tests {
         // earlier human mention with `--agent=custom` would have.
         let user = dispatcher.inner.recipient_for(&auto);
         let job = Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3154,6 +3314,7 @@ mod tests {
         removed.number = Some(2);
         let user = dispatcher.inner.recipient_for(&removed);
         let job = Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3500,6 +3661,7 @@ mod tests {
     #[test]
     fn permission_failure_is_user_facing() {
         let job = Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3883,6 +4045,7 @@ mod tests {
         assert_eq!(steering.runs(), 1);
 
         let mut settings_job = Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -4318,6 +4481,7 @@ mod tests {
     #[test]
     fn merged_notice_names_the_trigger() {
         let auto_job = |event: &str| Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -4400,6 +4564,7 @@ mod tests {
         .unwrap();
 
         let job = Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -5060,6 +5225,7 @@ mod tests {
                 }
                 for (number, agent) in [(1, "secondary"), (2, "primary")] {
                     let pending = Job {
+                        load_recheck: None,
                         navigator: None,
                         auto_key: None,
                         recovered_effort: None,
@@ -5164,6 +5330,7 @@ mod tests {
         // the shape produced before effort inheritance had a source marker.
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let seed = Job {
+            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -5899,6 +6066,7 @@ mod tests {
                 .set_user_settings("default", UserAgentSettings::default())
                 .unwrap();
             let pending = Job {
+                load_recheck: None,
                 navigator: None,
                 auto_key: None,
                 recovered_effort: None,
@@ -6565,6 +6733,12 @@ mod tests {
         )
         .unwrap();
         let mut config = test_config(root);
+        let orchestrator = mode.starts_with("hold_");
+        if orchestrator {
+            let mut lead = config.users["default"].clone();
+            lead.role = UserRole::Orchestrator;
+            config.users.insert("lead".into(), lead);
+        }
         config.policy.allow_all = true;
         config.reply.ack = true;
         config.capacity.fallback = true;
@@ -6609,9 +6783,13 @@ mod tests {
         )
         .unwrap();
         for text in ["INITIAL", "REDIRECT"] {
+            let mut message = message("o/r");
+            if orchestrator {
+                message.body = format!("@lead {text}");
+            }
             dispatcher
                 .submit(
-                    message("o/r"),
+                    message,
                     Mention {
                         ascension: None,
                         model: None,
@@ -6623,6 +6801,39 @@ mod tests {
                 )
                 .await
                 .unwrap();
+        }
+        if orchestrator {
+            let key = SessionStore::key(&message("o/r"), Some("lead"));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !sessions.get(&key).is_some_and(|s| !s.is_running())
+                    || dispatcher.capacity().busy != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let session = sessions.get(&key).unwrap();
+            assert_eq!(session.runs.len(), 1);
+            let run = &session.runs[0];
+            assert_eq!(run.success, Some(true));
+            let pending = sessions.pending_jobs().unwrap();
+            let marker = r#"{"defer":"host_load"}"#;
+            if mode == "hold_last" {
+                assert_eq!(
+                    run.summary.as_ref().unwrap(),
+                    &format!("original answer{marker}")
+                );
+                assert_eq!(pending.len(), 1);
+                assert_eq!(
+                    pending[0].load_recheck.as_ref().unwrap().checkpoint,
+                    run.job_id
+                );
+            } else {
+                assert_eq!(run.summary.as_ref().unwrap(), &format!("{marker}finished"));
+                assert!(pending.is_empty());
+            }
+            return;
         }
         wait_for_drain(&sessions).await;
         let comments = api.comments();
@@ -6707,6 +6918,14 @@ mod tests {
         }
         if mode == "after_limit" {
             assert!(!registry.is_available(name));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_only_checkpoints_a_hold_in_the_last_response() {
+        for mode in ["hold_first", "hold_last"] {
+            check_stream_dispatch("agy", mode).await;
         }
     }
 
@@ -7868,6 +8087,223 @@ echo "end:$token" >> "$AGENT_LOG"
         assert_eq!(sessions.list()[0].runs[0].context_usage, None);
     }
 
+    #[derive(Default)]
+    struct SlowChildAck {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ForgeApi for SlowChildAck {
+        async fn post_comment(&self, _: &Url, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn reply_tracked(&self, message: &ForgeMessage, _: &str) -> Result<Option<String>> {
+            if message.author == "lead" {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Ok(None)
+        }
+    }
+
+    async fn submit_child(dispatcher: &Dispatcher, number: u64, token: &str) {
+        let mut message = message_at("o/r", number);
+        message.author = "lead".into();
+        message.body = format!("@agent --agent=gate {token}");
+        let (mention, agent) = dispatcher.route(&message).unwrap().unwrap();
+        dispatcher.submit(message, mention, &agent).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pressure_recovery_precedes_backlog() {
+        check_pressure_order(false).await;
+    }
+
+    #[tokio::test]
+    async fn pressure_preserves_order_during_slow_ack() {
+        check_pressure_order(true).await;
+    }
+
+    async fn check_pressure_order(delay_ack: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, log, release) = gated_config(dir.path(), 1);
+        config.reply.ack = delay_ack;
+        let mut lead = config.users["default"].clone();
+        lead.role = UserRole::Orchestrator;
+        config.users.insert("lead".into(), lead);
+        let config = Arc::new(config);
+        let api = Arc::new(SlowChildAck::default());
+        let samples = Arc::new(AtomicUsize::new(0));
+        let calls = samples.clone();
+        let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+        let dispatcher = Dispatcher::with_sampler(
+            config.clone(),
+            isolated_registry(&config, &["gate"]),
+            sessions.clone(),
+            api.clone(),
+            Policy::new(&config.policy),
+            move || crate::load::Readings {
+                cpu_busy: Some(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    98.
+                } else {
+                    1.
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        if delay_ack {
+            let d = dispatcher.clone();
+            let child = tokio::spawn(async move { submit_child(&d, 1, "TOKEN_A").await });
+            api.started.notified().await;
+            submit_token(&dispatcher, "o/r", 1, "TOKEN_B").await;
+            submit_token(&dispatcher, "o/r", 9, "TOKEN_X").await;
+            wait_for_started(&log, 1).await;
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "start:TOKEN_X\n");
+            assert_eq!(dispatcher.capacity().queued, 2);
+            for job in sessions
+                .pending_jobs()
+                .unwrap()
+                .iter()
+                .filter(|j| j.message.number == Some(1))
+            {
+                assert!(!dispatcher.inner.job_workspace(job).unwrap().exists());
+            }
+            api.release.notify_one();
+            child.await.unwrap();
+            release_token(&release, "TOKEN_X");
+            // With one slot, this unrelated start confirms the scheduler
+            // consumed the hold before we advance its retry clock.
+            submit_token(&dispatcher, "o/r", 10, "TOKEN_Y").await;
+            wait_for_log(&log, "start:TOKEN_Y").await;
+            assert_eq!(samples.load(Ordering::SeqCst), 1);
+            assert_eq!(dispatcher.capacity().queued, 2);
+        } else {
+            submit_child(&dispatcher, 1, "TOKEN_A").await;
+            wait_for_counter(&samples, 1).await;
+            submit_token(&dispatcher, "o/r", 9, "TOKEN_X").await;
+            wait_for_log(&log, "start:TOKEN_X").await;
+            for (number, token) in [
+                (2, "TOKEN_B"),
+                (3, "TOKEN_C"),
+                (4, "TOKEN_D"),
+                (5, "TOKEN_E"),
+            ] {
+                submit_token(&dispatcher, "o/r", number, token).await;
+            }
+        }
+        for token in ["TOKEN_A", "TOKEN_B", "TOKEN_C", "TOKEN_D", "TOKEN_E"] {
+            release_token(&release, token);
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::time::resume();
+        release_token(&release, if delay_ack { "TOKEN_Y" } else { "TOKEN_X" });
+        wait_for_drain(&sessions).await;
+        let contents = std::fs::read_to_string(&log).unwrap();
+        let starts: Vec<_> = contents
+            .lines()
+            .filter_map(|line| line.strip_prefix("start:TOKEN_"))
+            .collect();
+        if delay_ack {
+            assert_eq!(starts, ["X", "Y", "A", "B"]);
+        } else {
+            assert_eq!(starts, ["X", "A", "B", "C", "D", "E"]);
+        }
+        assert_eq!(samples.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn pressure_holds_immediate_and_queued_children_before_checkout() {
+        for occupied in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut config, log, release) = gated_config(dir.path(), 2);
+            config.reply.ack = true;
+            let mut lead = config.users["default"].clone();
+            lead.role = UserRole::Orchestrator;
+            config.users.insert("lead".into(), lead);
+            let config = Arc::new(config);
+            let api = Arc::new(EditableApi::default());
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let samples = Arc::new(AtomicUsize::new(0));
+            let calls = samples.clone();
+            let dispatcher = Dispatcher::with_sampler(
+                config.clone(),
+                isolated_registry(&config, &["gate"]),
+                sessions.clone(),
+                api.clone(),
+                Policy::new(&config.policy),
+                move || crate::load::Readings {
+                    cpu_busy: Some(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        91.
+                    } else {
+                        2.
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if occupied {
+                submit_token(&dispatcher, "o/r", 10, "TOKEN_X").await;
+                submit_token(&dispatcher, "o/r", 11, "TOKEN_Y").await;
+                wait_for_started(&log, 2).await;
+            }
+            let offset = api.comments().len();
+            for (number, token) in [(1, "TOKEN_A"), (2, "TOKEN_B")] {
+                submit_child(&dispatcher, number, token).await;
+            }
+            submit_token(&dispatcher, "o/r", 1, "TOKEN_C").await;
+            if occupied {
+                assert_eq!(samples.load(Ordering::SeqCst), 0);
+                release_token(&release, "TOKEN_X");
+                release_token(&release, "TOKEN_Y");
+            }
+            wait_for_counter(&samples, 1).await;
+            wait_for_capacity(&dispatcher, |c| c.busy == 0 && c.queued == 3).await;
+            submit_token(&dispatcher, "o/r", 3, "TOKEN_D").await;
+            wait_for_log(&log, "start:TOKEN_D").await;
+            release_token(&release, "TOKEN_D");
+            wait_for_capacity(&dispatcher, |c| c.busy == 0 && c.queued == 3).await;
+            for job in sessions.pending_jobs().unwrap() {
+                assert!(!dispatcher.inner.job_workspace(&job).unwrap().exists());
+            }
+            for comment in &api.comments()[offset..offset + 2] {
+                assert!(comment.contains("Waiting for host capacity"), "{comment}");
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(16)).await;
+            tokio::time::resume();
+            wait_for_log(&log, "start:TOKEN_A").await;
+            wait_for_log(&log, "start:TOKEN_B").await;
+            assert_eq!(samples.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                dispatcher.capacity(),
+                Capacity {
+                    workers: 2,
+                    busy: 2,
+                    queued: 1
+                }
+            );
+            for comment in &api.comments()[offset..offset + 2] {
+                assert!(comment.contains("On it"), "{comment}");
+            }
+            release_token(&release, "TOKEN_A");
+            release_token(&release, "TOKEN_B");
+            release_token(&release, "TOKEN_C");
+            wait_for_drain(&sessions).await;
+            let contents = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                contents.find("end:TOKEN_A").unwrap() < contents.find("start:TOKEN_C").unwrap()
+            );
+            for token in ["TOKEN_A", "TOKEN_B", "TOKEN_C"] {
+                assert_eq!(contents.matches(&format!("start:{token}")).count(), 1);
+            }
+        }
+    }
+
     /// Comments on different issues must not be serialized behind each other
     /// (issue #35).
     #[tokio::test]
@@ -8618,6 +9054,7 @@ echo "end:$token" >> "$AGENT_LOG"
 
         for (number, token) in [(1, "TOKEN_A"), (2, "TOKEN_B"), (3, "TOKEN_C")] {
             let job = Job {
+                load_recheck: None,
                 navigator: None,
                 auto_key: Some(format!("ci:o/r:88:{number}")),
                 recovered_effort: None,
@@ -9210,6 +9647,7 @@ echo "end:$token" >> "$AGENT_LOG"
         // restart with a job still in flight would.
         for (index, token) in ["TOKEN_A", "TOKEN_B"].into_iter().enumerate() {
             let mut job = Job {
+                load_recheck: None,
                 navigator: None,
                 auto_key: None,
                 recovered_effort: None,
@@ -9394,6 +9832,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 created_at: Utc::now(),
                 status_comment: None,
                 waiting: true,
+                load_recheck: None,
                 navigator: None,
                 auto_key: None,
                 recovered_effort: None,

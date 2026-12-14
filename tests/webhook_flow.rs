@@ -65,6 +65,20 @@ fn harness_with_api(
     configure: impl FnOnce(&mut Config),
     api: Arc<dyn forge_bot::forge_api::ForgeApi>,
 ) -> Harness {
+    harness_with_sampler(dir, configure, api, || forge_bot::load::Readings {
+        cpu_busy: Some(10.),
+        memory_available: Some(80.),
+        io_some_avg10: Some(0.),
+    })
+}
+
+#[allow(clippy::field_reassign_with_default)]
+fn harness_with_sampler(
+    dir: &std::path::Path,
+    configure: impl FnOnce(&mut Config),
+    api: Arc<dyn forge_bot::forge_api::ForgeApi>,
+    sampler: impl Fn() -> forge_bot::load::Readings + Send + Sync + 'static,
+) -> Harness {
     let mut config = Config::default();
     config.bind = "127.0.0.1:0".into();
     config.auth = true;
@@ -127,12 +141,13 @@ fn harness_with_api(
     let policy = forge_bot::build_policy(&config);
     let sessions = Arc::new(SessionStore::open(dir).unwrap());
     let agents = Arc::new(fixtures::registry(&config));
-    let dispatcher = Dispatcher::new(
+    let dispatcher = Dispatcher::with_sampler(
         config.clone(),
         agents.clone(),
         sessions.clone(),
         api,
         policy,
+        sampler,
     )
     .unwrap();
 
@@ -883,6 +898,158 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
     }
 }
 
+#[test]
+fn orchestrator_resumes_after_pressure_or_coalesces_a_parent_report() {
+    struct DelayedAck;
+    #[async_trait::async_trait]
+    impl forge_bot::forge_api::ForgeApi for DelayedAck {
+        async fn post_comment(&self, _: &url::Url, _: &str) -> forge_bot::error::Result<()> {
+            Ok(())
+        }
+
+        async fn reply_tracked(
+            &self,
+            message: &forge_bot::forge::ForgeMessage,
+            _: &str,
+        ) -> forge_bot::error::Result<Option<String>> {
+            if message.comment_id == Some(78) {
+                // Load clears before this update reaches the scheduler.
+                tokio::time::sleep(Duration::from_secs(45)).await;
+            }
+            Ok(None)
+        }
+    }
+
+    for (restart, report) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (sampled, mut samples) = tokio::sync::mpsc::unbounded_channel();
+        let start = || {
+            let sampled = sampled.clone();
+            let closed = dir.path().join("closed");
+            harness_with_sampler(
+                dir.path(),
+                |config| {
+                    config.reply.ack = report;
+                    let mut lead = config.users["default"].clone();
+                    lead.role = UserRole::Orchestrator;
+                    config.users.insert("lead-bot".into(), lead);
+                    let agent = config.agents.overrides.get_mut("custom").unwrap();
+                    agent.command = Some("sh".into());
+                    agent.args = Some(vec!["-ec".into(), r#"
+                    prompt=$(cat)
+                    echo "$prompt" | grep -q 'forge-bot load --json'
+                    echo "$prompt" | grep -q '@shylock-bot --ascension=+1'
+                    echo run >> "$STATE/runs"
+                    if [ ! -f "$STATE/closed" ]; then
+                        echo '{"defer":"host_load"}'
+                    else
+                        echo "$prompt" | grep -Eq 'Resume after a host load hold|new parent report'
+                        echo "$prompt" | grep -q 'Skip closed or already dispatched children'
+                        for child in 2 3; do
+                            grep -qx "$child" "$STATE/closed" || echo "$child" >> "$STATE/dispatched"
+                        done
+                        echo done
+                    fi
+                "#.into()]);
+                    agent
+                        .env
+                        .insert("STATE".into(), dir.path().display().to_string());
+                },
+                Arc::new(DelayedAck),
+                move || {
+                    let busy = !closed.exists();
+                    sampled.send(busy).unwrap();
+                    forge_bot::load::Readings {
+                        cpu_busy: Some(if busy { 95. } else { 5. }),
+                        ..Default::default()
+                    }
+                },
+            )
+        };
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let mut rt = runtime();
+        let mut harness = rt.block_on(async {
+            let h = start();
+            let payload = PAYLOAD.replace(
+                "@shylock-bot --agent=custom please do the thing",
+                "@lead-bot --ascension=+1 coordinate",
+            );
+            assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while h.dispatcher.capacity().busy != 0
+                    || !h
+                        .sessions
+                        .pending_jobs()
+                        .unwrap()
+                        .iter()
+                        .any(|j| j.load_recheck.is_some())
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            h
+        });
+        if restart {
+            drop(harness);
+            drop(rt);
+            rt = runtime();
+            harness = rt.block_on(async { start() });
+        }
+        rt.block_on(async {
+            tokio::time::pause();
+            // Paused time advances to each retry. Synchronize on the sampler
+            // because the blocking thread runs independently of Tokio time.
+            for _ in 0..2 {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(60), samples.recv())
+                        .await
+                        .unwrap(),
+                    Some(true)
+                );
+                assert_eq!(harness.dispatcher.capacity().busy, 0);
+                assert_eq!(harness.sessions.pending_jobs().unwrap().len(), 1);
+                assert!(!dir.path().join("dispatched").exists());
+            }
+            std::fs::write(dir.path().join("closed"), "2\n").unwrap();
+            if report {
+                let payload = PAYLOAD
+                    .replace(
+                        "@shylock-bot --agent=custom please do the thing",
+                        "@lead-bot new parent report",
+                    )
+                    .replace("77", "78");
+                assert_eq!(accepted(&harness.app, "issue_comment", &payload).await, 1);
+                assert!(samples.try_recv().is_err());
+            } else {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(60), samples.recv())
+                        .await
+                        .unwrap(),
+                    Some(false)
+                );
+            }
+            tokio::time::resume();
+            wait_for_jobs(&harness.sessions).await;
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("runs")).unwrap(),
+                "run\nrun\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("dispatched")).unwrap(),
+                "3\n"
+            );
+            assert_eq!(harness.dispatcher.capacity().queued, 0);
+        });
+    }
+}
+
 #[tokio::test]
 async fn explicit_users_route_by_login() {
     let dir = tempfile::tempdir().unwrap();
@@ -1550,6 +1717,9 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
         "linked child issues",
         "explicit dependencies",
         "Dispatch only ready tasks",
+        "forge-bot load --json",
+        "host_load",
+        "Skip closed or already dispatched children",
         "mentioning only @{default}",
         "create refinement issues",
         "original acceptance checks",
@@ -3448,6 +3618,7 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
         );
     });
     let mut job = Job {
+        load_recheck: None,
         navigator: None,
         auto_key: None,
         recovered_effort: None,
