@@ -349,8 +349,13 @@ create and list issues and comment on issues and PRs, and access to public
 sources for research. Each round uses four fresh issues in order for project
 status, user feedback on comparable products, expert research and a safe
 product exercise. Forge-bot publishes findings on each issue and links
-progress and recommendations on the parent. The orchestrator can use those
-recommendations to plan implementation.
+progress and recommendations on the parent. After the final summary, Navigator posts
+one separate handoff on the original issue or PR. Long or multi-task work
+goes to the orchestrator, a change needing design or validation planning
+goes to the planner, and a straightforward change goes to the default agent.
+Missing roles fall back from orchestrator to planner to default, with the
+first user ID in the selected role receiving the request. Research-only
+requests and satisfied goals end with the summary.
 
 Only leading options count. Combine round bounds with `--agent`, `--model`,
 `--ascension` and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
@@ -361,7 +366,9 @@ four must return `enough` after the minimum or explicitly choose `continue`.
 An early `enough` starts another round until the minimum is met. Cancellation,
 failed runs, malformed results and uncertain issue creation halt the sequence.
 With session recovery enabled, forge-bot checks the saved marker before
-resuming an interrupted creation. Check the parent and existing children
+resuming an interrupted creation or handoff. If a handoff cannot be
+confirmed, recovery checks Navigator’s own comments before retrying.
+Check the parent and existing children
 before starting a new sequence with a new comment.
 
 When the default agent submits or updates a PR, its prompt asks it to post a

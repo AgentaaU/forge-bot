@@ -71,6 +71,16 @@ impl UserRuntime {
     }
 }
 
+/// Work left after a Navigator round.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum NavigationScope {
+    Orchestrator,
+    Planner,
+    Default,
+    None,
+}
+
 /// The resolved identity set for a running bot.
 #[derive(Debug, Clone)]
 pub struct Identities {
@@ -94,6 +104,21 @@ impl Identities {
             .iter()
             .find(|user| user.role == UserRole::Default)
             .expect("resolution guarantees exactly one default user")
+    }
+
+    pub(crate) fn navigator_target(&self, scope: NavigationScope) -> Option<&UserRuntime> {
+        let roles: &[UserRole] = match scope {
+            NavigationScope::Orchestrator => &[UserRole::Orchestrator, UserRole::Planner],
+            NavigationScope::Planner => &[UserRole::Planner],
+            NavigationScope::Default => &[],
+            NavigationScope::None => return None,
+        };
+        Some(
+            roles
+                .iter()
+                .find_map(|role| self.users.iter().find(|user| user.role == *role))
+                .unwrap_or_else(|| self.default_user()),
+        )
     }
 
     /// Select one reviewer in stable configuration order, excluding the submitter.
@@ -289,6 +314,33 @@ mod tests {
 
     fn names() -> Vec<String> {
         vec!["codex".into(), "pi-rpc".into()]
+    }
+
+    #[test]
+    fn navigator_prefers_role_then_user_id_and_falls_back_to_default_login() {
+        use NavigationScope::*;
+        let mut config = config_with_users(&[
+            ("worker", UserRole::Default, "agent"),
+            ("plan", UserRole::Planner, "agent"),
+            ("lead-z", UserRole::Orchestrator, "agent"),
+            ("lead-a", UserRole::Orchestrator, "agent"),
+        ]);
+        for (lead, plan) in [
+            ("lead-a", "plan"),
+            ("plan", "plan"),
+            ("shylock-bot", "shylock-bot"),
+        ] {
+            let ids = Identities::resolve(&config, &names()).unwrap();
+            assert_eq!(ids.navigator_target(Orchestrator).unwrap().login, lead);
+            assert_eq!(ids.navigator_target(Planner).unwrap().login, plan);
+            assert_eq!(ids.navigator_target(Default).unwrap().login, "shylock-bot");
+            assert!(ids.navigator_target(None).is_none());
+            config.users.remove("lead-a");
+            config.users.remove("lead-z");
+            if lead == "plan" {
+                config.users.remove("plan");
+            }
+        }
     }
 
     #[test]

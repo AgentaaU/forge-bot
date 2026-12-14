@@ -2,6 +2,7 @@
 //! cursor without a gap between removing one job and persisting the next.
 use super::*;
 use crate::agent::NavigatorContext;
+use crate::identity::NavigationScope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -28,6 +29,7 @@ enum Phase {
     // Write-ahead checkpoints. On recovery only this destination is uncertain.
     PostingChild(Report),
     PostingParent(Report),
+    PostingHandoff { body: String, reason: String },
     Stopped(String),
 }
 
@@ -46,12 +48,15 @@ struct Report {
     limitations: String,
     next_action: String,
     decision: Option<Decision>,
+    // Older checkpoints have no scope and must not dispatch work.
+    scope: Option<NavigationScope>,
 }
 
 impl Report {
     fn parse(text: &str, step: u8) -> Option<Self> {
         let report: Self = serde_json::from_str(text).ok()?;
         if report.decision.is_some() != (step == 4)
+            || report.scope.is_some() != (step == 4)
             || [
                 &report.findings,
                 &report.evidence,
@@ -129,12 +134,14 @@ impl Navigation {
         store: &SessionStore,
         api: &dyn ForgeApi,
         login: &str,
+        identities: &Identities,
     ) -> Result<()> {
         let nav = job.navigator.as_ref().unwrap();
         let (report, recover_child, recover_parent) = match &nav.phase {
             Phase::Publishing(report) => (report.clone(), false, false),
             Phase::PostingChild(report) => (report.clone(), true, false),
             Phase::PostingParent(report) => (report.clone(), false, true),
+            Phase::PostingHandoff { .. } => return Self::post_handoff(job, api, login, true).await,
             _ => return Ok(()),
         };
         let label = nav.label();
@@ -177,8 +184,9 @@ impl Navigation {
             truncate(&report.next_action, 500)
         );
         let mut progress = format!("[{label}]({}) complete. {compact}", child.location);
+        let mut links = String::new();
         if let Some(reason) = reason {
-            let links = nav
+            links = nav
                 .issues
                 .iter()
                 .rev()
@@ -205,6 +213,39 @@ impl Navigation {
         }
         nav.recent.push_back(compact);
         if let Some(reason) = reason {
+            if let Some(target) = report
+                .scope
+                .and_then(|scope| identities.navigator_target(scope))
+            {
+                let action = match target.role {
+                    UserRole::Orchestrator => {
+                        "Coordinate the remaining work and track it through validation"
+                    }
+                    UserRole::Planner => {
+                        "Plan the change and validation, then hand off implementation"
+                    }
+                    UserRole::Default => "Implement and validate the change",
+                    _ => unreachable!("invalid Navigator target"),
+                };
+                let offset = job
+                    .mention
+                    .ascension
+                    .map(|n| format!(" --ascension={n:+}"))
+                    .unwrap_or_default();
+                let body = format!(
+                    "{}{offset} {action} for the [original goal]({}). See final round reports {links}.\n\nNext action: {}\n\n{}",
+                    target.trigger(),
+                    nav.parent.location,
+                    report.next_action,
+                    nav.report_marker("handoff")
+                );
+                nav.phase = Phase::PostingHandoff {
+                    body,
+                    reason: reason.into(),
+                };
+                store.save_job(job)?;
+                return Self::post_handoff(job, api, login, false).await;
+            }
             nav.phase = Phase::Stopped(reason.into());
             return Ok(());
         }
@@ -218,6 +259,26 @@ impl Navigation {
             nav.step += 1;
         }
         nav.phase = Phase::Prepare;
+        Ok(())
+    }
+
+    async fn post_handoff(
+        job: &mut Job,
+        api: &dyn ForgeApi,
+        login: &str,
+        recovering: bool,
+    ) -> Result<()> {
+        let nav = job.navigator.as_mut().unwrap();
+        if let Phase::PostingHandoff { body, reason } = &nav.phase {
+            if !recovering
+                || !api
+                    .has_issue_comment(&nav.parent, login, &nav.report_marker("handoff"))
+                    .await?
+            {
+                api.post_issue_comment(&nav.parent, body).await?;
+            }
+            nav.phase = Phase::Stopped(reason.clone());
+        }
         Ok(())
     }
 
@@ -288,8 +349,8 @@ impl Inner {
             let mut failed = outcome.clone();
             let reason = if outcome.success {
                 failed.success = false;
-                failed.summary = "Invalid Navigator result or missing decision".into();
-                "Invalid Navigator result or missing decision"
+                failed.summary = "Invalid Navigator result or missing decision or scope".into();
+                "Invalid Navigator result or missing decision or scope"
             } else {
                 "Agent failed. Check run history and permissions"
             };
@@ -316,6 +377,16 @@ impl Inner {
     pub(super) async fn drive_navigation(&self, mut job: Job) {
         if let Err(error) = self.advance_navigation(&mut job).await {
             tracing::warn!(%error,job=%job.id,"Navigator halted");
+            let nav = job.navigator.as_ref().unwrap();
+            if matches!(nav.phase, Phase::PostingHandoff { .. }) {
+                // Preserve the checkpoint for author-verified recovery on restart.
+                self.reply(
+                    &nav.parent,
+                    "Could not confirm Navigator handoff. Check forge access and comments before retrying.",
+                    job.user_id.as_deref(),
+                ).await;
+                return;
+            }
             let reason = if error.is_permission_denied() {
                 "Forge permission denied. Check issue and comment access"
             } else if matches!(job.navigator.as_ref().unwrap().phase, Phase::Creating) {
@@ -330,7 +401,14 @@ impl Inner {
     async fn advance_navigation(&self, job: &mut Job) -> Result<()> {
         let user = self.user_for(job.user_id.as_deref())?;
         let api = self.api_for(job.user_id.as_deref());
-        Navigation::publish(job, &self.sessions, api.as_ref(), &user.login).await?;
+        Navigation::publish(
+            job,
+            &self.sessions,
+            api.as_ref(),
+            &user.login,
+            &self.identities,
+        )
+        .await?;
         let nav = job.navigator.as_mut().unwrap();
         if let Phase::Stopped(_) = nav.phase {
             let id = nav.id;
@@ -442,6 +520,14 @@ mod tests {
         let valid = r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d"}"#;
         assert!(Report::parse(valid, 1).is_some());
         assert!(Report::parse(valid, 4).is_none());
+        let old = valid.replace('}', r#","decision":"enough"}"#);
+        assert!(serde_json::from_str::<Report>(&old).is_ok());
+        assert!(Report::parse(&old, 4).is_none());
+        for scope in ["orchestrator", "planner", "default", "none", "unknown"] {
+            let input = old.replace('}', &format!(r#","scope":"{scope}"}}"#));
+            assert_eq!(Report::parse(&input, 4).is_some(), scope != "unknown");
+            assert!(Report::parse(&input, 3).is_none());
+        }
         for invalid in [
             valid.replace("\"b\"", "\" \""),
             valid.replace("\"c\"", "\"@nav\""),

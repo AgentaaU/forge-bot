@@ -4888,6 +4888,21 @@ fn navigator_harness(
                     token: Some("nav-token".into()),
                 },
             );
+            if matches!(mode, "planner" | "orchestrator" | "fallback") {
+                add_planner(config, "plan-bot");
+                if mode != "fallback" {
+                    add_planner(config, "lead-bot");
+                    config.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
+                }
+            }
+            for (id, user) in &mut config.users {
+                if id != "nav" {
+                    user.agent_model = Some("recipient".into());
+                    if id != "default" {
+                        user.token = Some("worker-token".into());
+                    }
+                }
+            }
             let agent = config.agents.overrides.get_mut("custom").unwrap();
             agent.command = Some("sh".into());
             agent.env.insert("TRACE".into(), dir.display().to_string());
@@ -4896,15 +4911,21 @@ fn navigator_harness(
             set -eu
             n=$FORGE_BOT_ISSUE_NUMBER
             cat > "$TRACE/$n"
-            echo "$n $FORGEJO_TOKEN $* $FIXTURE_HOST_USER $FIXTURE_CONVERSATION" >> "$TRACE/sequence"
+            echo "$n ${FORGEJO_TOKEN:-no-token} $* $FIXTURE_HOST_USER $FIXTURE_CONVERSATION" >> "$TRACE/sequence"
             case $MODE in
                 cancel) exec sleep 30;;
                 fail) exit 1;;
             esac
             decision=''
             if [ $((n % 4)) = 0 ] && [ "$MODE" != missing ]; then
+                scope=default
+                case $MODE in
+                    planner|orchestrator|none|invalid) scope=$MODE;;
+                    fallback|bare) scope=orchestrator;;
+                esac
                 decision=',"decision":"enough"'
                 if [ "$MODE" = continue ] && [ "$n" = 104 ]; then decision=',"decision":"continue"'; fi
+                decision=$decision',"scope":"'$scope'"'
             fi
             printf '{"findings":"finding %s","next_action":"try %s","evidence":"source","limitations":"small sample"%s}' "$n" "$n" "$decision"
         "#.into(),"script".into()]);
@@ -4927,6 +4948,9 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
         ("--min_round=2", "enough", 8, "decided enough"),
         ("", "enough", 4, "decided enough"),
         ("", "continue", 8, "decided enough"),
+        ("--max_round=1", "continue", 4, "maximum rounds reached"),
+        ("", "none", 4, "decided enough"),
+        ("", "invalid", 4, "Invalid Navigator result"),
         ("", "missing", 4, "missing decision"),
         ("", "fail", 1, "Agent failed"),
     ] {
@@ -4970,11 +4994,23 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
             assert_eq!(session.runs.len(), 1);
             assert_eq!(
                 session.runs[0].success,
-                Some(i + 1 != count || !matches!(mode, "fail" | "missing"))
+                Some(i + 1 != count || !matches!(mode, "fail" | "missing" | "invalid"))
             );
         }
         let comments = api.comments();
-        assert!(comments.iter().all(|(_, text)| !text.contains('@')));
+        let dispatch = matches!(mode, "enough" | "continue");
+        assert!(
+            comments[..comments.len() - usize::from(dispatch)]
+                .iter()
+                .all(|(_, text)| !text.contains('@'))
+        );
+        if dispatch {
+            let (url, body) = comments.last().unwrap();
+            assert!(url.path().ends_with("/issues/1"));
+            assert!(body.starts_with("@shylock-bot --ascension=-2 Implement"));
+            assert!(body.contains(&format!("try {}", 100 + count)));
+            assert!(body.contains(&format!("#{}", 100 + count)));
+        }
         assert!(
             comments
                 .iter()
@@ -5004,6 +5040,59 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
+    for (mode, login, id, action) in [
+        ("orchestrator", "lead-bot", "lead-bot", "Coordinate"),
+        ("planner", "plan-bot", "plan-bot", "Plan"),
+        ("enough", "shylock-bot", "default", "Implement"),
+        ("fallback", "plan-bot", "plan-bot", "Plan"),
+        ("bare", "shylock-bot", "default", "Implement"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let h = navigator_harness(dir.path(), api.clone(), mode);
+        let mut event: Value =
+            serde_json::from_str(&nav_payload("--ascension=+1").replace("/issues/", "/pulls/"))
+                .unwrap();
+        event["issue"]["pull_request"] = json!({"url":"x"});
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &event.to_string()).await,
+            1
+        );
+        wait_for_jobs(&h.sessions).await;
+        let comments = api.comments();
+        assert_eq!(comments.len(), 9);
+        assert!(comments[..8].iter().all(|(_, body)| !body.contains('@')));
+        let (url, body) = &comments[8];
+        assert!(url.path().ends_with("/pulls/1"));
+        assert!(body.starts_with(&format!("@{login} --ascension=+1 {action}")));
+        assert_eq!(body.matches('@').count(), 1);
+        assert!(body.contains("/pulls/1#issuecomment-77"));
+        assert!(body.contains("#101, #102, #103, #104"));
+        event["comment"]["body"] = json!(body);
+        event["comment"]["id"] = json!(78);
+        event["comment"]["html_url"] = json!(url.as_str().replace("comment-77", "comment-78"));
+        event["comment"]["user"]["login"] = json!("nav");
+        event["sender"]["login"] = json!("nav");
+        for expected in [1, 0] {
+            assert_eq!(
+                accepted(&h.app, "issue_comment", &event.to_string()).await,
+                expected
+            );
+        }
+        wait_for_jobs(&h.sessions).await;
+        let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+        assert_eq!(trace.lines().count(), 5);
+        let worker = trace.lines().last().unwrap();
+        assert!(worker.contains(" --model recipient "), "{worker}");
+        assert!(worker.contains(&format!("user:{id}:forgejo:")));
+        let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
+        assert!(!prompt.contains("@nav"));
+        assert_eq!(api.issues().len(), 4);
     }
 }
 
@@ -5040,6 +5129,7 @@ async fn navigator_invalid_bounds_are_reported_once_and_cancel_halts() {
     );
     wait_for_jobs(&h.sessions).await;
     assert_eq!(api.issues().len(), 1);
+    assert!(api.comments().iter().all(|(_, body)| !body.contains('@')));
     assert!(
         api.comments()
             .iter()
@@ -5180,7 +5270,13 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
             );
             continue;
         }
-        assert_eq!(writes.len(), 12, "{mode}: {writes:?}");
+        assert_eq!(writes.len(), 13, "{mode}: {writes:?}");
+        assert!(
+            writes[12].3["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("@shylock-bot ")
+        );
         for (i, group) in writes.as_chunks::<3>().0.iter().enumerate() {
             let issues = "/api/v1/repos/shylock/forge-bot/issues";
             assert_eq!(group[0].1, issues);
@@ -5212,7 +5308,7 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
 
     // Capture the durable job while the server has the comment but the
     // dispatcher hasn't received its response. Restore both sides of that
-    // boundary for the final child report and the parent stop summary.
+    // boundary for the final child report, parent summary and handoff.
     let dir = tempfile::tempdir().unwrap();
     let current = Arc::new(Mutex::new(SessionStore::open(dir.path()).unwrap()));
     let store = current.clone();
@@ -5225,11 +5321,20 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
         let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         async move { Json(json!({"number": n})) }
     });
+    let fail_handoff = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail = fail_handoff.clone();
     let publish = post(move |Path(number): Path<u64>, Json(data): Json<Value>| {
         let job = store.lock().unwrap().pending_jobs().unwrap().pop().unwrap();
         let body = data["body"].as_str().unwrap().to_owned();
+        let ambiguous = body.contains(":handoff -->") && fail.load(Ordering::SeqCst);
         accepted_posts.lock().unwrap().push((number, body, job));
-        async { Json(json!({})) }
+        async move {
+            if ambiguous {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::OK
+            }
+        }
     });
     // Forgejo returns every comment on this endpoint, ignoring any page
     // parameter. Even a missing report has a nonempty list with a copied marker.
@@ -5267,10 +5372,11 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
     assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
     wait_for_jobs(&h.sessions).await;
     let original = posts.lock().unwrap().clone();
-    assert_eq!(original.len(), 8);
+    assert_eq!(original.len(), 9);
     assert!(original[6].1.contains(":1:4:child -->"));
     assert!(original[7].1.contains(":1:4:parent -->"));
-    for index in [6, 7] {
+    assert!(original[8].1.contains(":1:4:handoff -->"));
+    for index in [6, 7, 8] {
         *copied.lock().unwrap() = original[index].1.clone();
         for accepted_by_forge in [true, false] {
             let resume = tempfile::tempdir().unwrap();
@@ -5289,13 +5395,42 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
             assert_eq!(reads.load(Ordering::SeqCst), 1);
             assert!(restarted.sessions.list().is_empty());
             assert_eq!(next.load(std::sync::atomic::Ordering::SeqCst), 105);
+            assert_eq!(
+                accepted(&restarted.app, "issue_comment", &nav_payload("")).await,
+                0
+            );
             let actual = posts.lock().unwrap();
-            assert_eq!(actual.len(), 8);
+            assert_eq!(actual.len(), 9);
             for ((number, body, _), (expected, report, _)) in actual.iter().zip(&original) {
                 assert_eq!((number, body), (expected, report));
             }
         }
     }
+    // Simulate a proxy error after acceptance. The dispatcher must leave
+    // the checkpoint intact and report the uncertainty without another POST.
+    let resume = tempfile::tempdir().unwrap();
+    *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
+    current.lock().unwrap().save_job(&original[8].2).unwrap();
+    *posts.lock().unwrap() = original[..8].to_vec();
+    fail_handoff.store(true, Ordering::SeqCst);
+    let failed = navigator_harness(resume.path(), api.clone(), "enough");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while posts.lock().unwrap().len() < 10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        posts.lock().unwrap()[9]
+            .1
+            .contains("Could not confirm Navigator handoff")
+    );
+    assert_eq!(failed.sessions.pending_jobs().unwrap().len(), 1);
+    let restarted = navigator_harness(resume.path(), api, "enough");
+    wait_for_jobs(&restarted.sessions).await;
+    assert_eq!(posts.lock().unwrap().len(), 10);
+    assert_eq!(next.load(Ordering::SeqCst), 105);
     server.abort();
 }
 

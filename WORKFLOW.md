@@ -19,8 +19,8 @@ decision you need help with.
 ```
 
 The tree shows how a goal breaks down. **You choose where to start.**
-Navigator publishes recommendations. A separate mention starts work on a
-recommendation. The orchestrator dispatches ready tasks directly to the
+Navigator automatically hands off actionable recommendations. The
+orchestrator dispatches ready tasks directly to the
 default agent, even when a planner is configured.
 
 The examples use the [sample account names](README.md#agent-users). Exactly
@@ -138,9 +138,20 @@ successive runs, each on a fresh linked issue.
 
 Navigator returns findings, evidence, limitations and a next action.
 Forge-bot publishes the full report on each child and links a summary on
-the parent. These issues record research. To act on the findings, mention
-the orchestrator on the parent for a coordinated effort, or send a single
-task to the planner or default agent.
+the parent. After the last summary, Navigator posts a separate top-level
+comment on the original issue or PR linking the goal and final reports.
+It mentions one agent, choosing the first account in user ID order for
+the first available role in the appropriate row.
+
+| Remaining work | Role preference |
+| --- | --- |
+| Long or multi-task effort | Orchestrator → planner → default |
+| One change needing design or validation planning | Planner → default |
+| Straightforward change | Default |
+| Goal satisfied or research only | No handoff |
+
+The recipient uses its own agent and model settings and inherits the signed
+Ascension offset. It reports results without calling Navigator back.
 
 Place round options before the request. Without a maximum, step four can
 stop with `enough` once `--min_round` is met (default one), or choose

@@ -38,6 +38,10 @@ fn append_review_feedback(prompt: &mut String, context: &AgentContext) {
 }
 
 fn append_reply_guidance(prompt: &mut String, context: &AgentContext, follow_up: bool) {
+    if context.requester_role == Some(UserRole::Navigator) {
+        prompt.push_str("Read the linked goal and reports. Report results without mentioning Navigator or requesting its review.\n");
+        return;
+    }
     let from_planner = context.requester_role == Some(UserRole::Planner);
     let caller = context.requester.trim();
     let mention_caller = !from_planner
@@ -202,8 +206,8 @@ Round {}, step {} of 4. Perform only the current step.
 3. {}
 4. {}
 
-Give sources or reproduction evidence, limitations and concrete priority adjustments ready for the orchestrator. State honestly when evidence is unavailable. Do not implement, review, commit, push, create issues or post comments. Keep reports free of mentions. Forge-bot publishes your result.
-Return only a compact JSON object without Markdown fences or at signs. Use nonempty string fields "findings", "evidence", "limitations" and "next_action". On step 4 also include "decision" equal to "enough" or "continue". Omit decision otherwise."#,
+Give sources or reproduction evidence, limitations and concrete priority adjustments. State honestly when evidence is unavailable. Do not implement, review, commit, push, create issues or post comments. Keep reports free of mentions. Forge-bot publishes your result.
+Return only a compact JSON object without Markdown fences or at signs. Use nonempty string fields "findings", "evidence", "limitations" and "next_action". On step 4 also include "decision" equal to "enough" or "continue". Also include "scope" on step 4, even for "continue". Choose "orchestrator" for long or multi-task work, "planner" for a single change needing design or validation planning, "default" for a straightforward change, or "none" for a satisfied goal or research-only request. Omit both decision and scope on earlier steps."#,
         nav.parent,
         request.location,
         request.message,
@@ -325,6 +329,22 @@ mod tests {
     use super::*;
     use crate::forge::ReviewCommentTarget;
     use crate::location::ForgeKind;
+
+    #[test]
+    fn navigator_handoff_never_requests_a_callback() {
+        let (request, mut context) = sample();
+        context.requester = "nav".into();
+        context.requester_role = Some(UserRole::Navigator);
+        context.reviewer = Some("reviewer".into());
+        assert!(build_prompt(&request, &context).contains("@reviewer"));
+        for prompt in [
+            build_prompt(&request, &context),
+            build_follow_up_prompt(&request, &context),
+        ] {
+            assert!(prompt.contains("without mentioning Navigator"));
+            assert!(!prompt.contains("@nav"));
+        }
+    }
 
     #[test]
     fn planner_handoff_during_a_run_does_not_reinvoke_the_planner() {
