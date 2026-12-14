@@ -329,6 +329,8 @@ the planner again. Direct requests to the default agent bypass the planner.
 
 Mention `@forge-orchestrator` on a parent issue or PR to coordinate a larger
 job. Give this account permission to create issues and comment on them.
+For native Forgejo dependency links, also grant the account
+[write access to issues](#forgejo-issue-dependencies).
 Its prompt asks it to keep a plan and checklist on the parent, link child
 issues with their prerequisites, and call the default agent on each ready
 issue. The worker reports results or blockers back to the orchestrator on
@@ -685,6 +687,26 @@ other explicit adapters or automatic fallbacks. The configured `agent_model`
 stays bound to the configured adapter when the runtime agent changes.
 Changing them does not affect a run already in progress. As with the other
 controls, protect the page with reverse proxy authentication.
+
+### Forgejo issue dependencies
+
+**Create agent user** already requests the `write:issue` token scope.
+Forgejo also checks the account’s permissions on the repository. For an
+existing orchestrator, keep the account and token and have a repository
+administrator check the following in Forgejo:
+
+1. In the repository settings, enable issue dependencies for the built-in
+   issue tracker.
+2. For a personal repository, open **Settings → Collaborators**, find or
+   add the orchestrator’s Forgejo login, and select **Write**. This also
+   grants code write access. For an organization repository, a
+   [team](https://forgejo.org/docs/v17.0/user/collaboration/repo-permissions/)
+   can grant **Issues → Write** on the target repository while keeping
+   code access read-only.
+3. Ask the orchestrator to mark a child issue as dependent on its prerequisite.
+   Verify that the prerequisite appears under the child’s dependencies.
+
+Repository permission changes take effect without restarting forge-bot.
 
 ## Status page
 
