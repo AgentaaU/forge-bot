@@ -497,7 +497,7 @@ To enable provisioning on a Linux gateway:
 1. Set `FORGE_BOT_FORGEJO_ADMIN_TOKEN` in the root-only service environment
    to a separate Forgejo site administrator token with `write:admin`. Use
    HTTPS for the Forgejo base URL or connect over loopback.
-2. Run as root with the normal `/etc/passwd`, `/usr/bin/getent`,
+2. For Linux account creation only, run as root with the normal `/etc/passwd`, `/usr/bin/getent`,
    `/usr/sbin/useradd` and writable `/home`. The configuration directory
    can remain read-only. The packaged unit keeps `ProtectSystem=full`.
    It sets `FORGE_BOT_SYSTEMD_USERADD=1` so the gateway
@@ -518,13 +518,18 @@ To enable provisioning on a Linux gateway:
    ```
 
 3. Choose **Create agent user** and enter an unused Forgejo login
-   and Linux username. Email is optional. If you leave it blank or omit it,
+   and optionally a new Linux username. Leave the Linux username blank
+   (or omit `host_user` in the API request) to create only the Forgejo
+   account and token. In this case, fill in the empty `host_user` in the
+   returned reviewer block with an existing non-root Linux username before
+   restarting. Reviewers can share a Linux account.
+   Email is optional. If you leave it blank or omit it,
    the gateway supplies Forgejo with the non-deliverable address
    `<login>@example.invalid`. For example, this `POST /admin/users` request
    with body `{"login":"review-bot","host_user":"reviewer"}` uses
    `review-bot@example.invalid`.
-   The gateway creates a Forgejo account with a random password and a Linux
-   account with a private home in `/home`. After verifying the home, it uses
+   The gateway creates a Forgejo account with a random password and, if requested,
+   a Linux account with a verified private home in `/home`. It then uses
    the password to request a personal access token with `write:repository`,
    `write:issue`, `read:user` and `read:organization`, then discards the password.
 4. Copy the displayed block into the private TOML file alongside the default
@@ -540,11 +545,11 @@ To enable provisioning on a Linux gateway:
    ```
 
 5. Grant access to the intended repositories and configure adapter credentials
-   under the new Linux account. Remove
+   under the selected Linux account. Remove
    `FORGE_BOT_FORGEJO_ADMIN_TOKEN` from the service environment when finished
    and restart forge-bot to activate the reviewer.
 
-On a partial failure or lost response, check both accounts before retrying.
+On a partial failure or lost response, check the requested accounts before retrying.
 The gateway leaves created accounts in place. If `useradd` fails, the Forgejo
 account may already exist. If both accounts exist but the token is missing,
 reset the new user’s password in Forgejo, revoke any unused `forge-bot` token

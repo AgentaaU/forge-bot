@@ -853,24 +853,27 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
        (format "Settings saved for %s" id)))))
 
 (defun forge-bot--create-user (&optional setup-error)
-  "Create a reviewer on Forgejo and the Linux host, or report SETUP-ERROR."
+  "Create a reviewer on Forgejo and optionally on the Linux host, or report SETUP-ERROR."
   (when setup-error
     (user-error "%s" setup-error))
   (let* ((login (read-string "New Forgejo login: "))
          (email (read-string "Forgejo email: "))
-         (host (read-string "New Linux username: " nil nil (downcase login)))
+         (host (read-string "New Linux username (blank for Forgejo only): "))
          (forge-bot-request-timeout (max 45 forge-bot-request-timeout)))
-    (when (yes-or-no-p (format "Create Forgejo user %s and Linux user %s? "
-                               login host))
+    (when (yes-or-no-p (if (string-empty-p host)
+                      (format "Create Forgejo user %s only? " login)
+                    (format "Create Forgejo user %s and Linux user %s? " login host)))
       (forge-bot--cancel-request)
       (let* ((response (forge-bot--request
                         "/admin/users"
                         `((login . ,login) (email . ,email) (host_user . ,host))))
              (config (alist-get 'config response)))
         (unless config
-          (user-error "No configuration returned. Check both accounts before retrying"))
+          (user-error "No configuration returned. Check the requested accounts before retrying"))
         ;; Keep the token out of *Messages* and discard it on quit.
         (pop-to-buffer (generate-new-buffer "*forge-bot reviewer configuration*"))
+        (when (string-empty-p host)
+          (insert "Set host_user to an existing non-root Linux username. "))
         (insert "Copy this block to your private TOML file and grant repository access "
                 "before restarting forge-bot. Press q to discard the token.\n\n"
                 config)

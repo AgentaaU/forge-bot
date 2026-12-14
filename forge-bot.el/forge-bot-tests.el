@@ -722,4 +722,20 @@
                                       (email . "new@example.org")
                                       (host_user . "worker")))))))))
 
+(ert-deftest forge-bot-create-user-without-linux-account ()
+  (let ((answers '("new-bot" "" "")))
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (&rest _) (pop answers)))
+              ((symbol-function 'yes-or-no-p)
+               (lambda (prompt)
+                 (should (equal prompt "Create Forgejo user new-bot only? "))))
+              ((symbol-function 'forge-bot--request)
+               (lambda (_path payload)
+                 (should (equal (alist-get 'host_user payload) ""))
+                 '((config . "[users.new-bot]")))))
+      (save-window-excursion
+        (forge-bot--create-user)
+        (should (string-match-p "Set host_user" (buffer-string)))
+        (kill-buffer)))))
+
 ;;; forge-bot-tests.el ends here

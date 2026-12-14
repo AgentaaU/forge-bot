@@ -4091,9 +4091,18 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let setup_error = body_text(response).await;
-        assert!(setup_error.contains("default /etc/passwd"));
-        assert!(!setup_error.contains("operator-token"));
+        let error = body_text(response).await;
+        assert!(!error.contains("operator-token"));
+        // The fixture passwd file blocks only requests for a Linux account.
+        let enabled = std::env::var("FORGE_BOT_FORGEJO_ADMIN_TOKEN")
+            .is_ok_and(|token| !token.trim().is_empty());
+        let setup_error = if enabled {
+            assert!(error.contains("default /etc/passwd"));
+            ""
+        } else {
+            assert!(error.contains("FORGE_BOT_FORGEJO_ADMIN_TOKEN"));
+            error.as_str()
+        };
         let snapshot = h
             .app
             .clone()
@@ -4106,8 +4115,11 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
             .await
             .unwrap();
         let data: Value = serde_json::from_str(&body_text(snapshot).await).unwrap();
-        assert_eq!(data["provisioning"], false);
-        assert_eq!(data["provisioning_error"], setup_error);
+        assert_eq!(data["provisioning"], enabled);
+        assert_eq!(
+            data["provisioning_error"],
+            json!((!enabled).then_some(setup_error))
+        );
         h.agents
             .mark_unavailable("custom", Duration::from_secs(3600));
         for credential in [None, Some("Bearer wrong")] {

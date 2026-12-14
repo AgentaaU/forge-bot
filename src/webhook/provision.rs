@@ -1,4 +1,4 @@
-//! Create Forgejo and Linux accounts without changing the configuration. Active identities are immutable
+//! Create Forgejo and optional Linux accounts without changing the configuration. Active identities are immutable
 //! until restart, so always check the on-disk users as well.
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ pub(super) struct Request {
     login: String,
     #[serde(default)]
     email: String,
+    #[serde(default)]
     host_user: String,
 }
 
@@ -44,8 +45,6 @@ fn admin_token() -> Option<String> {
 pub(super) fn setup_error(config: &Config) -> Option<&'static str> {
     if config.forges.forgejo.is_none() {
         Some("Configure [forgejo] and restart forge-bot before creating users.")
-    } else if config.executor.passwd_file != Path::new("/etc/passwd") {
-        Some("User creation requires the default /etc/passwd for executor.passwd_file.")
     } else if admin_token().is_none() {
         Some(
             "Set FORGE_BOT_FORGEJO_ADMIN_TOKEN to a separate Forgejo site administrator token with write:admin and restart forge-bot.",
@@ -58,14 +57,13 @@ pub(super) fn setup_error(config: &Config) -> Option<&'static str> {
 const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 const USERADD: &str = "/usr/sbin/useradd";
 
-pub(super) async fn create(
-    State(state): State<AppState>,
-    Json(request): Json<Request>,
-) -> Result<axum::response::Response, Error> {
-    if let Some(message) = setup_error(&state.config) {
-        return Err((StatusCode::FORBIDDEN, message));
+fn check_linux_setup(config: &Config, systemd: bool) -> Result<(), Error> {
+    if config.executor.passwd_file != Path::new("/etc/passwd") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Linux account creation requires the default /etc/passwd for executor.passwd_file.",
+        ));
     }
-    let systemd = std::env::var("FORGE_BOT_SYSTEMD_USERADD").as_deref() == Ok("1");
     if systemd && access(SYSTEMD_RUN, Access::EXEC_OK).is_err() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -77,6 +75,20 @@ pub(super) async fn create(
             StatusCode::SERVICE_UNAVAILABLE,
             "Linux account creation requires useradd and writable /home",
         ));
+    }
+    Ok(())
+}
+
+pub(super) async fn create(
+    State(state): State<AppState>,
+    Json(request): Json<Request>,
+) -> Result<axum::response::Response, Error> {
+    if let Some(message) = setup_error(&state.config) {
+        return Err((StatusCode::FORBIDDEN, message));
+    }
+    let systemd = std::env::var("FORGE_BOT_SYSTEMD_USERADD").as_deref() == Ok("1");
+    if !request.host_user.is_empty() {
+        check_linux_setup(&state.config, systemd)?;
     }
     // Finish the transaction even if the operator closes the page.
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -102,7 +114,7 @@ pub(super) async fn create(
     .map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Check both accounts before retrying",
+            "Check the requested accounts before retrying",
         )
     })??;
     Ok(super::fresh((
@@ -159,6 +171,32 @@ fn useradd_command(systemd: bool, name: String, home: PathBuf) -> Command {
     command
 }
 
+async fn check_linux_account(name: &str, homes: &Path) -> Result<PathBuf, Error> {
+    let home = homes.join(name);
+    if !home_absent(&home) {
+        return Err(CONFLICT);
+    }
+    for database in ["passwd", "group"] {
+        let result = Command::new("/usr/bin/getent")
+            .env_clear()
+            .args([database, name])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .await;
+        match result.ok().and_then(|s| s.code()) {
+            Some(2) => (),
+            Some(0) => return Err(CONFLICT),
+            _ => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Could not check Linux accounts",
+                ));
+            }
+        }
+    }
+    Ok(home)
+}
+
 async fn provision(
     config: &Config,
     request: Request,
@@ -179,12 +217,19 @@ async fn provision(
         token: None,
     };
     let name = &user.host_user;
-    if user.validate_name_and_account(&login).is_err()
+    // A Forgejo-only request returns a template. The operator must supply
+    // an existing host_user before the reviewer can run.
+    let valid_identity = if name.is_empty() {
+        crate::config::is_valid_user_identifier(&login)
+    } else {
+        user.validate_name_and_account(&login).is_ok()
+            && name == name.trim()
+            && name.len() <= 32
+            && name.starts_with(|c: char| c.is_ascii_lowercase())
+            && !name.bytes().any(|b| b.is_ascii_uppercase())
+    };
+    if !valid_identity
         || login.len() > 40
-        || name != name.trim()
-        || name.len() > 32
-        || !name.starts_with(|c: char| c.is_ascii_lowercase())
-        || name.bytes().any(|b| b.is_ascii_uppercase())
         || email.len() > 254
         || email.contains(char::is_whitespace)
         || (!email.is_empty()
@@ -231,53 +276,35 @@ async fn provision(
         None
     };
     for current in std::iter::once(config).chain(disk.as_ref()) {
-        if current
-            .users
+        if current.users.iter().any(|(id, u)| {
+            id.eq_ignore_ascii_case(&login) || (!name.is_empty() && u.host_user == *name)
+        }) || current
+            .effective_logins()
             .iter()
-            .any(|(id, u)| id.eq_ignore_ascii_case(&login) || u.host_user == *name)
-            || current
-                .effective_logins()
-                .iter()
-                .any(|id| id.eq_ignore_ascii_case(&login))
+            .any(|id| id.eq_ignore_ascii_case(&login))
         {
             return Err(CONFLICT);
         }
     }
-    let home = homes.join(name);
-    if !home_absent(&home) {
-        return Err(CONFLICT);
-    }
-    for database in ["passwd", "group"] {
-        let result = Command::new("/usr/bin/getent")
-            .env_clear()
-            .args([database, name])
-            .stdout(std::process::Stdio::null())
-            .status()
-            .await;
-        match result.ok().and_then(|s| s.code()) {
-            Some(2) => (),
-            Some(0) => return Err(CONFLICT),
-            _ => {
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Could not check Linux accounts",
-                ));
-            }
-        }
-    }
+    let home = if name.is_empty() {
+        None
+    } else {
+        Some(check_linux_account(name, homes).await?)
+    };
     let (client, password) = create_forgejo_user(base, admin, &login, &email).await?;
     // useradd can exit successfully when the directory already exists or
     // chmod fails. Recheck after the HTTP calls and verify the result.
-    if !home_absent(&home)
-        || !add_user(name.clone(), home.clone()).await
-        || !private_home(config, name, &home)
+    if let Some(home) = home
+        && (!home_absent(&home)
+            || !add_user(name.clone(), home.clone()).await
+            || !private_home(config, name, &home))
     {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "Forgejo user created. Check the Linux account before retrying",
         ));
     }
-    // Only issue a token once both accounts are ready. Authenticate as the
+    // Only issue a token once all requested accounts are ready. Authenticate as the
     // new user, keeping the site administrator credential out of this request.
     #[derive(serde::Deserialize)]
     struct Token {
@@ -285,7 +312,7 @@ async fn provision(
     }
     let failed = (
         StatusCode::BAD_GATEWAY,
-        "Both accounts created. Could not confirm token creation. Check Forgejo and issue a replacement token manually.",
+        "Requested accounts created. Could not confirm token creation. Check Forgejo and issue a replacement token manually.",
     );
     let response = client
         .post(format!("{base}/api/v1/users/{login}/tokens"))
@@ -664,7 +691,7 @@ mod tests {
             true,
         )
         .await;
-        assert_eq!(token_requests.load(Ordering::Relaxed), 4);
+        assert_eq!(token_requests.load(Ordering::Relaxed), 6);
         assert_eq!(unexpected.load(Ordering::Relaxed), 0);
     }
 
@@ -684,9 +711,13 @@ mod tests {
         // Operator login is optional. The gateway uses its own Forgejo credential.
         assert!(!config.auth);
         assert!(config.admin_token.is_none());
-        assert_eq!(setup_error(&config), None);
         let passwd = dir.join("passwd");
         config.executor.passwd_file = passwd.clone();
+        assert_eq!(setup_error(&config), None);
+        assert_eq!(
+            check_linux_setup(&config, false).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
         let err = provision(&config, request(), "admin-secret", &dir, async |_, _| {
             panic!("home appeared during Forgejo request")
         })
@@ -729,12 +760,18 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_GATEWAY);
-        assert!(err.1.contains("Both accounts created"));
+        assert!(err.1.contains("Requested accounts created"));
         assert!(!err.1.contains("private upstream detail"));
         assert!(dir.join("forge_test_324").is_dir());
         std::fs::remove_dir(dir.join("forge_test_324")).unwrap();
         std::fs::remove_file(&passwd).unwrap();
+        // Another user without a host account must not conflict.
+        config
+            .users
+            .insert("alice".into(), toml::from_str("role='human'").unwrap());
         for input in [
+            json!({"login":"blank-bot", "host_user":""}),
+            json!({"login":"omitted-bot"}),
             json!({"login":"blank-bot", "email":"", "host_user":"forge_test_325"}),
             json!({"login":"omitted-bot", "host_user":"forge_test_326"}),
             json!({"login":"review-bot", "email":"review@example.org", "host_user":"forge_test_324"}),
@@ -743,6 +780,7 @@ mod tests {
             let login = req.login.clone();
             let host_user = req.host_user.clone();
             let snippet = provision(&config, req, "admin-secret", &dir, async |name, home| {
+                assert!(!host_user.is_empty(), "unexpected Linux account creation");
                 assert_eq!(name, host_user);
                 assert_eq!(home, dir.join(&host_user));
                 make_home(&passwd, &name, &home, 0o700);

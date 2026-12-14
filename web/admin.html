@@ -34,11 +34,11 @@
 </section>
 <section>
 <h2>Create agent user</h2>
-<p>Create Forgejo and Linux accounts. The reviewer configuration includes a private token shown only once.</p>
+<p>Leave the Linux username blank to create only the Forgejo account. The reviewer configuration includes a private token shown only once.</p>
 <form id="create-user" method="post" data-setup-error="{provisioning_error}">
     <label>Forgejo login <input name="login" required maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*"></label>
     <label>Email (optional) <input name="email" type="email" maxlength="254"></label>
-    <label>Linux username <input name="host_user" required maxlength="32" pattern="[a-z][a-z0-9_\-]*"></label>
+    <label>Linux username (optional) <input name="host_user" maxlength="32" pattern="[a-z][a-z0-9_\-]*"></label>
     <button>Create agent user</button>
 </form>
 <p id="creation-result" role="status"></p>
@@ -86,11 +86,14 @@ createUserForm.addEventListener('submit', async event => {{
         return;
     }}
     const data = Object.fromEntries(new FormData(form));
-    if (!confirm(`Create Forgejo user ${{data.login}} and Linux user ${{data.host_user}}?`)) return;
+    const accounts = data.host_user
+        ? `Forgejo user ${{data.login}} and Linux user ${{data.host_user}}`
+        : `Forgejo user ${{data.login}} only`;
+    if (!confirm(`Create ${{accounts}}?`)) return;
     const button = form.querySelector('button');
     button.disabled = true;
     discardConfig();
-    result.textContent = 'Creating accounts…';
+    result.textContent = `Creating ${{accounts}}…`;
     try {{
         const response = await fetch('/admin/users', {{
             method: 'POST', headers: {{'Content-Type': 'application/json'}},
@@ -103,11 +106,12 @@ createUserForm.addEventListener('submit', async event => {{
         const {{config}} = await response.json();
         if (!config) throw new Error('Missing configuration');
         form.reset();
-        result.textContent = `Created ${{data.login}}. Copy this block to your private TOML file and grant repository access before restarting forge-bot.`;
+        const guidance = data.host_user ? '' : 'Set host_user to an existing non-root Linux username. ';
+        result.textContent = `Created ${{data.login}}. ${{guidance}}Copy this block to your private TOML file and grant repository access before restarting forge-bot.`;
         creationConfig.textContent = config;
         creationConfig.hidden = clearConfig.hidden = false;
     }} catch {{
-        result.textContent = 'Connection lost. Check both accounts before retrying.';
+        result.textContent = `Connection lost. Check ${{accounts}} before retrying.`;
     }} finally {{
         button.disabled = false;
     }}

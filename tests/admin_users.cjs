@@ -70,3 +70,30 @@ test('create accounts and retry on a conflict', async () => {
         await browser.close();
     }
 });
+
+test('blank Linux username creates only a Forgejo account', async () => {
+    const browser = await chromium.launch();
+    try {
+        const page = await browser.newPage();
+        await page.route('**/admin', route => route.fulfill({ contentType: 'text/html', body: adminPage() }));
+        const config = '[users.new-bot]\nrole = "reviewer"\nhost_user = ""\ntoken = "secret"\n';
+        let request, confirmation;
+        await page.route('**/admin/users', route => {
+            request = route.request().postDataJSON();
+            return route.fulfill({ status: 201, json: { config } });
+        });
+        await page.goto('http://admin.test/admin');
+        page.on('dialog', dialog => {
+            confirmation = dialog.message();
+            return dialog.accept();
+        });
+        await page.getByLabel('Forgejo login').fill('new-bot');
+        await page.getByRole('button', { name: 'Create agent user' }).click();
+        await page.getByText(/Created new-bot.*Set host_user/).waitFor();
+        assert.equal(confirmation, 'Create Forgejo user new-bot only?');
+        assert.deepEqual(request, { login: 'new-bot', email: '', host_user: '' });
+        assert.equal(await page.locator('#creation-config').textContent(), config);
+    } finally {
+        await browser.close();
+    }
+});
