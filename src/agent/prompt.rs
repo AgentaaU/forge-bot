@@ -207,7 +207,9 @@ Round {}, step {} of 4. Perform only the current step.
 4. {}
 
 Give sources or reproduction evidence, limitations and concrete priority adjustments. State honestly when evidence is unavailable. Do not implement, review, commit, push, create issues or post comments. Keep reports free of mentions. Forge-bot publishes your result.
-Return only a compact JSON object without Markdown fences or at signs. Use nonempty string fields "findings", "evidence", "limitations" and "next_action". On step 4 also include "decision" equal to "enough" or "continue". Also include "scope" on step 4, even for "continue". Choose "orchestrator" for long or multi-task work, "planner" for a single change needing design or validation planning, "default" for a straightforward change, or "none" for a satisfied goal or research-only request. Omit both decision and scope on earlier steps."#,
+Return only a compact JSON object without Markdown fences or at signs. Use nonempty string fields "findings", "evidence", "limitations" and "next_action". On step 4, include two more fields.
+Set "decision" to "enough" if the evidence is sufficient or "continue" if you recommend more research.
+Set "scope" even when you recommend more research. Choose "orchestrator" for long or multi-task work, "planner" for a single change needing design or validation planning, "default" for a straightforward change, or "none" for a satisfied goal or research-only request. For "none", explain in "next_action" why no implementation handoff is planned, even if research uncovered improvements. Omit both decision and scope on earlier steps."#,
         nav.parent,
         request.location,
         request.message,

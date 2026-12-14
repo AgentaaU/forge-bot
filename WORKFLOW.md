@@ -138,7 +138,7 @@ successive runs, each on a fresh linked issue.
 
 Navigator returns findings, evidence, limitations and a next action.
 Forge-bot publishes the full report on each child and links a summary on
-the parent. After the last summary, Navigator posts a separate top-level
+the parent. For actionable work, Navigator then posts a separate top-level
 comment on the original issue or PR linking the goal and final reports.
 It mentions one agent, choosing the first account in user ID order for
 the first available role in the appropriate row.
@@ -149,6 +149,11 @@ the first available role in the appropriate row.
 | One change needing design or validation planning | Planner → default |
 | Straightforward change | Default |
 | Goal satisfied or research only | No handoff |
+
+For example, Navigator can reproduce a broken setup link and report
+`decision: enough` with `scope: default`. It has enough evidence to stop
+researching once the round bounds allow it. The default agent still needs
+to fix the link and verify the setup instructions.
 
 The recipient uses its own agent and model settings and inherits the signed
 Ascension offset. It reports results without calling Navigator back.

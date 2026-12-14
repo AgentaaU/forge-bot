@@ -123,7 +123,7 @@ impl Navigation {
         match self.max {
             Some(max) if self.round == max => Some("maximum rounds reached"),
             None if self.round >= self.min && report.decision == Some(Decision::Enough) => {
-                Some("Navigator decided enough")
+                Some("minimum rounds completed and no further research recommended")
             }
             _ => None,
         }
@@ -149,8 +149,10 @@ impl Navigation {
         let child_marker = nav.report_marker("child");
         let parent_marker = nav.report_marker("parent");
         let decision = match report.decision {
-            Some(Decision::Enough) => " Decision was enough.",
-            Some(Decision::Continue) => " Decision was continue.",
+            Some(Decision::Enough) => {
+                "\n\nNavigator has enough evidence to recommend the next action."
+            }
+            Some(Decision::Continue) => "\n\nNavigator recommends more research.",
             None => "",
         };
         if !recover_parent {
@@ -184,6 +186,24 @@ impl Navigation {
             truncate(&report.next_action, 500)
         );
         let mut progress = format!("[{label}]({}) complete. {compact}", child.location);
+        let handoff = reason
+            .and(report.scope)
+            .and_then(|scope| identities.navigator_target(scope))
+            .map(|target| {
+                let (role, action) = match target.role {
+                    UserRole::Orchestrator => (
+                        "orchestrator",
+                        "Coordinate the remaining work and track it through validation",
+                    ),
+                    UserRole::Planner => (
+                        "planner",
+                        "Plan the change and validation, then hand off implementation",
+                    ),
+                    UserRole::Default => ("default agent", "Implement and validate the change"),
+                    _ => unreachable!("invalid Navigator target"),
+                };
+                (target, role, action)
+            });
         let mut links = String::new();
         if let Some(reason) = reason {
             links = nav
@@ -199,6 +219,15 @@ impl Navigation {
                 "\n\nNavigator finished after {} round(s). Stop reason — {reason}. Final round reports {links}.",
                 nav.round
             ));
+            match handoff {
+                Some((_, role, _)) => progress.push_str(&format!(
+                    "\n\nNavigator plans to hand off the work to the {role}."
+                )),
+                None if report.scope.is_some() => {
+                    progress.push_str("\n\nNo implementation handoff is planned.")
+                }
+                None => progress.push_str("\n\nNo handoff decision was recorded."),
+            }
         }
         if !recover_parent
             || !api
@@ -213,20 +242,7 @@ impl Navigation {
         }
         nav.recent.push_back(compact);
         if let Some(reason) = reason {
-            if let Some(target) = report
-                .scope
-                .and_then(|scope| identities.navigator_target(scope))
-            {
-                let action = match target.role {
-                    UserRole::Orchestrator => {
-                        "Coordinate the remaining work and track it through validation"
-                    }
-                    UserRole::Planner => {
-                        "Plan the change and validation, then hand off implementation"
-                    }
-                    UserRole::Default => "Implement and validate the change",
-                    _ => unreachable!("invalid Navigator target"),
-                };
+            if let Some((target, _, action)) = handoff {
                 let offset = job
                     .mention
                     .ascension

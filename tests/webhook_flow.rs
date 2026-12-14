@@ -4945,11 +4945,16 @@ fn nav_payload(options: &str) -> String {
 async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision() {
     for (bounds, mode, count, stop) in [
         ("--max_round=2", "enough", 8, "maximum rounds reached"),
-        ("--min_round=2", "enough", 8, "decided enough"),
-        ("", "enough", 4, "decided enough"),
-        ("", "continue", 8, "decided enough"),
+        (
+            "--min_round=2",
+            "enough",
+            8,
+            "no further research recommended",
+        ),
+        ("", "enough", 4, "no further research recommended"),
+        ("", "continue", 8, "no further research recommended"),
         ("--max_round=1", "continue", 4, "maximum rounds reached"),
-        ("", "none", 4, "decided enough"),
+        ("", "none", 4, "no further research recommended"),
         ("", "invalid", 4, "Invalid Navigator result"),
         ("", "missing", 4, "missing decision"),
         ("", "fail", 1, "Agent failed"),
@@ -4982,6 +4987,7 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
             let prompt = std::fs::read_to_string(dir.path().join(n.to_string())).unwrap();
             assert!(prompt.contains(&step));
             assert!(prompt.contains("improve setup"));
+            assert!(prompt.contains("why no implementation handoff is planned"));
             assert!(prompt.contains("initial plan"));
             assert!(!prompt.contains("request a review"));
             if i > 0 {
@@ -5004,6 +5010,31 @@ async fn navigator_runs_fresh_linked_conversations_until_the_bound_or_decision()
                 .iter()
                 .all(|(_, text)| !text.contains('@'))
         );
+        if dispatch || mode == "none" {
+            assert_eq!(comments.len(), 2 * count + usize::from(dispatch));
+            for (round, posts) in comments[..2 * count].as_chunks::<8>().0.iter().enumerate() {
+                let recommendation = if mode == "continue" && round == 0 {
+                    "Navigator recommends more research."
+                } else {
+                    "Navigator has enough evidence to recommend the next action."
+                };
+                assert!(posts[6].1.contains(recommendation));
+                let summary = &posts[7].1;
+                assert!(summary.contains(recommendation));
+                if (round + 1) * 4 < count {
+                    assert!(!summary.contains("Navigator finished"));
+                    assert!(!summary.contains("hand off"));
+                }
+            }
+            let final_summary = &comments[2 * count - 1].1;
+            assert!(final_summary.contains(stop));
+            let next = if dispatch {
+                "plans to hand off the work to the default agent."
+            } else {
+                "No implementation handoff is planned."
+            };
+            assert!(final_summary.contains(next));
+        }
         if dispatch {
             let (url, body) = comments.last().unwrap();
             assert!(url.path().ends_with("/issues/1"));
@@ -5067,6 +5098,17 @@ async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
         let comments = api.comments();
         assert_eq!(comments.len(), 9);
         assert!(comments[..8].iter().all(|(_, body)| !body.contains('@')));
+        let role = match id {
+            "lead-bot" => "orchestrator",
+            "plan-bot" => "planner",
+            _ => "default agent",
+        };
+        assert!(
+            comments[7]
+                .1
+                .contains(&format!("plans to hand off the work to the {role}."))
+        );
+        assert!(!comments[7].1.contains(login));
         let (url, body) = &comments[8];
         assert!(url.path().ends_with("/pulls/1"));
         assert!(body.starts_with(&format!("@{login} --ascension=+1 {action}")));
@@ -5406,6 +5448,30 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
             }
         }
     }
+    // A checkpoint from before scope was introduced cannot authorize a handoff.
+    let mut legacy = serde_json::to_value(&original[7].2).unwrap();
+    legacy["navigator"]["phase"]["PostingParent"]
+        .as_object_mut()
+        .unwrap()
+        .remove("scope")
+        .unwrap();
+    let resume = tempfile::tempdir().unwrap();
+    *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
+    current
+        .lock()
+        .unwrap()
+        .save_job(&serde_json::from_value(legacy).unwrap())
+        .unwrap();
+    *posts.lock().unwrap() = original[..7].to_vec();
+    let recovered = navigator_harness(resume.path(), api.clone(), "enough");
+    wait_for_jobs(&recovered.sessions).await;
+    {
+        let actual = posts.lock().unwrap();
+        assert_eq!(actual.len(), 8);
+        assert!(actual[7].1.contains("No handoff decision was recorded."));
+        assert!(!actual[7].1.contains('@'));
+    }
+
     // Simulate a proxy error after acceptance. The dispatcher must leave
     // the checkpoint intact and report the uncertainty without another POST.
     let resume = tempfile::tempdir().unwrap();
