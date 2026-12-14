@@ -899,155 +899,202 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
 }
 
 #[test]
-fn orchestrator_resumes_after_pressure_or_coalesces_a_parent_report() {
-    struct DelayedAck;
-    #[async_trait::async_trait]
-    impl forge_bot::forge_api::ForgeApi for DelayedAck {
-        async fn post_comment(&self, _: &url::Url, _: &str) -> forge_bot::error::Result<()> {
-            Ok(())
-        }
+fn held_webhook_resumes_once_after_restart_without_a_new_event() {
+    check_webhook_restart(None, ParentUpdate::None);
+}
 
-        async fn reply_tracked(
-            &self,
-            message: &forge_bot::forge::ForgeMessage,
-            _: &str,
-        ) -> forge_bot::error::Result<Option<String>> {
-            if message.comment_id == Some(78) {
-                // Load clears before this update reaches the scheduler.
-                tokio::time::sleep(Duration::from_secs(45)).await;
-            }
-            Ok(None)
-        }
+#[test]
+fn standalone_legacy_recheck_resumes_once_after_restart() {
+    check_webhook_restart(Some(UserRole::Orchestrator), ParentUpdate::None);
+}
+
+#[test]
+fn parent_update_supersedes_legacy_recheck_on_restart() {
+    check_webhook_restart(Some(UserRole::Orchestrator), ParentUpdate::BeforeRestart);
+}
+
+#[test]
+fn role_change_discards_legacy_recheck_on_restart() {
+    check_webhook_restart(Some(UserRole::Planner), ParentUpdate::None);
+}
+
+#[test]
+fn parent_update_during_recovered_hold_supersedes_legacy_recheck() {
+    check_webhook_restart(Some(UserRole::Orchestrator), ParentUpdate::DuringHold);
+}
+
+#[test]
+fn parent_update_supersedes_legacy_recheck_even_while_ack_is_pending() {
+    check_webhook_restart(Some(UserRole::Orchestrator), ParentUpdate::SlowAck);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ParentUpdate {
+    None,
+    BeforeRestart,
+    DuringHold,
+    SlowAck,
+}
+
+#[derive(Default)]
+struct DelayedAck {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl forge_bot::forge_api::ForgeApi for DelayedAck {
+    async fn post_comment(&self, _: &url::Url, _: &str) -> forge_bot::error::Result<()> {
+        Ok(())
     }
 
-    for (restart, report) in [(false, false), (true, false), (false, true)] {
-        let dir = tempfile::tempdir().unwrap();
-        let (sampled, mut samples) = tokio::sync::mpsc::unbounded_channel();
-        let start = || {
-            let sampled = sampled.clone();
-            let closed = dir.path().join("closed");
-            harness_with_sampler(
-                dir.path(),
-                |config| {
-                    config.reply.ack = report;
+    async fn reply_tracked(
+        &self,
+        _: &forge_bot::forge::ForgeMessage,
+        _: &str,
+    ) -> forge_bot::error::Result<Option<String>> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(None)
+    }
+}
+
+fn check_webhook_restart(recovered_role: Option<UserRole>, parent_update: ParentUpdate) {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let legacy = recovered_role.is_some();
+    let dir = tempfile::tempdir().unwrap();
+    let (sampled, mut samples) = tokio::sync::mpsc::unbounded_channel();
+    let ack = Arc::new(DelayedAck::default());
+    let start = |recovering: bool| {
+        let sampled = sampled.clone();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        harness_with_sampler(
+            dir.path(),
+            |config| {
+                config.reply.ack = recovering && parent_update == ParentUpdate::SlowAck;
+                if let Some(role) = recovered_role {
                     let mut lead = config.users["default"].clone();
-                    lead.role = UserRole::Orchestrator;
+                    lead.role = if recovering {
+                        role
+                    } else {
+                        UserRole::Orchestrator
+                    };
+                    lead.host_user = "planner".into();
                     config.users.insert("lead-bot".into(), lead);
-                    let agent = config.agents.overrides.get_mut("custom").unwrap();
-                    agent.command = Some("sh".into());
-                    agent.args = Some(vec!["-ec".into(), r#"
-                    prompt=$(cat)
-                    echo "$prompt" | grep -q 'forge-bot load --json'
-                    echo "$prompt" | grep -q '@shylock-bot --ascension=+1'
-                    echo run >> "$STATE/runs"
-                    if [ ! -f "$STATE/closed" ]; then
-                        echo '{"defer":"host_load"}'
-                    else
-                        echo "$prompt" | grep -Eq 'Resume after a host load hold|new parent report'
-                        echo "$prompt" | grep -q 'Skip closed or already dispatched children'
-                        for child in 2 3; do
-                            grep -qx "$child" "$STATE/closed" || echo "$child" >> "$STATE/dispatched"
-                        done
-                        echo done
-                    fi
-                "#.into()]);
-                    agent
-                        .env
-                        .insert("STATE".into(), dir.path().display().to_string());
-                },
-                Arc::new(DelayedAck),
-                move || {
-                    let busy = !closed.exists();
-                    sampled.send(busy).unwrap();
-                    forge_bot::load::Readings {
-                        cpu_busy: Some(if busy { 95. } else { 5. }),
-                        ..Default::default()
-                    }
-                },
-            )
-        };
-        let runtime = || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-        };
-        let mut rt = runtime();
-        let mut harness = rt.block_on(async {
-            let h = start();
-            let payload = PAYLOAD.replace(
-                "@shylock-bot --agent=custom please do the thing",
-                "@lead-bot --ascension=+1 coordinate",
-            );
-            assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while h.dispatcher.capacity().busy != 0
-                    || !h
-                        .sessions
-                        .pending_jobs()
-                        .unwrap()
-                        .iter()
-                        .any(|j| j.load_recheck.is_some())
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            })
-            .await
-            .unwrap();
-            h
-        });
-        if restart {
-            drop(harness);
-            drop(rt);
-            rt = runtime();
-            harness = rt.block_on(async { start() });
+            },
+            ack.clone(),
+            move || {
+                let busy = !recovering || first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                sampled.send(busy).unwrap();
+                forge_bot::load::Readings {
+                    memory_available: Some(if busy { 5. } else { 75. }),
+                    ..Default::default()
+                }
+            },
+        )
+    };
+
+    let payload = if legacy {
+        PAYLOAD.replace("@shylock-bot", "@lead-bot")
+    } else {
+        PAYLOAD.to_owned()
+    };
+    let update = payload
+        .replace("\"id\": 77", "\"id\": 78")
+        .replace("please do the thing", "stop dispatching");
+    let job = runtime().block_on(async {
+        let h = start(false);
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+        assert_eq!(samples.recv().await, Some(true));
+        assert_eq!(h.dispatcher.capacity().busy, 0);
+        assert!(h.sessions.list().is_empty());
+        let job = h.sessions.pending_jobs().unwrap().pop().unwrap();
+        if parent_update == ParentUpdate::BeforeRestart {
+            assert_eq!(accepted(&h.app, "issue_comment", &update).await, 1);
         }
-        rt.block_on(async {
-            tokio::time::pause();
-            // Paused time advances to each retry. Synchronize on the sampler
-            // because the blocking thread runs independently of Tokio time.
-            for _ in 0..2 {
-                assert_eq!(
-                    tokio::time::timeout(Duration::from_secs(60), samples.recv())
-                        .await
-                        .unwrap(),
-                    Some(true)
-                );
-                assert_eq!(harness.dispatcher.capacity().busy, 0);
-                assert_eq!(harness.sessions.pending_jobs().unwrap().len(), 1);
-                assert!(!dir.path().join("dispatched").exists());
-            }
-            std::fs::write(dir.path().join("closed"), "2\n").unwrap();
-            if report {
-                let payload = PAYLOAD
-                    .replace(
-                        "@shylock-bot --agent=custom please do the thing",
-                        "@lead-bot new parent report",
-                    )
-                    .replace("77", "78");
-                assert_eq!(accepted(&harness.app, "issue_comment", &payload).await, 1);
-                assert!(samples.try_recv().is_err());
-            } else {
-                assert_eq!(
-                    tokio::time::timeout(Duration::from_secs(60), samples.recv())
-                        .await
-                        .unwrap(),
-                    Some(false)
-                );
-            }
-            tokio::time::resume();
-            wait_for_jobs(&harness.sessions).await;
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("runs")).unwrap(),
-                "run\nrun\n"
-            );
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("dispatched")).unwrap(),
-                "3\n"
-            );
-            assert_eq!(harness.dispatcher.capacity().queued, 0);
-        });
+        job
+    });
+    if legacy {
+        // Older pending rechecks had a fresh run ID under the previous ID.
+        let mut raw = serde_json::to_value(&job).unwrap();
+        raw["load_recheck"] = json!({"checkpoint":job.id});
+        raw["id"] = json!(uuid::Uuid::new_v4());
+        raw["mention"]["message"] = json!("Resume after a host load hold.");
+        std::fs::write(
+            dir.path().join("jobs").join(format!("{}.json", job.id)),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
     }
+    runtime().block_on(async {
+        let h = start(true);
+        if recovered_role == Some(UserRole::Planner) {
+            assert_eq!(h.dispatcher.capacity().queued, 0);
+            assert!(h.sessions.list().is_empty());
+            return;
+        }
+        assert_eq!(h.dispatcher.capacity().queued, 1);
+        assert_eq!(samples.recv().await, Some(true));
+        assert!(h.sessions.list().is_empty());
+        let mut in_flight = None;
+        if matches!(
+            parent_update,
+            ParentUpdate::DuringHold | ParentUpdate::SlowAck
+        ) {
+            let app = h.app.clone();
+            let submit =
+                tokio::spawn(async move { accepted(&app, "issue_comment", &update).await });
+            if parent_update == ParentUpdate::SlowAck {
+                tokio::time::timeout(Duration::from_secs(5), ack.started.notified())
+                    .await
+                    .expect("parent update should reach acknowledgement");
+                in_flight = Some(submit);
+            } else {
+                assert_eq!(submit.await.unwrap(), 1);
+            }
+            assert_eq!(h.dispatcher.capacity().queued, 1);
+            let pending = h.sessions.pending_jobs().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].mention.message, "stop dispatching");
+        }
+        tokio::time::pause();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(60), samples.recv())
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        tokio::time::resume();
+        if let Some(submit) = in_flight {
+            ack.release.notify_one();
+            assert_eq!(submit.await.unwrap(), 1);
+        }
+        wait_for_jobs(&h.sessions).await;
+        let session = h.sessions.get(&job.session_key()).unwrap();
+        assert_eq!(session.runs.len(), 1);
+        let expected = if parent_update != ParentUpdate::None {
+            "stop dispatching"
+        } else if legacy {
+            "Resume after a host load hold."
+        } else {
+            "please do the thing"
+        };
+        assert_eq!(session.runs[0].message.as_deref(), Some(expected));
+        assert_eq!(h.dispatcher.capacity().queued, 0);
+    });
+    let jobs = dir.path().join("jobs");
+    assert!(std::fs::read_dir(&jobs).unwrap().next().is_none());
+    runtime().block_on(async {
+        let h = start(true);
+        assert_eq!(h.dispatcher.capacity().queued, 0);
+        assert!(std::fs::read_dir(jobs).unwrap().next().is_none());
+    });
 }
 
 #[tokio::test]
@@ -1717,15 +1764,14 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
         "linked child issues",
         "explicit dependencies",
         "Dispatch only ready tasks",
-        "forge-bot load --json",
-        "host_load",
-        "Skip closed or already dispatched children",
         "mentioning only @{default}",
         "create refinement issues",
         "original acceptance checks",
     ] {
         assert_eq!(orchestrator.matches(instruction).count(), 2);
     }
+    assert!(!orchestrator.contains("forge-bot load"));
+    assert!(!orchestrator.contains("host_load"));
     assert!(!orchestrator.contains("Reply to the caller"));
     assert!(!orchestrator.contains("@{reviewer}"));
     for role in [default, reviewer, planner, orchestrator] {
@@ -3618,7 +3664,6 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
         );
     });
     let mut job = Job {
-        load_recheck: None,
         navigator: None,
         auto_key: None,
         recovered_effort: None,

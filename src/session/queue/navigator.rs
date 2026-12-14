@@ -489,6 +489,7 @@ impl Inner {
         self.admissions
             .lock()
             .unwrap()
+            .order
             .entry(job.session_key())
             .or_default()
             .push_back(job.id);
@@ -618,7 +619,6 @@ mod tests {
             }
             let job = Job {
                 id,
-                load_recheck: None,
                 navigator: Some(Box::new(nav)),
                 message: parent.clone(),
                 mention: crate::mention::extract_mention(&parent.body, &format!("@{user}"))

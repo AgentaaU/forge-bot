@@ -435,7 +435,7 @@ Every operation for a run uses the addressed user's identity:
 
 ### Host load before dispatch
 
-Run `forge-bot load --json` as the orchestrator account. The command needs
+Run `forge-bot load --json` to inspect the scheduler’s load signals. The command needs
 no configuration or forge credentials. For example, a busy CPU produces
 
 ```json
@@ -459,13 +459,13 @@ signals triggers a hold, including equality.
 Missing or invalid signals appear as `null` and are listed in `warnings`.
 With no valid signals the decision is `dispatch` and the worker cap still applies.
 
-The orchestrator checks before each child comment. On hold it records
-outstanding tasks on the parent and returns `{"defer":"host_load"}`.
-Forge-bot saves a recheck, releases the slot and samples every 15 seconds.
-Once clear, it resumes the parent automatically, even without another
-comment. Pending checks survive restart when session recovery is enabled.
-The scheduler checks again before starting an orchestrator-dispatched
-default worker. Held jobs stay queued while unrelated work can proceed.
+Forge-bot checks host load before starting jobs for every role and repository,
+including automatic triggers and recovered jobs. It also checks before sending
+follow-ups to running agents and before trying a fallback adapter. Existing
+agents can finish their work. During a hold, new jobs remain on disk and in
+the queue without starting a checkout or occupying a worker. Forge-bot samples
+again every 15 seconds and resumes automatically when the pressure clears.
+Independent conversations can start together up to the worker limit.
 
 ### Process isolation (the cgroup executor)
 

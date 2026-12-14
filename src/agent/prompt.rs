@@ -134,8 +134,6 @@ fn coordination_guidance(context: &AgentContext) -> Option<String> {
              Post or update a plan with acceptance checks. Keep plans, issue bodies and progress updates free of mentions. Split the job into linked child issues with scope, validation steps and explicit dependencies. \
              Use native dependency links where available and list prerequisites by issue number. Reuse existing issues and avoid duplicate dispatches.\n\
              Dispatch only ready tasks after verifying their prerequisites are complete, including any required merges. \
-             Before each dispatch comment run the installed `forge-bot load --json`. If decision is hold, leave remaining children undispatched, record them on the parent checklist and end this turn with exactly {{\"defer\":\"host_load\"}} as your entire final answer. Do not wait in this turn. \
-             On automatic resumption or any update, reread the parent checklist, current issue states and existing dispatch comments. Skip closed or already dispatched children and recheck dependencies and load before each dispatch. \
              On each ready child issue post a new top-level comment mentioning only {dispatch}, linking the parent and asking for implementation, validation and a report back to you on the parent.\n\
              Check progress against child issues, PRs and checks. Monitor pending merges. On each report or follow-up, reconcile the plan, resolve blockers, create refinement issues as needed and dispatch newly ready tasks. \
              Repeat until the whole job meets the original acceptance checks. Keep a progress checklist on the parent and post a final summary with links and validation results without mentions. \

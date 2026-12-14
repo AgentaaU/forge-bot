@@ -654,7 +654,6 @@ mod tests {
     fn job(number: u64, is_pr: bool, agent: &str) -> Job {
         let path = if is_pr { "pulls" } else { "issues" };
         Job {
-            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,

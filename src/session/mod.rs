@@ -24,19 +24,9 @@ pub use queue::Dispatcher;
 pub use status::{ThreadState, ThreadStatus};
 pub use store::{RunRecord, Session, SessionStore, UserAgentSettings};
 
-/// A deferred turn replaces the original pending file, with a fresh run ID.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoadRecheck {
-    pub(crate) checkpoint: Uuid,
-    #[serde(skip, default = "tokio::time::Instant::now")]
-    pub(crate) due: tokio::time::Instant,
-}
-
 /// One unit of work handed to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub load_recheck: Option<LoadRecheck>,
     /// One durable cursor for all jobs in a feedback sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigator: Option<Box<queue::navigator::Navigation>>,
@@ -72,21 +62,12 @@ pub struct Job {
     /// new one per step (issue #77).
     #[serde(default)]
     pub status_comment: Option<String>,
-    /// Whether `submit` acknowledged this job as waiting behind the run already
-    /// in flight for its conversation. The worker rewrites that acknowledgement
-    /// to name the running agent once the job actually starts.
+    /// Whether the acknowledgement needs updating when the worker starts.
     #[serde(default)]
     pub waiting: bool,
 }
 
 impl Job {
-    pub(crate) fn pending_id(&self) -> Uuid {
-        if let Some(check) = &self.load_recheck {
-            return check.checkpoint;
-        }
-        self.navigator.as_ref().map_or(self.id, |nav| nav.id)
-    }
-
     /// Stable key identifying the conversation, used for session persistence.
     pub fn session_key(&self) -> String {
         SessionStore::key(&self.message, self.user_id.as_deref())

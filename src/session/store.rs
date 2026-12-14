@@ -172,6 +172,14 @@ fn load_user_settings<T: serde::de::DeserializeOwned>(path: &Path) -> BTreeMap<S
     }
 }
 
+/// Retain the legacy marker until the scheduler takes ownership of the job.
+#[derive(Deserialize)]
+pub(super) struct RecoveredJob {
+    #[serde(flatten)]
+    pub job: Job,
+    pub load_recheck: Option<serde::de::IgnoredAny>,
+}
+
 impl SessionStore {
     /// Open (creating if needed) a store and load persisted sessions.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
@@ -928,7 +936,7 @@ impl SessionStore {
     // Replace the sequence cursor atomically. Individual agent runs still
     // have distinct IDs, but only one step can ever be pending on disk.
     pub fn save_job(&self, job: &Job) -> Result<()> {
-        let id = job.pending_id();
+        let id = job.navigator.as_ref().map_or(job.id, |nav| nav.id);
         let path = self.dir.join("jobs").join(format!("{id}.json"));
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(job)?)?;
@@ -947,6 +955,51 @@ impl SessionStore {
 
     /// Load jobs that were pending when the process stopped.
     pub fn pending_jobs(&self) -> Result<Vec<Job>> {
+        let mut jobs: Vec<Job> = self
+            .read_pending_jobs()?
+            .into_iter()
+            .map(|(_, job)| job)
+            .collect();
+        jobs.sort_by_key(|j| j.created_at);
+        Ok(jobs)
+    }
+
+    /// Only recovery needs to distinguish old Orchestrator timers from real turns.
+    pub(super) fn recover_jobs(
+        &self,
+        is_orchestrator: impl Fn(&Job) -> bool,
+    ) -> Result<Vec<RecoveredJob>> {
+        let mut pending = self.read_pending_jobs::<RecoveredJob>()?;
+        pending.sort_by_key(|(_, record)| record.job.created_at);
+        // A real update wins even if its file is read after the old checkpoint.
+        let mut occupied: HashSet<_> = pending
+            .iter()
+            .filter(|(_, record)| record.load_recheck.is_none())
+            .map(|(_, record)| record.job.session_key())
+            .collect();
+        let mut jobs = Vec::new();
+        for (path, record) in pending {
+            let job = &record.job;
+            if record.load_recheck.is_some()
+                && (!is_orchestrator(job) || !occupied.insert(job.session_key()))
+            {
+                std::fs::remove_file(path)?;
+                continue;
+            }
+            // Older deferred turns used the previous job's filename. Normalize
+            // before admission so completion removes the recovered record.
+            if job.navigator.is_none() {
+                let canonical = path.with_file_name(format!("{}.json", job.id));
+                if path != canonical && !canonical.try_exists()? {
+                    std::fs::rename(path, canonical)?;
+                }
+            }
+            jobs.push(record);
+        }
+        Ok(jobs)
+    }
+
+    fn read_pending_jobs<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<(PathBuf, T)>> {
         let mut jobs = Vec::new();
         for entry in std::fs::read_dir(self.dir.join("jobs"))? {
             let entry = entry?;
@@ -956,15 +1009,14 @@ impl SessionStore {
             }
             match std::fs::read_to_string(&path)
                 .map_err(crate::error::BotError::from)
-                .and_then(|raw| serde_json::from_str::<Job>(&raw).map_err(Into::into))
+                .and_then(|raw| serde_json::from_str::<T>(&raw).map_err(Into::into))
             {
-                Ok(job) => jobs.push(job),
+                Ok(job) => jobs.push((path, job)),
                 Err(error) => {
                     tracing::warn!(file = %path.display(), %error, "skipping unreadable job");
                 }
             }
         }
-        jobs.sort_by_key(|j| j.created_at);
         Ok(jobs)
     }
 }
@@ -984,7 +1036,6 @@ mod tests {
 
     fn job() -> Job {
         Job {
-            load_recheck: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
