@@ -333,12 +333,20 @@ For native Forgejo dependency links, also grant the account
 [write access to issues](#forgejo-issue-dependencies).
 Its prompt asks it to keep a plan and checklist on the parent, link child
 issues with their prerequisites, and call the default agent on each ready
-issue. The worker reports results or blockers in a new top-level comment
-on that same child issue, mentioning only the orchestrator. Review requests
-stay on the PR. The orchestrator follows the parent link in the dispatch,
-checks dependencies, PRs and validation results, and updates the parent
-checklist. It can add follow-up issues and dispatch newly ready work until
-it can verify the original goal and summarize the outcome on the parent.
+issue. The worker validates its work, keeps detailed results on the PR
+and requests review there if a reviewer is configured. In a new top-level
+comment on the dispatching child issue, the worker mentions only the
+orchestrator and briefly reports status, a PR link if available, the check
+outcome and any blockers or remaining work.
+
+The orchestrator follows the parent link in the dispatch, updates the
+checklist from reports and resolves blockers. It checks only the status
+needed to dispatch each newly ready task once, including confirmation of
+required merges. It skips individual reviews and child check reruns.
+Once all required work and merges are complete, it verifies the combined
+result against the parent’s original acceptance checks. It delegates any
+gaps through focused follow-up issues and repeats verification until the
+checks pass, then posts a mention-free parent summary with links and results.
 
 Coordination runs through agent prompts and forge comments. If a run ends
 while waiting for a merge and no further report arrives, mention the

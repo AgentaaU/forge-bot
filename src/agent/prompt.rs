@@ -366,6 +366,10 @@ mod tests {
             orchestrator_target: Some("worker".into()),
             ..Default::default()
         };
+        let report = concat!(
+            "task status, a PR link if any, a brief check outcome and any blockers or remaining work. ",
+            "Keep detailed validation on the PR."
+        );
         for follow_up in [false, true] {
             let text = prompt(&request, &lead, follow_up);
             assert!(text.contains("For a direct goal, use this thread as the parent"));
@@ -376,6 +380,21 @@ mod tests {
                 "on that same child issue mentioning only you"
             )));
             assert!(!text.contains("report back to you on the parent"));
+            assert!(text.contains(report));
+            assert!(!text.contains("Check progress against child issues, PRs and checks"));
+            assert!(text.contains(
+                "Do not review individual results, inspect diffs, read logs or rerun child checks"
+            ));
+            assert!(text.contains("Only after all required work and merges are complete"));
+            assert!(
+                text.contains(
+                    "verify the integrated result against the original acceptance checks"
+                )
+            );
+            assert!(text.contains("delegate it and recheck the integrated result"));
+            assert!(text.contains(
+                "final summary on the parent with links and validation results without mentions"
+            ));
 
             for reviewer in [None, Some("reviewer")] {
                 worker.reviewer = reviewer.map(str::to_owned);
@@ -385,6 +404,9 @@ mod tests {
                      containing the dispatch at {dispatch}, mentioning only @lead"
                 )));
                 assert!(!text.contains("on the linked parent thread"));
+                assert!(text.contains("Implement and validate the dispatched task"));
+                assert!(text.contains(report));
+                assert!(text.contains("Do not request review from the orchestrator"));
                 assert_eq!(
                     text.contains("mentioning only @reviewer"),
                     reviewer.is_some()

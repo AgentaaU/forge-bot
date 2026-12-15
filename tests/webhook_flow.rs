@@ -889,9 +889,21 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
                 "dispatch at {url}#issuecomment-{id}, mentioning only @lead-bot"
             )));
             assert!(prompt.contains("mentioning only @review-bot"));
+            assert!(prompt.contains("Keep the report brief"));
+            assert!(prompt.contains("Keep detailed validation on the PR"));
             assert!(!prompt.contains("request a review from the caller"));
         } else {
             assert!(prompt.contains("acting as an orchestrator"));
+            assert!(
+                prompt.contains("An open PR with passing checks does not satisfy a required merge")
+            );
+            assert!(prompt.contains("dispatch each newly ready task once"));
+            assert!(prompt.contains("Do not review individual results"));
+            assert!(
+                prompt.contains(
+                    "verify the integrated result against the original acceptance checks"
+                )
+            );
             assert!(prompt.contains("@shylock-bot --ascension=+1"));
             assert!(prompt.contains("mentioning only @shylock-bot"));
             assert!(!prompt.contains("@review-bot"));
@@ -1776,7 +1788,11 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
         "explicit dependencies",
         "Dispatch only ready tasks",
         "mentioning only @{default}",
-        "create refinement issues",
+        "including any required merges",
+        "Use brief worker reports to update the parent checklist",
+        "Do not review individual results",
+        "Only after all required work and merges are complete",
+        "create or reuse a focused follow-up issue",
         "original acceptance checks",
     ] {
         assert_eq!(orchestrator.matches(instruction).count(), 2);
