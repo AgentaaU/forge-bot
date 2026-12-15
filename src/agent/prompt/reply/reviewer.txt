@@ -1,0 +1,2 @@
+{issue}If changes are needed, post actionable findings in a new top-level PR conversation comment. {recipient}
+Report approval and validation without mentions in both the review and completion comment.

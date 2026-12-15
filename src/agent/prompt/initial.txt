@@ -1,0 +1,10 @@
+{invocation}
+{forge}Location: {location}
+{repository}{title}Your working directory: {working_directory}
+
+Use "$TMPDIR" for scratch files. Keep work needed by later runs in the checkout.
+
+Requested work:
+{message}
+
+{guidance}

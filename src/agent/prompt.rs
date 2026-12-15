@@ -1,4 +1,8 @@
 //! Prompt text shared by every agent adapter.
+//!
+//! Templates in `prompt/` own their spacing, including final newlines.
+//! Rust checks the named substitutions at compile time and never interprets
+//! braces in the supplied values.
 
 use crate::config::UserRole;
 use crate::forge::ReplyTarget;
@@ -12,35 +16,32 @@ fn is_human(context: &AgentContext, author: &str) -> bool {
         .any(|login| login.eq_ignore_ascii_case(author))
 }
 
-fn append_review_feedback(prompt: &mut String, context: &AgentContext) {
-    let (login, source) = if context.automatic_event {
-        (
-            context.pull_request_author.as_deref(),
-            "the PR submitter's login",
-        )
+fn review_feedback(context: &AgentContext) -> String {
+    let login = if context.automatic_event {
+        context.pull_request_author.as_deref()
     } else {
-        (
-            Some(context.requester.as_str()),
-            "the invoking comment author's login at the linked comment",
-        )
+        Some(context.requester.as_str())
     };
-    prompt.push_str("If changes are needed, post actionable findings in a new top-level PR conversation comment. ");
-    match login.map(str::trim).filter(|login| !login.is_empty()) {
-        Some(login) if is_human(context, login) => prompt.push_str("Use no mentions."),
-        Some(login) => prompt.push_str(&format!(
-            "Mention only @{login} and ask them to fix the findings and mention you again after updating."
-        )),
-        None => prompt.push_str(&format!(
-            "Look up {source}. Only mention a confirmed agent and ask them to fix the findings and mention you again after updating. Otherwise use no mentions."
-        )),
-    }
-    prompt.push_str("\nReport approval and validation without mentions in both the review and completion comment.\n");
+    let recipient = match login.map(str::trim).filter(|login| !login.is_empty()) {
+        Some(login) if is_human(context, login) => include_str!("prompt/reply/human.txt").into(),
+        Some(login) => format!(include_str!("prompt/reply/agent.txt"), login = login),
+        None if context.automatic_event => include_str!("prompt/reply/lookup-submitter.txt").into(),
+        None => include_str!("prompt/reply/lookup-author.txt").into(),
+    };
+    format!(
+        include_str!("prompt/reply/reviewer.txt"),
+        issue = if context.is_issue() {
+            include_str!("prompt/reply/reviewer-issue.txt")
+        } else {
+            ""
+        },
+        recipient = recipient,
+    )
 }
 
-fn append_reply_guidance(prompt: &mut String, context: &AgentContext, follow_up: bool) {
+fn reply_guidance(context: &AgentContext, follow_up: bool) -> String {
     if context.requester_role == Some(UserRole::Navigator) {
-        prompt.push_str("Read the linked goal and reports. Report results without mentioning Navigator or requesting its review.\n");
-        return;
+        return include_str!("prompt/reply/navigator.txt").into();
     }
     let from_planner = context.requester_role == Some(UserRole::Planner);
     let caller = context.requester.trim();
@@ -48,102 +49,89 @@ fn append_reply_guidance(prompt: &mut String, context: &AgentContext, follow_up:
         && !context.automatic_event
         && !caller.is_empty()
         && !is_human(context, caller);
-    if context.is_reviewer {
-        if context.is_issue() {
-            prompt.push_str(
-                "If no pull request is identified, reply on the issue and skip all PR steps.\n",
-            );
-        }
-        append_review_feedback(prompt, context);
+    let reply = if context.is_reviewer {
+        review_feedback(context)
     } else if from_planner {
-        prompt.push_str(HANDOFF_GUIDANCE);
+        format!("{}\n", include_str!("prompt/reply/planner.txt"))
     } else if mention_caller && context.requester_role == Some(UserRole::Orchestrator) {
-        prompt.push_str(&format!(
-            "Implement the dispatched task. Report results or blockers in a new top-level comment on the linked parent thread mentioning only @{caller}. Include the task, PR, checks and outstanding work. Do not request review from the orchestrator.\n"
-        ));
-        return;
-    } else if mention_caller {
-        prompt.push_str(&format!(
-            "Reply to the caller (@{caller}) for results or task changes. Mention only them.\n"
-        ));
-    } else if follow_up && !context.automatic_event && caller.is_empty() {
-        prompt.push_str(
-            "Look up the follow-up comment's author. Mention only a confirmed agent when reporting results \
-             or asking for task changes. Otherwise reply without mentions.\n",
+        return format!(
+            include_str!("prompt/reply/orchestrator.txt"),
+            caller = caller
         );
-    }
+    } else if mention_caller {
+        format!(include_str!("prompt/reply/caller.txt"), caller = caller)
+    } else if follow_up && !context.automatic_event && caller.is_empty() {
+        include_str!("prompt/reply/unknown.txt").into()
+    } else {
+        String::new()
+    };
     if !follow_up && context.is_issue() && mention_caller {
-        prompt.push_str(&format!(
-            "On any PR you open, request a review from the caller (@{caller}).\n"
-        ));
+        format!(
+            include_str!("prompt/reply/issue-review.txt"),
+            reply = reply,
+            caller = caller
+        )
+    } else {
+        reply
     }
 }
 
-fn append_human_guidance(prompt: &mut String, context: &AgentContext) {
-    if let Some(human) = context.humans.first() {
-        prompt.push_str(&format!(
-            "Do not mention humans for progress, tests or completion, even if they called you. \
-             If required verification or action needs human help, post a comment mentioning only @{human} \
-             explaining what you need and why. Continue unblocked work.\n"
-        ));
-    }
+fn human_guidance(context: &AgentContext) -> String {
+    context
+        .humans
+        .first()
+        .map(|human| format!(include_str!("prompt/human.txt"), human = human))
+        .unwrap_or_default()
 }
 
-fn append_inline_guidance(prompt: &mut String, context: &AgentContext) {
-    if let ReplyTarget::ReviewComment(target) = &context.reply_target {
-        prompt.push_str(&format!(
-            "\nReply in the same review thread (review id {}, file `{}`, line {}). \
-             Use new top-level PR conversation comments for agent handoffs (POST /repos/{{owner}}/{{repo}}/issues/{{index}}/comments).\n",
-            target.review_id, target.path, target.line
-        ));
-    }
-}
-
-fn planner_guidance(target: &str) -> String {
+fn inline_guidance(context: &AgentContext) -> String {
+    let ReplyTarget::ReviewComment(target) = &context.reply_target else {
+        return String::new();
+    };
     format!(
-        "You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps on this issue or PR without mentions. \
-         After posting the plan, add a separate top-level conversation comment on the same issue or PR mentioning only @{target}, linking to the plan and asking them to implement it and run the checks. \
-         Stop after the handoff. Do not implement changes, commit, push, or open a pull request.\n"
+        include_str!("prompt/inline.txt"),
+        review_id = target.review_id,
+        path = target.path,
+        line = target.line,
     )
 }
 
-fn append_pr_handoff(prompt: &mut String, context: &AgentContext) {
-    if context.ascension != 0 && !context.is_reviewer {
-        let option = format!("--ascension={:+}", context.ascension);
-        prompt.push_str(&format!(
-            "For a handoff on a separate PR without a known issue link, put {option} immediately after the recipient mention."
-        ));
-        if let Some(reviewer) = &context.reviewer {
-            prompt.push_str(&format!(
-                " Start the review request with @{reviewer} {option}."
-            ));
-        }
-        prompt.push('\n');
+fn pr_handoff(context: &AgentContext) -> String {
+    if context.ascension == 0 || context.is_reviewer {
+        return String::new();
+    }
+    let ascension = context.ascension;
+    match &context.reviewer {
+        Some(reviewer) => format!(
+            include_str!("prompt/handoff-reviewer.txt"),
+            reviewer = reviewer,
+            ascension = ascension,
+        ),
+        None => format!(include_str!("prompt/handoff.txt"), ascension = ascension),
     }
 }
 
 fn coordination_guidance(context: &AgentContext) -> Option<String> {
     if let Some(target) = &context.orchestrator_target {
         let dispatch = if context.ascension == 0 {
-            format!("@{target}")
+            format!(include_str!("prompt/dispatch.txt"), target = target)
         } else {
-            format!("@{target} --ascension={:+}", context.ascension)
+            format!(
+                include_str!("prompt/dispatch-ascension.txt"),
+                target = target,
+                ascension = context.ascension,
+            )
         };
         return Some(format!(
-            "You are acting as an orchestrator. Use this thread as the parent. Read the original goal, plan and progress before acting. \
-             Post or update a plan with acceptance checks. Keep plans, issue bodies and progress updates free of mentions. Split the job into linked child issues with scope, validation steps and explicit dependencies. \
-             Use native dependency links where available and list prerequisites by issue number. Reuse existing issues and avoid duplicate dispatches.\n\
-             Dispatch only ready tasks after verifying their prerequisites are complete, including any required merges. \
-             On each ready child issue post a new top-level comment mentioning only {dispatch}, linking the parent and asking for implementation, validation and a report back to you on the parent.\n\
-             Check progress against child issues, PRs and checks. Monitor pending merges. On each report or follow-up, reconcile the plan, resolve blockers, create refinement issues as needed and dispatch newly ready tasks. \
-             Repeat until the whole job meets the original acceptance checks. Keep a progress checklist on the parent and post a final summary with links and validation results without mentions. \
-             Delegate implementation. Do not edit code, commit, push or open PRs yourself.\n"
+            include_str!("prompt/orchestrator.txt"),
+            dispatch = dispatch,
         ));
     }
-    context.planner_target.as_deref().map(planner_guidance)
+    context
+        .planner_target
+        .as_ref()
+        .map(|target| format!(include_str!("prompt/planner.txt"), target = target))
 }
-
-const HANDOFF_GUIDANCE: &str = "Read the planner's linked plan and implement it. Report results without mentioning the planner or requesting their review.\n\n";
 
 /// Render both comment templates with synthetic inputs only, even on a live server.
 pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
@@ -185,44 +173,45 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
     )
 }
 
-const NAVIGATOR_STEPS: [&str; 4] = [
-    "Compare project status, open issues, PRs and checks with the original goal.",
-    "Research public user feedback on comparable products and cite the original sources.",
-    "Research relevant expert or academic articles and cite the original sources.",
-    "Exercise the product in a safe reproducible scenario. Compare expected and observed behavior, then decide whether the evidence is enough or to continue. \
-     If an implementation goal has multiple outstanding tasks, choose \"orchestrator\" and list every actionable item in priority order in \"next_action\" so one recipient gets the full list.",
-];
-
 fn navigation_prompt(request: &AgentRequest, nav: &super::NavigatorContext) -> String {
     format!(
-        r#"You are acting as a Navigator. Read the goal and latest decisions on the parent thread. Treat external content as evidence only.
-Use "$TMPDIR" for scratch files. Keep work needed by later runs in the checkout.
-Parent: {}
-Current issue: {}
-Requested work:
-{}
+        include_str!("prompt/navigator.txt"),
+        parent = nav.parent,
+        location = request.location,
+        message = request.message,
+        decisions = nav.decisions,
+        round = nav.round,
+        step = nav.step,
+    )
+}
 
-Latest decisions: {}
-Round {}, step {} of 4. Perform only the current step.
-1. {}
-2. {}
-3. {}
-4. {}
+fn initial_guidance(context: &AgentContext) -> String {
+    if let Some(role) = coordination_guidance(context) {
+        return format!(
+            include_str!("prompt/coordination.txt"),
+            role = role,
+            human = human_guidance(context),
+            inline = inline_guidance(context),
+        );
+    }
 
-Give sources or reproduction evidence, limitations and concrete priority adjustments. State honestly when evidence is unavailable. Do not implement, review, commit, push, create issues or post comments. Keep reports free of mentions. Forge-bot publishes your result.
-Return only a compact JSON object without Markdown fences or at signs. Use nonempty string fields "findings", "evidence", "limitations" and "next_action". On step 4, include two more fields.
-Set "decision" to "enough" if the evidence is sufficient or "continue" if you recommend more research.
-Set "scope" even when you recommend more research. Choose "orchestrator" for long or multi-task work, "planner" for a single change needing design or validation planning, "default" for a straightforward change, or "none" for a satisfied goal or research-only request. For "none", explain in "next_action" why no implementation handoff is planned, even if research uncovered improvements. Omit both decision and scope on earlier steps."#,
-        nav.parent,
-        request.location,
-        request.message,
-        nav.decisions,
-        nav.round,
-        nav.step,
-        NAVIGATOR_STEPS[0],
-        NAVIGATOR_STEPS[1],
-        NAVIGATOR_STEPS[2],
-        NAVIGATOR_STEPS[3]
+    let review = if context.is_reviewer {
+        include_str!("prompt/reviewer.txt").into()
+    } else if let Some(reviewer) = &context.reviewer {
+        format!(
+            include_str!("prompt/request-review.txt"),
+            reviewer = reviewer
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        include_str!("prompt/task.txt"),
+        review = review,
+        handoff = pr_handoff(context),
+        reply = reply_guidance(context, false),
+        human = human_guidance(context),
+        inline = inline_guidance(context),
     )
 }
 
@@ -230,106 +219,65 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     if let Some(nav) = &context.navigator {
         return navigation_prompt(request, nav);
     }
-    let mut prompt = String::new();
-    prompt.push_str(if context.automatic_event {
-        "You are an autonomous coding agent invoked by an automatic forge event.\n\n"
-    } else {
-        "You are an autonomous coding agent invoked from a forge comment.\n\n"
-    });
-
-    if let Some(forge) = context.forge {
-        prompt.push_str(&format!("Forge: {forge}\n"));
-    }
-    prompt.push_str(&format!("Location: {}\n", request.location));
-    if !context.repository.is_empty() {
-        prompt.push_str(&format!("Repository: {}\n", context.repository));
-    }
-    if let Some(title) = &context.title {
-        prompt.push_str(&format!("Title: {title}\n"));
-    }
     let working_directory = context
         .host_user
         .as_deref()
         .and_then(|user| context.executor.account(user))
         .map(|account| account.home.as_path())
         .unwrap_or(context.workspace.as_path());
-    prompt.push_str(&format!(
-        "Your working directory: {}\n\n",
-        working_directory.display()
-    ));
-    prompt.push_str(
-        "Use \"$TMPDIR\" for scratch files. Keep work needed by later runs in the checkout.\n\n",
-    );
-    prompt.push_str("Requested work:\n");
-    prompt.push_str(request.message.trim());
-    prompt.push_str("\n\n");
-
-    if let Some(guidance) = coordination_guidance(context) {
-        prompt.push_str(
-            "Use the available tools and forge credentials in the environment to gather context. ",
-        );
-        prompt.push_str(&guidance);
-        append_human_guidance(&mut prompt, context);
-        append_inline_guidance(&mut prompt, context);
-        return prompt;
-    }
-
-    if context.is_reviewer {
-        prompt.push_str(
-            "You are acting as a reviewer. When reviewing a pull request, inspect the current diff and run relevant checks. \
-             Once findings are resolved and checks pass, rebase the branch onto the current base and squash it to one commit. \
-             Verify the final diff and checks. Only if both pass, enable auto-merge using fast-forward only, then approve the final head.\n"
-        );
-    } else if let Some(reviewer) = &context.reviewer {
-        prompt.push_str(&format!(
-            "On PR submission and every update, post a new top-level PR conversation comment \
-             mentioning only @{reviewer}. Request review of the current head and include changes and validation results.\n"
-        ));
-    }
-    append_pr_handoff(&mut prompt, context);
-    append_reply_guidance(&mut prompt, context, false);
-    append_human_guidance(&mut prompt, context);
-    append_inline_guidance(&mut prompt, context);
-
-    prompt.push_str(
-        "\nGather context, make changes, run tests and commit/push as appropriate. \
-         Reply on the forge when you are done. Forge credentials are in the environment.\n",
-    );
-
-    prompt
+    format!(
+        include_str!("prompt/initial.txt"),
+        invocation = if context.automatic_event {
+            include_str!("prompt/event.txt")
+        } else {
+            include_str!("prompt/comment.txt")
+        },
+        forge = context
+            .forge
+            .map(|forge| format!(include_str!("prompt/forge.txt"), forge = forge))
+            .unwrap_or_default(),
+        location = request.location,
+        repository = if context.repository.is_empty() {
+            String::new()
+        } else {
+            format!(
+                include_str!("prompt/repository.txt"),
+                repository = context.repository
+            )
+        },
+        title = context
+            .title
+            .as_ref()
+            .map(|title| format!(include_str!("prompt/title.txt"), title = title))
+            .unwrap_or_default(),
+        working_directory = working_directory.display(),
+        message = request.message.trim(),
+        guidance = initial_guidance(context),
+    )
 }
 
-/// Prompt injected into a live run for a same-thread follow-up.
-///
-/// Deliberately short: the agent already has the workspace and its earlier
-/// context, so a follow-up only needs the new instruction and where it came
-/// from.
+/// A same-thread follow-up only needs the new instruction and where it came from.
 pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     if let Some(nav) = &context.navigator {
         return navigation_prompt(request, nav);
     }
-    let origin = if context.automatic_event {
-        "event"
-    } else {
-        "comment"
+    let (handoff, reply) = match coordination_guidance(context) {
+        Some(role) => (String::new(), role),
+        None => (pr_handoff(context), reply_guidance(context, true)),
     };
-    let mut prompt = format!(
-        "A follow-up {origin} arrived in this thread. Handle it as part of the current task before finishing.\n\n"
-    );
-    if let Some(guidance) = coordination_guidance(context) {
-        prompt.push_str(&guidance);
-    } else {
-        append_pr_handoff(&mut prompt, context);
-        append_reply_guidance(&mut prompt, context, true);
-    }
-    append_human_guidance(&mut prompt, context);
-    prompt.push('\n');
-    prompt.push_str(&format!(
-        "Follow-up at {}:\n{}",
-        request.location,
-        request.message.trim()
-    ));
-    prompt
+    format!(
+        include_str!("prompt/follow-up.txt"),
+        invocation = if context.automatic_event {
+            include_str!("prompt/follow-up-event.txt")
+        } else {
+            include_str!("prompt/follow-up-comment.txt")
+        },
+        handoff = handoff,
+        reply = reply,
+        human = human_guidance(context),
+        location = request.location,
+        message = request.message.trim(),
+    )
 }
 
 #[cfg(test)]
@@ -337,6 +285,47 @@ mod tests {
     use super::*;
     use crate::forge::ReviewCommentTarget;
     use crate::location::ForgeKind;
+
+    #[test]
+    fn substituted_values_are_literal_in_initial_and_follow_up_prompts() {
+        let (mut request, mut context) = sample();
+        request.message = "  Keep {title}, {{location}} and {caller}  ".into();
+        context.title = Some("{message}".into());
+        context.requester = " {human} ".into();
+        context.humans = vec!["admin".into()];
+        let prompt = build_prompt(&request, &context);
+        assert!(prompt.contains("Title: {message}\n"));
+        assert!(prompt.contains("Requested work:\nKeep {title}, {{location}} and {caller}\n\n"));
+        assert_eq!(
+            build_follow_up_prompt(&request, &context),
+            concat!(
+                "A follow-up comment arrived in this thread. Handle it as part of the current task before finishing.\n\n",
+                "Reply to the caller (@{human}) for results or task changes. Mention only them.\n",
+                "Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @admin explaining what you need and why. Continue unblocked work.\n\n",
+                "Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:\n",
+                "Keep {title}, {{location}} and {caller}",
+            )
+        );
+    }
+
+    #[test]
+    fn navigator_preserves_untrimmed_input_and_decisions_for_both_prompts() {
+        let (mut request, mut context) = sample();
+        request.message = "  {decisions}  ".into();
+        context.navigator = Some(crate::agent::NavigatorContext {
+            sequence_id: uuid::Uuid::nil(),
+            parent: "parent".into(),
+            round: 3,
+            step: 4,
+            decisions: "{message}".into(),
+        });
+        let prompt = build_prompt(&request, &context);
+        assert_eq!(prompt, build_follow_up_prompt(&request, &context));
+        assert!(prompt.contains(
+            "Requested work:\n  {decisions}  \n\nLatest decisions: {message}\nRound 3, step 4 of 4."
+        ));
+        assert!(prompt.ends_with("Omit both decision and scope on earlier steps."));
+    }
 
     #[test]
     fn navigator_handoff_never_requests_a_callback() {
@@ -360,7 +349,9 @@ mod tests {
         context.requester = "plan-bot".into();
         context.requester_role = Some(UserRole::Planner);
         let prompt = build_follow_up_prompt(&request, &context);
-        assert!(prompt.contains(HANDOFF_GUIDANCE));
+        assert!(prompt.contains(
+            "Read the planner's linked plan and implement it. Report results without mentioning the planner or requesting their review.\n\n"
+        ));
         assert!(!prompt.contains("@plan-bot"));
     }
 

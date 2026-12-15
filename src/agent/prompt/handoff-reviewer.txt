@@ -1,0 +1,1 @@
+For a handoff on a separate PR without a known issue link, put --ascension={ascension:+} immediately after the recipient mention. Start the review request with @{reviewer} --ascension={ascension:+}.

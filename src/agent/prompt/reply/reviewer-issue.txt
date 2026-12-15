@@ -1,0 +1,1 @@
+If no pull request is identified, reply on the issue and skip all PR steps.
