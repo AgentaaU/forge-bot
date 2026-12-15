@@ -1,4 +1,5 @@
-{invocation}
+You are an autonomous coding agent invoked {origin}.
+
 {forge}Location: {location}
 {repository}{title}Your working directory: {working_directory}
 

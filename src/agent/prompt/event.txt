@@ -1,1 +1,0 @@
-You are an autonomous coding agent invoked by an automatic forge event.

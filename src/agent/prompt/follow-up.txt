@@ -1,4 +1,5 @@
-{invocation}
+A follow-up {origin} arrived in this thread. Handle it as part of the current task before finishing.
+
 {handoff}{reply}{human}
 Follow-up at {location}:
 {message}

@@ -1,1 +1,1 @@
-For a handoff on a separate PR without a known issue link, put --ascension={ascension:+} immediately after the recipient mention.
+For a handoff on a separate PR without a known issue link, put {option} immediately after the recipient mention.{example}

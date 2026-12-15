@@ -1,8 +1,8 @@
 //! Prompt text shared by every agent adapter.
 //!
-//! Templates in `prompt/` own their spacing, including final newlines.
-//! Rust checks the named substitutions at compile time and never interprets
-//! braces in the supplied values.
+//! Layouts, role instructions and conditional guidance live in `prompt/`.
+//! Rust selects the applicable templates and checks their substitutions
+//! at compile time. Braces in supplied values are literal.
 
 use crate::config::UserRole;
 use crate::forge::ReplyTarget;
@@ -17,16 +17,21 @@ fn is_human(context: &AgentContext, author: &str) -> bool {
 }
 
 fn review_feedback(context: &AgentContext) -> String {
-    let login = if context.automatic_event {
-        context.pull_request_author.as_deref()
+    let (login, source) = if context.automatic_event {
+        (
+            context.pull_request_author.as_deref(),
+            "the PR submitter's login",
+        )
     } else {
-        Some(context.requester.as_str())
+        (
+            Some(context.requester.as_str()),
+            "the invoking comment author's login at the linked comment",
+        )
     };
     let recipient = match login.map(str::trim).filter(|login| !login.is_empty()) {
         Some(login) if is_human(context, login) => include_str!("prompt/reply/human.txt").into(),
         Some(login) => format!(include_str!("prompt/reply/agent.txt"), login = login),
-        None if context.automatic_event => include_str!("prompt/reply/lookup-submitter.txt").into(),
-        None => include_str!("prompt/reply/lookup-author.txt").into(),
+        None => format!(include_str!("prompt/reply/lookup.txt"), source = source),
     };
     format!(
         include_str!("prompt/reply/reviewer.txt"),
@@ -100,27 +105,28 @@ fn pr_handoff(context: &AgentContext) -> String {
     if context.ascension == 0 || context.is_reviewer {
         return String::new();
     }
-    let ascension = context.ascension;
-    match &context.reviewer {
+    let option = format!("--ascension={:+}", context.ascension);
+    let example = match &context.reviewer {
         Some(reviewer) => format!(
             include_str!("prompt/handoff-reviewer.txt"),
             reviewer = reviewer,
-            ascension = ascension,
+            option = option,
         ),
-        None => format!(include_str!("prompt/handoff.txt"), ascension = ascension),
-    }
+        None => String::new(),
+    };
+    format!(
+        include_str!("prompt/handoff.txt"),
+        option = option,
+        example = example,
+    )
 }
 
 fn coordination_guidance(context: &AgentContext) -> Option<String> {
     if let Some(target) = &context.orchestrator_target {
         let dispatch = if context.ascension == 0 {
-            format!(include_str!("prompt/dispatch.txt"), target = target)
+            format!("@{target}")
         } else {
-            format!(
-                include_str!("prompt/dispatch-ascension.txt"),
-                target = target,
-                ascension = context.ascension,
-            )
+            format!("@{target} --ascension={:+}", context.ascension)
         };
         return Some(format!(
             include_str!("prompt/orchestrator.txt"),
@@ -227,28 +233,25 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
         .unwrap_or(context.workspace.as_path());
     format!(
         include_str!("prompt/initial.txt"),
-        invocation = if context.automatic_event {
-            include_str!("prompt/event.txt")
+        origin = if context.automatic_event {
+            "by an automatic forge event"
         } else {
-            include_str!("prompt/comment.txt")
+            "from a forge comment"
         },
         forge = context
             .forge
-            .map(|forge| format!(include_str!("prompt/forge.txt"), forge = forge))
+            .map(|forge| format!("Forge: {forge}\n"))
             .unwrap_or_default(),
         location = request.location,
         repository = if context.repository.is_empty() {
             String::new()
         } else {
-            format!(
-                include_str!("prompt/repository.txt"),
-                repository = context.repository
-            )
+            format!("Repository: {}\n", context.repository)
         },
         title = context
             .title
             .as_ref()
-            .map(|title| format!(include_str!("prompt/title.txt"), title = title))
+            .map(|title| format!("Title: {title}\n"))
             .unwrap_or_default(),
         working_directory = working_directory.display(),
         message = request.message.trim(),
@@ -267,10 +270,10 @@ pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
     };
     format!(
         include_str!("prompt/follow-up.txt"),
-        invocation = if context.automatic_event {
-            include_str!("prompt/follow-up-event.txt")
+        origin = if context.automatic_event {
+            "event"
         } else {
-            include_str!("prompt/follow-up-comment.txt")
+            "comment"
         },
         handoff = handoff,
         reply = reply,
