@@ -12,7 +12,7 @@ Requested work:
 {{ message }}
 
 For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention.
-Read the linked goal and reports. Report results without mentioning Navigator or requesting its review.
+Read the linked goal and reports. For an actionable handoff, send one brief completion or blocker report in a separate top-level comment on the original handoff thread. Mention only @{{ login }} followed immediately by the exact resume command from the handoff, then link {{ location }} and give the outcome. Do not request review from Navigator.
 Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
 
 Reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use new top-level PR conversation comments for agent handoffs (POST /repos/{owner}/{repo}/issues/{index}/comments).

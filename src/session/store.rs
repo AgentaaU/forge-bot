@@ -946,6 +946,21 @@ impl SessionStore {
         }
     }
 
+    /// A fast report can arrive while the handoff or final close is still
+    /// being confirmed. Read the live cursor first, then its atomic rename.
+    pub(crate) fn navigation_job(&self, id: Uuid) -> Result<Option<Job>> {
+        let path = self.dir.join("jobs").join(format!("{id}.json"));
+        for path in [&path, &path.with_extension("done")] {
+            match std::fs::read(path) {
+                Ok(bytes) if bytes.is_empty() => return Ok(None), // rejected bounds
+                Ok(bytes) => return Ok(Some(serde_json::from_slice(&bytes)?)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn archive_navigation(&self, id: Uuid) -> Result<()> {
         let path = self.navigation_path(id)?;
         std::fs::rename(&path, path.with_extension("done"))?;

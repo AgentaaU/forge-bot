@@ -39,7 +39,14 @@ use crate::workspace::WorkspaceManager;
 
 pub mod navigator;
 mod pressure;
-use navigator::Navigation;
+use navigator::{Navigation, NavigationRequest};
+
+/// Preserve the authorization decision for real comments, even when a
+/// configured agent's login matches the synthetic automatic-event author.
+struct MentionDelivery {
+    key: String,
+    author_is_agent: bool,
+}
 
 /// Routes jobs from webhooks to agents.
 pub struct Dispatcher {
@@ -382,8 +389,11 @@ impl Dispatcher {
         self.inner
             .policy
             .authorize_with_agent(&message, author_is_agent)?;
-        let key = delivery_key(&message);
-        self.enqueue(message, mention, agent_name, Some(key), None)
+        let delivery = MentionDelivery {
+            key: delivery_key(&message),
+            author_is_agent,
+        };
+        self.enqueue(message, mention, agent_name, Some(delivery), None)
             .await
     }
 
@@ -414,7 +424,7 @@ impl Dispatcher {
         message: ForgeMessage,
         mention: Mention,
         agent_name: &str,
-        delivery: Option<String>,
+        delivery: Option<MentionDelivery>,
         auto_key: Option<String>,
     ) -> Result<Option<Uuid>> {
         let user = self.inner.recipient_for(&message);
@@ -446,7 +456,7 @@ impl Dispatcher {
         let mut id = Uuid::new_v4();
         let mut navigator = None;
         if user.role == UserRole::Navigator
-            && let Some(key) = &delivery
+            && let Some(delivery) = &delivery
         {
             // Re-read the original prefix after authorization. The generic
             // Mention returned by route contains only adapter options and prose.
@@ -454,7 +464,7 @@ impl Dispatcher {
             if let Some(range) = crate::mention::find_user_mention(&message.body, &user.login) {
                 parse_options(&message.body, range, Some(&mut bounds));
             }
-            id = Navigation::sequence_id(&user.id, key);
+            id = Navigation::sequence_id(&user.id, &delivery.key);
             if !bounds.valid() {
                 if self.inner.sessions.reject_navigation(id)? {
                     let error = "Invalid Navigator bounds. Supply each of --min_round and --max_round at most once, as positive integers up to 4294967295, with minimum <= maximum.";
@@ -462,7 +472,27 @@ impl Dispatcher {
                 }
                 return Ok(None);
             }
-            navigator = Some(Box::new(Navigation::new(id, message.clone(), bounds)));
+            navigator = Some(match NavigationRequest::parse(&mention.message) {
+                NavigationRequest::Research => {
+                    Box::new(Navigation::new(id, message.clone(), bounds))
+                }
+                NavigationRequest::InvalidResume => return Ok(None),
+                NavigationRequest::Resume(sequence) => {
+                    let Some(original) = self.inner.sessions.navigation_job(sequence)? else {
+                        return Ok(None);
+                    };
+                    let Some(nav) = Navigation::resume(
+                        original,
+                        &user.id,
+                        &message,
+                        delivery.author_is_agent,
+                        id,
+                    ) else {
+                        return Ok(None);
+                    };
+                    nav
+                }
+            });
         }
         let mut job = Job {
             navigator,
@@ -497,7 +527,7 @@ impl Dispatcher {
         let saved = {
             let _cleanup = self.inner.workspace_cleanup.lock().await;
             let mut accepted = self.inner.accepted.lock().expect("delivery mutex poisoned");
-            if delivery.as_ref().is_some_and(|key| accepted.contains(key))
+            if delivery.as_ref().is_some_and(|d| accepted.contains(&d.key))
                 || (job.navigator.is_some() && self.inner.sessions.navigation_exists(id)?)
             {
                 return Ok(None);
@@ -539,8 +569,8 @@ impl Dispatcher {
                     self.inner.waiting_jobs.fetch_add(1, Ordering::SeqCst);
                 }
                 admissions.order.entry(key).or_default().push_back(job.id);
-                if let Some(key) = delivery {
-                    accepted.insert(&key);
+                if let Some(delivery) = delivery {
+                    accepted.insert(&delivery.key);
                 }
             }
             saved

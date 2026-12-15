@@ -107,6 +107,7 @@ pub struct AgentRequest {
 #[derive(Clone, Debug)]
 pub struct NavigatorContext {
     pub sequence_id: uuid::Uuid,
+    pub resume: Option<String>,
     pub parent: String,
     pub round: u32,
     pub step: u8,

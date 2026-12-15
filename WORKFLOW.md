@@ -123,9 +123,12 @@ the fix and checks the combined result again when ready. When all checks
 pass, it posts a summary on the parent with links and validation results
 without mentions.
 
-This loop relies on comments. If a run ends while waiting for a merge and
-no report follows, mention the orchestrator again on the parent to resume
-from the checklist.
+After dispatching every ready child, record what remains and what would
+unblock it on the parent checklist. End the turn as soon as only external
+work remains so the next child can use the same worker. No polling or timed
+retry is needed. A worker mention on the dispatching child or a mention on
+the parent wakes coordination. After a merge without a report, mention the
+orchestrator on the parent to recheck the checklist.
 
 ## Navigator · decide what to improve
 
@@ -168,7 +171,27 @@ researching once the round bounds allow it. The default agent still needs
 to fix the link and verify the setup instructions.
 
 The recipient uses its own agent and model settings and inherits the signed
-Ascension offset. It reports results without calling Navigator back.
+Ascension offset. Navigator archives the handoff after confirming closure
+and releases the worker. The implementer sends one brief completion or
+blocker report. A planner passes this instruction and the handoff link to
+the implementer. An orchestrator reports upstream after integrated validation
+or when blocked, keeping individual worker reports on their children.
+
+Use a separate top-level comment on the original handoff issue or PR.
+Mention only the waiting Navigator and copy its `resume` command exactly,
+then link the handoff and describe the result. For example, replace the
+placeholders below with the sequence ID and comment URL.
+
+```text
+@forge-navigator resume <sequence-id> [handoff](URL) Merged and verified.
+```
+
+An authorized user can also resume this way after an unreported merge.
+The sequence selects one handoff even when several goals share the thread.
+Navigator checks that goal and its final reports, posts a mention-free
+summary of completion or remaining work and ends the turn. Waiting survives
+restart without polling or scheduling another round. A request without the
+leading `resume` command starts new research.
 
 Place round options before the request. Without a maximum, step four can
 stop with `enough` once `--min_round` is met (default one), or choose

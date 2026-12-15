@@ -921,6 +921,130 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
     }
 }
 
+fn thread_comment(mut event: Value, id: u64, author: &str, body: &str) -> Value {
+    let url = event["issue"]["html_url"].as_str().unwrap();
+    event["comment"] = json!({"id":id, "user":{"login":author}, "body":body,
+        "html_url":format!("{url}#issuecomment-{id}")});
+    event["sender"]["login"] = json!(author);
+    event
+}
+
+async fn assert_idle(h: &Harness) {
+    wait_for_jobs(&h.sessions).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while h.dispatcher.capacity().busy != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let capacity = h.dispatcher.capacity();
+    assert_eq!(
+        (capacity.workers, capacity.free(), capacity.queued),
+        (1, 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn one_worker_orchestrator_sleeps_between_dispatch_waves() {
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate the coordinator's parent checklist and forge merge state.
+    // Feed its dispatches back through signed child webhooks below.
+    let h = harness_with(dir.path(), |config| {
+        add_planner(config, "lead-bot");
+        config.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
+        let agent = config.agents.overrides.get_mut("custom").unwrap();
+        agent.command = Some("sh".into());
+        agent
+            .env
+            .insert("STATE".into(), dir.path().display().to_string());
+        agent.args = Some(vec!["-c".into(), r#"
+            set -eu
+            cd "$STATE"
+            n=$FORGE_BOT_ISSUE_NUMBER
+            cat > prompt
+            echo "$n" >> runs
+            if grep -q 'acting as an orchestrator' prompt; then
+                grep -q 'end the turn immediately to release the worker' prompt
+                if [ "$n" != 1 ]; then
+                    grep -q 'follow its parent link' prompt
+                    touch "reported-$n"
+                fi
+                for child in 2 3 4; do
+                    if [ "$child" = 4 ]; then
+                        grep -q 'An open PR with passing checks does not satisfy' prompt
+                        [ -f reported-2 ] && [ -f merged ] || continue
+                    fi
+                    if [ ! -f sent-$child ]; then
+                        touch sent-$child
+                        echo "$child @shylock-bot implement for #1" >> dispatches
+                    fi
+                done
+                if [ -f reported-3 ] && [ -f reported-4 ] && [ -f merged ]; then
+                    grep -q 'verify the integrated result against the original acceptance checks' prompt
+                    echo validated >> acceptance
+                fi
+            else
+                grep -q "dispatch at .*/issues/$n#.*mentioning only @lead-bot" prompt
+                echo "@lead-bot completed #$n" > "report-$n"
+            fi
+        "#.into()]);
+    });
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+    let send = |id, n, author: &'static str, body: String| {
+        let mut event: Value = serde_json::from_str(PAYLOAD).unwrap();
+        event["issue"]["number"] = json!(n);
+        event["issue"]["html_url"] = json!(format!(
+            "http://forge.local:3000/shylock/forge-bot/issues/{n}"
+        ));
+        let payload = thread_comment(event, id, author, &body).to_string();
+        let h = &h;
+        async move {
+            assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+            assert_idle(h).await;
+        }
+    };
+    send(77, 1, "shylock", "@lead-bot coordinate".into()).await;
+    let first = read("dispatches");
+    assert_eq!(first.lines().count(), 2);
+    for (i, line) in first.lines().enumerate() {
+        let (n, body) = line.split_once(' ').unwrap();
+        send(
+            78 + i as u64,
+            n.parse::<u64>().unwrap(),
+            "lead-bot",
+            body.into(),
+        )
+        .await;
+    }
+    send(80, 2, "shylock-bot", read("report-2")).await;
+    send(81, 3, "shylock-bot", read("report-3")).await;
+    std::fs::write(dir.path().join("merged"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(read("runs"), "1\n2\n3\n2\n3\n");
+    assert_eq!(read("dispatches"), first);
+    send(82, 1, "shylock", "@lead-bot merged, resume".into()).await;
+    send(83, 1, "shylock", "@lead-bot check again".into()).await;
+    let all = read("dispatches");
+    assert_eq!(all.lines().count(), 3);
+    assert!(!dir.path().join("acceptance").exists());
+    send(
+        84,
+        4,
+        "lead-bot",
+        all.lines()
+            .last()
+            .unwrap()
+            .strip_prefix("4 ")
+            .unwrap()
+            .into(),
+    )
+    .await;
+    send(85, 4, "shylock-bot", read("report-4")).await;
+    assert_eq!(read("acceptance"), "validated\n");
+    assert_eq!(read("dispatches"), all);
+}
+
 #[test]
 fn held_webhook_resumes_once_after_restart_without_a_new_event() {
     check_webhook_restart(None, ParentUpdate::None);
@@ -5121,6 +5245,9 @@ fn navigator_harness(
         dir,
         |config| {
             config.session.queue_capacity = 1;
+            config.policy.allow_all = false;
+            config.policy.allowed_users = vec!["shylock".into()];
+            config.policy.allowed_repos = vec!["shylock/forge-bot".into()];
             config.users.insert(
                 "nav".into(),
                 UserConfig {
@@ -5133,6 +5260,9 @@ fn navigator_harness(
             );
             if matches!(mode, "planner" | "orchestrator" | "fallback") {
                 add_planner(config, "plan-bot");
+                if mode == "orchestrator" {
+                    add_planner(config, "forgejo-event");
+                }
                 if mode != "fallback" {
                     add_planner(config, "lead-bot");
                     config.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
@@ -5155,6 +5285,10 @@ fn navigator_harness(
             n=$FORGE_BOT_ISSUE_NUMBER
             cat > "$TRACE/$n"
             echo "$n ${FORGEJO_TOKEN:-no-token} $* $FIXTURE_HOST_USER $FIXTURE_CONVERSATION" >> "$TRACE/sequence"
+            if grep -q 'resuming a Navigator handoff' "$TRACE/$n"; then
+                echo 'Goal verified. No further action. @shylock-bot'
+                exit 0
+            fi
             case $MODE in
                 cancel) exec sleep 30;;
                 fail) exit 1;;
@@ -5350,15 +5484,188 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
     }
 }
 
-async fn deliver_navigator_handoff_twice(h: &Harness, mut event: Value, body: &str) {
-    event["comment"]["body"] = json!(body);
-    event["comment"]["id"] = json!(78);
-    event["comment"]["html_url"] = json!(format!(
-        "{}#issuecomment-78",
-        event["issue"]["html_url"].as_str().unwrap()
-    ));
-    event["comment"]["user"]["login"] = json!("nav");
-    event["sender"]["login"] = json!("nav");
+// Copy the raw Markdown exactly as a worker reading the forge API would.
+fn raw_resume_command(handoff: &str) -> &str {
+    let start = handoff.find("`resume ").unwrap();
+    let end = start + 1 + handoff[start + 1..].find('`').unwrap();
+    let sequence = &handoff[start + "`resume ".len()..end];
+    assert!(handoff.contains(&format!(":{sequence}:")));
+    &handoff[start..=end]
+}
+
+async fn check_navigator_report(
+    h: &Harness,
+    dir: &std::path::Path,
+    api: &forge_bot::forge_api::RecordingForgeApi,
+    event: Value,
+    login: &str,
+    body: &str,
+) {
+    let url = event["issue"]["html_url"].as_str().unwrap();
+    let link = format!("{url}#issuecomment-78");
+    let command = raw_resume_command(body);
+    let reporter = match login {
+        "plan-bot" => {
+            let dispatch = thread_comment(
+                event.clone(),
+                79,
+                login,
+                &format!(
+                    "@shylock-bot implement the plan. Report to nav with {command} for {link}"
+                ),
+            );
+            assert_eq!(
+                accepted(&h.app, "issue_comment", &dispatch.to_string()).await,
+                1
+            );
+            assert_idle(h).await;
+            let prompt = std::fs::read_to_string(dir.join("1")).unwrap();
+            assert!(prompt.contains("Mention only the waiting Navigator"));
+            assert!(prompt.contains(command) && prompt.contains(&link));
+            "shylock-bot"
+        }
+        _ => login,
+    };
+    let report = thread_comment(
+        event,
+        80,
+        reporter,
+        &format!("@nav {command} {link} implemented and checked"),
+    )
+    .to_string();
+    for expected in [1, 0] {
+        assert_eq!(accepted(&h.app, "issue_comment", &report).await, expected);
+    }
+    assert_idle(h).await;
+    assert_eq!(api.issues().len(), 4);
+    let prompt = std::fs::read_to_string(dir.join("1")).unwrap();
+    assert!(prompt.contains("resuming a Navigator handoff"));
+    assert!(prompt.contains("finding 101") && prompt.contains("finding 104"));
+    assert!(prompt.contains("implemented and checked") && prompt.contains(&link));
+    assert!(prompt.contains(&format!("to {login}")));
+    assert!(!prompt.contains("Perform only the current step"));
+    let comments = api.comments();
+    assert_eq!(comments.len(), 10);
+    assert!(comments[9].1.contains("Goal verified"));
+    assert!(!comments[9].1.contains('@'));
+    assert_eq!(
+        comments
+            .iter()
+            .filter(|(_, body)| body.contains(":handoff -->"))
+            .count(),
+        1
+    );
+    assert_eq!(api.closed_issues(), [101, 102, 103, 104]);
+}
+
+#[tokio::test]
+async fn navigator_idle_restart_and_polled_report_select_one_of_two_handoffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+    let event: Value = serde_json::from_str(&nav_payload("")).unwrap();
+    let h = navigator_harness(dir.path(), api.clone(), "orchestrator");
+    for (id, goal) in [(77, "first goal"), (78, "fresh research")] {
+        let request = thread_comment(
+            event.clone(),
+            id,
+            "shylock",
+            &format!("@nav --model=chosen {goal}"),
+        );
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &request.to_string()).await,
+            1
+        );
+        assert_idle(&h).await;
+    }
+    drop(h);
+    let h = navigator_harness(dir.path(), api.clone(), "orchestrator");
+    assert_idle(&h).await;
+    let comments = api.comments();
+    assert_eq!(comments.len(), 18);
+    let command = raw_resume_command(&comments[8].1).trim_matches('`');
+    assert_ne!(
+        command,
+        raw_resume_command(&comments[17].1).trim_matches('`')
+    );
+    let body = format!("@nav {command} blocked on merge");
+    let mut wrong = thread_comment(event.clone(), 81, "lead-bot", &body);
+    wrong["issue"]["number"] = json!(2);
+    for ignored in [
+        wrong,
+        thread_comment(event.clone(), 82, "plan-bot", &body),
+        thread_comment(event.clone(), 89, "forgejo-event", &body),
+        thread_comment(event.clone(), 88, "outsider", &body),
+        thread_comment(event.clone(), 83, "lead-bot", "@nav resume bad-id"),
+        thread_comment(event.clone(), 90, "lead-bot", "@nav `resume bad-id`"),
+        thread_comment(event.clone(), 91, "lead-bot", "@nav `resume`"),
+        thread_comment(event.clone(), 92, "lead-bot", &format!("@nav `{command}")),
+        thread_comment(
+            event.clone(),
+            93,
+            "lead-bot",
+            "@nav `resume 00000000-0000-0000-0000-000000000000`",
+        ),
+        thread_comment(event.clone(), 84, "shylock", "ordinary comment"),
+        thread_comment(
+            event.clone(),
+            85,
+            "shylock",
+            "@nav resume 00000000-0000-0000-0000-000000000000",
+        ),
+    ] {
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &ignored.to_string()).await,
+            0
+        );
+    }
+    let report = thread_comment(event.clone(), 86, "lead-bot", &body);
+    let mut comment = report["comment"].clone();
+    comment["issue_url"] = event["issue"]["html_url"].clone();
+    comment["created_at"] = json!(chrono::Utc::now().to_rfc3339());
+    let mock = Router::new().route(
+        "/api/v1/repos/shylock/forge-bot/issues/comments",
+        get(move || async move { Json(json!([comment])) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.session.dir = dir.path().to_owned();
+    config.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        ..Default::default()
+    });
+    config.poller.repositories = vec!["shylock/forge-bot".into()];
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let poller = forge_bot::poller::Poller::new(Arc::new(config), h.dispatcher.clone()).unwrap();
+    poller.tick().await.unwrap();
+    server.abort();
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &report.to_string()).await,
+        0
+    );
+    assert_idle(&h).await;
+    let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
+    assert!(prompt.contains("first goal") && prompt.contains("blocked on merge"));
+    assert!(!prompt.contains("fresh research"));
+    let h = navigator_harness(dir.path(), api.clone(), "orchestrator");
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &report.to_string()).await,
+        0
+    );
+    let manual = thread_comment(event, 87, "shylock", &format!("@nav {command} now merged"));
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &manual.to_string()).await,
+        1
+    );
+    assert_idle(&h).await;
+    assert_eq!(api.issues().len(), 8);
+    assert_eq!(api.comments().len(), 20);
+    let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+    assert_eq!(trace.lines().count(), 10);
+    assert!(trace.lines().all(|line| line.contains("--model chosen")));
+}
+
+async fn deliver_navigator_handoff_twice(h: &Harness, event: Value, body: &str) {
+    let event = thread_comment(event, 78, "nav", body);
     for expected in [1, 0] {
         assert_eq!(
             accepted(&h.app, "issue_comment", &event.to_string()).await,
@@ -5423,6 +5730,15 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         );
         assert_eq!(api.issues().len(), 4);
         assert_eq!(api.comments().len(), 9);
+        check_navigator_report(
+            &h,
+            dir.path(),
+            &api,
+            serde_json::from_str(&payload).unwrap(),
+            login,
+            body,
+        )
+        .await;
     }
 }
 
@@ -5469,14 +5785,16 @@ async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
         assert_eq!(body.matches('@').count(), 1);
         assert!(body.contains("/pulls/1#issuecomment-77"));
         assert!(body.contains("#101, #102, #103, #104"));
-        deliver_navigator_handoff_twice(&h, event, body).await;
+        deliver_navigator_handoff_twice(&h, event.clone(), body).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
         assert_eq!(trace.lines().count(), 5);
         let worker = trace.lines().last().unwrap();
         assert!(worker.contains(" --model recipient "), "{worker}");
         assert!(worker.contains(&format!("user:{id}:forgejo:")));
         let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
-        assert!(!prompt.contains("@nav"));
+        assert_eq!(prompt.contains("@nav"), id == "default");
+        assert!(prompt.contains("resume command"));
+        check_navigator_report(&h, dir.path(), &api, event, login, body).await;
         assert_eq!(api.issues().len(), 4);
     }
 }
@@ -6261,12 +6579,20 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
     });
     let fail_handoff = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fail = fail_handoff.clone();
+    let (ready, mut handoff) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let pending = release.clone();
     let publish = post(move |Path(number): Path<u64>, Json(data): Json<Value>| {
         let job = store.lock().unwrap().pending_jobs().unwrap().pop().unwrap();
         let body = data["body"].as_str().unwrap().to_owned();
         let ambiguous = body.contains(":handoff -->") && fail.load(Ordering::SeqCst);
+        let wait = body.contains(":handoff -->") && ready.send(body.clone()).is_ok();
+        let pending = pending.clone();
         accepted_posts.lock().unwrap().push((number, body, job));
         async move {
+            if wait {
+                pending.notified().await;
+            }
             if ambiguous {
                 StatusCode::BAD_GATEWAY
             } else {
@@ -6309,9 +6635,41 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
     let api = Arc::new(HttpForgeApi::with_forgejo_token(cfg, Some("nav-token".into())).unwrap());
     let h = navigator_harness(dir.path(), api.clone(), "enough");
     assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
-    wait_for_jobs(&h.sessions).await;
-    let original = posts.lock().unwrap().clone();
+    // Deliver a report before the forge has even acknowledged the handoff.
+    let body = tokio::time::timeout(Duration::from_secs(5), handoff.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(handoff);
+    let report = thread_comment(
+        serde_json::from_str(PAYLOAD).unwrap(),
+        79,
+        "shylock-bot",
+        &format!("@nav {} done", raw_resume_command(&body)),
+    );
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &report.to_string()).await,
+        1
+    );
+    assert_eq!(h.sessions.pending_jobs().unwrap().len(), 2);
+    release.notify_one();
+    assert_idle(&h).await;
+    let mut original = posts.lock().unwrap().clone();
+    let (_, update, checkpoint) = original.pop().unwrap();
+    assert!(update.contains("Goal verified"));
     assert_eq!(original.len(), 9);
+    // A restart after the update was accepted only confirms publication.
+    current.lock().unwrap().save_job(&checkpoint).unwrap();
+    let recovered = navigator_harness(dir.path(), api.clone(), "enough");
+    assert_idle(&recovered).await;
+    assert_eq!(posts.lock().unwrap().len(), 10);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("sequence"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
     assert!(original[6].1.contains(":1:4:child -->"));
     assert!(original[7].1.contains(":1:4:parent -->"));
     assert!(original[8].1.contains(":1:4:handoff -->"));

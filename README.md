@@ -348,9 +348,11 @@ result against the parent’s original acceptance checks. It delegates any
 gaps through focused follow-up issues and repeats verification until the
 checks pass, then posts a mention-free parent summary with links and results.
 
-Coordination runs through agent prompts and forge comments. If a run ends
-while waiting for a merge and no further report arrives, mention the
-orchestrator again on the parent to resume from the checklist.
+After dispatching all ready children, the orchestrator records what will
+unblock each outstanding task and ends the turn. This frees even a single
+worker to run the children. A child report or parent mention wakes it to
+recheck prerequisites. If a required merge happens without a report, mention
+the orchestrator on the parent to resume from the checklist.
 
 Use a Forgejo issue or PR as the goal record and mention
 `@forge-navigator --min_round=2 assess onboarding for first-time users`.
@@ -370,6 +372,16 @@ goes to the planner, and a straightforward change goes to the default agent.
 Missing roles fall back from orchestrator to planner to default, with the
 first user ID in the selected role receiving the request. Research-only
 requests and satisfied goals end with the summary.
+
+After an actionable handoff and confirmed research issue closure, Navigator
+sleeps without occupying a worker or polling. The implementer or orchestrator
+posts a separate top-level completion or blocker report on the original issue
+or PR. Mention only the waiting account, copy the handoff’s `resume <sequence-id>`
+command immediately after the mention and link that handoff. For example,
+`@forge-navigator resume <sequence-id> [handoff](URL) merged and checked`.
+An authorized user can do the same after an unreported merge. This resumes
+one goal across restarts and posts a mention-free update. A new request
+without the reserved `resume` prefix starts fresh research.
 
 Only leading options count. Combine round bounds with `--agent`, `--model`,
 `--ascension` and `--effort` in any order. Each bound is a positive 32-bit unsigned integer

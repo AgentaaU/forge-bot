@@ -12,6 +12,7 @@ Requested work:
 {{ message }}
 
 For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention.
+If the plan passes on a Navigator handoff, send one brief separate top-level completion or blocker report on the original handoff thread. Mention only the waiting Navigator followed immediately by the exact resume command, then link the original handoff and give the outcome.
 Read the planner's linked plan and implement it. Report results without mentioning the planner or requesting their review.
 
 Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.

@@ -6,6 +6,39 @@ use crate::identity::NavigationScope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub(super) enum NavigationRequest {
+    Research,
+    Resume(Uuid),
+    InvalidResume,
+}
+
+impl NavigationRequest {
+    pub(super) fn parse(message: &str) -> Self {
+        // Workers may copy the rendered command or its raw Markdown. Reserve
+        // the keyword even if the closing delimiter or sequence is missing.
+        let text = message.trim_start_matches('`');
+        let opening = message.len() - text.len();
+        let (command, rest) = if opening == 0 {
+            (text, "")
+        } else {
+            text.split_at(text.find('`').unwrap_or(text.len()))
+        };
+        let mut words = command.split_whitespace();
+        let keyword = words.next().unwrap_or_default();
+        if !keyword.trim_end_matches('`').eq_ignore_ascii_case("resume") {
+            return Self::Research;
+        }
+        let Some(sequence) = words.next().and_then(|id| Uuid::parse_str(id).ok()) else {
+            return Self::InvalidResume;
+        };
+        let closing = rest.len() - rest.trim_start_matches('`').len();
+        if keyword.ends_with('`') || opening != closing || (opening > 0 && words.next().is_some()) {
+            return Self::InvalidResume;
+        }
+        Self::Resume(sequence)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Navigation {
     pub(crate) id: Uuid,
@@ -17,6 +50,14 @@ pub struct Navigation {
     issues: Vec<u64>,
     recent: VecDeque<String>,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<Handoff>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Handoff {
+    recipient: String,
+    reporter: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +68,9 @@ enum Phase {
     // A quarantined creation can only recover a child for cleanup.
     RecoveringHalt,
     Active,
+    // A report owns its own delivery checkpoint, never the research cursor.
+    Resume { sequence: Uuid, recipient: String },
+    PostingSummary(String),
     Publishing(Report),
     // Write-ahead checkpoints. On recovery only this destination is uncertain.
     PostingChild(Report),
@@ -106,11 +150,40 @@ impl Navigation {
             issues: vec![],
             recent: VecDeque::new(),
             phase: Phase::Prepare,
+            handoff: None,
         }
     }
 
+    pub(super) fn resume(
+        mut original: Job,
+        user: &str,
+        message: &ForgeMessage,
+        agent_report: bool,
+        id: Uuid,
+    ) -> Option<Box<Self>> {
+        let mut nav = original.navigator.take()?;
+        let handoff = nav.handoff.take()?;
+        if original.user_id.as_deref() != Some(user)
+            || message.forge != nav.parent.forge
+            || message.repository != nav.parent.repository
+            || message.number != nav.parent.number
+            || message.is_pull_request != nav.parent.is_pull_request
+            || message.comment_id.is_none()
+            || message.reply_target != crate::forge::ReplyTarget::Conversation
+            || (agent_report && !message.author.eq_ignore_ascii_case(&handoff.reporter))
+        {
+            return None;
+        }
+        nav.phase = Phase::Resume {
+            sequence: nav.id,
+            recipient: handoff.recipient,
+        };
+        nav.id = id;
+        Some(nav)
+    }
+
     pub(super) fn active(&self) -> bool {
-        matches!(self.phase, Phase::Active)
+        matches!(self.phase, Phase::Active | Phase::Resume { .. })
     }
 
     pub(super) fn workspace_round(&self) -> (Uuid, u32) {
@@ -120,6 +193,16 @@ impl Navigation {
     pub(super) fn context(&self) -> NavigatorContext {
         NavigatorContext {
             sequence_id: self.id,
+            resume: match &self.phase {
+                Phase::Resume {
+                    sequence,
+                    recipient,
+                } => Some(format!(
+                    "Original request: {}\nHandoff {sequence} to {recipient}",
+                    self.parent.body
+                )),
+                _ => None,
+            },
             parent: format!(
                 "{} ({})",
                 self.parent.location,
@@ -263,11 +346,26 @@ impl Navigation {
                     .ascension
                     .map(|n| format!(" --ascension={n:+}"))
                     .unwrap_or_default();
+                let reporter = if target.role == UserRole::Planner {
+                    identities.default_user()
+                } else {
+                    target
+                };
+                nav.handoff = Some(Handoff {
+                    recipient: target.login.clone(),
+                    reporter: reporter.login.clone(),
+                });
+                let callback = if target.role == UserRole::Planner {
+                    "Pass this reporting instruction and a link to this handoff to the implementer"
+                } else {
+                    "After implementation or coordination"
+                };
                 let body = format!(
-                    "{}{offset} {action} for the [original goal]({}). Ensure the work linked in the final round reports {links} is finished and validated.\n\nNext action: {}\n\n{}",
+                    "{}{offset} {action} for the [original goal]({}). Ensure the work linked in the final round reports {links} is finished and validated.\n\nNext action: {}\n\n{callback}: send one brief completion or blocker report in a separate top-level comment here. Mention only {login}, immediately followed by `resume {}`, then link this handoff and give the result.\n\n{}",
                     target.trigger(),
                     nav.parent.location,
                     report.next_action,
+                    nav.id,
                     nav.report_marker("handoff")
                 );
                 nav.phase = Phase::PostingHandoff {
@@ -285,6 +383,7 @@ impl Navigation {
     }
 
     fn halt(&mut self, reason: &str) {
+        self.handoff = None;
         self.phase = match self.phase {
             Phase::Active
             | Phase::Publishing(_)
@@ -439,6 +538,7 @@ impl Inner {
         {
             nav.halt(reason);
         } else {
+            nav.handoff = None;
             nav.phase = Phase::Stopped(reason.into());
         }
         if let Err(error) = self.sessions.save_job(&stopped) {
@@ -496,6 +596,37 @@ impl Inner {
     pub(super) async fn finish_navigation(&self, job: &Job, agent: &str, outcome: &AgentOutcome) {
         let mut next = job.clone();
         let nav = next.navigator.as_mut().unwrap();
+        if matches!(nav.phase, Phase::Resume { .. }) {
+            let summary = outcome
+                .final_answer
+                .as_deref()
+                .unwrap_or(&outcome.summary)
+                .trim();
+            if !outcome.success || summary.is_empty() {
+                self.persist_outcome(&job.session_key(), job, agent, outcome);
+                self.stop_navigation(job, "Could not reconcile the handoff report")
+                    .await;
+                return;
+            }
+            nav.phase = Phase::PostingSummary(summary.replace('@', "＠"));
+            if let Err(error) = self.sessions.save_job(&next) {
+                tracing::error!(%error, "could not checkpoint Navigator summary");
+                self.stop_navigation(job, "Could not save the handoff update")
+                    .await;
+                self.persist_outcome(
+                    &job.session_key(),
+                    job,
+                    agent,
+                    &AgentOutcome::failure("Could not save handoff update", outcome.duration),
+                );
+                return;
+            }
+            self.persist_outcome(&job.session_key(), job, agent, outcome);
+            if let Err(error) = self.post_navigation_summary(&next, None).await {
+                tracing::warn!(%error, job=%job.id, "Navigator summary pending recovery");
+            }
+            return;
+        }
         let report = outcome
             .success
             .then(|| {
@@ -542,6 +673,10 @@ impl Inner {
                 self.report_close_error(&job, &error).await;
                 return;
             }
+            if matches!(nav.phase, Phase::PostingSummary(_)) {
+                // Retry the marker lookup on recovery, never repeat research.
+                return;
+            }
             if matches!(nav.phase, Phase::RecoveringHalt) {
                 // Lookup failure or ambiguity must never fall back to creation.
                 self.reply(
@@ -571,8 +706,34 @@ impl Inner {
         }
     }
 
+    async fn post_navigation_summary(&self, job: &Job, recover_as: Option<&str>) -> Result<()> {
+        let nav = job.navigator.as_ref().unwrap();
+        let Phase::PostingSummary(summary) = &nav.phase else {
+            unreachable!("expected a checkpointed summary")
+        };
+        let api = self.api_for(job.user_id.as_deref());
+        let marker = nav.report_marker("summary");
+        if let Some(login) = recover_as
+            && api.has_issue_comment(&nav.parent, login, &marker).await?
+        {
+            return self.sessions.archive_navigation(nav.id);
+        }
+        let body = format!(
+            "[Navigator update]({})\n\n{summary}\n\n{marker}",
+            job.message.location
+        );
+        api.post_issue_comment(&nav.parent, &body).await?;
+        self.sessions.archive_navigation(nav.id)
+    }
+
     async fn advance_navigation(&self, job: &mut Job) -> Result<()> {
         let user = self.user_for(job.user_id.as_deref())?;
+        if matches!(
+            job.navigator.as_ref().unwrap().phase,
+            Phase::PostingSummary(_)
+        ) {
+            return self.post_navigation_summary(job, Some(&user.login)).await;
+        }
         let api = self.api_for(job.user_id.as_deref());
         Navigation::publish(
             job,
@@ -663,6 +824,35 @@ mod tests {
     use super::super::tests::{explicit_config, message, wait_for_drain};
     use super::*;
     use crate::forge_api::RecordingForgeApi;
+
+    #[test]
+    fn resume_prefix_requires_a_complete_command() {
+        let id = Uuid::new_v4();
+        for message in [
+            format!("resume {id} checked `main`"),
+            format!("`Resume {id}` checked"),
+            format!("``resume {id}`` checked"),
+        ] {
+            assert!(
+                matches!(NavigationRequest::parse(&message), NavigationRequest::Resume(found) if found == id)
+            );
+        }
+        for message in [
+            format!("`resume {id}``"),
+            format!("resume {id}`"),
+            format!("`resume {id} extra`"),
+            "`resume`".into(),
+        ] {
+            assert!(matches!(
+                NavigationRequest::parse(&message),
+                NavigationRequest::InvalidResume
+            ));
+        }
+        assert!(matches!(
+            NavigationRequest::parse("investigate `resume`"),
+            NavigationRequest::Research
+        ));
+    }
 
     #[tokio::test]
     async fn navigator_routes_after_authorization_and_keeps_other_roles_unchanged() {

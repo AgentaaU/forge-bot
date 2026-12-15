@@ -41,7 +41,10 @@ fn agent_caller(context: &AgentContext) -> Option<&str> {
 }
 
 fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
-    if context.navigator.is_some() {
+    if let Some(nav) = &context.navigator {
+        if nav.resume.is_some() {
+            return template!("navigator-resume");
+        }
         return template!("navigator");
     }
     macro_rules! phase {
@@ -122,6 +125,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         orchestrator_target: (role == UserRole::Orchestrator).then(|| "{default}".into()),
         navigator: (role == UserRole::Navigator).then(|| super::NavigatorContext {
             sequence_id: uuid::Uuid::nil(),
+            resume: None,
             parent: "{parent}".into(),
             round: 1,
             step: 1,
@@ -179,6 +183,7 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
             "location" => request.location.to_string(),
             "message" if context.navigator.is_some() => request.message.clone(),
             "message" => request.message.trim().into(),
+            "resume" => context.navigator.as_ref()?.resume.clone()?,
             "parent" => context.navigator.as_ref()?.parent.clone(),
             "decisions" => context.navigator.as_ref()?.decisions.clone(),
             "round" => context.navigator.as_ref()?.round.to_string(),
@@ -385,6 +390,11 @@ mod tests {
             assert!(text.contains(
                 "Do not review individual results, inspect diffs, read logs or rerun child checks"
             ));
+            assert!(text.contains("Dispatch every ready, undispatched child once"));
+            assert!(text.contains("end the turn immediately to release the worker"));
+            assert!(text.contains("Never poll, set timers or schedule retries"));
+            assert!(text.contains("Resume on a child report or a parent mention"));
+            assert!(text.contains("After integrated acceptance or an unresolved blocker"));
             assert!(text.contains("Only after all required work and merges are complete"));
             assert!(
                 text.contains(
@@ -421,6 +431,7 @@ mod tests {
         request.message = "  {decisions}  ".into();
         context.navigator = Some(crate::agent::NavigatorContext {
             sequence_id: uuid::Uuid::nil(),
+            resume: None,
             parent: "parent".into(),
             round: 3,
             step: 4,
@@ -435,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn navigator_handoff_never_requests_a_callback() {
+    fn navigator_handoff_requests_one_separate_callback() {
         let (request, mut context) = sample();
         context.requester = "nav".into();
         context.requester_role = Some(UserRole::Navigator);
@@ -445,8 +456,13 @@ mod tests {
             build_prompt(&request, &context),
             build_follow_up_prompt(&request, &context),
         ] {
-            assert!(prompt.contains("without mentioning Navigator"));
-            assert!(!prompt.contains("@nav"));
+            assert!(
+                prompt
+                    .contains("Mention only @nav followed immediately by the exact resume command")
+            );
+            assert!(prompt.contains("separate top-level comment"));
+            assert!(prompt.contains("Do not request review from Navigator"));
+            assert_eq!(prompt.matches("@nav").count(), 1);
         }
     }
 
