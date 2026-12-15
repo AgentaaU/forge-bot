@@ -364,9 +364,9 @@ status, user feedback on comparable products, expert research and a safe
 product exercise. On resumable backends, the four steps share one conversation
 and checkout. Each new round starts a fresh conversation with the original
 goal and up to four recent decision summaries. Forge-bot publishes findings
-on each issue and links progress and recommendations on the parent. After
-the final summary, Navigator posts one separate handoff on the original
-issue or PR. Long or multi-task work
+on each issue and links progress and recommendations on the parent.
+For actionable goals, Navigator links one new work issue from the original issue or PR and posts
+a single dispatch there. Long or multi-task work
 goes to the orchestrator, a change needing design or validation planning
 goes to the planner, and a straightforward change goes to the default agent.
 Missing roles fall back from orchestrator to planner to default, with the
@@ -374,14 +374,17 @@ first user ID in the selected role receiving the request. Research-only
 requests and satisfied goals end with the summary.
 
 After an actionable handoff and confirmed research issue closure, Navigator
-sleeps without occupying a worker or polling. The implementer or orchestrator
-posts a separate top-level completion or blocker report on the original issue
-or PR. Mention only the waiting account, copy the handoff’s `resume <sequence-id>`
+waits without occupying a worker or polling. The implementer or orchestrator
+posts a separate top-level completion or blocker report on the work issue.
+Mention only the waiting account, copy the handoff’s `resume <sequence-id>`
 command immediately after the mention and link that handoff. For example,
 `@forge-navigator resume <sequence-id> [handoff](URL) merged and checked`.
 An authorized user can do the same after an unreported merge. This resumes
-one goal across restarts and posts a mention-free update. A new request
-without the reserved `resume` prefix starts fresh research.
+one goal across restarts. A blocker, partial delivery or missing evidence
+leaves the goal waiting for a later report. After verifying delivery,
+required merges, checks and closure of every research issue, Navigator
+closes the work issue and posts one mention-free final result on the parent.
+A new request without the reserved `resume` prefix starts fresh research.
 
 Only leading options count. Combine round bounds with `--agent`, `--model`,
 `--ascension` and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
@@ -395,10 +398,9 @@ With session recovery enabled, forge-bot checks the saved marker before
 resuming an interrupted creation or handoff. If a handoff cannot be
 confirmed, recovery checks Navigator’s own comments before retrying.
 
-Navigator closes each research issue after publishing its report and the
-parent summary. The last issue stays open until any required handoff is
-confirmed. A failed, invalid or cancelled run gets a halt note on its
-verified child before closure. The original goal stays under the caller’s
+Navigator closes each research issue after publishing its report. The final
+research issue closes before the work issue opens. A failed, invalid or cancelled run
+gets a halt note on its verified child before closure. The original goal stays under the caller’s
 control. If closure cannot be confirmed, check the child linked in the
 parent diagnostic and restore issue access. With session recovery enabled,
 restart forge-bot to retry the pending close or resume from an already

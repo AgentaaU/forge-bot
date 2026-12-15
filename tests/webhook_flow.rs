@@ -5286,7 +5286,13 @@ fn navigator_harness(
             cat > "$TRACE/$n"
             echo "$n ${FORGEJO_TOKEN:-no-token} $* $FIXTURE_HOST_USER $FIXTURE_CONVERSATION" >> "$TRACE/sequence"
             if grep -q 'resuming a Navigator handoff' "$TRACE/$n"; then
-                echo 'Goal verified. No further action. @shylock-bot'
+                if [ -f "$TRACE/pending" ]; then
+                    cat "$TRACE/pending"
+                elif grep -q 'blocked on merge' "$TRACE/$n"; then
+                    echo '{"status":"pending","summary":"Required merge outstanding."}'
+                else
+                    echo '{"status":"complete","summary":"Goal verified. No further action. @shylock-bot"}'
+                fi
                 exit 0
             fi
             case $MODE in
@@ -5295,7 +5301,7 @@ fn navigator_harness(
             esac
             decision=''
             next_action="try $n"
-            if [ $((n % 4)) = 0 ] && [ "$MODE" != missing ]; then
+            if grep -q "step 4 of 4" "$TRACE/$n" && [ "$MODE" != missing ]; then
                 scope=default
                 case $MODE in
                     planner|orchestrator|none|invalid) scope=$MODE;;
@@ -5348,7 +5354,13 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
         wait_for_jobs(&h.sessions).await;
         let issues = api.issues();
-        assert_eq!(issues.len(), count, "{mode} {:?}", api.comments());
+        let dispatch = matches!(mode, "enough" | "continue");
+        assert_eq!(
+            issues.len(),
+            count + usize::from(dispatch),
+            "{mode} {:?}",
+            api.comments()
+        );
         assert_eq!(
             api.closed_issues(),
             (101..101 + count as u64).collect::<Vec<_>>()
@@ -5363,7 +5375,7 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
         if count == 8 {
             assert_ne!(keys[0], keys[4]);
         }
-        for (i, (title, body)) in issues.iter().enumerate() {
+        for (i, (title, body)) in issues[..count].iter().enumerate() {
             let n = i + 101;
             let key = keys[i / 4 * 4];
             assert!(key.starts_with("user:nav:forgejo:shylock/forge-bot:navigator:"));
@@ -5400,7 +5412,6 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             );
         }
         let comments = api.comments();
-        let dispatch = matches!(mode, "enough" | "continue");
         assert!(
             comments[..comments.len() - usize::from(dispatch)]
                 .iter()
@@ -5437,7 +5448,7 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             let final_summary = &comments[2 * count - 1].1;
             assert!(final_summary.contains(stop));
             let next = if dispatch {
-                "plans to hand off the work to the default agent."
+                "Waiting for the default agent on"
             } else {
                 "No implementation handoff is planned."
             };
@@ -5445,7 +5456,7 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
         }
         if dispatch {
             let (url, body) = comments.last().unwrap();
-            assert!(url.path().ends_with("/issues/1"));
+            assert!(url.path().ends_with(&format!("/issues/{}", 101 + count)));
             assert!(body.starts_with("@shylock-bot --ascension=-2 Implement"));
             assert!(body.contains(&format!("try {}", 100 + count)));
             for i in 0..count {
@@ -5493,6 +5504,15 @@ fn raw_resume_command(handoff: &str) -> &str {
     &handoff[start..=end]
 }
 
+fn work_event(number: u64) -> Value {
+    let mut event: Value = serde_json::from_str(PAYLOAD).unwrap();
+    event["issue"]["number"] = json!(number);
+    event["issue"]["html_url"] = json!(format!(
+        "http://forge.local:3000/shylock/forge-bot/issues/{number}"
+    ));
+    event
+}
+
 async fn check_navigator_report(
     h: &Harness,
     dir: &std::path::Path,
@@ -5519,7 +5539,7 @@ async fn check_navigator_report(
                 1
             );
             assert_idle(h).await;
-            let prompt = std::fs::read_to_string(dir.join("1")).unwrap();
+            let prompt = std::fs::read_to_string(dir.join("105")).unwrap();
             assert!(prompt.contains("Mention only the waiting Navigator"));
             assert!(prompt.contains(command) && prompt.contains(&link));
             "shylock-bot"
@@ -5537,8 +5557,8 @@ async fn check_navigator_report(
         assert_eq!(accepted(&h.app, "issue_comment", &report).await, expected);
     }
     assert_idle(h).await;
-    assert_eq!(api.issues().len(), 4);
-    let prompt = std::fs::read_to_string(dir.join("1")).unwrap();
+    assert_eq!(api.issues().len(), 5);
+    let prompt = std::fs::read_to_string(dir.join("105")).unwrap();
     assert!(prompt.contains("resuming a Navigator handoff"));
     assert!(prompt.contains("finding 101") && prompt.contains("finding 104"));
     assert!(prompt.contains("implemented and checked") && prompt.contains(&link));
@@ -5555,7 +5575,81 @@ async fn check_navigator_report(
             .count(),
         1
     );
-    assert_eq!(api.closed_issues(), [101, 102, 103, 104]);
+    assert_eq!(api.closed_issues(), [101, 102, 103, 104, 105]);
+    assert!(comments[9].1.contains("Navigator finished"));
+    assert_eq!(comments[9].0, comments[7].0);
+}
+
+#[tokio::test]
+async fn navigator_one_worker_waits_through_blocker_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+    let h = navigator_harness(dir.path(), api.clone(), "enough");
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &nav_payload("--max_round=1")).await,
+        1
+    );
+    assert_idle(&h).await;
+    let posts = api.comments();
+    assert_eq!(posts.len(), 9);
+    assert_eq!(posts[8].0.path(), "/shylock/forge-bot/issues/105");
+    let command = raw_resume_command(&posts[8].1);
+    let wake = |id, result| {
+        thread_comment(
+            work_event(105),
+            id,
+            "shylock-bot",
+            &format!("@nav {command} {result}"),
+        )
+        .to_string()
+    };
+    let waiting = || {
+        assert_eq!(api.issues().len(), 5);
+        assert_eq!(api.closed_issues(), [101, 102, 103, 104]);
+        assert!(
+            !api.comments()
+                .iter()
+                .any(|(_, text)| text.contains("Navigator finished"))
+        );
+    };
+    waiting();
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &wake(79, "blocked on merge")).await,
+        1
+    );
+    assert_idle(&h).await;
+    waiting();
+    drop(h);
+    let h = navigator_harness(dir.path(), api.clone(), "enough");
+    assert_idle(&h).await;
+    waiting();
+    for expected in [1, 0] {
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &wake(80, "merged and verified")).await,
+            expected
+        );
+    }
+    assert_idle(&h).await;
+    assert_eq!(api.closed_issues(), [101, 102, 103, 104, 105]);
+    let posts = api.comments();
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|(_, body)| body.contains(":handoff -->"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|(_, body)| body.contains("Navigator finished"))
+            .count(),
+        1
+    );
+    let (url, body) = posts.last().unwrap();
+    assert!(
+        url.path().ends_with("/issues/1") && body.contains("Goal verified") && !body.contains('@')
+    );
 }
 
 #[tokio::test]
@@ -5588,10 +5682,11 @@ async fn navigator_idle_restart_and_polled_report_select_one_of_two_handoffs() {
         raw_resume_command(&comments[17].1).trim_matches('`')
     );
     let body = format!("@nav {command} blocked on merge");
-    let mut wrong = thread_comment(event.clone(), 81, "lead-bot", &body);
-    wrong["issue"]["number"] = json!(2);
+    let wrong = thread_comment(event, 81, "lead-bot", &body);
+    let event = work_event(105);
     for ignored in [
         wrong,
+        thread_comment(work_event(110), 94, "lead-bot", &body),
         thread_comment(event.clone(), 82, "plan-bot", &body),
         thread_comment(event.clone(), 89, "forgejo-event", &body),
         thread_comment(event.clone(), 88, "outsider", &body),
@@ -5643,9 +5738,20 @@ async fn navigator_idle_restart_and_polled_report_select_one_of_two_handoffs() {
         0
     );
     assert_idle(&h).await;
-    let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
+    let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
     assert!(prompt.contains("first goal") && prompt.contains("blocked on merge"));
     assert!(!prompt.contains("fresh research"));
+    assert!(api.comments()[18].1.contains("Required merge outstanding"));
+    assert!(
+        !api.comments()
+            .iter()
+            .any(|(_, body)| body.contains("Navigator finished"))
+    );
+    assert_eq!(
+        api.closed_issues(),
+        [101, 102, 103, 104, 106, 107, 108, 109]
+    );
+    drop(h);
     let h = navigator_harness(dir.path(), api.clone(), "orchestrator");
     assert_eq!(
         accepted(&h.app, "issue_comment", &report.to_string()).await,
@@ -5657,7 +5763,17 @@ async fn navigator_idle_restart_and_polled_report_select_one_of_two_handoffs() {
         1
     );
     assert_idle(&h).await;
-    assert_eq!(api.issues().len(), 8);
+    assert_eq!(api.issues().len(), 10);
+    assert_eq!(
+        api.closed_issues(),
+        [101, 102, 103, 104, 106, 107, 108, 109, 105]
+    );
+    assert!(api.comments()[19].1.contains("Navigator finished"));
+    let late = thread_comment(work_event(105), 95, "lead-bot", &body);
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &late.to_string()).await,
+        0
+    );
     assert_eq!(api.comments().len(), 20);
     let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
     assert_eq!(trace.lines().count(), 10);
@@ -5703,19 +5819,28 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         assert_eq!(comments.len(), 8 + usize::from(login.is_some()));
         let (parent, summary) = &comments[7];
         assert!(parent.path().ends_with("/issues/1"));
-        assert!(summary.contains("Navigator finished"));
+        assert_eq!(summary.contains("Navigator finished"), login.is_none());
         assert!(comments[..8].iter().all(|(_, body)| !body.contains('@')));
         let Some(login) = login else {
             assert_eq!(h.sessions.list().len(), 4);
             continue;
         };
         let (url, body) = &comments[8];
-        assert_eq!(url, parent);
+        assert!(url.path().ends_with("/issues/105"));
+        assert!(summary.contains("Waiting") && summary.contains(url.as_str()));
+        let work = &api.issues()[4].1;
+        assert!(!work.contains('@'));
+        assert!(
+            work.contains("/issues/1#issuecomment-77") && work.contains("#101, #102, #103, #104")
+        );
+        assert!(work.contains(
+            "1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller."
+        ));
         assert!(body.starts_with(&format!("@{login} ")));
         assert_eq!(body.matches('@').count(), 1);
-        deliver_navigator_handoff_twice(&h, serde_json::from_str(&payload).unwrap(), body).await;
+        deliver_navigator_handoff_twice(&h, work_event(105), body).await;
 
-        let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
+        let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
         assert!(prompt.contains("/issues/1#issuecomment-77"));
         assert!(prompt.contains("#101, #102, #103, #104"));
         assert!(prompt.contains(
@@ -5728,22 +5853,14 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
                 .count(),
             5
         );
-        assert_eq!(api.issues().len(), 4);
+        assert_eq!(api.issues().len(), 5);
         assert_eq!(api.comments().len(), 9);
-        check_navigator_report(
-            &h,
-            dir.path(),
-            &api,
-            serde_json::from_str(&payload).unwrap(),
-            login,
-            body,
-        )
-        .await;
+        check_navigator_report(&h, dir.path(), &api, work_event(105), login, body).await;
     }
 }
 
 #[tokio::test]
-async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
+async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings() {
     for (mode, login, id, action) in [
         ("orchestrator", "lead-bot", "lead-bot", "Coordinate"),
         ("planner", "plan-bot", "plan-bot", "Plan"),
@@ -5774,11 +5891,13 @@ async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
         assert!(
             comments[7]
                 .1
-                .contains(&format!("plans to hand off the work to the {role}."))
+                .contains(&format!("Waiting for the {role} on"))
         );
         assert!(!comments[7].1.contains(login));
         let (url, body) = &comments[8];
-        assert!(url.path().ends_with("/pulls/1"));
+        assert!(url.path().ends_with("/issues/105"));
+        assert!(comments[7].0.path().ends_with("/pulls/1"));
+        let event = work_event(105);
         assert_eq!(api.closed_issues(), [101, 102, 103, 104]);
         assert!(body.contains("finished and validated"));
         assert!(body.starts_with(&format!("@{login} --ascension=+1 {action}")));
@@ -5791,11 +5910,11 @@ async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
         let worker = trace.lines().last().unwrap();
         assert!(worker.contains(" --model recipient "), "{worker}");
         assert!(worker.contains(&format!("user:{id}:forgejo:")));
-        let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
+        let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
         assert_eq!(prompt.contains("@nav"), id == "default");
         assert!(prompt.contains("resume command"));
         check_navigator_report(&h, dir.path(), &api, event, login, body).await;
-        assert_eq!(api.issues().len(), 4);
+        assert_eq!(api.issues().len(), 5);
     }
 }
 
@@ -6239,7 +6358,7 @@ fn navigator_codex_resumes_each_round_across_restart() {
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
         assert_eq!(h.sessions.list().len(), 8);
     });
-    assert_eq!(api.issues().len(), 8);
+    assert_eq!(api.issues().len(), 9);
     let posts = api.comments();
     assert_eq!(posts.len(), 17);
     for (i, pair) in posts.as_chunks::<2>().0.iter().enumerate() {
@@ -6336,6 +6455,548 @@ impl NavigatorIssues {
     }
 }
 
+type NavigatorPosts = Arc<std::sync::Mutex<Vec<(u64, String)>>>;
+
+enum CommentFault {
+    None,
+    LoseFinal,
+    FailParentLookup(Arc<std::sync::atomic::AtomicBool>),
+}
+
+async fn navigator_recovery_api(
+    reports: &NavigatorIssues,
+    fault: Option<(u64, bool)>,
+    comment_fault: CommentFault,
+) -> (
+    Arc<forge_bot::forge_api::HttpForgeApi>,
+    NavigatorPosts,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::extract::{Path, Query};
+    use forge_bot::forge_api::HttpForgeApi;
+    use std::sync::Mutex;
+
+    let created = reports.clone();
+    let listed = reports.clone();
+    // Accept work creation but lose the response. Recovery must find the
+    // unique author and marker even with a copied marker from another user.
+    let issues = post(move |Json(data): Json<Value>| async move {
+        let n = 101 + created.0.lock().unwrap().len() as u64;
+        created.create(n, &data);
+        if n == 109 {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        Ok(Json(json!({"number":n})))
+    })
+    .get(
+        move |Query(params): Query<std::collections::HashMap<String, String>>| async move {
+            let mut page = Vec::new();
+            if params["page"] == "1" {
+                let issues = listed.0.lock().unwrap();
+                let mut copy = issues[&109].clone();
+                copy["user"]["login"] = json!("other");
+                copy["number"] = json!(110);
+                page.push(copy);
+                page.extend(issues.values().cloned());
+            }
+            Json(page)
+        },
+    );
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let visible = posts.clone();
+    let written = posts.clone();
+    let lose_final = matches!(comment_fault, CommentFault::LoseFinal);
+    let fail_lookup = match comment_fault {
+        CommentFault::FailParentLookup(flag) => flag,
+        _ => Arc::default(),
+    };
+    let comments = post(
+        move |Path(n): Path<u64>, Json(data): Json<Value>| async move {
+            let body = data["body"].as_str().unwrap();
+            written.lock().unwrap().push((n, body.to_owned()));
+            if lose_final && body.ends_with(":final -->") {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::OK
+            }
+        },
+    )
+    .get(move |Path(n): Path<u64>| async move {
+        if n == 1 && fail_lookup.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        Ok(Json(
+            visible
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(number, _)| *number == n)
+                .map(|(_, body)| json!({"user":{"login":"nav"},"body":body}))
+                .collect::<Vec<_>>(),
+        ))
+    });
+    let mock = reports
+        .routes_with_fault("token nav-token", fault)
+        .route("/api/v1/repos/shylock/forge-bot/issues", issues)
+        .route(
+            "/api/v1/repos/shylock/forge-bot/issues/{number}/comments",
+            comments,
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::default();
+    cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        ..Default::default()
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let api = Arc::new(HttpForgeApi::with_forgejo_token(cfg, Some("nav-token".into())).unwrap());
+    (api, posts, server)
+}
+
+fn work_report(posts: &NavigatorPosts, id: u64, text: &str) -> String {
+    let posts = posts.lock().unwrap();
+    let (n, dispatch) = posts
+        .iter()
+        .find(|(_, body)| body.ends_with(":handoff -->"))
+        .unwrap();
+    thread_comment(
+        work_event(*n),
+        id,
+        "shylock-bot",
+        &format!("@nav {} {text}", raw_resume_command(dispatch)),
+    )
+    .to_string()
+}
+
+async fn wait_for_callback_checkpoint(h: &Harness) -> forge_bot::session::Job {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let [job] = h.sessions.pending_jobs().unwrap().as_slice()
+                && serde_json::to_value(job).unwrap()["navigator"]["phase"]["Completing"]
+                    .is_object()
+                && h.dispatcher.capacity().busy == 0
+            {
+                return job.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn navigator_blocker_supersedes_denied_completion_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = NavigatorIssues::default();
+    let (api, posts, server) =
+        navigator_recovery_api(&reports, Some((105, false)), CommentFault::None).await;
+    let start = || navigator_harness(dir.path(), api.clone(), "enough");
+    let h = start();
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &work_report(&posts, 79, "merged")).await,
+        1
+    );
+    let stale = wait_for_callback_checkpoint(&h).await;
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "open");
+    assert_eq!(
+        accepted(
+            &h.app,
+            "issue_comment",
+            &work_report(&posts, 80, "blocked on merge")
+        )
+        .await,
+        1
+    );
+    assert_idle(&h).await;
+    assert!(
+        posts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .contains("Required merge outstanding")
+    );
+    // Also cover a crash before cleanup of the superseded cursor.
+    h.sessions.save_job(&stale).unwrap();
+    drop(h);
+    let h = start();
+    assert_idle(&h).await;
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "open");
+    // A failed lookup can also leave the earlier callback in Resume.
+    // Replaying it must not supersede the later reconciliation.
+    let mut before_lookup = serde_json::to_value(&stale).unwrap();
+    let sequence = before_lookup["navigator"]["phase"]["Completing"]["sequence"].clone();
+    before_lookup["navigator"]["phase"] =
+        json!({"Resume":{"sequence":sequence,"recipient":"shylock-bot"}});
+    h.sessions
+        .save_job(&serde_json::from_value(before_lookup).unwrap())
+        .unwrap();
+    drop(h);
+    let h = start();
+    assert_idle(&h).await;
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "open");
+    assert_eq!(posts.lock().unwrap().len(), 10);
+    assert_eq!(
+        accepted(
+            &h.app,
+            "issue_comment",
+            &work_report(&posts, 81, "merged again")
+        )
+        .await,
+        1
+    );
+    assert_idle(&h).await;
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "closed");
+    assert!(
+        posts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .contains("Navigator finished")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_failed_final_lookup_preserves_newer_blocker_on_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let reports = NavigatorIssues::default();
+    let fail_lookup = Arc::new(AtomicBool::new(false));
+    let (api, posts, server) = navigator_recovery_api(
+        &reports,
+        Some((105, false)),
+        CommentFault::FailParentLookup(fail_lookup.clone()),
+    )
+    .await;
+    let start = || navigator_harness(dir.path(), api.clone(), "enough");
+    let runs = || {
+        std::fs::read_to_string(dir.path().join("sequence"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let h = start();
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+    assert_idle(&h).await;
+    let merged = work_report(&posts, 79, "merged");
+    assert_eq!(accepted(&h.app, "issue_comment", &merged).await, 1);
+    wait_for_callback_checkpoint(&h).await;
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "open");
+
+    fail_lookup.store(true, Ordering::SeqCst);
+    let blocker = work_report(&posts, 80, "reverted, blocked on merge");
+    assert_eq!(accepted(&h.app, "issue_comment", &blocker).await, 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fail_lookup.load(Ordering::SeqCst) || h.dispatcher.capacity().busy != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(runs(), 5);
+    let pending = h.sessions.pending_jobs().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message.comment_id, Some(80));
+    drop(h);
+
+    let h = start();
+    assert_idle(&h).await;
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "open");
+    assert_eq!(runs(), 6);
+    {
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.len(), 10);
+        assert!(posts[9].1.contains("Required merge outstanding"));
+        assert!(posts[9].1.contains("#issuecomment-80"));
+    }
+    assert_eq!(accepted(&h.app, "issue_comment", &merged).await, 0);
+    let fresh = work_report(&posts, 81, "merged again");
+    assert_eq!(accepted(&h.app, "issue_comment", &fresh).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "closed");
+    assert_eq!(runs(), 7);
+    let posts = posts.lock().unwrap();
+    assert_eq!(posts.len(), 11);
+    assert!(posts[10].1.contains("Navigator finished"));
+    assert!(posts[10].1.contains("#issuecomment-81"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_lost_final_suppresses_later_blocker_before_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = NavigatorIssues::default();
+    let (api, posts, server) =
+        navigator_recovery_api(&reports, None, CommentFault::LoseFinal).await;
+    let start = || navigator_harness(dir.path(), api.clone(), "enough");
+    let h = start();
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &work_report(&posts, 79, "merged")).await,
+        1
+    );
+    wait_for_callback_checkpoint(&h).await;
+    assert!(
+        posts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .contains("Navigator finished")
+    );
+    assert_eq!(
+        accepted(
+            &h.app,
+            "issue_comment",
+            &work_report(&posts, 80, "blocked on merge")
+        )
+        .await,
+        1
+    );
+    assert_idle(&h).await;
+    assert_eq!(posts.lock().unwrap().len(), 10);
+    drop(h);
+    let h = start();
+    assert_idle(&h).await;
+    assert_eq!(
+        accepted(
+            &h.app,
+            "issue_comment",
+            &work_report(&posts, 81, "blocked on merge")
+        )
+        .await,
+        0
+    );
+    assert_eq!(posts.lock().unwrap().len(), 10);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("sequence"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_replayed_pending_update_recognizes_confirmed_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = NavigatorIssues::default();
+    let (api, posts, server) =
+        navigator_recovery_api(&reports, None, CommentFault::LoseFinal).await;
+    let h = navigator_harness(dir.path(), api.clone(), "enough");
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+    assert_idle(&h).await;
+    let merged = work_report(&posts, 79, "merged");
+    assert_eq!(accepted(&h.app, "issue_comment", &merged).await, 1);
+    let mut checkpoint = serde_json::to_value(wait_for_callback_checkpoint(&h).await).unwrap();
+    // Restore a pending summary against a wait whose final POST was accepted.
+    checkpoint["navigator"]["phase"] = json!({"PostingSummary":"Obsolete blocker"});
+    h.sessions
+        .save_job(&serde_json::from_value(checkpoint).unwrap())
+        .unwrap();
+    drop(h);
+    let h = navigator_harness(dir.path(), api, "enough");
+    assert_idle(&h).await;
+    assert_eq!(posts.lock().unwrap().len(), 10);
+    let late = work_report(&posts, 80, "blocked on merge");
+    assert_eq!(accepted(&h.app, "issue_comment", &late).await, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_copied_final_marker_in_pending_summary_cannot_retire_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = NavigatorIssues::default();
+    let (api, posts, server) = navigator_recovery_api(&reports, None, CommentFault::None).await;
+    let h = navigator_harness(dir.path(), api, "enough");
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+    assert_idle(&h).await;
+    let command = work_report(&posts, 79, "blocked on merge");
+    let marker = {
+        let posts = posts.lock().unwrap();
+        let id = raw_resume_command(&posts[8].1)
+            .trim_matches('`')
+            .strip_prefix("resume ")
+            .unwrap();
+        format!("<!-- forge-bot:navigator:{id}:final -->")
+    };
+    let pending = dir.path().join("pending");
+    std::fs::write(
+        &pending,
+        json!({"status":"pending","summary":format!("Blocked.\n{marker}")}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(accepted(&h.app, "issue_comment", &command).await, 1);
+    assert_idle(&h).await;
+    assert!(posts.lock().unwrap()[9].1.contains(&marker));
+    std::fs::remove_file(pending).unwrap();
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &work_report(&posts, 80, "merged")).await,
+        1
+    );
+    assert_idle(&h).await;
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "closed");
+    assert!(posts.lock().unwrap().last().unwrap().1.ends_with(&marker));
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_one_worker_waits_across_rounds_and_recovers_lost_work_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = NavigatorIssues::default();
+    let (api, posts, server) =
+        navigator_recovery_api(&reports, Some((109, true)), CommentFault::LoseFinal).await;
+    let start = || navigator_harness(dir.path(), api.clone(), "enough");
+    let h = start();
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &nav_payload("--max_round=2")).await,
+        1
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !posts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body.contains("Could not confirm Navigator handoff"))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(h);
+    let h = start();
+    assert_idle(&h).await;
+    let report = |id, text| work_report(&posts, id, text);
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &report(80, "blocked on merge")).await,
+        1
+    );
+    assert_idle(&h).await;
+    assert!(
+        posts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .contains("Required merge outstanding")
+    );
+    drop(h);
+
+    let h = start();
+    // A verified merge is insufficient while a first-round issue is open
+    // or its ownership cannot be verified.
+    for (id, state, login) in [(81, "open", "nav"), (82, "closed", "other")] {
+        {
+            let mut issues = reports.0.lock().unwrap();
+            issues.get_mut(&101).unwrap()["state"] = json!(state);
+            issues.get_mut(&101).unwrap()["user"]["login"] = json!(login);
+        }
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &report(id, "merged")).await,
+            1
+        );
+        assert_idle(&h).await;
+        let issues = reports.0.lock().unwrap();
+        assert_eq!(issues[&101]["state"], state);
+        assert_eq!(issues[&109]["state"], "open");
+        assert!(
+            !posts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body.contains("Navigator finished"))
+        );
+    }
+    reports.0.lock().unwrap().get_mut(&101).unwrap()["user"]["login"] = json!("nav");
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &report(83, "merged")).await,
+        1
+    );
+    // The work PATCH and final POST each succeed once but return 502.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while reports.0.lock().unwrap()[&109]["state"] != "closed"
+            || h.dispatcher.capacity().busy != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
+    assert!(
+        !posts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body.contains(":final -->"))
+    );
+    drop(h);
+    let recovered = start();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !posts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body.contains(":final -->"))
+            || recovered.dispatcher.capacity().busy != 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(recovered.sessions.pending_jobs().unwrap().len(), 1);
+    drop(recovered);
+    let h = start();
+    assert_idle(&h).await;
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &report(84, "merged")).await,
+        0
+    );
+    let issues = reports.0.lock().unwrap();
+    assert_eq!(issues.len(), 9);
+    assert!(issues.values().all(|issue| issue["state"] == "closed"));
+    let posts = posts.lock().unwrap();
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|(_, body)| body.contains(":handoff -->"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|(_, body)| body.contains("Navigator finished"))
+            .count(),
+        1
+    );
+    let (number, body) = posts.last().unwrap();
+    assert_eq!(*number, 1);
+    assert!(body.contains("Goal verified") && !body.contains('@'));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("sequence"))
+            .unwrap()
+            .lines()
+            .count(),
+        12
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn navigator_resumes_only_pending_closure_after_denial_or_lost_response() {
     use axum::extract::Path;
@@ -6422,8 +7083,8 @@ async fn navigator_resumes_only_pending_closure_after_denial_or_lost_response() 
                     .0
                     .lock()
                     .unwrap()
-                    .values()
-                    .all(|issue| issue["state"] == "closed")
+                    .iter()
+                    .all(|(&n, issue)| issue["state"] == if n == 105 { "open" } else { "closed" })
             );
             let posts = posts.lock().unwrap();
             assert_eq!(posts.len(), if failed { 3 } else { 10 });
@@ -6455,7 +7116,7 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
                 post(
                     move |uri: Uri, headers: HeaderMap, Json(data): Json<Value>| async move {
                         let mut log = log.lock().unwrap();
-                        let number = 101 + log.len() / 3;
+                        let number = 101 + create.0.lock().unwrap().len();
                         if uri.path().ends_with("/issues") {
                             create.create(number as u64, &data);
                         }
@@ -6509,8 +7170,8 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
                 .0
                 .lock()
                 .unwrap()
-                .values()
-                .all(|issue| issue["state"] == "closed")
+                .iter()
+                .all(|(&n, issue)| issue["state"] == if n == 105 { "open" } else { "closed" })
         );
         if mode == "invalid" {
             assert_eq!(writes.len(), 3, "{writes:?}");
@@ -6523,18 +7184,23 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
             );
             continue;
         }
-        assert_eq!(writes.len(), 13, "{mode}: {writes:?}");
+        assert_eq!(writes.len(), 14, "{mode}: {writes:?}");
         assert!(
-            writes[12].3["body"]
+            writes[13].3["body"]
                 .as_str()
                 .unwrap()
                 .starts_with("@shylock-bot ")
         );
-        for (i, group) in writes.as_chunks::<3>().0.iter().enumerate() {
+        assert!(writes[11].1.ends_with("/issues"));
+        assert!(writes[12].1.ends_with("/issues/1/comments"));
+        assert!(writes[13].1.ends_with("/issues/105/comments"));
+        for (i, group) in writes[..11].chunks(3).enumerate() {
             let issues = "/api/v1/repos/shylock/forge-bot/issues";
             assert_eq!(group[0].1, issues);
             assert_eq!(group[1].1, format!("{issues}/{}/comments", 101 + i));
-            assert_eq!(group[2].1, format!("{issues}/1/comments"));
+            if i < 3 {
+                assert_eq!(group[2].1, format!("{issues}/1/comments"));
+            }
             assert!(
                 !group[1].3["body"]
                     .as_str()
@@ -6642,7 +7308,7 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
         .unwrap();
     drop(handoff);
     let report = thread_comment(
-        serde_json::from_str(PAYLOAD).unwrap(),
+        work_event(105),
         79,
         "shylock-bot",
         &format!("@nav {} done", raw_resume_command(&body)),
@@ -6685,13 +7351,17 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
                 .unwrap();
             *posts.lock().unwrap() = original[..index + usize::from(accepted_by_forge)].to_vec();
             reads.store(0, Ordering::SeqCst);
+            if index == 6 {
+                next.store(105, Ordering::SeqCst);
+                reports.0.lock().unwrap().remove(&105);
+            }
             let restarted = navigator_harness(resume.path(), api.clone(), "enough");
             tokio::time::timeout(Duration::from_secs(2), wait_for_jobs(&restarted.sessions))
                 .await
                 .expect("recovery stalled on an unpaginated comment list");
             assert_eq!(reads.load(Ordering::SeqCst), 1);
             assert!(restarted.sessions.list().is_empty());
-            assert_eq!(next.load(std::sync::atomic::Ordering::SeqCst), 105);
+            assert_eq!(next.load(std::sync::atomic::Ordering::SeqCst), 106);
             assert_eq!(
                 accepted(&restarted.app, "issue_comment", &nav_payload("")).await,
                 0
@@ -6704,7 +7374,9 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
         }
     }
     // A checkpoint from before scope was introduced cannot authorize a handoff.
-    let mut legacy = serde_json::to_value(&original[7].2).unwrap();
+    let mut legacy = serde_json::to_value(&original[6].2).unwrap();
+    legacy["navigator"]["phase"] =
+        json!({"PostingParent":legacy["navigator"]["phase"]["PostingChild"]});
     legacy["navigator"]["phase"]["PostingParent"]
         .as_object_mut()
         .unwrap()
@@ -6727,13 +7399,39 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
         assert!(!actual[7].1.contains('@'));
     }
 
+    // The dispatch never reached the forge. The work marker has since
+    // been removed, so a replay must retain the checkpoint without posting.
+    let resume = tempfile::tempdir().unwrap();
+    *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
+    current.lock().unwrap().save_job(&original[8].2).unwrap();
+    *posts.lock().unwrap() = original[..8].to_vec();
+    let work_body = reports.0.lock().unwrap().get_mut(&105).unwrap()["body"].take();
+    let failed = navigator_harness(resume.path(), api.clone(), "enough");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while posts.lock().unwrap().len() < 9 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        posts.lock().unwrap()[8]
+            .1
+            .contains("Could not confirm Navigator handoff")
+    );
+    assert_eq!(failed.sessions.pending_jobs().unwrap().len(), 1);
+    reports.0.lock().unwrap().get_mut(&105).unwrap()["body"] = work_body;
+    let recovered = navigator_harness(resume.path(), api.clone(), "enough");
+    assert_idle(&recovered).await;
+    assert_eq!(posts.lock().unwrap()[9].1, original[8].1);
+
     // Simulate a proxy error after acceptance. The dispatcher must leave
     // the checkpoint intact and report the uncertainty without another POST.
     let resume = tempfile::tempdir().unwrap();
     *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
     current.lock().unwrap().save_job(&original[8].2).unwrap();
     *posts.lock().unwrap() = original[..8].to_vec();
-    reports.0.lock().unwrap().get_mut(&104).unwrap()["state"] = json!("open");
+
     fail_handoff.store(true, Ordering::SeqCst);
     let failed = navigator_harness(resume.path(), api.clone(), "enough");
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -6749,12 +7447,12 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
             .contains("Could not confirm Navigator handoff")
     );
     assert_eq!(failed.sessions.pending_jobs().unwrap().len(), 1);
-    assert_eq!(reports.0.lock().unwrap()[&104]["state"], "open");
+    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "open");
     let restarted = navigator_harness(resume.path(), api, "enough");
     wait_for_jobs(&restarted.sessions).await;
     assert_eq!(posts.lock().unwrap().len(), 10);
     assert_eq!(reports.0.lock().unwrap()[&104]["state"], "closed");
-    assert_eq!(next.load(Ordering::SeqCst), 105);
+    assert_eq!(next.load(Ordering::SeqCst), 106);
     server.abort();
 }
 

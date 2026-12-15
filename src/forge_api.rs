@@ -21,6 +21,17 @@ pub trait ForgeApi: Send + Sync {
         Err(BotError::ForgeApi("issue creation unavailable".into()))
     }
 
+    /// Verify the identity and marker without changing the issue.
+    async fn issue_closed(
+        &self,
+        _parent: &ForgeMessage,
+        _child: &ForgeMessage,
+        _login: &str,
+        _marker: &str,
+    ) -> Result<bool> {
+        Err(BotError::ForgeApi("issue lookup unavailable".into()))
+    }
+
     /// Close only the verified Navigator child. A halt note, when supplied,
     /// ends with its stable marker on a separate line and must be recorded
     /// on that same issue before closing it.
@@ -502,6 +513,25 @@ impl ForgeApi for HttpForgeApi {
             .ok_or_else(|| BotError::ForgeApi("missing issue number".into()))
     }
 
+    async fn issue_closed(
+        &self,
+        parent: &ForgeMessage,
+        child: &ForgeMessage,
+        login: &str,
+        marker: &str,
+    ) -> Result<bool> {
+        let number = child_number(parent, child)?;
+        let path = format!("/{number}");
+        let response = self
+            .issues_request(parent, reqwest::Method::GET, &path)?
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(forge_error(response.status(), "issue lookup failed"));
+        }
+        verified_closed(&response.json().await?, parent, number, login, marker)
+    }
+
     async fn close_issue(
         &self,
         parent: &ForgeMessage,
@@ -512,33 +542,7 @@ impl ForgeApi for HttpForgeApi {
     ) -> Result<()> {
         let number = child_number(parent, child)?;
         let path = format!("/{number}");
-        let verified_closed = |issue: &serde_json::Value| {
-            if issue["number"] != number
-                || !issue["pull_request"].is_null()
-                || !issue["repository"]["full_name"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(&parent.repository))
-                || !authored_by(issue, login)
-                // The goal text can itself contain a copied marker. Only the
-                // final line is appended by Navigator.
-                || issue["body"].as_str().and_then(|body| body.lines().last()) != Some(marker)
-            {
-                return Err(BotError::ForgeApi("unverified Navigator issue".into()));
-            }
-            match issue["state"].as_str() {
-                Some("closed") => Ok(true),
-                Some("open") => Ok(false),
-                _ => Err(BotError::ForgeApi("unknown Navigator issue state".into())),
-            }
-        };
-        let response = self
-            .issues_request(parent, reqwest::Method::GET, &path)?
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(forge_error(response.status(), "issue lookup failed"));
-        }
-        let closed = verified_closed(&response.json().await?)?;
+        let closed = self.issue_closed(parent, child, login, marker).await?;
         if let Some(note) = halt {
             record_halt(self, child, login, note).await?;
         }
@@ -553,7 +557,7 @@ impl ForgeApi for HttpForgeApi {
         if !response.status().is_success() {
             return Err(forge_error(response.status(), "issue closure failed"));
         }
-        if !verified_closed(&response.json().await?)? {
+        if !verified_closed(&response.json().await?, parent, number, login, marker)? {
             return Err(BotError::ForgeApi("issue still open".into()));
         }
         Ok(())
@@ -839,14 +843,13 @@ impl ForgeApi for RecordingForgeApi {
         Ok(100 + issues.len() as u64)
     }
 
-    async fn close_issue(
+    async fn issue_closed(
         &self,
         parent: &ForgeMessage,
         child: &ForgeMessage,
-        login: &str,
+        _login: &str,
         marker: &str,
-        halt: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let number = child_number(parent, child)?;
         if !self
             .issues
@@ -862,6 +865,19 @@ impl ForgeApi for RecordingForgeApi {
         {
             return Err(BotError::ForgeApi("unverified Navigator issue".into()));
         }
+        Ok(self.closed.lock().unwrap().contains(&number))
+    }
+
+    async fn close_issue(
+        &self,
+        parent: &ForgeMessage,
+        child: &ForgeMessage,
+        login: &str,
+        marker: &str,
+        halt: Option<&str>,
+    ) -> Result<()> {
+        let number = child_number(parent, child)?;
+        self.issue_closed(parent, child, login, marker).await?;
         if let Some(note) = halt {
             record_halt(self, child, login, note).await?;
         }
@@ -957,11 +973,39 @@ async fn record_halt(
 }
 
 fn comment_has_marker(body: &str, marker: &str) -> bool {
-    body.lines().any(|line| line == marker)
+    // Agent-authored prose can quote a marker on a line of its own.
+    // Only the dispatcher appends the last line of a published comment.
+    body.lines().last() == Some(marker)
         // Older child halt notes put the marker after the reason on one line.
         || (marker.starts_with("<!-- forge-bot:navigator:")
             && marker.ends_with(":halt -->")
             && body.trim_end().strip_suffix(marker).is_some_and(|prefix| prefix.ends_with(". ")))
+}
+
+fn verified_closed(
+    issue: &serde_json::Value,
+    parent: &ForgeMessage,
+    number: u64,
+    login: &str,
+    marker: &str,
+) -> Result<bool> {
+    if issue["number"] != number
+                || !issue["pull_request"].is_null()
+                || !issue["repository"]["full_name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&parent.repository))
+                || !authored_by(issue, login)
+                // The goal text can itself contain a copied marker. Only the
+                // final line is appended by Navigator.
+                || issue["body"].as_str().and_then(|body| body.lines().last()) != Some(marker)
+    {
+        return Err(BotError::ForgeApi("unverified Navigator issue".into()));
+    }
+    match issue["state"].as_str() {
+        Some("closed") => Ok(true),
+        Some("open") => Ok(false),
+        _ => Err(BotError::ForgeApi("unknown Navigator issue state".into())),
+    }
 }
 
 fn child_number(parent: &ForgeMessage, child: &ForgeMessage) -> Result<u64> {

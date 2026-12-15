@@ -432,7 +432,7 @@ pub enum UserRole {
     Planner,
     /// Coordinates dependent issues through the default account.
     Orchestrator,
-    /// Runs feedback rounds in independent issues.
+    /// Runs research rounds and waits for verified delivery on a separate work issue.
     Navigator,
     /// Reviews pull requests and reports findings.
     Reviewer,

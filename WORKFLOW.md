@@ -153,8 +153,10 @@ recent decision summaries.
 
 Navigator returns findings, evidence, limitations and a next action.
 Forge-bot publishes the full report on each child and links a summary on
-the parent. For actionable work, Navigator then posts a separate top-level
-comment on the original issue or PR linking the goal and final reports.
+the parent. For actionable work, Navigator creates one work issue linking the
+goal, final reports and full prioritized list. The original issue or PR
+shows the research summary and a link to the waiting work issue.
+Navigator dispatches the work in a top-level comment on the work issue.
 It mentions one agent, choosing the first account in user ID order for
 the first available role in the appropriate row.
 
@@ -171,13 +173,12 @@ researching once the round bounds allow it. The default agent still needs
 to fix the link and verify the setup instructions.
 
 The recipient uses its own agent and model settings and inherits the signed
-Ascension offset. Navigator archives the handoff after confirming closure
-and releases the worker. The implementer sends one brief completion or
-blocker report. A planner passes this instruction and the handoff link to
+Ascension offset. Navigator saves the waiting sequence and releases the worker.
+The implementer sends a brief completion or blocker report. A planner passes this instruction and the handoff link to
 the implementer. An orchestrator reports upstream after integrated validation
 or when blocked, keeping individual worker reports on their children.
 
-Use a separate top-level comment on the original handoff issue or PR.
+Use a separate top-level comment on that exact work issue.
 Mention only the waiting Navigator and copy its `resume` command exactly,
 then link the handoff and describe the result. For example, replace the
 placeholders below with the sequence ID and comment URL.
@@ -188,9 +189,13 @@ placeholders below with the sequence ID and comment URL.
 
 An authorized user can also resume this way after an unreported merge.
 The sequence selects one handoff even when several goals share the thread.
-Navigator checks that goal and its final reports, posts a mention-free
-summary of completion or remaining work and ends the turn. Waiting survives
-restart without polling or scheduling another round. A request without the
+Navigator checks the goal, checklist, required merges and validation.
+A partial report, blocker or unverifiable result leaves the sequence
+waiting. Report again with the same command when the blocker clears.
+After delivery Navigator verifies every research issue across all rounds,
+closes its own verified work issue and posts one mention-free final result
+on the original parent. The parent stays open under the caller’s control.
+Waiting survives restart without polling or scheduling another round. A request without the
 leading `resume` command starts new research.
 
 Place round options before the request. Without a maximum, step four can
@@ -201,10 +206,9 @@ or uncertain issue creation can halt the sequence.
 
 Give the Navigator account permission to list, read and create issues, close
 its own issues, and read and post comments on issues and PRs. Each research
-issue closes after its report and parent summary are confirmed. With
-`scope: none`, the final report closes immediately after the summary.
-Otherwise the final report waits for the handoff. The recipient finishes
-and validates the linked work on behalf of the original goal.
+issue closes after its report is confirmed. The final research issue
+closes before the handoff. With `scope: none`, Navigator confirms closure
+of all reports and publishes the final summary without creating work.
 
 When a run fails, returns invalid output or is cancelled, Navigator records
 the halt on the parent and the known child, then closes that child without
@@ -223,6 +227,7 @@ retains the checkpoint for another recovery attempt.
 
 ### Acting on a report from before the upgrade
 
+Older handoffs dispatched on the parent still accept callbacks there.
 Completed Navigator runs stay archived. Upgrading does not replay them.
 To act on an earlier report, check the original issue or PR for existing
 work, then post a new top-level comment there. Mention one agent from the

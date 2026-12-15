@@ -1748,6 +1748,28 @@ impl Inner {
             }
         };
 
+        if user.role == UserRole::Navigator
+            && let Some(nav) = &job.navigator
+            && let Some(sequence) = nav.callback_sequence(&job.mention.message)
+        {
+            match self.prepare_callback(&job, &user.login, sequence).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.claim_outcome(&job)
+                        && let Err(error) = self.sessions.archive_navigation(nav.id)
+                    {
+                        tracing::warn!(%error, %sequence, "could not archive obsolete Navigator callback");
+                    }
+                    return;
+                }
+                Err(error) => {
+                    self.claim_outcome(&job);
+                    tracing::warn!(%error, %sequence, "Navigator callback pending recovery");
+                    return;
+                }
+            }
+        }
+
         if let Some(nav) = &job.navigator
             && (user.role != UserRole::Navigator || !nav.active())
         {

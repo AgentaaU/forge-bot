@@ -1188,7 +1188,7 @@ const DEFAULT_DESCRIPTION: &str =
     "Responds to an issue comment with a reviewer and a human available.";
 const PLANNER_DESCRIPTION: &str = "Posts a plan and asks the default agent to implement it.";
 const ORCHESTRATOR_DESCRIPTION: &str = "Plans dependent issues, dispatches ready tasks to the default agent and tracks the job through completion.";
-const NAVIGATOR_DESCRIPTION: &str = "Runs four research issues per round, then hands actionable work to one agent on the parent. Chooses by scope and falls back from orchestrator to planner to default.";
+const NAVIGATOR_DESCRIPTION: &str = "Runs four research issues per round, then dispatches actionable work to one agent on a new issue. Waits for verified delivery and closure of all tracked issues before reporting completion on the original goal. Chooses by scope and falls back from orchestrator to planner to default.";
 const REVIEWER_DESCRIPTION: &str = "Responds to a review request on a pull request.";
 const HUMAN_DESCRIPTION: &str = "Humans receive notifications and can help when an agent needs assistance. This role runs no agent and has no prompt template.";
 
