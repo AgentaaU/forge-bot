@@ -103,14 +103,16 @@ config first, then update the guide and test it from a clean checkout.
 | Where | What happens |
 | --- | --- |
 | Parent | The orchestrator maintains a plan, acceptance checks and a progress checklist. It creates or reuses linked child issues with scope, validation steps and prerequisites by issue number. |
-| Ready child | After verifying prerequisites, including required merges, the orchestrator mentions only the default agent. It links the parent and asks for implementation, validation and a report there. |
+| Ready child | After verifying prerequisites, including required merges, the orchestrator mentions only the default agent. It links the parent for coordination and asks for implementation, validation and a report on this child issue. |
 | Child's PR | The default agent requests normal review. The orchestrator does not review the PR or implement the task. |
-| Parent | The default agent mentions only the orchestrator and reports the task, PR, checks and remaining work or blockers. |
+| Same child | In a new top-level comment, the default agent mentions only the orchestrator and reports the task, PR, checks and remaining work or blockers. |
 
-On each report or follow-up, the orchestrator checks the issues, PRs and
-results against the plan. For example, if the guide needs a config fix on
-the default branch, the orchestrator waits for that PR to merge before
-dispatching the guide update.
+Even in a new session, the orchestrator follows the parent link in the
+original dispatch and updates the existing checklist there. The report
+stays on the child. On each report or follow-up, the orchestrator checks
+the issues, PRs and results against the plan. For example, if the guide needs
+a config fix on the default branch, the orchestrator waits for that PR to
+merge before dispatching the guide update.
 The orchestrator can add follow-up issues and dispatch newly ready work.
 Once the original checks pass, it summarizes the outcome with links and
 validation results without mentions.

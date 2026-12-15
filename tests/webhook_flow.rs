@@ -829,9 +829,9 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
         ),
         (
             78,
-            2,
+            6,
             "lead-bot",
-            "@shylock-bot --ascension=+1 implement for #1",
+            "@shylock-bot --ascension=+1 implement for http://forge.local:3000/shylock/forge-bot/issues/1",
             "default",
         ),
         (
@@ -841,7 +841,7 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             "@shylock-bot --ascension=+1 second task",
             "default",
         ),
-        (79, 1, "shylock-bot", "@lead-bot completed #2", "lead-bot"),
+        (79, 6, "shylock-bot", "@lead-bot completed #6", "lead-bot"),
         (
             81,
             4,
@@ -849,7 +849,7 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             "@shylock-bot --ascension=+1 later wave",
             "default",
         ),
-        (82, 2, "shylock", "@shylock-bot retry", "default"),
+        (82, 6, "shylock", "@shylock-bot retry", "default"),
     ] {
         let url = format!("http://forge.local:3000/shylock/forge-bot/issues/{number}");
         let event = json!({
@@ -885,7 +885,9 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             if id == 82 {
                 continue;
             }
-            assert!(prompt.contains("linked parent thread mentioning only @lead-bot"));
+            assert!(prompt.contains(&format!(
+                "dispatch at {url}#issuecomment-{id}, mentioning only @lead-bot"
+            )));
             assert!(prompt.contains("mentioning only @review-bot"));
             assert!(!prompt.contains("request a review from the caller"));
         } else {
@@ -894,6 +896,15 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             assert!(prompt.contains("mentioning only @shylock-bot"));
             assert!(!prompt.contains("@review-bot"));
             assert!(!prompt.contains("commit/push"));
+            if id == 79 {
+                assert!(prompt.contains("follow its parent link"));
+                assert!(prompt.contains("Reconcile the existing checklist on the parent"));
+                let parent = harness
+                    .sessions
+                    .get("user:lead-bot:forgejo:shylock/forge-bot:issue:1")
+                    .unwrap();
+                assert_eq!(parent.runs.len(), 1);
+            }
         }
     }
 }

@@ -13,7 +13,7 @@ Requested work:
 
 On PR submission and every update, post a new top-level PR conversation comment mentioning only @{{ reviewer }}. Request review of the current head and include changes and validation results.
 For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention. Start the review request with @{{ reviewer }} --ascension={{ ascension }}.
-Implement the dispatched task. Report results or blockers in a new top-level comment on the linked parent thread mentioning only @{{ login }}. Include the task, PR, checks and outstanding work. Do not request review from the orchestrator.
+Implement the dispatched task. Report results or blockers in a new top-level comment in the conversation containing the dispatch at {{ location }}, mentioning only @{{ login }}. Use that same conversation even if the dispatch links a parent or you open a PR. Include the task, PR, checks and remaining work. Do not request review from the orchestrator.
 Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
 
 Reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use new top-level PR conversation comments for agent handoffs (POST /repos/{owner}/{repo}/issues/{index}/comments).

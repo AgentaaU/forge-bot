@@ -351,6 +351,49 @@ mod tests {
     }
 
     #[test]
+    fn orchestrator_handoffs_keep_reports_on_the_dispatch_issue() {
+        let dispatch = "https://forge.example/o/r/issues/6#issuecomment-9";
+        let request = AgentRequest {
+            location: dispatch.parse().unwrap(),
+            message: "Implement the task for https://forge.example/o/r/issues/1".into(),
+        };
+        let mut worker = AgentContext {
+            requester: "lead".into(),
+            requester_role: Some(UserRole::Orchestrator),
+            ..Default::default()
+        };
+        let lead = AgentContext {
+            orchestrator_target: Some("worker".into()),
+            ..Default::default()
+        };
+        for follow_up in [false, true] {
+            let text = prompt(&request, &lead, follow_up);
+            assert!(text.contains("For a direct goal, use this thread as the parent"));
+            assert!(text.contains("follow its parent link"));
+            assert!(text.contains("Reconcile the existing checklist on the parent"));
+            assert!(text.contains(concat!(
+                "report results or blockers in a new top-level comment ",
+                "on that same child issue mentioning only you"
+            )));
+            assert!(!text.contains("report back to you on the parent"));
+
+            for reviewer in [None, Some("reviewer")] {
+                worker.reviewer = reviewer.map(str::to_owned);
+                let text = prompt(&request, &worker, follow_up);
+                assert!(text.contains(&format!(
+                    "Report results or blockers in a new top-level comment in the conversation \
+                     containing the dispatch at {dispatch}, mentioning only @lead"
+                )));
+                assert!(!text.contains("on the linked parent thread"));
+                assert_eq!(
+                    text.contains("mentioning only @reviewer"),
+                    reviewer.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn navigator_preserves_untrimmed_input_and_decisions_for_both_prompts() {
         let (mut request, mut context) = sample();
         request.message = "  {decisions}  ".into();
