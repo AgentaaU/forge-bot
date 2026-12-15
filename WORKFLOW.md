@@ -69,7 +69,8 @@ On an issue or PR, give the default agent a change and a way to verify it.
    checks again. Only then does it enable fast-forward-only auto-merge and
    approve the final head. Approval and completion carry no mentions.
 
-These are [agent instructions](templates/prompt/task.txt). The reviewer needs
+See the [default agent](templates/prompt/default/initial-caller-with-reviewer.txt) and
+[reviewer](templates/prompt/reviewer/initial-pr-agent.txt) prompts. The reviewer needs
 permission to update the branch, enable auto-merge and approve the PR.
 
 ## Planner · prepare one task for implementation

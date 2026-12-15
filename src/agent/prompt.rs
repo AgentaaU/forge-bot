@@ -1,52 +1,15 @@
-//! Each prompt renders one complete plain-text template. Only data and
-//! routing decisions cross the template boundary, never pre-rendered text.
-
-use askama::Template;
+//! Select a complete prompt before substituting any data. Files contain only
+//! literal text and named fields. An absent optional value omits its line.
 
 use crate::config::UserRole;
 use crate::forge::ReplyTarget;
 
-use super::{AgentContext, AgentRequest, NavigatorContext};
+use super::{AgentContext, AgentRequest};
 
-#[derive(Template)]
-enum Prompt<'a> {
-    #[template(path = "prompt/navigator.txt")]
-    Navigator {
-        request: &'a AgentRequest,
-        nav: &'a NavigatorContext,
-    },
-    #[template(path = "prompt/coordination.txt")]
-    Coordination {
-        request: &'a AgentRequest,
-        context: &'a AgentContext,
-        working_directory: &'a std::path::Path,
-        follow_up: bool,
-    },
-    #[template(path = "prompt/task.txt")]
-    Task {
-        request: &'a AgentRequest,
-        context: &'a AgentContext,
-        working_directory: &'a std::path::Path,
-        follow_up: bool,
-        reply: Reply<'a>,
-        review_caller: Option<&'a str>,
-    },
-}
-
-enum Reply<'a> {
-    Navigator,
-    Planner,
-    Orchestrator(&'a str),
-    Caller(&'a str),
-    Unknown,
-    Review(ReviewRecipient<'a>),
-    None,
-}
-
-enum ReviewRecipient<'a> {
-    Human,
-    Agent(&'a str),
-    Lookup,
+macro_rules! template {
+    ($($part:expr),+) => {
+        include_str!(concat!("../../templates/prompt/", $($part,)+ ".txt"))
+    };
 }
 
 fn is_human(context: &AgentContext, author: &str) -> bool {
@@ -56,44 +19,82 @@ fn is_human(context: &AgentContext, author: &str) -> bool {
         .any(|login| login.eq_ignore_ascii_case(author))
 }
 
-fn review_recipient(context: &AgentContext) -> ReviewRecipient<'_> {
-    let login = if context.automatic_event {
+fn review_author(context: &AgentContext) -> Option<&str> {
+    let author = if context.automatic_event {
         context.pull_request_author.as_deref()
     } else {
         Some(context.requester.as_str())
     };
-    match login.map(str::trim).filter(|login| !login.is_empty()) {
-        Some(login) if is_human(context, login) => ReviewRecipient::Human,
-        Some(login) => ReviewRecipient::Agent(login),
-        None => ReviewRecipient::Lookup,
-    }
+    author.map(str::trim).filter(|login| !login.is_empty())
 }
 
-fn reply_target(context: &AgentContext, follow_up: bool) -> (Reply<'_>, Option<&str>) {
-    if context.requester_role == Some(UserRole::Navigator) {
-        return (Reply::Navigator, None);
-    }
-    let from_planner = context.requester_role == Some(UserRole::Planner);
+fn agent_caller(context: &AgentContext) -> Option<&str> {
     let caller = context.requester.trim();
-    let mention_caller = !from_planner
-        && !context.automatic_event
+    (!context.automatic_event
+        && !matches!(
+            context.requester_role,
+            Some(UserRole::Navigator | UserRole::Planner)
+        )
         && !caller.is_empty()
-        && !is_human(context, caller);
-    let reply = if context.is_reviewer {
-        Reply::Review(review_recipient(context))
-    } else if from_planner {
-        Reply::Planner
-    } else if mention_caller && context.requester_role == Some(UserRole::Orchestrator) {
-        return (Reply::Orchestrator(caller), None);
-    } else if mention_caller {
-        Reply::Caller(caller)
-    } else if follow_up && !context.automatic_event && caller.is_empty() {
-        Reply::Unknown
-    } else {
-        Reply::None
-    };
-    let review_caller = (!follow_up && context.is_issue() && mention_caller).then_some(caller);
-    (reply, review_caller)
+        && !is_human(context, caller))
+    .then_some(caller)
+}
+
+fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
+    if context.navigator.is_some() {
+        return template!("navigator");
+    }
+    macro_rules! phase {
+        ($role:literal, $suffix:expr) => {
+            if follow_up {
+                template!($role, "/follow-up", $suffix)
+            } else {
+                template!($role, "/initial", $suffix)
+            }
+        };
+    }
+    if context.orchestrator_target.is_some() {
+        return phase!("orchestrator", "");
+    }
+    if context.planner_target.is_some() {
+        return phase!("planner", "");
+    }
+    if context.is_reviewer {
+        if context.requester_role == Some(UserRole::Navigator) {
+            return phase!("reviewer", "-navigator");
+        }
+        return match (context.is_issue(), review_author(context)) {
+            (true, None) => phase!("reviewer", "-issue-lookup"),
+            (false, None) => phase!("reviewer", "-pr-lookup"),
+            (true, Some(login)) if is_human(context, login) => phase!("reviewer", "-issue-human"),
+            (false, Some(login)) if is_human(context, login) => phase!("reviewer", "-pr-human"),
+            (true, Some(_)) => phase!("reviewer", "-issue-agent"),
+            (false, Some(_)) => phase!("reviewer", "-pr-agent"),
+        };
+    }
+    macro_rules! task {
+        ($route:literal) => {
+            if context.reviewer.is_some() {
+                phase!("default", concat!($route, "-with-reviewer"))
+            } else {
+                phase!("default", $route)
+            }
+        };
+    }
+    match (context.requester_role, agent_caller(context)) {
+        (Some(UserRole::Navigator), _) => task!("-navigator"),
+        (Some(UserRole::Planner), _) => task!("-planner"),
+        (Some(UserRole::Orchestrator), Some(_)) => task!("-orchestrator"),
+        (_, Some(_)) => task!("-caller"),
+        _ if follow_up && !context.automatic_event && context.requester.trim().is_empty() => {
+            if context.reviewer.is_some() {
+                template!("default/follow-up-unknown-with-reviewer")
+            } else {
+                template!("default/follow-up-unknown")
+            }
+        }
+        _ => task!("-direct"),
+    }
 }
 
 /// Render initial and follow-up prompts with synthetic inputs only, even on a live server.
@@ -136,42 +137,97 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
     )
 }
 
-fn prompt<'a>(request: &'a AgentRequest, context: &'a AgentContext, follow_up: bool) -> Prompt<'a> {
-    if let Some(nav) = &context.navigator {
-        return Prompt::Navigator { request, nav };
+// Only scan the template. Values can contain arbitrary braces and newlines.
+fn render(template: &str, value: impl Fn(&str) -> Option<String>) -> String {
+    let mut output = String::with_capacity(template.len());
+    'line: for mut line in template.split_inclusive('\n') {
+        let start = output.len();
+        while let Some((prefix, tail)) = line.split_once("{{ ") {
+            let (name, rest) = tail.split_once(" }}").expect("closed prompt field");
+            let Some(data) = value(name) else {
+                // The review thread is a separate paragraph, including its separator.
+                output.truncate(start);
+                if name == "review_id" && output.ends_with("\n\n") {
+                    output.pop();
+                }
+                continue 'line;
+            };
+            output.push_str(prefix);
+            output.push_str(&data);
+            line = rest;
+        }
+        output.push_str(line);
     }
+    output
+}
+
+fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> String {
+    let template = select_template(context, follow_up);
     let working_directory = context
         .host_user
         .as_deref()
         .and_then(|user| context.executor.account(user))
         .map(|account| account.home.as_path())
         .unwrap_or(context.workspace.as_path());
-    if context.orchestrator_target.is_some() || context.planner_target.is_some() {
-        return Prompt::Coordination {
-            request,
-            context,
-            working_directory,
-            follow_up,
-        };
-    }
-    let (reply, review_caller) = reply_target(context, follow_up);
-    Prompt::Task {
-        request,
-        context,
-        working_directory,
-        follow_up,
-        reply,
-        review_caller,
-    }
+    let inline = match &context.reply_target {
+        ReplyTarget::ReviewComment(target) => Some(target),
+        _ => None,
+    };
+    let automatic = context.automatic_event;
+    render(template, |name| {
+        Some(match name {
+            "location" => request.location.to_string(),
+            "message" if context.navigator.is_some() => request.message.clone(),
+            "message" => request.message.trim().into(),
+            "parent" => context.navigator.as_ref()?.parent.clone(),
+            "decisions" => context.navigator.as_ref()?.decisions.clone(),
+            "round" => context.navigator.as_ref()?.round.to_string(),
+            "step" => context.navigator.as_ref()?.step.to_string(),
+            "origin" => if automatic {
+                "by an automatic forge event"
+            } else {
+                "from a forge comment"
+            }
+            .into(),
+            "event" => if automatic { "event" } else { "comment" }.into(),
+            "forge" => context.forge?.to_string(),
+            "repository" => (!context.repository.is_empty()).then(|| context.repository.clone())?,
+            "title" => context.title.clone()?,
+            "working_directory" => working_directory.display().to_string(),
+            "target" => context
+                .orchestrator_target
+                .as_ref()
+                .or(context.planner_target.as_ref())?
+                .clone(),
+            "option" if context.ascension != 0 => format!(" --ascension={:+}", context.ascension),
+            "option" => String::new(),
+            "ascension" => (context.ascension != 0).then(|| format!("{:+}", context.ascension))?,
+            "reviewer" => context.reviewer.clone()?,
+            "login" if context.is_reviewer => review_author(context)?.into(),
+            "login" => context.requester.trim().into(),
+            "review_caller" => agent_caller(context).filter(|_| context.is_issue())?.into(),
+            "source" => if automatic {
+                "the PR submitter's login"
+            } else {
+                "the invoking comment author's login at the linked comment"
+            }
+            .into(),
+            "human" => context.humans.first()?.clone(),
+            "review_id" => inline?.review_id.to_string(),
+            "path" => inline?.path.clone(),
+            "line" => inline?.line.to_string(),
+            _ => panic!("unknown prompt field {name}"),
+        })
+    })
 }
 
 pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
-    prompt(request, context, false).to_string()
+    prompt(request, context, false)
 }
 
 /// A same-thread follow-up only needs the new instruction and where it came from.
 pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentContext) -> String {
-    prompt(request, context, true).to_string()
+    prompt(request, context, true)
 }
 
 #[cfg(test)]
@@ -179,6 +235,62 @@ mod tests {
     use super::*;
     use crate::forge::ReviewCommentTarget;
     use crate::location::ForgeKind;
+
+    #[test]
+    fn every_reply_route_uses_only_plain_fields_for_its_role() {
+        let (request, mut context) = sample();
+        context.humans = vec!["human".into()];
+        context.ascension = 1;
+        for (role, caller) in [
+            (None, "agent"),
+            (None, "human"),
+            (None, ""),
+            (Some(UserRole::Navigator), "nav"),
+            (Some(UserRole::Planner), "planner"),
+            (Some(UserRole::Orchestrator), "orchestrator"),
+        ] {
+            context.requester_role = role;
+            context.requester = caller.into();
+            for (is_reviewer, is_pr, reviewer) in [
+                (false, true, None),
+                (false, false, Some("reviewer")),
+                (true, true, Some("reviewer")),
+                (true, false, None),
+            ] {
+                context.is_reviewer = is_reviewer;
+                context.is_pull_request = is_pr;
+                context.reviewer = reviewer.map(str::to_owned);
+                for follow_up in [false, true] {
+                    let text = prompt(&request, &context, follow_up);
+                    assert!(!text.contains("{%") && !text.contains("{{"));
+                    assert_eq!(
+                        text.contains("acting as a reviewer"),
+                        is_reviewer && !follow_up
+                    );
+                    assert_eq!(
+                        text.contains("On PR submission"),
+                        !is_reviewer && !follow_up && reviewer.is_some()
+                    );
+                    assert_eq!(
+                        text.contains("post actionable findings"),
+                        is_reviewer && role != Some(UserRole::Navigator)
+                    );
+                    assert_eq!(text.contains("Follow-up at"), follow_up);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_fields_keep_paragraph_spacing_and_literal_message_lines() {
+        let (mut request, _) = sample();
+        request.message = "{{ title }}\n{{ human }}".into();
+        let text = build_prompt(&request, &AgentContext::default());
+        assert!(text.contains(
+            "Location: https://forge.example/o/r/pulls/4#issuecomment-9\nYour working directory:"
+        ));
+        assert!(text.contains("Requested work:\n{{ title }}\n{{ human }}\n\n\nGather context"));
+    }
 
     #[test]
     fn substituted_values_are_literal_in_initial_and_follow_up_prompts() {
@@ -229,6 +341,12 @@ mod tests {
             assert!(follow_up.ends_with("{{ context.title }} <test> & {% endif %}"));
             assert!(!follow_up.contains("same review thread"));
             assert!(!follow_up.contains("Use the available tools"));
+            for text in [initial, follow_up] {
+                assert_eq!(text.contains("acting as a planner"), planner);
+                assert_eq!(text.contains("acting as an orchestrator"), !planner);
+                assert!(text.contains("@worker"));
+                assert_eq!(text.matches("{%").count(), 1); // Only the supplied message.
+            }
         }
     }
 

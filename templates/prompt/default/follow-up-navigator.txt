@@ -1,0 +1,8 @@
+A follow-up {{ event }} arrived in this thread. Handle it as part of the current task before finishing.
+
+For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention.
+Read the linked goal and reports. Report results without mentioning Navigator or requesting its review.
+Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
+
+Follow-up at {{ location }}:
+{{ message }}

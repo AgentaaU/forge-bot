@@ -1,0 +1,8 @@
+A follow-up {{ event }} arrived in this thread. Handle it as part of the current task before finishing.
+
+If changes are needed, post actionable findings in a new top-level PR conversation comment. Look up {{ source }}. Only mention a confirmed agent and ask them to fix the findings and mention you again after updating. Otherwise use no mentions.
+Report approval and validation without mentions in both the review and completion comment.
+Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
+
+Follow-up at {{ location }}:
+{{ message }}
