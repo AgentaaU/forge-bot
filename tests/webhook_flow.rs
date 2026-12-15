@@ -5188,6 +5188,10 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
         wait_for_jobs(&h.sessions).await;
         let issues = api.issues();
         assert_eq!(issues.len(), count, "{mode} {:?}", api.comments());
+        assert_eq!(
+            api.closed_issues(),
+            (101..101 + count as u64).collect::<Vec<_>>()
+        );
         assert_eq!(h.sessions.list().len(), count);
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
         assert_eq!(trace.lines().count(), count);
@@ -5241,6 +5245,12 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
                 .iter()
                 .all(|(_, text)| !text.contains('@'))
         );
+        if !dispatch && mode != "none" {
+            let (url, body) = comments.last().unwrap();
+            assert!(url.path().ends_with(&format!("/issues/{}", 100 + count)));
+            assert!(body.contains("halted") && body.contains(stop));
+            assert!(!body.contains("complete"));
+        }
         if dispatch || mode == "none" {
             assert_eq!(comments.len(), 2 * count + usize::from(dispatch));
             for (i, posts) in comments[..2 * count].as_chunks::<2>().0.iter().enumerate() {
@@ -5426,6 +5436,8 @@ async fn navigator_handoff_routes_once_on_the_parent_with_recipient_settings() {
         assert!(!comments[7].1.contains(login));
         let (url, body) = &comments[8];
         assert!(url.path().ends_with("/pulls/1"));
+        assert_eq!(api.closed_issues(), [101, 102, 103, 104]);
+        assert!(body.contains("finished and validated"));
         assert!(body.starts_with(&format!("@{login} --ascension=+1 {action}")));
         assert_eq!(body.matches('@').count(), 1);
         assert!(body.contains("/pulls/1#issuecomment-77"));
@@ -5475,12 +5487,264 @@ async fn navigator_invalid_bounds_are_reported_once_and_cancel_halts() {
     );
     wait_for_jobs(&h.sessions).await;
     assert_eq!(api.issues().len(), 1);
+    assert_eq!(api.closed_issues(), [101]);
+    assert!(
+        api.comments()
+            .iter()
+            .any(|(url, body)| url.path().ends_with("/issues/101")
+                && body.contains("halted")
+                && body.contains("cancelled"))
+    );
     assert!(api.comments().iter().all(|(_, body)| !body.contains('@')));
     assert!(
         api.comments()
             .iter()
             .any(|(_, body)| body.contains("cancelled"))
     );
+}
+
+fn block_navigation_writes(dir: &std::path::Path, block_halt: bool) -> std::path::PathBuf {
+    let cursor = std::fs::read_dir(dir.join("jobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    std::fs::create_dir(cursor.with_extension("json.tmp")).unwrap();
+    if block_halt {
+        std::fs::create_dir(cursor.with_extension("halt.tmp")).unwrap();
+    }
+    cursor.with_extension("halt")
+}
+
+fn restore_navigation_writes(cursor: &std::path::Path) {
+    std::fs::remove_dir(cursor.with_extension("json.tmp")).unwrap();
+    let halt = cursor.with_extension("halt.tmp");
+    if halt.exists() {
+        std::fs::remove_dir(halt).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn navigator_recovers_created_child_from_quarantine_without_starting_research() {
+    use forge_bot::error::Result;
+    use forge_bot::forge::ForgeMessage;
+    use forge_bot::forge_api::{ForgeApi, RecordingForgeApi};
+
+    struct Interrupted {
+        dir: std::path::PathBuf,
+        forge: Arc<RecordingForgeApi>,
+        lookup: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ForgeApi for Interrupted {
+        async fn create_issue(
+            &self,
+            parent: &ForgeMessage,
+            title: &str,
+            body: &str,
+        ) -> Result<u64> {
+            let number = self.forge.create_issue(parent, title, body).await?;
+            block_navigation_writes(&self.dir, true);
+            Ok(number)
+        }
+
+        async fn has_issue_comment(
+            &self,
+            message: &ForgeMessage,
+            _: &str,
+            _: &str,
+        ) -> Result<bool> {
+            assert_eq!(message.number, Some(1));
+            self.lookup.notify_one();
+            std::future::pending().await
+        }
+
+        async fn post_comment(&self, location: &url::Url, body: &str) -> Result<()> {
+            self.forge.post_comment(location, body).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(RecordingForgeApi::new());
+    let interrupted = Arc::new(Interrupted {
+        dir: dir.path().to_owned(),
+        forge: api.clone(),
+        lookup: tokio::sync::Notify::new(),
+    });
+    let h = navigator_harness(dir.path(), interrupted.clone(), "enough");
+    assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+    tokio::time::timeout(Duration::from_secs(5), interrupted.lookup.notified())
+        .await
+        .unwrap();
+    let cursor = std::fs::read_dir(dir.path().join("jobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "halt"))
+        .unwrap();
+    let raw: Value = serde_json::from_slice(&std::fs::read(&cursor).unwrap()).unwrap();
+    assert_eq!(raw["navigator"]["phase"], "Creating");
+    assert_eq!(raw["message"]["number"], 1);
+
+    // The original quarantine is sufficient even with writes still blocked.
+    let restarted = navigator_harness(dir.path(), api.clone(), "enough");
+    wait_for_jobs(&restarted.sessions).await;
+    restore_navigation_writes(&cursor);
+    assert!(!dir.path().join("sequence").exists());
+    assert_eq!(api.issues().len(), 1);
+    assert_eq!(api.closed_issues(), [101]);
+    let comments = api.comments();
+    assert_eq!(comments.len(), 2);
+    assert!(comments[0].0.path().ends_with("/issues/1"));
+    assert!(comments[0].1.contains("/issues/101"));
+    assert!(comments[1].0.path().ends_with("/issues/101"));
+    assert!(
+        comments
+            .iter()
+            .all(|(_, body)| body.contains("halted") && !body.contains('@'))
+    );
+}
+
+#[tokio::test]
+async fn navigator_cancel_with_failed_checkpoint_cannot_restart_research() {
+    for block_halt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let h = navigator_harness(dir.path(), api.clone(), "cancel");
+        assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.path().join("sequence").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let cursor = block_navigation_writes(dir.path(), block_halt);
+        assert!(
+            h.dispatcher
+                .terminate("user:nav:forgejo:shylock/forge-bot:issue:101")
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h.dispatcher.capacity().busy > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cursor.exists(), block_halt);
+        assert_eq!(api.closed_issues(), [101]);
+        let before = api.comments();
+        assert_eq!(before.len(), 2);
+        assert!(before[0].0.path().ends_with("/issues/1"));
+        assert!(before[1].0.path().ends_with("/issues/101"));
+        restore_navigation_writes(&cursor);
+        let restarted = navigator_harness(dir.path(), api.clone(), "enough");
+        wait_for_jobs(&restarted.sessions).await;
+        let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+        assert_eq!(trace.lines().count(), 1, "{trace}");
+        assert_eq!(api.issues().len(), 1);
+        assert_eq!(api.closed_issues(), [101]);
+        let comments = api.comments();
+        assert_eq!(comments, before);
+        assert!(
+            comments
+                .iter()
+                .all(|(_, body)| body.contains("cancelled") && !body.contains('@'))
+        );
+    }
+}
+
+#[tokio::test]
+async fn navigator_reconciles_parent_halt_before_and_after_post_acceptance() {
+    use axum::extract::Path;
+    use forge_bot::forge_api::HttpForgeApi;
+    use std::sync::Mutex;
+
+    for accepted_notice in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = NavigatorIssues::default();
+        let created = reports.clone();
+        let create = post(move |Json(data): Json<Value>| async move {
+            created.create(101, &data);
+            Json(json!({"number":101}))
+        });
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let visible = posts.clone();
+        let written = posts.clone();
+        let copied = Arc::new(Mutex::new(String::new()));
+        let spoof = copied.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let first = Arc::new(Mutex::new(Some(tx)));
+        let comments = post(
+            move |Path(n): Path<u64>, Json(data): Json<Value>| async move {
+                let body = data["body"].as_str().unwrap().to_owned();
+                let interrupt = first.lock().unwrap().take();
+                if interrupt.is_none() || accepted_notice {
+                    written.lock().unwrap().push((n, body.clone()));
+                }
+                if let Some(tx) = interrupt {
+                    assert_eq!(n, 1);
+                    tx.send(body).unwrap();
+                    std::future::pending::<()>().await;
+                }
+            },
+        )
+        .get(move |Path(n): Path<u64>| async move {
+            let mut comments =
+                vec![json!({"user":{"login":"other"}, "body":spoof.lock().unwrap().clone()})];
+            comments.extend(
+                visible
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(number, _)| *number == n)
+                    .map(|(_, body)| json!({"user":{"login":"NAV"},"body":body})),
+            );
+            Json(comments)
+        });
+        let mock = reports
+            .routes("token nav-token")
+            .route("/api/v1/repos/shylock/forge-bot/issues", create)
+            .route(
+                "/api/v1/repos/shylock/forge-bot/issues/{number}/comments",
+                comments,
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let api =
+            Arc::new(HttpForgeApi::with_forgejo_token(cfg, Some("nav-token".into())).unwrap());
+        let h = navigator_harness(dir.path(), api.clone(), "fail");
+        assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+        let notice = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        *copied.lock().unwrap() = notice.clone();
+        let resume = tempfile::tempdir().unwrap();
+        SessionStore::open(resume.path())
+            .unwrap()
+            .save_job(&h.sessions.pending_jobs().unwrap()[0])
+            .unwrap();
+        let restarted = navigator_harness(resume.path(), api, "enough");
+        wait_for_jobs(&restarted.sessions).await;
+        assert!(!resume.path().join("sequence").exists());
+        assert_eq!(reports.0.lock().unwrap()[&101]["state"], "closed");
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert_eq!(posts[0], (1, notice));
+        assert_eq!(posts[1].0, 101);
+        assert!(
+            posts
+                .iter()
+                .all(|(_, body)| body.contains("Agent failed") && !body.contains('@'))
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -5588,6 +5852,16 @@ fn navigator_codex_resumes_each_round_across_restart() {
                 Ok(n)
             }
         }
+        async fn close_issue(
+            &self,
+            parent: &ForgeMessage,
+            child: &ForgeMessage,
+            login: &str,
+            marker: &str,
+            halt: Option<&str>,
+        ) -> Result<()> {
+            self.0.close_issue(parent, child, login, marker, halt).await
+        }
         async fn post_comment(&self, location: &url::Url, body: &str) -> Result<()> {
             self.0.post_comment(location, body).await
         }
@@ -5665,6 +5939,158 @@ fn navigator_codex_resumes_each_round_across_restart() {
     }
 }
 
+#[derive(Clone, Default)]
+struct NavigatorIssues(Arc<std::sync::Mutex<std::collections::HashMap<u64, Value>>>);
+
+impl NavigatorIssues {
+    fn create(&self, number: u64, data: &Value) {
+        self.0.lock().unwrap().insert(
+            number,
+            json!({
+                "number":number, "repository":{"full_name":"shylock/forge-bot"},
+                "user":{"login":"nav"}, "state":"open", "body":data["body"]
+            }),
+        );
+    }
+
+    fn routes(&self, token: &'static str) -> Router {
+        self.routes_with_fault(token, None)
+    }
+
+    fn routes_with_fault(&self, token: &'static str, fault: Option<(u64, bool)>) -> Router {
+        use axum::{extract::Path, http::HeaderMap};
+        let fault = Arc::new(std::sync::Mutex::new(fault));
+        let read = self.clone();
+        let write = self.clone();
+        Router::new().route(
+            "/api/v1/repos/shylock/forge-bot/issues/{number}",
+            get(move |Path(n): Path<u64>, headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], token);
+                Json(read.0.lock().unwrap()[&n].clone())
+            })
+            .patch(
+                move |Path(n): Path<u64>, headers: HeaderMap, Json(data): Json<Value>| async move {
+                    assert_eq!(headers["authorization"], token);
+                    assert_eq!(data, json!({"state":"closed"}));
+                    let mut issues = write.0.lock().unwrap();
+                    let issue = issues.get_mut(&n).unwrap();
+                    assert_eq!(issue["state"], "open");
+                    let mut fault = fault.lock().unwrap();
+                    if let Some((_, accepted)) = fault.take_if(|(number, _)| *number == n) {
+                        if !accepted {
+                            return Err(StatusCode::FORBIDDEN);
+                        }
+                        issue["state"] = json!("closed");
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                    issue["state"] = json!("closed");
+                    Ok(Json(issue.clone()))
+                },
+            ),
+        )
+    }
+}
+
+#[tokio::test]
+async fn navigator_resumes_only_pending_closure_after_denial_or_lost_response() {
+    use axum::extract::Path;
+    use forge_bot::forge_api::HttpForgeApi;
+    use std::sync::Mutex;
+
+    for (mode, interrupted) in [("enough", 101), ("enough", 104), ("fail", 101)] {
+        for accepted_close in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let reports = NavigatorIssues::default();
+            let created = reports.clone();
+            let create = post(move |Json(data): Json<Value>| async move {
+                let n = 101 + created.0.lock().unwrap().len() as u64;
+                created.create(n, &data);
+                Json(json!({"number":n}))
+            });
+            let posts = Arc::new(Mutex::new(Vec::new()));
+            let visible = posts.clone();
+            let written = posts.clone();
+            let comments = post(
+                move |Path(n): Path<u64>, Json(data): Json<Value>| async move {
+                    written
+                        .lock()
+                        .unwrap()
+                        .push((n, data["body"].as_str().unwrap().to_owned()));
+                },
+            )
+            .get(move |Path(n): Path<u64>| async move {
+                Json(
+                    visible
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(number, _)| *number == n)
+                        .map(|(_, body)| json!({"user":{"login":"nav"}, "body":body}))
+                        .collect::<Vec<_>>(),
+                )
+            });
+            let mock = reports
+                .routes_with_fault("token nav-token", Some((interrupted, accepted_close)))
+                .route("/api/v1/repos/shylock/forge-bot/issues", create)
+                .route(
+                    "/api/v1/repos/shylock/forge-bot/issues/{number}/comments",
+                    comments,
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut cfg = Config::default();
+            cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+                base_url: format!("http://{}", listener.local_addr().unwrap()),
+                ..Default::default()
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+            let api =
+                Arc::new(HttpForgeApi::with_forgejo_token(cfg, Some("nav-token".into())).unwrap());
+            let h = navigator_harness(dir.path(), api.clone(), mode);
+            assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !posts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(n, body)| *n == 1 && body.contains("Could not confirm closure"))
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let diagnostic = posts.lock().unwrap().last().unwrap().1.clone();
+            assert!(diagnostic.contains(&format!("/issues/{interrupted})")));
+            assert_eq!(diagnostic.contains("permission denied"), !accepted_close);
+            assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
+            assert_eq!(
+                reports.0.lock().unwrap()[&interrupted]["state"] == "closed",
+                accepted_close
+            );
+            let restarted = navigator_harness(dir.path(), api, mode);
+            wait_for_jobs(&restarted.sessions).await;
+            let failed = mode == "fail";
+            let runs = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+            assert_eq!(runs.lines().count(), if failed { 1 } else { 4 });
+            assert!(
+                reports
+                    .0
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .all(|issue| issue["state"] == "closed")
+            );
+            let posts = posts.lock().unwrap();
+            assert_eq!(posts.len(), if failed { 3 } else { 10 });
+            assert_eq!(
+                posts.iter().filter(|(_, body)| body.contains('@')).count(),
+                usize::from(!failed)
+            );
+            server.abort();
+        }
+    }
+}
+
 #[tokio::test]
 async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hostname() {
     use axum::http::{HeaderMap, Uri};
@@ -5676,21 +6102,29 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
         let writes = Arc::new(Mutex::new(Vec::new()));
         let mut cfg = Config::default();
         let mut servers = Vec::new();
+        let reports = NavigatorIssues::default();
         for forge in ["github", "forgejo"] {
             let log = writes.clone();
-            let mock = Router::new().fallback(post(
-                move |uri: Uri, headers: HeaderMap, Json(data): Json<Value>| async move {
-                    let mut log = log.lock().unwrap();
-                    let number = 101 + log.len() / 3;
-                    log.push((
-                        forge,
-                        uri.path().to_owned(),
-                        headers["authorization"].to_str().unwrap().to_owned(),
-                        data,
-                    ));
-                    Json(json!({"number":number}))
-                },
-            ));
+            let create = reports.clone();
+            let mock = reports.routes("token navigator-token").fallback(
+                post(
+                    move |uri: Uri, headers: HeaderMap, Json(data): Json<Value>| async move {
+                        let mut log = log.lock().unwrap();
+                        let number = 101 + log.len() / 3;
+                        if uri.path().ends_with("/issues") {
+                            create.create(number as u64, &data);
+                        }
+                        log.push((
+                            forge,
+                            uri.path().to_owned(),
+                            headers["authorization"].to_str().unwrap().to_owned(),
+                            data,
+                        ));
+                        Json(json!({"number":number}))
+                    },
+                )
+                .get(|| async { Json(json!([])) }),
+            );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             if forge == "github" {
@@ -5725,8 +6159,17 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
             assert_eq!(*forge, "forgejo");
             assert_eq!(auth, "token navigator-token");
         }
+        assert!(
+            reports
+                .0
+                .lock()
+                .unwrap()
+                .values()
+                .all(|issue| issue["state"] == "closed")
+        );
         if mode == "invalid" {
-            assert_eq!(writes.len(), 2, "{writes:?}");
+            assert_eq!(writes.len(), 3, "{writes:?}");
+            assert!(writes[2].3["body"].as_str().unwrap().contains("halted"));
             assert!(
                 writes[1].3["body"]
                     .as_str()
@@ -5782,8 +6225,11 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
     let visible = posts.clone();
     let next = Arc::new(std::sync::atomic::AtomicU64::new(101));
     let counter = next.clone();
-    let create = post(move || {
+    let reports = NavigatorIssues::default();
+    let created = reports.clone();
+    let create = post(move |Json(data): Json<Value>| {
         let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        created.create(n, &data);
         async move { Json(json!({"number": n})) }
     });
     let fail_handoff = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5819,7 +6265,8 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
         }
         async move { Json(list) }
     });
-    let mock = Router::new()
+    let mock = reports
+        .routes("token nav-token")
         .route("/api/v1/repos/shylock/forge-bot/issues", create)
         .route(
             "/api/v1/repos/shylock/forge-bot/issues/{number}/comments",
@@ -5901,6 +6348,7 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
     *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
     current.lock().unwrap().save_job(&original[8].2).unwrap();
     *posts.lock().unwrap() = original[..8].to_vec();
+    reports.0.lock().unwrap().get_mut(&104).unwrap()["state"] = json!("open");
     fail_handoff.store(true, Ordering::SeqCst);
     let failed = navigator_harness(resume.path(), api.clone(), "enough");
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -5916,9 +6364,11 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
             .contains("Could not confirm Navigator handoff")
     );
     assert_eq!(failed.sessions.pending_jobs().unwrap().len(), 1);
+    assert_eq!(reports.0.lock().unwrap()[&104]["state"], "open");
     let restarted = navigator_harness(resume.path(), api, "enough");
     wait_for_jobs(&restarted.sessions).await;
     assert_eq!(posts.lock().unwrap().len(), 10);
+    assert_eq!(reports.0.lock().unwrap()[&104]["state"], "closed");
     assert_eq!(next.load(Ordering::SeqCst), 105);
     server.abort();
 }

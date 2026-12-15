@@ -2537,6 +2537,10 @@ impl Inner {
                 .await;
         }
         self.persist_outcome(&key, job, &agent, &outcome);
+        if job.navigator.is_some() {
+            // stop_navigation already recorded the cancellation on the child.
+            return;
+        }
         let body = format!("🛑 Run terminated by an administrator. Agent **{agent}** was stopped.");
         self.reply(&job.message, &body, job.user_id.as_deref())
             .await;

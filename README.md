@@ -344,9 +344,10 @@ orchestrator again on the parent to resume from the checklist.
 
 Use a Forgejo issue or PR as the goal record and mention
 `@forge-navigator --min_round=2 assess onboarding for first-time users`.
-Give this account read access to the repository and checks, permission to
-create and list issues and comment on issues and PRs, and access to public
-sources for research. Each round uses four fresh issues in order for project
+Give this account read access to the repository, checks and public research
+sources. It needs permission to list, read and create issues, close its own
+issues, and read and post comments on issues and PRs.
+Each round uses four fresh issues in order for project
 status, user feedback on comparable products, expert research and a safe
 product exercise. On resumable backends, the four steps share one conversation
 and checkout. Each new round starts a fresh conversation with the original
@@ -371,8 +372,16 @@ failed runs, malformed results and uncertain issue creation halt the sequence.
 With session recovery enabled, forge-bot checks the saved marker before
 resuming an interrupted creation or handoff. If a handoff cannot be
 confirmed, recovery checks Navigator’s own comments before retrying.
-Check the parent and existing children
-before starting a new sequence with a new comment.
+
+Navigator closes each research issue after publishing its report and the
+parent summary. The last issue stays open until any required handoff is
+confirmed. A failed, invalid or cancelled run gets a halt note on its
+verified child before closure. The original goal stays under the caller’s
+control. If closure cannot be confirmed, check the child linked in the
+parent diagnostic and restore issue access. With session recovery enabled,
+restart forge-bot to retry the pending close or resume from an already
+closed child. Check the parent and existing children before starting a new
+sequence with a new comment.
 
 When the default agent submits or updates a PR, its prompt asks it to post a
 new top-level PR comment requesting review of the current head, with a summary

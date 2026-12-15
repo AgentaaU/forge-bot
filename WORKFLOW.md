@@ -165,8 +165,29 @@ Place round options before the request. Without a maximum, step four can
 stop with `enough` once `--min_round` is met (default one), or choose
 `continue`. Setting `--max_round=2` schedules exactly two rounds (eight
 runs), even after an early `enough`. Cancellation, failure, an invalid report
-or uncertain issue creation can halt the sequence. Check the parent and
-existing children before starting a new sequence.
+or uncertain issue creation can halt the sequence.
+
+Give the Navigator account permission to list, read and create issues, close
+its own issues, and read and post comments on issues and PRs. Each research
+issue closes after its report and parent summary are confirmed. With
+`scope: none`, the final report closes immediately after the summary.
+Otherwise the final report waits for the handoff. The recipient finishes
+and validates the linked work on behalf of the original goal.
+
+When a run fails, returns invalid output or is cancelled, Navigator records
+the halt on the parent and the known child, then closes that child without
+dispatching work. Cleanup checks the repository, issue number, author and
+sequence, round and step marker. It skips ambiguous creations, the original
+issue or PR and past sequences. If a close fails, follow the parent link to
+check the child and permissions. On restart with session recovery enabled,
+forge-bot checks the saved child and resumes from the pending close without
+repeating research or a confirmed handoff. For a halted child, recovery
+checks Navigator’s own comments on the parent and child for each notice’s
+marker, even if the original reason was lost. If saving the halt fails,
+forge-bot renames the pending file to `.halt` so recovery can only finish
+cleanup. If creation was the last saved step, recovery looks up the child by
+its marker. Without a unique match, it leaves the issues untouched and
+retains the checkpoint for another recovery attempt.
 
 ### Acting on a report from before the upgrade
 

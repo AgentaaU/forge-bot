@@ -24,13 +24,23 @@ enum Phase {
     Prepare,
     // A POST may already have reached the forge. Only a lookup is safe.
     Creating,
+    // A quarantined creation can only recover a child for cleanup.
+    RecoveringHalt,
     Active,
     Publishing(Report),
     // Write-ahead checkpoints. On recovery only this destination is uncertain.
     PostingChild(Report),
     PostingParent(Report),
     PostingHandoff { body: String, reason: String },
+    Closing(Continuation),
     Stopped(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum Continuation {
+    Advance,
+    Finish(String),
+    Halt(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -198,11 +208,11 @@ impl Navigation {
                 let (role, action) = match target.role {
                     UserRole::Orchestrator => (
                         "orchestrator",
-                        "Coordinate the remaining work and track it through validation",
+                        "Coordinate implementation through completion and validation",
                     ),
                     UserRole::Planner => (
                         "planner",
-                        "Plan the change and validation, then hand off implementation",
+                        "Plan the change and hand off implementation and validation",
                     ),
                     UserRole::Default => ("default agent", "Implement and validate the change"),
                     _ => unreachable!("invalid Navigator target"),
@@ -254,7 +264,7 @@ impl Navigation {
                     .map(|n| format!(" --ascension={n:+}"))
                     .unwrap_or_default();
                 let body = format!(
-                    "{}{offset} {action} for the [original goal]({}). See final round reports {links}.\n\nNext action: {}\n\n{}",
+                    "{}{offset} {action} for the [original goal]({}). Ensure the work linked in the final round reports {links} is finished and validated.\n\nNext action: {}\n\n{}",
                     target.trigger(),
                     nav.parent.location,
                     report.next_action,
@@ -267,19 +277,105 @@ impl Navigation {
                 store.save_job(job)?;
                 return Self::post_handoff(job, api, login, false).await;
             }
-            nav.phase = Phase::Stopped(reason.into());
+            nav.phase = Phase::Closing(Continuation::Finish(reason.into()));
+        } else {
+            nav.phase = Phase::Closing(Continuation::Advance);
+        }
+        Ok(())
+    }
+
+    fn halt(&mut self, reason: &str) {
+        self.phase = match self.phase {
+            Phase::Active
+            | Phase::Publishing(_)
+            | Phase::PostingChild(_)
+            | Phase::PostingParent(_) => Phase::Closing(Continuation::Halt(reason.into())),
+            _ => Phase::Stopped(reason.into()),
+        };
+    }
+
+    // A crash between quarantine and rewriting the reason leaves the old
+    // cursor in the halt file. It may only finish cleanup, never run again.
+    pub(crate) fn recover_halt(&mut self) {
+        match self.phase {
+            Phase::Creating => self.phase = Phase::RecoveringHalt,
+            Phase::RecoveringHalt | Phase::Closing(Continuation::Halt(_)) | Phase::Stopped(_) => {}
+            _ => self.halt("The halt reason could not be saved"),
+        }
+    }
+
+    fn record_child(&mut self, number: u64) -> Result<ForgeMessage> {
+        if number == 0 || self.parent.number == Some(number) || self.issues.contains(&number) {
+            return Err(BotError::ForgeApi("expected a new issue".into()));
+        }
+        self.issues.push(number);
+        let mut location = self.parent.location.clone();
+        location.set_path(&format!("/{}/issues/{number}", self.parent.repository));
+        location.set_fragment(None);
+        location.set_query(None);
+        Ok(ForgeMessage {
+            location,
+            number: Some(number),
+            is_pull_request: false,
+            linked_issue: None,
+            comment_id: None,
+            review_id: None,
+            title: Some(self.label()),
+            body: self.marker(),
+            event: "issues".into(),
+            reply_target: Default::default(),
+            ..self.parent.clone()
+        })
+    }
+
+    fn halt_notice(&self, child: &ForgeMessage, reason: &str) -> String {
+        format!("{} halted. {reason} ({}).", self.label(), child.location)
+    }
+
+    async fn close(&mut self, child: &ForgeMessage, api: &dyn ForgeApi, login: &str) -> Result<()> {
+        let Phase::Closing(continuation) = &self.phase else {
+            return Ok(());
+        };
+        let marker = self.marker();
+        if self.issues.last().copied() != child.number || child.body != marker {
+            return Err(BotError::ForgeApi("unexpected Navigator child".into()));
+        }
+        // Closing(Halt) covers both writes. Reconcile the parent first, even
+        // if the process died before sending the initial notice.
+        let halt = match continuation {
+            Continuation::Halt(reason) => {
+                let notice = self.report_marker("halt-parent");
+                if !api.has_issue_comment(&self.parent, login, &notice).await? {
+                    api.post_issue_comment(
+                        &self.parent,
+                        &format!("forge-bot: {}\n\n{notice}", self.halt_notice(child, reason)),
+                    )
+                    .await?;
+                }
+                Some(format!(
+                    "{} halted. {reason}.\n\n{}",
+                    self.label(),
+                    self.report_marker("halt")
+                ))
+            }
+            _ => None,
+        };
+        api.close_issue(&self.parent, child, login, &marker, halt.as_deref())
+            .await?;
+        if let Continuation::Finish(reason) | Continuation::Halt(reason) = continuation {
+            self.phase = Phase::Stopped(reason.clone());
             return Ok(());
         }
-        if nav.step == 4 {
-            nav.round = nav
+        if self.step == 4 {
+            self.round = self
                 .round
                 .checked_add(1)
                 .ok_or_else(|| BotError::InvalidPayload("round overflow".into()))?;
-            nav.step = 1;
+            self.step = 1;
         } else {
-            nav.step += 1;
+            self.step += 1;
         }
-        nav.phase = Phase::Prepare;
+        self.phase = Phase::Prepare;
         Ok(())
     }
 
@@ -298,7 +394,7 @@ impl Navigation {
             {
                 api.post_issue_comment(&nav.parent, body).await?;
             }
-            nav.phase = Phase::Stopped(reason.clone());
+            nav.phase = Phase::Closing(Continuation::Finish(reason.clone()));
         }
         Ok(())
     }
@@ -335,23 +431,66 @@ impl Inner {
     pub(super) async fn stop_navigation(&self, job: &Job, reason: &str) {
         let mut stopped = job.clone();
         let nav = stopped.navigator.as_mut().unwrap();
-        nav.phase = Phase::Stopped(reason.to_owned());
+        let user = self.user_for(job.user_id.as_deref()).ok();
         let id = nav.id;
-        let message = format!(
-            "{} halted. {reason} ({}).",
-            nav.label(),
-            job.message.location
-        );
-        let parent = nav.parent.clone();
-        if let Err(error) = self.sessions.save_job(&stopped) {
-            tracing::error!(%error, %id, "could not checkpoint stopped Navigator sequence");
+        if user
+            .as_ref()
+            .is_some_and(|user| user.role == UserRole::Navigator)
+        {
+            nav.halt(reason);
+        } else {
+            nav.phase = Phase::Stopped(reason.into());
         }
-        if self.user_for(job.user_id.as_deref()).is_ok() {
-            self.reply(&parent, &message, job.user_id.as_deref()).await;
+        if let Err(error) = self.sessions.save_job(&stopped) {
+            tracing::warn!(%error, %id, "quarantining stale Navigator cursor");
+            if let Err(error) = self.sessions.quarantine_navigation(id) {
+                tracing::error!(%error, %id, "could not quarantine Navigator cursor");
+                return;
+            }
+            // Preserve the exact reason when only the normal temporary path
+            // was unavailable. The rename alone already prevents replay.
+            if let Err(error) = self.sessions.save_job(&stopped) {
+                tracing::error!(%error, %id, "could not save Navigator halt reason");
+            }
+        }
+        if let Some(user) = user {
+            let nav = stopped.navigator.as_mut().unwrap();
+            if matches!(nav.phase, Phase::Closing(_)) {
+                let api = self.api_for(job.user_id.as_deref());
+                if let Err(error) = nav.close(&job.message, api.as_ref(), &user.login).await {
+                    self.report_close_error(&stopped, &error).await;
+                    return;
+                }
+                if let Err(error) = self.sessions.save_job(&stopped) {
+                    tracing::error!(%error, %id, "could not checkpoint closed Navigator issue");
+                    return;
+                }
+            } else {
+                self.reply(
+                    &nav.parent,
+                    &nav.halt_notice(&job.message, reason),
+                    job.user_id.as_deref(),
+                )
+                .await;
+            }
         }
         if let Err(error) = self.sessions.archive_navigation(id) {
             tracing::error!(%error, %id, "could not archive Navigator sequence");
         }
+    }
+
+    async fn report_close_error(&self, job: &Job, error: &BotError) {
+        tracing::warn!(%error,job=%job.id,"Navigator closure pending");
+        let detail = if error.is_permission_denied() {
+            "Forge permission denied"
+        } else {
+            "Check issue ownership and forge access"
+        };
+        self.reply(
+            &job.navigator.as_ref().unwrap().parent,
+            &format!("Could not confirm closure of [Navigator report]({}). {detail}. The checkpoint is retained for recovery.", job.message.location),
+            job.user_id.as_deref(),
+        ).await;
     }
 
     pub(super) async fn finish_navigation(&self, job: &Job, agent: &str, outcome: &AgentOutcome) {
@@ -399,6 +538,19 @@ impl Inner {
         if let Err(error) = self.advance_navigation(&mut job).await {
             tracing::warn!(%error,job=%job.id,"Navigator halted");
             let nav = job.navigator.as_ref().unwrap();
+            if matches!(nav.phase, Phase::Closing(_)) {
+                self.report_close_error(&job, &error).await;
+                return;
+            }
+            if matches!(nav.phase, Phase::RecoveringHalt) {
+                // Lookup failure or ambiguity must never fall back to creation.
+                self.reply(
+                    &nav.parent,
+                    "Could not uniquely identify the halted Navigator report. Check issue access and markers. The checkpoint is retained for recovery.",
+                    job.user_id.as_deref(),
+                ).await;
+                return;
+            }
             if matches!(nav.phase, Phase::PostingHandoff { .. }) {
                 // Preserve the checkpoint for author-verified recovery on restart.
                 self.reply(
@@ -431,16 +583,44 @@ impl Inner {
         )
         .await?;
         let nav = job.navigator.as_mut().unwrap();
+        if matches!(nav.phase, Phase::RecoveringHalt) {
+            let number = api
+                .recover_issue(&nav.parent, &user.login, &nav.marker())
+                .await?;
+            job.message = nav.record_child(number)?;
+            nav.phase = Phase::Closing(Continuation::Halt(
+                "Could not save Navigator progress after issue creation".into(),
+            ));
+        }
+        let halting = matches!(nav.phase, Phase::Closing(Continuation::Halt(_)));
+        if matches!(nav.phase, Phase::Closing(_)) {
+            if let Err(error) = self.sessions.save_job(job) {
+                if !halting {
+                    return Err(error);
+                }
+                // The halt is already durable. A quarantined creation can
+                // repeat the lookup if even the recovered number won't save.
+                tracing::warn!(%error, job=%job.id, "continuing cleanup from saved halt");
+            }
+            job.navigator
+                .as_mut()
+                .unwrap()
+                .close(&job.message, api.as_ref(), &user.login)
+                .await?;
+        }
+        let nav = job.navigator.as_mut().unwrap();
         if let Phase::Stopped(_) = nav.phase {
             let id = nav.id;
-            self.sessions.save_job(job)?;
+            if !halting {
+                self.sessions.save_job(job)?;
+            }
             return self.sessions.archive_navigation(id);
         }
         let marker = nav.marker();
-        let label = nav.label();
         let number = if matches!(nav.phase, Phase::Creating) {
             api.recover_issue(&nav.parent, &user.login, &marker).await?
         } else {
+            let label = nav.label();
             let body = format!(
                 "Goal and instructions: {}\n\n{}\n\n{marker}",
                 nav.parent.location,
@@ -452,28 +632,8 @@ impl Inner {
                 .await?
         };
         let nav = job.navigator.as_mut().unwrap();
-        if number == 0 || nav.parent.number == Some(number) || nav.issues.contains(&number) {
-            return Err(BotError::ForgeApi("expected a new issue".into()));
-        }
-        nav.issues.push(number);
+        job.message = nav.record_child(number)?;
         nav.phase = Phase::Active;
-        let mut location = nav.parent.location.clone();
-        location.set_path(&format!("/{}/issues/{number}", nav.parent.repository));
-        location.set_fragment(None);
-        location.set_query(None);
-        job.message = ForgeMessage {
-            location,
-            number: Some(number),
-            is_pull_request: false,
-            linked_issue: None,
-            comment_id: None,
-            review_id: None,
-            title: Some(label),
-            body: marker,
-            event: "issues".into(),
-            reply_target: Default::default(),
-            ..nav.parent.clone()
-        };
         job.id = Uuid::new_v4();
         job.created_at = Utc::now();
         job.waiting = false;
@@ -597,9 +757,109 @@ mod tests {
         }
     }
 
+    fn pending_job(user: &str, parent: &ForgeMessage, nav: Navigation) -> Job {
+        Job {
+            id: nav.id,
+            navigator: Some(Box::new(nav)),
+            message: parent.clone(),
+            mention: crate::mention::extract_mention(&parent.body, &format!("@{user}")).unwrap(),
+            agent: "custom".into(),
+            user_id: Some(user.into()),
+            waiting: false,
+            created_at: Utc::now(),
+            auto_key: None,
+            model_agent: None,
+            configured_model_agent: None,
+            recovered_effort: None,
+            status_comment: None,
+        }
+    }
+
+    async fn pending_child(user: &str, phase: Phase) -> (Job, Arc<RecordingForgeApi>) {
+        let mut parent = message("o/r");
+        parent.body = format!("@{user} --agent=custom goal");
+        let id = Uuid::new_v4();
+        let mut nav = Navigation::new(id, parent.clone(), RoundOptions::default());
+        let api = Arc::new(RecordingForgeApi::new());
+        let marker = nav.marker();
+        let number = api.create_issue(&parent, "child", &marker).await.unwrap();
+        nav.issues.push(number);
+        nav.phase = phase;
+        let mut job = pending_job(user, &parent, nav);
+        job.message.number = Some(number);
+        job.message.body = marker;
+        job.message
+            .location
+            .set_path(&format!("/o/r/issues/{number}"));
+        (job, api)
+    }
+
+    #[tokio::test]
+    async fn navigator_quarantined_active_cursor_recovers_only_the_halt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = explicit_config(dir.path());
+        let user = "shylock-reviewer";
+        config.users.get_mut(user).unwrap().role = UserRole::Navigator;
+        let (job, api) = pending_child(user, Phase::Active).await;
+        let id = job.navigator.as_ref().unwrap().id;
+
+        // Simulate a crash after rename but before the reason can be written.
+        let store = SessionStore::open(dir.path()).unwrap();
+        store.save_job(&job).unwrap();
+        store.quarantine_navigation(id).unwrap();
+        assert!(store.navigation_exists(id).unwrap());
+        let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+        let _dispatcher = Dispatcher::new(
+            Arc::new(config.clone()),
+            Arc::new(crate::agent::fixtures::registry(&config)),
+            sessions.clone(),
+            api.clone(),
+            Policy::new(&config.policy),
+        )
+        .unwrap();
+        wait_for_drain(&sessions).await;
+        assert!(sessions.list().is_empty());
+        assert_eq!(api.closed_issues(), [job.message.number.unwrap()]);
+        assert_eq!(api.comments().len(), 2);
+        assert!(
+            api.comments()
+                .iter()
+                .all(|(_, body)| body.contains("halted") && !body.contains('@'))
+        );
+    }
+
+    #[tokio::test]
+    async fn navigator_does_not_close_a_pending_child_after_a_role_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = explicit_config(dir.path());
+        let user = "shylock-reviewer";
+        assert_eq!(config.users[user].role, UserRole::Reviewer);
+        let (job, api) =
+            pending_child(user, Phase::Closing(Continuation::Finish("done".into()))).await;
+        let parent = &job.navigator.as_ref().unwrap().parent;
+        let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+        sessions.save_job(&job).unwrap();
+        let _dispatcher = Dispatcher::new(
+            Arc::new(config.clone()),
+            Arc::new(crate::agent::fixtures::registry(&config)),
+            sessions.clone(),
+            api.clone(),
+            Policy::new(&config.policy),
+        )
+        .unwrap();
+        wait_for_drain(&sessions).await;
+        assert!(api.closed_issues().is_empty());
+        assert!(sessions.list().is_empty());
+        assert!(
+            api.comments()
+                .iter()
+                .all(|(url, _)| url == &parent.location)
+        );
+    }
+
     #[tokio::test]
     async fn restart_reconciles_only_one_matching_child_and_never_reposts() {
-        for copies in 0..=2 {
+        for (copies, quarantined) in [(0, false), (1, false), (2, false), (0, true), (2, true)] {
             let dir = tempfile::tempdir().unwrap();
             let mut config = explicit_config(dir.path());
             config.policy.allow_all = true;
@@ -617,26 +877,12 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let job = Job {
-                id,
-                navigator: Some(Box::new(nav)),
-                message: parent.clone(),
-                mention: crate::mention::extract_mention(&parent.body, &format!("@{user}"))
-                    .unwrap(),
-                agent: "custom".into(),
-                user_id: Some(user.into()),
-                waiting: false,
-                created_at: Utc::now(),
-                auto_key: None,
-                model_agent: None,
-                configured_model_agent: None,
-                recovered_effort: None,
-                status_comment: None,
-            };
-            SessionStore::open(dir.path())
-                .unwrap()
-                .save_job(&job)
-                .unwrap();
+            let job = pending_job(user, &parent, nav);
+            let store = SessionStore::open(dir.path()).unwrap();
+            store.save_job(&job).unwrap();
+            if quarantined {
+                store.quarantine_navigation(id).unwrap();
+            }
             let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
             let dispatcher = Dispatcher::new(
                 Arc::new(config.clone()),
@@ -646,11 +892,36 @@ mod tests {
                 Policy::new(&config.policy),
             )
             .unwrap();
+            if quarantined {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while api.comments().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(sessions.pending_jobs().unwrap().len(), 1);
+                assert!(sessions.list().is_empty());
+                assert_eq!(api.issues().len(), copies);
+                assert!(api.closed_issues().is_empty());
+                assert!(
+                    api.comments()
+                        .iter()
+                        .all(|(url, body)| url == &parent.location
+                            && body.contains("Could not uniquely identify")
+                            && !body.contains('@'))
+                );
+                continue;
+            }
             wait_for_drain(&sessions).await;
             // The echo fixture returns a malformed result, so even a unique
             // match stops after one recovered conversation.
             assert_eq!(sessions.list().len(), usize::from(copies == 1));
             assert_eq!(api.issues().len(), copies);
+            assert_eq!(
+                api.closed_issues(),
+                if copies == 1 { vec![101] } else { vec![] }
+            );
             if copies == 1 {
                 let mut worker = job.clone();
                 worker.navigator = None;

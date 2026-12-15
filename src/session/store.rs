@@ -912,10 +912,29 @@ impl SessionStore {
         Ok(())
     }
 
+    // If a halt cannot replace the active cursor, moving it out of the
+    // runnable namespace needs no new file. Never read it as ordinary work.
+    pub(crate) fn quarantine_navigation(&self, id: Uuid) -> Result<()> {
+        let path = self.dir.join("jobs").join(format!("{id}.json"));
+        std::fs::rename(&path, path.with_extension("halt"))?;
+        Ok(())
+    }
+
+    fn navigation_path(&self, id: Uuid) -> Result<PathBuf> {
+        let path = self.dir.join("jobs").join(format!("{id}.halt"));
+        if path.try_exists()? {
+            Ok(path)
+        } else {
+            Ok(path.with_extension("json"))
+        }
+    }
+
     /// Includes completed sequences and rejected deliveries across restarts.
     pub(crate) fn navigation_exists(&self, id: Uuid) -> Result<bool> {
         let path = self.dir.join("jobs").join(format!("{id}.json"));
-        Ok(path.try_exists()? || path.with_extension("done").try_exists()?)
+        Ok(path.try_exists()?
+            || path.with_extension("halt").try_exists()?
+            || path.with_extension("done").try_exists()?)
     }
 
     pub(crate) fn reject_navigation(&self, id: Uuid) -> Result<bool> {
@@ -928,7 +947,7 @@ impl SessionStore {
     }
 
     pub(crate) fn archive_navigation(&self, id: Uuid) -> Result<()> {
-        let path = self.dir.join("jobs").join(format!("{id}.json"));
+        let path = self.navigation_path(id)?;
         std::fs::rename(&path, path.with_extension("done"))?;
         Ok(())
     }
@@ -936,9 +955,11 @@ impl SessionStore {
     // Replace the sequence cursor atomically. Individual agent runs still
     // have distinct IDs, but only one step can ever be pending on disk.
     pub fn save_job(&self, job: &Job) -> Result<()> {
-        let id = job.navigator.as_ref().map_or(job.id, |nav| nav.id);
-        let path = self.dir.join("jobs").join(format!("{id}.json"));
-        let tmp = path.with_extension("json.tmp");
+        let path = match &job.navigator {
+            Some(nav) => self.navigation_path(nav.id)?,
+            None => self.dir.join("jobs").join(format!("{}.json", job.id)),
+        };
+        let tmp = path.with_added_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(job)?)?;
         std::fs::rename(tmp, path)?;
         Ok(())
@@ -958,7 +979,7 @@ impl SessionStore {
         let mut jobs: Vec<Job> = self
             .read_pending_jobs()?
             .into_iter()
-            .map(|(_, job)| job)
+            .map(|(_, record)| record.job)
             .collect();
         jobs.sort_by_key(|j| j.created_at);
         Ok(jobs)
@@ -969,7 +990,7 @@ impl SessionStore {
         &self,
         is_orchestrator: impl Fn(&Job) -> bool,
     ) -> Result<Vec<RecoveredJob>> {
-        let mut pending = self.read_pending_jobs::<RecoveredJob>()?;
+        let mut pending = self.read_pending_jobs()?;
         pending.sort_by_key(|(_, record)| record.job.created_at);
         // A real update wins even if its file is read after the old checkpoint.
         let mut occupied: HashSet<_> = pending
@@ -999,19 +1020,29 @@ impl SessionStore {
         Ok(jobs)
     }
 
-    fn read_pending_jobs<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<(PathBuf, T)>> {
+    fn read_pending_jobs(&self) -> Result<Vec<(PathBuf, RecoveredJob)>> {
         let mut jobs = Vec::new();
         for entry in std::fs::read_dir(self.dir.join("jobs"))? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
+            let quarantine = match path.extension().and_then(|e| e.to_str()) {
+                Some("json") => false,
+                Some("halt") => true,
+                _ => continue,
+            };
             match std::fs::read_to_string(&path)
                 .map_err(crate::error::BotError::from)
-                .and_then(|raw| serde_json::from_str::<T>(&raw).map_err(Into::into))
+                .and_then(|raw| serde_json::from_str::<RecoveredJob>(&raw).map_err(Into::into))
             {
-                Ok(job) => jobs.push((path, job)),
+                Ok(mut record) => {
+                    if quarantine {
+                        let Some(nav) = record.job.navigator.as_mut() else {
+                            continue;
+                        };
+                        nav.recover_halt();
+                    }
+                    jobs.push((path, record));
+                }
                 Err(error) => {
                     tracing::warn!(file = %path.display(), %error, "skipping unreadable job");
                 }

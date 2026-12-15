@@ -20,6 +20,21 @@ pub trait ForgeApi: Send + Sync {
     async fn create_issue(&self, _parent: &ForgeMessage, _title: &str, _body: &str) -> Result<u64> {
         Err(BotError::ForgeApi("issue creation unavailable".into()))
     }
+
+    /// Close only the verified Navigator child. A halt note, when supplied,
+    /// ends with its stable marker on a separate line and must be recorded
+    /// on that same issue before closing it.
+    async fn close_issue(
+        &self,
+        _parent: &ForgeMessage,
+        _child: &ForgeMessage,
+        _login: &str,
+        _marker: &str,
+        _halt: Option<&str>,
+    ) -> Result<()> {
+        Err(BotError::ForgeApi("issue closure unavailable".into()))
+    }
+
     /// Recover a POST whose response may have been lost. Never retry that POST.
     async fn recover_issue(
         &self,
@@ -487,6 +502,63 @@ impl ForgeApi for HttpForgeApi {
             .ok_or_else(|| BotError::ForgeApi("missing issue number".into()))
     }
 
+    async fn close_issue(
+        &self,
+        parent: &ForgeMessage,
+        child: &ForgeMessage,
+        login: &str,
+        marker: &str,
+        halt: Option<&str>,
+    ) -> Result<()> {
+        let number = child_number(parent, child)?;
+        let path = format!("/{number}");
+        let verified_closed = |issue: &serde_json::Value| {
+            if issue["number"] != number
+                || !issue["pull_request"].is_null()
+                || !issue["repository"]["full_name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&parent.repository))
+                || !authored_by(issue, login)
+                // The goal text can itself contain a copied marker. Only the
+                // final line is appended by Navigator.
+                || issue["body"].as_str().and_then(|body| body.lines().last()) != Some(marker)
+            {
+                return Err(BotError::ForgeApi("unverified Navigator issue".into()));
+            }
+            match issue["state"].as_str() {
+                Some("closed") => Ok(true),
+                Some("open") => Ok(false),
+                _ => Err(BotError::ForgeApi("unknown Navigator issue state".into())),
+            }
+        };
+        let response = self
+            .issues_request(parent, reqwest::Method::GET, &path)?
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(forge_error(response.status(), "issue lookup failed"));
+        }
+        let closed = verified_closed(&response.json().await?)?;
+        if let Some(note) = halt {
+            record_halt(self, child, login, note).await?;
+        }
+        if closed {
+            return Ok(());
+        }
+        let response = self
+            .issues_request(parent, reqwest::Method::PATCH, &path)?
+            .json(&serde_json::json!({"state":"closed"}))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(forge_error(response.status(), "issue closure failed"));
+        }
+        if !verified_closed(&response.json().await?)? {
+            return Err(BotError::ForgeApi("issue still open".into()));
+        }
+        Ok(())
+    }
+
     async fn recover_issue(&self, parent: &ForgeMessage, login: &str, marker: &str) -> Result<u64> {
         let mut found = None;
         let ambiguous = || BotError::ForgeApi("could not uniquely recover Navigator issue".into());
@@ -508,7 +580,10 @@ impl ForgeApi for HttpForgeApi {
                 break;
             }
             for issue in issues {
-                if authored_marker(&issue, login, marker) {
+                if authored_by(&issue, login)
+                    && issue["pull_request"].is_null()
+                    && issue["body"].as_str().and_then(|body| body.lines().last()) == Some(marker)
+                {
                     if found.is_some() {
                         return Err(ambiguous());
                     }
@@ -712,7 +787,8 @@ impl ForgeApi for NoopForgeApi {
 /// A [`ForgeApi`] that records every posted comment, for tests.
 #[derive(Debug, Default)]
 pub struct RecordingForgeApi {
-    issues: std::sync::Mutex<Vec<(String, String)>>,
+    issues: std::sync::Mutex<Vec<(String, String, String)>>,
+    closed: std::sync::Mutex<Vec<u64>>,
     comments: std::sync::Mutex<Vec<(Url, String)>>,
 }
 
@@ -722,7 +798,16 @@ impl RecordingForgeApi {
     }
 
     pub fn issues(&self) -> Vec<(String, String)> {
-        self.issues.lock().unwrap().clone()
+        self.issues
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, title, body)| (title.clone(), body.clone()))
+            .collect()
+    }
+
+    pub fn closed_issues(&self) -> Vec<u64> {
+        self.closed.lock().unwrap().clone()
     }
 
     /// Snapshot of the comments posted so far, oldest first.
@@ -745,25 +830,63 @@ impl ForgeApi for RecordingForgeApi {
         Ok(self
             .comments()
             .iter()
-            .any(|(url, body)| url == &message.location && body.lines().any(|line| line == marker)))
+            .any(|(url, body)| url == &message.location && comment_has_marker(body, marker)))
     }
 
-    async fn create_issue(&self, _parent: &ForgeMessage, title: &str, body: &str) -> Result<u64> {
+    async fn create_issue(&self, parent: &ForgeMessage, title: &str, body: &str) -> Result<u64> {
         let mut issues = self.issues.lock().unwrap();
-        issues.push((title.to_owned(), body.to_owned()));
+        issues.push((parent.repository.clone(), title.to_owned(), body.to_owned()));
         Ok(100 + issues.len() as u64)
     }
+
+    async fn close_issue(
+        &self,
+        parent: &ForgeMessage,
+        child: &ForgeMessage,
+        login: &str,
+        marker: &str,
+        halt: Option<&str>,
+    ) -> Result<()> {
+        let number = child_number(parent, child)?;
+        if !self
+            .issues
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .any(|(i, (repo, _, body))| {
+                101 + i as u64 == number
+                    && repo == &parent.repository
+                    && body.lines().last() == Some(marker)
+            })
+        {
+            return Err(BotError::ForgeApi("unverified Navigator issue".into()));
+        }
+        if let Some(note) = halt {
+            record_halt(self, child, login, note).await?;
+        }
+        let mut closed = self.closed.lock().unwrap();
+        if !closed.contains(&number) {
+            closed.push(number);
+        }
+        Ok(())
+    }
+
     async fn recover_issue(
         &self,
-        _parent: &ForgeMessage,
+        parent: &ForgeMessage,
         _login: &str,
         marker: &str,
     ) -> Result<u64> {
         let matches: Vec<_> = self
-            .issues()
+            .issues
+            .lock()
+            .unwrap()
             .iter()
             .enumerate()
-            .filter(|(_, (_, body))| body.contains(marker))
+            .filter(|(_, (repo, _, body))| {
+                repo == &parent.repository && body.lines().last() == Some(marker)
+            })
             .map(|(i, _)| 101 + i as u64)
             .collect();
         match matches.as_slice() {
@@ -817,13 +940,54 @@ fn next_comment_page(response: &reqwest::Response) -> Result<Option<u64>> {
         .transpose()
 }
 
-fn authored_marker(item: &serde_json::Value, login: &str, marker: &str) -> bool {
+async fn record_halt(
+    api: &dyn ForgeApi,
+    child: &ForgeMessage,
+    login: &str,
+    note: &str,
+) -> Result<()> {
+    let marker = note
+        .lines()
+        .last()
+        .ok_or_else(|| BotError::ForgeApi("missing Navigator halt marker".into()))?;
+    if !api.has_issue_comment(child, login, marker).await? {
+        api.post_issue_comment(child, note).await?;
+    }
+    Ok(())
+}
+
+fn comment_has_marker(body: &str, marker: &str) -> bool {
+    body.lines().any(|line| line == marker)
+        // Older child halt notes put the marker after the reason on one line.
+        || (marker.starts_with("<!-- forge-bot:navigator:")
+            && marker.ends_with(":halt -->")
+            && body.trim_end().strip_suffix(marker).is_some_and(|prefix| prefix.ends_with(". ")))
+}
+
+fn child_number(parent: &ForgeMessage, child: &ForgeMessage) -> Result<u64> {
+    child
+        .number
+        .filter(|n| {
+            *n > 0
+                && Some(*n) != parent.number
+                && !child.is_pull_request
+                && child.forge == parent.forge
+                && child.repository == parent.repository
+        })
+        .ok_or_else(|| BotError::ForgeApi("invalid Navigator child".into()))
+}
+
+fn authored_by(item: &serde_json::Value, login: &str) -> bool {
     item["user"]["login"]
         .as_str()
         .is_some_and(|name| name.eq_ignore_ascii_case(login))
+}
+
+fn authored_marker(item: &serde_json::Value, login: &str, marker: &str) -> bool {
+    authored_by(item, login)
         && item["body"]
             .as_str()
-            .is_some_and(|body| body.lines().any(|line| line == marker))
+            .is_some_and(|body| comment_has_marker(body, marker))
 }
 
 /// Percent-encode a string for use inside a URL path segment.
@@ -1270,7 +1434,9 @@ mod tests {
                 Json(match params["page"].as_str() {
                     "1" => serde_json::json!([
                         {"number":41,"body":"marker","user":{"login":"other"}},
-                        {"number":42,"body":"goal\nmarker","user":{"login":"nav"}}
+                        {"number":42,"body":"goal\nmarker","user":{"login":"nav"}},
+                        {"number":44,"body":"marker\ngoal","user":{"login":"nav"}},
+                        {"number":45,"body":"marker","pull_request":{},"user":{"login":"nav"}}
                     ]),
                     "2" => serde_json::json!([{"number":43,"body":"goal","user":{"login":"nav"}}]),
                     _ => serde_json::json!([]),
@@ -1309,6 +1475,105 @@ mod tests {
             assert!(api.recover_issue(&parent, "nav", marker).await.is_err());
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn navigator_closes_only_verified_issues_and_confirms_the_result() {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        let original = json!({
+            "number":42, "repository":{"full_name":"a/b"}, "user":{"login":"NAV"},
+            "body":"goal\nmarker", "state":"open"
+        });
+        let issue = Arc::new(Mutex::new(original.clone()));
+        let read = issue.clone();
+        let write = issue.clone();
+        let patches = Arc::new(Mutex::new(0));
+        let writes = patches.clone();
+        let routes = get(move |headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "token navigator-token");
+            Json(read.lock().unwrap().clone())
+        })
+        .patch(
+            move |headers: HeaderMap, Json(data): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "token navigator-token");
+                assert_eq!(data, json!({"state":"closed"}));
+                let mut count = writes.lock().unwrap();
+                *count += 1;
+                let mut issue = write.lock().unwrap();
+                match *count {
+                    1 => return Err(StatusCode::FORBIDDEN),
+                    2 => (), // An HTTP success alone cannot confirm the close.
+                    _ => issue["state"] = json!("closed"),
+                }
+                Ok(Json(issue.clone()))
+            },
+        );
+        let app = Router::new().route("/api/v1/repos/a/b/issues/42", routes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.forges.forgejo = Some(ForgejoConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: Some("global".into()),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = HttpForgeApi::with_forgejo_token(cfg, Some("navigator-token".into())).unwrap();
+        let parent = issue_message();
+        let mut child = parent.clone();
+        child.number = Some(42);
+        assert!(
+            api.close_issue(&parent, &parent, "nav", "marker", None)
+                .await
+                .is_err()
+        );
+        let close = || api.close_issue(&parent, &child, "nav", "marker", None);
+        for (key, value) in [
+            ("number", json!(43)),
+            ("repository", json!({"full_name":"a/c"})),
+            ("user", json!({"login":"other"})),
+            ("body", json!("goal\nmarker-extra")),
+            ("body", json!("marker\nother-marker")),
+            ("pull_request", json!({})),
+            ("state", Value::Null),
+        ] {
+            let mut changed = original.clone();
+            changed[key] = value;
+            *issue.lock().unwrap() = changed;
+            assert!(close().await.is_err());
+        }
+        assert_eq!(*patches.lock().unwrap(), 0);
+        *issue.lock().unwrap() = original;
+        assert!(close().await.unwrap_err().is_permission_denied());
+        assert!(close().await.is_err());
+        close().await.unwrap();
+        close().await.unwrap();
+        assert_eq!(*patches.lock().unwrap(), 3);
+        server.abort();
+    }
+
+    #[test]
+    fn navigator_halt_marker_matches_only_the_author_and_step_even_for_legacy_notes() {
+        let marker = "<!-- forge-bot:navigator:sequence:1:1:halt -->";
+        for body in [
+            format!("cancelled. {marker}"),
+            format!("unknown reason.\n\n{marker}"),
+        ] {
+            let note = serde_json::json!({"user":{"login":"NAV"}, "body":body});
+            assert!(authored_marker(&note, "nav", marker));
+            assert!(!authored_marker(&note, "other", marker));
+            assert!(!authored_marker(
+                &note,
+                "nav",
+                &marker.replace(":1:halt", ":2:halt")
+            ));
+        }
     }
 
     #[tokio::test]
