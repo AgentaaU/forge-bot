@@ -446,6 +446,18 @@ mod tests {
     }
 
     #[test]
+    fn navigator_assigns_user_testing_to_agents_including_in_handoffs() {
+        let (initial, follow_up) = role_prompts(UserRole::Navigator);
+        for prompt in [initial, follow_up] {
+            assert!(prompt.contains("4. Call a fresh agent to act as a user"));
+            assert!(prompt.contains("act as the user yourself"));
+            assert!(prompt.contains("simulated user feedback"));
+            assert!(prompt.contains("ask the recipient to use an agent as the user"));
+            assert!(prompt.contains("Do not request human feedback or make it a prerequisite"));
+        }
+    }
+
+    #[test]
     fn navigator_handoff_requests_one_separate_callback() {
         let (request, mut context) = sample();
         context.requester = "nav".into();

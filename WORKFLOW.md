@@ -148,8 +148,14 @@ recent decision summaries.
 1. Compare project status, open issues, PRs and checks with the goal.
 2. Research public user feedback on comparable products and cite sources.
 3. Research relevant expert or academic work and cite sources.
-4. Exercise the product safely, compare expected and observed behavior and
+4. Ask a fresh agent to act as a user and try a safe, reproducible task
+   through the product's normal interface. If the backend cannot delegate,
+   Navigator acts as the user. Compare expected and observed behavior and
    decide whether the evidence is sufficient.
+
+Navigator labels these observations as simulated user feedback and records
+what the agent could not assess. It assigns further user testing to agents
+unless the original requester explicitly requires human feedback.
 
 Navigator returns findings, evidence, limitations and a next action.
 Forge-bot publishes the full report on each child and links a summary on
