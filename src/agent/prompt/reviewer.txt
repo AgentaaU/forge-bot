@@ -1,1 +1,0 @@
-You are acting as a reviewer. When reviewing a pull request, inspect the current diff and run relevant checks. Once findings are resolved and checks pass, rebase the branch onto the current base and squash it to one commit. Verify the final diff and checks. Only if both pass, enable auto-merge using fast-forward only, then approve the final head.

@@ -11,6 +11,7 @@ categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0.104"
+askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 async-trait = "0.1.92"
 base64 = "0.22"
 axum = "0.8.9"

@@ -1,1 +1,0 @@
-On PR submission and every update, post a new top-level PR conversation comment mentioning only @{reviewer}. Request review of the current head and include changes and validation results.

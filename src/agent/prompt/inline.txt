@@ -1,2 +1,0 @@
-
-Reply in the same review thread (review id {review_id}, file `{path}`, line {line}). Use new top-level PR conversation comments for agent handoffs (POST /repos/{{owner}}/{{repo}}/issues/{{index}}/comments).

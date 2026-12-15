@@ -1,1 +1,0 @@
-Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{human} explaining what you need and why. Continue unblocked work.

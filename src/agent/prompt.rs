@@ -1,13 +1,53 @@
-//! Prompt text shared by every agent adapter.
-//!
-//! Layouts, role instructions and conditional guidance live in `prompt/`.
-//! Rust selects the applicable templates and checks their substitutions
-//! at compile time. Braces in supplied values are literal.
+//! Each prompt renders one complete plain-text template. Only data and
+//! routing decisions cross the template boundary, never pre-rendered text.
+
+use askama::Template;
 
 use crate::config::UserRole;
 use crate::forge::ReplyTarget;
 
-use super::{AgentContext, AgentRequest};
+use super::{AgentContext, AgentRequest, NavigatorContext};
+
+#[derive(Template)]
+enum Prompt<'a> {
+    #[template(path = "prompt/navigator.txt")]
+    Navigator {
+        request: &'a AgentRequest,
+        nav: &'a NavigatorContext,
+    },
+    #[template(path = "prompt/coordination.txt")]
+    Coordination {
+        request: &'a AgentRequest,
+        context: &'a AgentContext,
+        working_directory: &'a std::path::Path,
+        follow_up: bool,
+    },
+    #[template(path = "prompt/task.txt")]
+    Task {
+        request: &'a AgentRequest,
+        context: &'a AgentContext,
+        working_directory: &'a std::path::Path,
+        follow_up: bool,
+        reply: Reply<'a>,
+        review_caller: Option<&'a str>,
+    },
+}
+
+enum Reply<'a> {
+    Navigator,
+    Planner,
+    Orchestrator(&'a str),
+    Caller(&'a str),
+    Unknown,
+    Review(ReviewRecipient<'a>),
+    None,
+}
+
+enum ReviewRecipient<'a> {
+    Human,
+    Agent(&'a str),
+    Lookup,
+}
 
 fn is_human(context: &AgentContext, author: &str) -> bool {
     context
@@ -16,37 +56,22 @@ fn is_human(context: &AgentContext, author: &str) -> bool {
         .any(|login| login.eq_ignore_ascii_case(author))
 }
 
-fn review_feedback(context: &AgentContext) -> String {
-    let (login, source) = if context.automatic_event {
-        (
-            context.pull_request_author.as_deref(),
-            "the PR submitter's login",
-        )
+fn review_recipient(context: &AgentContext) -> ReviewRecipient<'_> {
+    let login = if context.automatic_event {
+        context.pull_request_author.as_deref()
     } else {
-        (
-            Some(context.requester.as_str()),
-            "the invoking comment author's login at the linked comment",
-        )
+        Some(context.requester.as_str())
     };
-    let recipient = match login.map(str::trim).filter(|login| !login.is_empty()) {
-        Some(login) if is_human(context, login) => include_str!("prompt/reply/human.txt").into(),
-        Some(login) => format!(include_str!("prompt/reply/agent.txt"), login = login),
-        None => format!(include_str!("prompt/reply/lookup.txt"), source = source),
-    };
-    format!(
-        include_str!("prompt/reply/reviewer.txt"),
-        issue = if context.is_issue() {
-            include_str!("prompt/reply/reviewer-issue.txt")
-        } else {
-            ""
-        },
-        recipient = recipient,
-    )
+    match login.map(str::trim).filter(|login| !login.is_empty()) {
+        Some(login) if is_human(context, login) => ReviewRecipient::Human,
+        Some(login) => ReviewRecipient::Agent(login),
+        None => ReviewRecipient::Lookup,
+    }
 }
 
-fn reply_guidance(context: &AgentContext, follow_up: bool) -> String {
+fn reply_target(context: &AgentContext, follow_up: bool) -> (Reply<'_>, Option<&str>) {
     if context.requester_role == Some(UserRole::Navigator) {
-        return include_str!("prompt/reply/navigator.txt").into();
+        return (Reply::Navigator, None);
     }
     let from_planner = context.requester_role == Some(UserRole::Planner);
     let caller = context.requester.trim();
@@ -55,91 +80,23 @@ fn reply_guidance(context: &AgentContext, follow_up: bool) -> String {
         && !caller.is_empty()
         && !is_human(context, caller);
     let reply = if context.is_reviewer {
-        review_feedback(context)
+        Reply::Review(review_recipient(context))
     } else if from_planner {
-        format!("{}\n", include_str!("prompt/reply/planner.txt"))
+        Reply::Planner
     } else if mention_caller && context.requester_role == Some(UserRole::Orchestrator) {
-        return format!(
-            include_str!("prompt/reply/orchestrator.txt"),
-            caller = caller
-        );
+        return (Reply::Orchestrator(caller), None);
     } else if mention_caller {
-        format!(include_str!("prompt/reply/caller.txt"), caller = caller)
+        Reply::Caller(caller)
     } else if follow_up && !context.automatic_event && caller.is_empty() {
-        include_str!("prompt/reply/unknown.txt").into()
+        Reply::Unknown
     } else {
-        String::new()
+        Reply::None
     };
-    if !follow_up && context.is_issue() && mention_caller {
-        format!(
-            include_str!("prompt/reply/issue-review.txt"),
-            reply = reply,
-            caller = caller
-        )
-    } else {
-        reply
-    }
+    let review_caller = (!follow_up && context.is_issue() && mention_caller).then_some(caller);
+    (reply, review_caller)
 }
 
-fn human_guidance(context: &AgentContext) -> String {
-    context
-        .humans
-        .first()
-        .map(|human| format!(include_str!("prompt/human.txt"), human = human))
-        .unwrap_or_default()
-}
-
-fn inline_guidance(context: &AgentContext) -> String {
-    let ReplyTarget::ReviewComment(target) = &context.reply_target else {
-        return String::new();
-    };
-    format!(
-        include_str!("prompt/inline.txt"),
-        review_id = target.review_id,
-        path = target.path,
-        line = target.line,
-    )
-}
-
-fn pr_handoff(context: &AgentContext) -> String {
-    if context.ascension == 0 || context.is_reviewer {
-        return String::new();
-    }
-    let option = format!("--ascension={:+}", context.ascension);
-    let example = match &context.reviewer {
-        Some(reviewer) => format!(
-            include_str!("prompt/handoff-reviewer.txt"),
-            reviewer = reviewer,
-            option = option,
-        ),
-        None => String::new(),
-    };
-    format!(
-        include_str!("prompt/handoff.txt"),
-        option = option,
-        example = example,
-    )
-}
-
-fn coordination_guidance(context: &AgentContext) -> Option<String> {
-    if let Some(target) = &context.orchestrator_target {
-        let dispatch = if context.ascension == 0 {
-            format!("@{target}")
-        } else {
-            format!("@{target} --ascension={:+}", context.ascension)
-        };
-        return Some(format!(
-            include_str!("prompt/orchestrator.txt"),
-            dispatch = dispatch,
-        ));
-    }
-    context
-        .planner_target
-        .as_ref()
-        .map(|target| format!(include_str!("prompt/planner.txt"), target = target))
-}
-
-/// Render both comment templates with synthetic inputs only, even on a live server.
+/// Render initial and follow-up prompts with synthetic inputs only, even on a live server.
 pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
     let is_reviewer = role == UserRole::Reviewer;
     let request = AgentRequest {
@@ -179,51 +136,9 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
     )
 }
 
-fn navigation_prompt(request: &AgentRequest, nav: &super::NavigatorContext) -> String {
-    format!(
-        include_str!("prompt/navigator.txt"),
-        parent = nav.parent,
-        location = request.location,
-        message = request.message,
-        decisions = nav.decisions,
-        round = nav.round,
-        step = nav.step,
-    )
-}
-
-fn initial_guidance(context: &AgentContext) -> String {
-    if let Some(role) = coordination_guidance(context) {
-        return format!(
-            include_str!("prompt/coordination.txt"),
-            role = role,
-            human = human_guidance(context),
-            inline = inline_guidance(context),
-        );
-    }
-
-    let review = if context.is_reviewer {
-        include_str!("prompt/reviewer.txt").into()
-    } else if let Some(reviewer) = &context.reviewer {
-        format!(
-            include_str!("prompt/request-review.txt"),
-            reviewer = reviewer
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        include_str!("prompt/task.txt"),
-        review = review,
-        handoff = pr_handoff(context),
-        reply = reply_guidance(context, false),
-        human = human_guidance(context),
-        inline = inline_guidance(context),
-    )
-}
-
-pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
+fn prompt<'a>(request: &'a AgentRequest, context: &'a AgentContext, follow_up: bool) -> Prompt<'a> {
     if let Some(nav) = &context.navigator {
-        return navigation_prompt(request, nav);
+        return Prompt::Navigator { request, nav };
     }
     let working_directory = context
         .host_user
@@ -231,56 +146,32 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
         .and_then(|user| context.executor.account(user))
         .map(|account| account.home.as_path())
         .unwrap_or(context.workspace.as_path());
-    format!(
-        include_str!("prompt/initial.txt"),
-        origin = if context.automatic_event {
-            "by an automatic forge event"
-        } else {
-            "from a forge comment"
-        },
-        forge = context
-            .forge
-            .map(|forge| format!("Forge: {forge}\n"))
-            .unwrap_or_default(),
-        location = request.location,
-        repository = if context.repository.is_empty() {
-            String::new()
-        } else {
-            format!("Repository: {}\n", context.repository)
-        },
-        title = context
-            .title
-            .as_ref()
-            .map(|title| format!("Title: {title}\n"))
-            .unwrap_or_default(),
-        working_directory = working_directory.display(),
-        message = request.message.trim(),
-        guidance = initial_guidance(context),
-    )
+    if context.orchestrator_target.is_some() || context.planner_target.is_some() {
+        return Prompt::Coordination {
+            request,
+            context,
+            working_directory,
+            follow_up,
+        };
+    }
+    let (reply, review_caller) = reply_target(context, follow_up);
+    Prompt::Task {
+        request,
+        context,
+        working_directory,
+        follow_up,
+        reply,
+        review_caller,
+    }
+}
+
+pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
+    prompt(request, context, false).to_string()
 }
 
 /// A same-thread follow-up only needs the new instruction and where it came from.
 pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentContext) -> String {
-    if let Some(nav) = &context.navigator {
-        return navigation_prompt(request, nav);
-    }
-    let (handoff, reply) = match coordination_guidance(context) {
-        Some(role) => (String::new(), role),
-        None => (pr_handoff(context), reply_guidance(context, true)),
-    };
-    format!(
-        include_str!("prompt/follow-up.txt"),
-        origin = if context.automatic_event {
-            "event"
-        } else {
-            "comment"
-        },
-        handoff = handoff,
-        reply = reply,
-        human = human_guidance(context),
-        location = request.location,
-        message = request.message.trim(),
-    )
+    prompt(request, context, true).to_string()
 }
 
 #[cfg(test)]
@@ -309,6 +200,36 @@ mod tests {
                 "Keep {title}, {{location}} and {caller}",
             )
         );
+    }
+
+    #[test]
+    fn coordination_preserves_plain_text_and_shared_request_details() {
+        let (mut request, mut context) = sample();
+        request.message = "  {{ context.title }} <test> & {% endif %}  ".into();
+        context.title = Some("A < B & C".into());
+        context.automatic_event = true;
+        context.humans = vec!["admin".into()];
+        let header = concat!(
+            "You are an autonomous coding agent invoked by an automatic forge event.\n\n",
+            "Forge: forgejo\nLocation: https://forge.example/o/r/pulls/4#issuecomment-9\n",
+            "Repository: o/r\nTitle: A < B & C\nYour working directory: /srv/worker\n\n",
+            "Use \"$TMPDIR\" for scratch files. Keep work needed by later runs in the checkout.\n\n",
+            "Requested work:\n{{ context.title }} <test> & {% endif %}\n\n",
+        );
+        assert!(build_prompt(&request, &context).starts_with(header));
+        for planner in [true, false] {
+            context.planner_target = planner.then(|| "worker".into());
+            context.orchestrator_target = (!planner).then(|| "worker".into());
+            let initial = build_prompt(&request, &context);
+            assert!(initial.starts_with(header));
+            assert!(initial.contains("mentioning only @admin"));
+            assert!(initial.contains("Reply in the same review thread"));
+            assert!(!initial.contains("Gather context, make changes"));
+            let follow_up = build_follow_up_prompt(&request, &context);
+            assert!(follow_up.ends_with("{{ context.title }} <test> & {% endif %}"));
+            assert!(!follow_up.contains("same review thread"));
+            assert!(!follow_up.contains("Use the available tools"));
+        }
     }
 
     #[test]

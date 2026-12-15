@@ -1,1 +1,0 @@
- Start the review request with @{reviewer} {option}.

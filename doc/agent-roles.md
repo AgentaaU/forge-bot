@@ -51,7 +51,7 @@ can share context and explicit agent/model choices within one agent user.
 A new planner would need to pass its conclusions to another user through the
 forge. The implementer would still need to inspect the code and verify them.
 
-There is also a routing problem. The [prompt](../src/agent/prompt.rs) directs
+There is also a routing problem. The [prompt](../templates/prompt/task.txt) directs
 the implementer to reply to its caller and request that caller's review on a
 new PR originating from an issue. If a planner invoked the implementer, those
 requests would go back to the planner. A reply mentioning it could start
