@@ -1156,7 +1156,8 @@ For example, `@agent --ascension=+1 --effort=medium investigate` runs at
 `high` and remembers `medium` as this agent's baseline. A reviewer starting at
 `low` on the linked PR runs at `medium`. A later `--ascension=-2` replaces
 the offset. Use `@agent --ascension=+0 retry` or `--ascension=-0` to clear it.
-The sign and at least one decimal digit are required.
+The sign and at least one decimal digit are required. The parser also accepts
+`--ascention` as an alias for `--ascension`.
 
 The default agent, reviewer and planner each shift their own baseline once
 per run. The baseline comes from inline or remembered effort, then applicable

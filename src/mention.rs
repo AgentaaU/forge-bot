@@ -146,7 +146,7 @@ pub(crate) fn parse_options(
             {
                 agent = Some(value.to_owned())
             }
-            "--ascension"
+            "--ascension" | "--ascention"
                 if value.starts_with(['+', '-'])
                     && value.len() > 1
                     && value[1..].bytes().all(|b| b.is_ascii_digit()) =>
@@ -283,6 +283,15 @@ fn code_ranges(body: &str) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascention_alias_shares_the_ascension_option() {
+        let body = "@planner --ascension=-1 --ascention=+1 --effort=medium do it";
+        let mention = extract_mention(body, "@planner").unwrap();
+        assert_eq!(mention.ascension, Some(1));
+        assert_eq!(mention.effort.as_deref(), Some("medium"));
+        assert_eq!(mention.message, "do it");
+    }
 
     #[test]
     fn ascension_requires_signed_decimal_prefix_options() {

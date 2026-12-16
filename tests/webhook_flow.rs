@@ -1936,12 +1936,13 @@ printf '{"type":"result","result":"%s"}\n' "$*"
     });
     for (id, number, user, body, expected) in [
         (
-            80,
+            79,
             5,
             "plan-bot",
-            "@plan-bot --effort=medium --ascension=+1 plan",
-            "high",
+            "@plan-bot --effort=medium plan",
+            "medium",
         ),
+        (80, 5, "plan-bot", "@plan-bot  --ascention=+1 do it", "high"),
         (
             81,
             6,
