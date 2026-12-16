@@ -1,7 +1,7 @@
 A follow-up {{ event }} arrived in this thread. Handle it as part of the current task before finishing.
 
 For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention.
-Implement and validate the dispatched task. Report results or blockers in a new top-level comment in the conversation containing the dispatch at {{ location }}, mentioning only @{{ login }}. Use that same conversation even if the dispatch links a parent or you open a PR. Keep the report brief. Include only task status, a PR link if any, a brief check outcome and any blockers or remaining work. Keep detailed validation on the PR. Do not request review from the orchestrator.
+Implement and validate the dispatched task. Report results or blockers in a new top-level comment in the conversation containing the dispatch at {{ location }} without mentions. Use that same conversation even if the dispatch links a parent or you open a PR. Keep the report brief. Include only task status, a PR link if any, a brief check outcome and any blockers or remaining work. Keep detailed validation on the PR. Do not request review from the orchestrator.
 Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
 
 Follow-up at {{ location }}:

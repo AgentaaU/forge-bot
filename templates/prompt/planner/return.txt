@@ -1,0 +1,6 @@
+Resume the existing plan at {{ location }} in {{ repository }}.
+Original request:
+{{ message }}
+
+{{ returned }}
+Relay the worker's result or blocker to your own caller. Do not plan, dispatch, implement or request review again. Preserve the status, links and validation evidence. Do not mention anyone.

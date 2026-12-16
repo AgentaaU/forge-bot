@@ -119,6 +119,7 @@ pub struct NavigatorContext {
 /// while this is convenience metadata.
 #[derive(Debug, Clone, Default)]
 pub struct AgentContext {
+    pub call: Option<crate::session::queue::calls::Call>,
     pub workspace: PathBuf,
     pub forge: Option<ForgeKind>,
     pub repository: String,
@@ -503,6 +504,7 @@ mod tests {
             message: "do it".into(),
         };
         let ctx = AgentContext {
+            call: None,
             explicit_model: false,
             explicit_effort: false,
             ascension: 0,

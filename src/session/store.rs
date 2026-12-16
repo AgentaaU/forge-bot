@@ -152,6 +152,7 @@ struct Selections {
 
 /// Persists sessions and pending jobs under a directory.
 pub struct SessionStore {
+    pub(super) calls: Mutex<super::queue::calls::Calls>,
     dir: PathBuf,
     sessions: Mutex<HashMap<String, Session>>,
     live_output: Mutex<HashMap<Uuid, LiveOutput>>,
@@ -234,6 +235,7 @@ impl SessionStore {
             Err(error) => return Err(error.into()),
         };
         let store = Self {
+            calls: Mutex::new(super::queue::calls::Calls::open(dir.join("calls"))?),
             dir,
             sessions: Mutex::new(sessions),
             live_output: Mutex::new(HashMap::new()),
@@ -1013,6 +1015,25 @@ impl SessionStore {
         }
     }
 
+    /// An archived pending update leaves the original sequence in waiting.
+    /// An active callback or uncertain publication is still being processed.
+    pub(crate) fn awaiting_navigation_evidence(&self, sequence: Uuid) -> Result<bool> {
+        let Some((id, _)) = self.current_reconciliation(sequence)? else {
+            return Ok(false);
+        };
+        let path = self.dir.join("jobs").join(format!("{id}.done"));
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let job: Job = serde_json::from_slice(&bytes)?;
+        Ok(job
+            .navigator
+            .as_ref()
+            .is_some_and(|nav| nav.pending_update(&job.mention.message, sequence)))
+    }
+
     pub(crate) fn begin_reconciliation(
         &self,
         sequence: Uuid,
@@ -1200,6 +1221,7 @@ mod tests {
 
     fn job() -> Job {
         Job {
+            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,

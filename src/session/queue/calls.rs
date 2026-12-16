@@ -1,0 +1,1171 @@
+//! Durable agent calls. A call spans multiple turns. Each turn has a new
+//! scheduler ID, while descendants address the original call explicitly.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::fs;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Call {
+    pub(crate) id: Uuid,
+    pub(crate) caller: Option<String>,
+    parent: Option<Uuid>,
+    pub(crate) returned: Option<String>,
+    #[serde(default)]
+    approval: Option<Merge>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct Merge {
+    pr: u64,
+    head: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Waiting,
+    Findings,
+    Approved,
+    Blocked,
+    Failed,
+    Complete,
+    WaitMerge,
+}
+
+impl Status {
+    fn is_blocker(&self) -> bool {
+        matches!(self, Self::Blocked | Self::Failed)
+    }
+
+    fn closes_call(&self) -> bool {
+        matches!(self, Self::Complete | Self::Findings | Self::Approved)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    status: Status,
+    summary: String,
+    pr: Option<u64>,
+    head: Option<String>,
+}
+
+pub(super) const INVALID_REPORT: &str =
+    "Missing or invalid agent result. Verify the work before proceeding.";
+
+impl Report {
+    fn new(status: Status, summary: &str) -> Self {
+        Self {
+            status,
+            summary: summary.into(),
+            pr: None,
+            head: None,
+        }
+    }
+
+    fn parse(answer: &str) -> Option<Self> {
+        serde_json::from_str::<Self>(answer)
+            .ok()
+            .filter(|r| !r.summary.trim().is_empty() && r.summary.len() <= 6000)
+    }
+
+    fn from_outcome(outcome: &AgentOutcome) -> Option<Self> {
+        Self::parse(outcome.final_answer.as_deref().unwrap_or(&outcome.summary))
+    }
+
+    fn reviewed(&self) -> Option<Merge> {
+        let head = self.head.as_ref()?;
+        let pr = self.pr?;
+        (pr > 0 && matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| Merge {
+                pr,
+                head: head.clone(),
+            })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Notice {
+    turn: Uuid,
+    body: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    dispatch: Job,
+    turns: HashSet<Uuid>,
+    // The queued job files are the durable inbox. Rebuild this index from
+    // them on recovery, omitting turns whose results already committed.
+    #[serde(skip)]
+    pending_returns: HashSet<Uuid>,
+    result: Option<Report>,
+    // Keep notices independent of the latest result. A resolution can arrive
+    // while publication of the blocker is still awaiting confirmation.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    notices: VecDeque<Notice>,
+    #[serde(skip)]
+    publishing: bool,
+    merges: Vec<Merge>,
+    // Written atomically with the result, cleared only after save_job.
+    wake: Option<Job>,
+}
+
+impl Record {
+    fn is_root(&self) -> bool {
+        self.dispatch.navigator.is_none()
+            && self
+                .dispatch
+                .call
+                .as_ref()
+                .is_some_and(|c| c.caller.is_none())
+    }
+
+    fn pending_reply(&self) -> bool {
+        self.is_root() && (!self.notices.is_empty() || self.closed())
+    }
+
+    // One publisher per root, including retries. Claim under the calls lock
+    // so recovery and a newly arrived resolution cannot race their POSTs.
+    fn claim_reply(&mut self) -> bool {
+        if self.publishing || !self.pending_reply() {
+            return false;
+        }
+        self.publishing = true;
+        true
+    }
+
+    fn closed(&self) -> bool {
+        self.result.as_ref().is_some_and(|r| r.status.closes_call())
+    }
+}
+
+pub(in crate::session) struct Calls {
+    dir: PathBuf,
+    records: HashMap<Uuid, Record>,
+}
+
+impl Calls {
+    pub(in crate::session) fn open(dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&dir)?;
+        let mut records = HashMap::new();
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let record: Record = serde_json::from_slice(&fs::read(path)?)?;
+                let call =
+                    record.dispatch.call.as_ref().ok_or_else(|| {
+                        BotError::InvalidPayload("Missing persisted call ID".into())
+                    })?;
+                records.insert(call.id, record);
+            }
+        }
+        Ok(Self { dir, records })
+    }
+
+    fn put(&mut self, record: Record) -> Result<()> {
+        let id = record.dispatch.call.as_ref().unwrap().id;
+        let path = self.dir.join(format!("{id}.json"));
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec(&record)?)?;
+        fs::rename(tmp, path)?;
+        self.records.insert(id, record);
+        Ok(())
+    }
+
+    fn archived(&self, id: Uuid) -> Result<bool> {
+        Ok(self.dir.join(format!("{id}.done")).try_exists()?)
+    }
+
+    pub(super) fn register(&mut self, job: &Job) -> Result<()> {
+        if let Some(call) = &job.call
+            && !self.records.contains_key(&call.id)
+            && !self.archived(call.id)?
+        {
+            self.put(Record {
+                dispatch: job.clone(),
+                turns: HashSet::new(),
+                pending_returns: HashSet::new(),
+                notices: VecDeque::new(),
+                publishing: false,
+                result: None,
+                merges: vec![],
+                wake: None,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn track_return(&mut self, job: &Job) {
+        if job.navigator.is_none()
+            && let Some(call) = &job.call
+            && call.returned.is_some()
+            && let Some(parent) = self.records.get_mut(&call.id)
+        {
+            parent.pending_returns.insert(job.id);
+        }
+    }
+
+    fn publish(&mut self, store: &SessionStore, id: Uuid) -> Result<Option<Job>> {
+        let mut record = self.records[&id].clone();
+        let wake = record.wake.take();
+        if let Some(job) = &wake {
+            store.save_job(job)?;
+            self.put(record.clone())?;
+            self.track_return(job);
+        }
+        if record.closed() && !record.is_root() {
+            self.archive(id)?;
+        }
+        Ok(wake)
+    }
+
+    fn archive(&mut self, id: Uuid) -> Result<()> {
+        let path = self.dir.join(format!("{id}.json"));
+        fs::rename(&path, path.with_extension("done"))?;
+        self.records.remove(&id);
+        Ok(())
+    }
+}
+
+pub(super) enum ReturnRoute {
+    Ignored,
+    Queued(Uuid),
+    Reconcile(Uuid),
+}
+
+impl Dispatcher {
+    pub(super) fn attach_call(&self, job: &mut Job, delivery: &MentionDelivery) -> Result<bool> {
+        let message = &job.message;
+        if message.forge != crate::location::ForgeKind::Forgejo
+            || job
+                .navigator
+                .as_ref()
+                .is_some_and(|nav| nav.selection_parent().is_some())
+            || self
+                .identities()
+                .users()
+                .iter()
+                .filter(|u| u.is_agent())
+                .count()
+                < 2
+        {
+            return Ok(true);
+        }
+        let mut parent = None;
+
+        let marker = message.body.split_once("<!-- forge-bot:parent:");
+        if delivery.author_is_agent {
+            let author = self.identities().by_login(&message.author).unwrap();
+            let caller = Some(author.id.clone());
+            let mut calls = self.inner.sessions.calls.lock().unwrap();
+            if let Some((_, tail)) = marker {
+                let Some(id) = tail
+                    .split_once(" -->")
+                    .map(|(id, _)| id)
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                else {
+                    return Ok(false);
+                };
+                if author.role == UserRole::Navigator {
+                    let Some(original) = self.inner.sessions.navigation_job(id)? else {
+                        return Ok(false);
+                    };
+                    if !Navigation::valid_dispatch(
+                        &original,
+                        message,
+                        &self.inner.recipient_for(message).login,
+                        &author.id,
+                    ) {
+                        return Ok(false);
+                    }
+                } else {
+                    let Some(record) = calls.records.get(&id) else {
+                        return Ok(false);
+                    };
+                    let origin = &record.dispatch;
+                    if record.closed()
+                        || origin.user_id != caller
+                        || origin.message.repository != message.repository
+                        || origin.message.forge != message.forge
+                        || (author.role == UserRole::Planner
+                            && !same_thread(&origin.message, message))
+                    {
+                        return Ok(false);
+                    }
+                }
+                if tail.contains("<!-- forge-bot:parent:") {
+                    return Ok(false);
+                }
+                // The callee must copy only its own marker on subsequent handoffs.
+                job.mention.message = job
+                    .mention
+                    .message
+                    .replace(&format!("<!-- forge-bot:parent:{id} -->"), "");
+                parent = Some(id);
+            }
+            // One Navigator handoff per sequence, even if its POST was retried.
+            let id = match (author.role, parent) {
+                (UserRole::Navigator, Some(sequence)) => handoff_id(&author.id, sequence),
+                _ => Navigation::sequence_id(&author.id, &format!("call:{}", delivery.key)),
+            };
+            if calls.records.contains_key(&id) || calls.archived(id)? {
+                return Ok(false);
+            }
+            if parent.is_none() {
+                // An untagged agent assignment has no known upstream frame.
+                // Resume the author on the dispatch itself, never a recent session.
+                let mut root = job.clone();
+                root.id = Uuid::new_v4();
+                root.user_id = caller.clone();
+                root.navigator = None;
+                root.message.author.clear();
+                root.mention = Mention {
+                    agent: None,
+                    model: None,
+                    effort: None,
+                    ascension: None,
+                    message: format!("Follow up on your dispatch at {}", message.location),
+                };
+                root.agent = self
+                    .repository_agent(&message.repository, &author.id)
+                    .or_else(|| author.agent.clone())
+                    .unwrap_or_else(|| self.default_agent_name());
+                root.model_agent = Some(root.agent.clone());
+                root.configured_model_agent = Some(
+                    author
+                        .agent
+                        .clone()
+                        .unwrap_or_else(|| self.default_agent_name()),
+                );
+                root.call = Some(Box::new(Call::root(root.id)));
+                calls.register(&root)?;
+                parent = Some(root.id);
+            }
+            job.call = Some(Box::new(Call {
+                caller,
+                parent,
+                ..Call::root(id)
+            }));
+        } else if marker.is_some() {
+            return Ok(false);
+        } else if job.navigator.is_none() {
+            let id = Navigation::sequence_id(
+                job.user_id.as_deref().unwrap(),
+                &format!("root:{}", delivery.key),
+            );
+            let calls = self.inner.sessions.calls.lock().unwrap();
+            if calls.records.contains_key(&id) || calls.archived(id)? {
+                return Ok(false);
+            }
+            job.call = Some(Box::new(Call::root(id)));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn explicit_return(
+        &self,
+        message: &ForgeMessage,
+        text: &str,
+    ) -> Result<ReturnRoute> {
+        let Some((id, answer)) = text.split_once(' ') else {
+            return Ok(ReturnRoute::Ignored);
+        };
+        let Ok(id) = Uuid::parse_str(id) else {
+            return Ok(ReturnRoute::Ignored);
+        };
+        let recipient = self.inner.recipient_for(message);
+        let mut calls = self.inner.sessions.calls.lock().unwrap();
+        // A terminal handoff can still need more evidence. Keep its archive
+        // immutable and route a fresh report through Navigator's normal
+        // callback admission, including its durable delivery key.
+        let archived;
+        let record = if let Some(record) = calls.records.get(&id) {
+            record
+        } else if recipient.role == UserRole::Navigator && calls.archived(id)? {
+            archived =
+                serde_json::from_slice::<Record>(&fs::read(calls.dir.join(format!("{id}.done")))?)?;
+            &archived
+        } else {
+            return Ok(ReturnRoute::Ignored);
+        };
+        let job = record.dispatch.clone();
+        if !same_thread(&job.message, message)
+            || message.comment_id.is_none()
+            || message.reply_target != crate::forge::ReplyTarget::Conversation
+            || !self
+                .inner
+                .user_for(job.user_id.as_deref())?
+                .login
+                .eq_ignore_ascii_case(&message.author)
+            || job.call.as_ref().unwrap().caller.as_deref() != Some(&recipient.id)
+            || !record.merges.is_empty()
+        {
+            return Ok(ReturnRoute::Ignored);
+        }
+        let report = match Report::parse(answer) {
+            Some(report) => report,
+            None if record.closed() => return Ok(ReturnRoute::Ignored),
+            None => Report::new(Status::Blocked, INVALID_REPORT),
+        };
+        if matches!(report.status, Status::Waiting | Status::WaitMerge) {
+            return Ok(ReturnRoute::Ignored);
+        }
+        let delivery =
+            Navigation::sequence_id(&recipient.id, &format!("return:{}", delivery_key(message)));
+        if record.closed() {
+            if let Some(sequence) = job.call.as_ref().and_then(|c| c.parent)
+                && id == handoff_id(&recipient.id, sequence)
+                && !record.turns.contains(&delivery)
+            {
+                return Ok(ReturnRoute::Reconcile(sequence));
+            }
+            return Ok(ReturnRoute::Ignored);
+        }
+        Ok(self
+            .inner
+            .record_result(&mut calls, &job, Some(report), delivery)?
+            .map_or(ReturnRoute::Ignored, ReturnRoute::Queued))
+    }
+
+    pub(crate) async fn reconcile_merges(&self, scope: Option<(&str, u64)>) {
+        self.inner.check_merges(scope).await;
+    }
+}
+
+impl Call {
+    /// Ordinary human follow-ups may still steer their original root turn.
+    pub(super) fn is_agent_turn(&self) -> bool {
+        self.caller.is_some() || self.returned.is_some()
+    }
+
+    fn root(id: Uuid) -> Self {
+        Self {
+            id,
+            caller: None,
+            parent: None,
+            returned: None,
+            approval: None,
+        }
+    }
+}
+
+fn handoff_id(user: &str, sequence: Uuid) -> Uuid {
+    Navigation::sequence_id(user, &format!("handoff:{sequence}"))
+}
+
+fn same_thread(a: &ForgeMessage, b: &ForgeMessage) -> bool {
+    a.forge == b.forge
+        && a.repository == b.repository
+        && a.number == b.number
+        && a.is_pull_request == b.is_pull_request
+}
+
+impl Inner {
+    pub(super) fn tracked_handoff(&self, user: &str, sequence: Uuid) -> Result<bool> {
+        let id = handoff_id(user, sequence);
+        let calls = self.sessions.calls.lock().unwrap();
+        Ok(calls.records.contains_key(&id) || calls.archived(id)?)
+    }
+
+    pub(super) fn return_navigation(&self, job: &Job, complete: bool, summary: &str) -> Result<()> {
+        if job.call.is_some() {
+            let mut calls = self.sessions.calls.lock().unwrap();
+            calls.register(job)?;
+            let status = if complete {
+                Status::Complete
+            } else {
+                Status::Blocked
+            };
+            self.record_result(&mut calls, job, Some(Report::new(status, summary)), job.id)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn recover_calls(&self) -> Result<Vec<Uuid>> {
+        let mut calls = self.sessions.calls.lock().unwrap();
+        let pending: Vec<_> = calls
+            .records
+            .iter()
+            .filter_map(|(id, r)| (r.wake.is_some() || r.closed()).then_some(*id))
+            .collect();
+        for id in pending {
+            calls.publish(&self.sessions, id)?;
+        }
+        for job in self.sessions.pending_jobs()? {
+            if job.call.as_deref().is_some_and(Call::is_agent_turn) {
+                calls.register(&job)?;
+            }
+            if let Some(call) = &job.call
+                && job.navigator.is_none()
+                && (calls.archived(call.id)?
+                    || calls
+                        .records
+                        .get(&call.id)
+                        .is_some_and(|r| r.turns.contains(&job.id)))
+            {
+                self.sessions.remove_job(job.id)?;
+            } else {
+                calls.track_return(&job);
+            }
+        }
+        Ok(calls
+            .records
+            .iter_mut()
+            .filter_map(|(id, r)| r.claim_reply().then_some(*id))
+            .collect())
+    }
+
+    pub(super) async fn publish_root(&self, id: Uuid, mut recovering: bool) -> Result<()> {
+        let (message, user) = {
+            let mut calls = self.sessions.calls.lock().unwrap();
+            let Some(record) = calls.records.get_mut(&id) else {
+                return Ok(());
+            };
+            // Recovery claims its roots before the scheduler starts new work.
+            if !recovering && !record.claim_reply() {
+                return Ok(());
+            }
+            let dispatch = &record.dispatch;
+            (
+                dispatch.message.clone(),
+                self.user_for(dispatch.user_id.as_deref())?,
+            )
+        };
+        let api = self.api_for(Some(&user.id));
+        loop {
+            let (marker, summary, final_reply) = {
+                let mut calls = self.sessions.calls.lock().unwrap();
+                let record = calls.records.get_mut(&id).unwrap();
+                if let Some(notice) = record.notices.front() {
+                    (
+                        format!("<!-- forge-bot:call:{id}:notice:{} -->", notice.turn),
+                        notice.body.replace('@', "＠"),
+                        false,
+                    )
+                } else if let Some(result) =
+                    record.result.as_ref().filter(|r| r.status.closes_call())
+                {
+                    (
+                        format!("<!-- forge-bot:call:{id}:final -->"),
+                        result.summary.replace('@', "＠"),
+                        true,
+                    )
+                } else {
+                    record.publishing = false;
+                    return Ok(());
+                }
+            };
+            // After any interruption, check the specific notice or final reply
+            // under the original identity before retrying.
+            if !recovering || !api.has_reply(&message, &user.login, &marker).await? {
+                let body = format!("{summary}\n\n{marker}");
+                if let Err(error) = api.reply(&message, &body).await
+                    && !api.has_reply(&message, &user.login, &marker).await?
+                {
+                    return Err(error);
+                }
+            }
+            let mut calls = self.sessions.calls.lock().unwrap();
+            if final_reply {
+                return calls.archive(id);
+            }
+            // Start from the latest record to preserve results received during I/O.
+            let mut record = calls.records[&id].clone();
+            record.notices.pop_front();
+            calls.put(record)?;
+            recovering = false;
+        }
+    }
+
+    pub(super) fn retry_root(self: &Arc<Self>, id: Uuid, mut delay: Duration) {
+        let inner = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(delay).await;
+                match inner.publish_root(id, true).await {
+                    Ok(()) => break,
+                    Err(error) => tracing::warn!(%id, %error, "root reply pending"),
+                }
+                delay = (delay * 2).clamp(Duration::from_secs(5), Duration::from_secs(300));
+            }
+        });
+    }
+
+    pub(super) fn register_call(&self, job: &Job) -> Result<bool> {
+        let mut calls = self.sessions.calls.lock().unwrap();
+        calls.register(job)?;
+        if job.navigator.is_none()
+            && let Some(call) = &job.call
+            && calls.archived(call.id)?
+        {
+            self.sessions.remove_job(job.id)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn enqueue_wake(&self, job: Job) {
+        self.admissions
+            .lock()
+            .unwrap()
+            .order
+            .entry(job.session_key())
+            .or_default()
+            .push_back(job.id);
+        self.waiting_jobs.fetch_add(1, Ordering::SeqCst);
+        // A full channel must never hold the last worker.
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(job).await;
+        });
+    }
+
+    fn wake_job(&self, calls: &Calls, job: &Job, report: &Report) -> Result<Option<Job>> {
+        let call = job.call.as_ref().unwrap();
+        let Some(parent) = call.parent else {
+            return Ok(None);
+        };
+        let user = self.user_for(call.caller.as_deref())?;
+        let id = Uuid::new_v4();
+        let details = format!(
+            "Return from {} for dispatch {} (call {}). {}",
+            job.user_id.as_deref().unwrap_or_default(),
+            job.message.location,
+            call.id,
+            serde_json::to_string(report)?
+        );
+        let mut wake = if let Some(origin) = calls.records.get(&parent)
+            && origin.dispatch.navigator.is_none()
+        {
+            if origin.closed() || origin.dispatch.user_id != call.caller {
+                return Ok(None);
+            }
+            let mut wake = origin.dispatch.clone();
+            let frame = wake.call.as_mut().unwrap();
+            frame.returned = Some(details);
+            frame.approval = (report.status == Status::Approved)
+                .then(|| report.reviewed())
+                .flatten();
+            wake
+        } else {
+            let Some(mut original) = self.sessions.navigation_job(parent)? else {
+                return Ok(None);
+            };
+            let mut message = job.message.clone();
+            message.author = self.user_for(job.user_id.as_deref())?.login.clone();
+            let Some(nav) = Navigation::resume(original.clone(), &user.id, &message, true, id)
+            else {
+                return Ok(None);
+            };
+            original.navigator = Some(nav);
+            original.message = message;
+            original.mention.message = format!("resume {parent} {details}");
+            original
+        };
+        self.refresh_wake(&mut wake, id)?;
+        Ok(Some(wake))
+    }
+
+    fn refresh_wake(&self, wake: &mut Job, id: Uuid) -> Result<()> {
+        wake.id = id;
+        wake.created_at = Utc::now();
+        wake.waiting = false;
+        wake.status_comment = None;
+        wake.mention.agent = None;
+        wake.mention.effort = None;
+        wake.mention.model = None;
+        // A return is not a new user selection. Resolve the workflow's
+        // current offset under the same lock as the caller's other choices.
+        wake.mention.ascension = None;
+        self.sessions.select_conversation(wake, |name| {
+            self.agents.get(name).map(|agent| agent.supports_effort())
+        })
+    }
+
+    pub(super) fn root_report_error(
+        &self,
+        job: &Job,
+        outcome: &AgentOutcome,
+    ) -> Option<&'static str> {
+        if !outcome.success || job.call.as_ref()?.caller.is_some() {
+            return None;
+        }
+        match Report::from_outcome(outcome) {
+            Some(report) => self.report_error(job, &report),
+            None => Some(INVALID_REPORT),
+        }
+    }
+
+    fn report_error(&self, job: &Job, report: &Report) -> Option<&'static str> {
+        if report.status == Status::Approved
+            && (!job.message.is_pull_request
+                || report.reviewed().is_none()
+                || job.message.number != report.pr
+                || !self
+                    .user_for(job.user_id.as_deref())
+                    .is_ok_and(|u| u.role == UserRole::Reviewer))
+        {
+            return Some("Missing or invalid reviewed PR and final head");
+        }
+        if report.status == Status::WaitMerge {
+            let approval = job.call.as_ref().and_then(|c| c.approval.as_ref());
+            if approval.is_none() || approval != report.reviewed().as_ref() {
+                return Some("Merge wait does not match the approved PR and head");
+            }
+        }
+        None
+    }
+
+    fn record_result(
+        &self,
+        calls: &mut Calls,
+        job: &Job,
+        report: Option<Report>,
+        turn: Uuid,
+    ) -> Result<Option<Uuid>> {
+        let call = job.call.as_ref().unwrap();
+        let Some(mut record) = calls.records.get(&call.id).cloned() else {
+            return Ok(None);
+        };
+        // Deduplicate by turn ID. Consecutive blockers can request different actions.
+        if record.closed() || !record.turns.insert(turn) {
+            return Ok(None);
+        }
+        // Adapter failures already have a dedicated queue notice. Only a
+        // structured result needs the root publication path below.
+        let reported = report.is_some();
+        let mut report = report.unwrap_or_else(|| {
+            Report::new(
+                Status::Failed,
+                "Agent run failed or was cancelled. Check the run history.",
+            )
+        });
+        record.pending_returns.remove(&turn);
+        if !record.pending_returns.is_empty() && report.status.closes_call() {
+            report = Report::new(Status::Waiting, "Awaiting queued child results");
+        }
+        if let Some(error) = self.report_error(job, &report) {
+            report = Report::new(Status::Blocked, error);
+        }
+        if report.status == Status::WaitMerge
+            && let Some(approved) = &call.approval
+        {
+            record.merges.retain(|m| m.pr != approved.pr);
+            record.merges.push(approved.clone());
+        }
+        // Reviews and explicit returns must drain the same work as completions.
+        if report.status.closes_call() {
+            let children = calls.records.values().filter(|r| {
+                r.dispatch
+                    .call
+                    .as_ref()
+                    .is_some_and(|c| c.parent == Some(call.id))
+            });
+            for child in children {
+                if let Some(blocker) = &child.result
+                    && blocker.status.is_blocker()
+                {
+                    // An early completion can leave a sibling blocked. Keep
+                    // its outstanding state without repeating a notice when
+                    // the caller has already reported being blocked.
+                    if record
+                        .result
+                        .as_ref()
+                        .is_some_and(|r| r.status.is_blocker())
+                    {
+                        record.result = Some(blocker.clone());
+                        calls.put(record)?;
+                        return Ok(None);
+                    }
+                    report = blocker.clone();
+                    break;
+                }
+                report = Report::new(Status::Waiting, "Awaiting outstanding child calls");
+            }
+            if report.status.closes_call() && !record.merges.is_empty() {
+                report = Report::new(Status::Waiting, "Awaiting confirmed merges");
+            }
+        }
+        if reported && record.is_root() && report.status.is_blocker() {
+            let label = if report.status == Status::Blocked {
+                "Blocked"
+            } else {
+                "Failed"
+            };
+            record.notices.push_back(Notice {
+                turn,
+                body: format!("**{label}**\n\n{}", report.summary),
+            });
+        }
+        if !matches!(report.status, Status::Waiting | Status::WaitMerge) {
+            record.wake = self.wake_job(calls, &record.dispatch, &report)?;
+        }
+        record.result = Some(report);
+        calls.put(record)?;
+        if let Some(wake) = calls.publish(&self.sessions, call.id)? {
+            let id = wake.id;
+            self.enqueue_wake(wake);
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn checkpoint_call(&self, job: &Job, outcome: &AgentOutcome) -> Result<()> {
+        let Some(call) = &job.call else { return Ok(()) };
+        let report = outcome.success.then(|| {
+            Report::from_outcome(outcome)
+                .unwrap_or_else(|| Report::new(Status::Blocked, INVALID_REPORT))
+        });
+        let mut calls = self.sessions.calls.lock().unwrap();
+        calls.register(job)?;
+        self.record_result(&mut calls, job, report, job.id)?;
+        if calls
+            .records
+            .get(&call.id)
+            .is_some_and(|r| !r.merges.is_empty())
+        {
+            self.merge_check.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_merges(&self, scope: Option<(&str, u64)>) {
+        let waits: Vec<_> = self
+            .sessions
+            .calls
+            .lock()
+            .unwrap()
+            .records
+            .iter()
+            .flat_map(|(id, r)| {
+                r.merges
+                    .iter()
+                    .filter(move |wait| {
+                        scope.is_none_or(|(repo, number)| {
+                            r.dispatch.message.repository == repo && wait.pr == number
+                        })
+                    })
+                    .map(move |wait| (*id, r.dispatch.clone(), wait.clone()))
+            })
+            .collect();
+        for (id, mut job, wait) in waits {
+            let result = self
+                .api_for(job.user_id.as_deref())
+                .merged_head(&job.message.repository, wait.pr)
+                .await;
+            let head = match result {
+                Ok(Some(head)) => head,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%error,pr=wait.pr,"merge verification pending");
+                    continue;
+                }
+            };
+            let mut calls = self.sessions.calls.lock().unwrap();
+            let Some(mut record) = calls.records.get(&id).cloned() else {
+                continue;
+            };
+            if !record.merges.contains(&wait) {
+                continue;
+            }
+            record.merges.retain(|m| m != &wait);
+            let frame = job.call.as_mut().unwrap();
+            frame.returned = Some(if head == wait.head {
+                format!(
+                    "Confirmed merge of PR #{} at reviewed head {head}. Finish validation and return upstream.",
+                    wait.pr
+                )
+            } else {
+                format!(
+                    "Blocked. PR #{} merged with a different head. Verify before proceeding.",
+                    wait.pr
+                )
+            });
+            if let Err(error) = self.refresh_wake(&mut job, Uuid::new_v4()) {
+                tracing::error!(%error,"cannot resolve merge continuation");
+                continue;
+            }
+            record.wake = Some(job);
+            match calls
+                .put(record)
+                .and_then(|_| calls.publish(&self.sessions, id))
+            {
+                Ok(Some(job)) => self.enqueue_wake(job),
+                Err(error) => tracing::error!(%error,"could not resume merge wait"),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{dispatcher_for, explicit_config, message, wait_for_drain};
+    use super::*;
+
+    fn assignment(user: &str) -> Job {
+        let id = Uuid::new_v4();
+        Job {
+            id,
+            call: Some(Box::new(Call::root(id))),
+            navigator: None,
+            auto_key: None,
+            message: message("o/r"),
+            mention: Mention {
+                agent: None,
+                model: None,
+                effort: None,
+                ascension: None,
+                message: "original request".into(),
+            },
+            agent: "custom".into(),
+            model_agent: None,
+            configured_model_agent: None,
+            user_id: Some(user.into()),
+            recovered_effort: None,
+            created_at: Utc::now(),
+            status_comment: None,
+            waiting: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_materializes_one_wake_on_either_side_of_job_write() {
+        for written in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = explicit_config(dir.path());
+            let parent = assignment("shylock-bot");
+            let mut child = assignment("shylock-reviewer");
+            let frame = child.call.as_mut().unwrap();
+            frame.parent = Some(parent.id);
+            frame.caller = parent.user_id.clone();
+            let wake_id = {
+                let d = dispatcher_for(config.clone(), dir.path());
+                let store = &d.inner.sessions;
+                let mut calls = store.calls.lock().unwrap();
+                calls.register(&parent).unwrap();
+                store.save_job(&child).unwrap();
+                let report = Report::new(Status::Findings, "fix this");
+                let wake = d.inner.wake_job(&calls, &child, &report).unwrap().unwrap();
+                calls
+                    .put(Record {
+                        dispatch: child.clone(),
+                        turns: HashSet::from([child.id]),
+                        pending_returns: HashSet::new(),
+                        notices: VecDeque::new(),
+                        publishing: false,
+                        result: Some(report),
+                        merges: vec![],
+                        wake: Some(wake.clone()),
+                    })
+                    .unwrap();
+                if written {
+                    store.save_job(&wake).unwrap();
+                }
+                wake.id
+            };
+            for _ in 0..2 {
+                let d = dispatcher_for(config.clone(), dir.path());
+                wait_for_drain(&d.inner.sessions).await;
+                let runs = d.session(&parent.session_key()).unwrap().runs;
+                assert_eq!(runs.len(), 1);
+                assert_eq!(runs[0].job_id, wake_id);
+                assert!(runs[0].summary.as_deref().unwrap().contains("fix this"));
+                assert!(d.session(&child.session_key()).is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_final_item_and_unverified_merge_cannot_complete_a_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dispatcher_for(explicit_config(dir.path()), dir.path());
+        for answer in [
+            "",
+            r#"{"status":"approved","summary":"passed"}"#,
+            r#"{"status":"wait_merge","summary":"pending","pr":7,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        ] {
+            let job = assignment("shylock-bot");
+            let mut outcome = AgentOutcome::success(
+                r#"{"status":"complete","summary":"progress"}"#,
+                Duration::ZERO,
+            );
+            outcome.final_answer = Some(answer.into());
+            assert!(d.inner.root_report_error(&job, &outcome).is_some());
+            d.inner.checkpoint_call(&job, &outcome).unwrap();
+            let calls = d.inner.sessions.calls.lock().unwrap();
+            let record = &calls.records[&job.id];
+            assert_eq!(record.result.as_ref().unwrap().status, Status::Blocked);
+            assert!(record.merges.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_terminal_status_can_bypass_a_required_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dispatcher_for(explicit_config(dir.path()), dir.path());
+        let mut job = assignment("shylock-reviewer");
+        job.message.number = Some(7);
+        job.message.is_pull_request = true;
+        let mut calls = d.inner.sessions.calls.lock().unwrap();
+        calls.register(&job).unwrap();
+        let mut record = calls.records[&job.id].clone();
+        record.merges.push(Merge {
+            pr: 9,
+            head: "b".repeat(40),
+        });
+        calls.put(record).unwrap();
+        for status in [Status::Approved, Status::Findings, Status::Complete] {
+            let mut report = Report::new(status, "verified");
+            report.pr = Some(7);
+            report.head = Some("a".repeat(40));
+            d.inner
+                .record_result(&mut calls, &job, Some(report), Uuid::new_v4())
+                .unwrap();
+            assert_eq!(
+                calls.records[&job.id].result.as_ref().unwrap().status,
+                Status::Waiting
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn distinct_blocker_turns_persist_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dispatcher_for(explicit_config(dir.path()), dir.path());
+        let mut job = assignment("shylock-bot");
+        for action in ["select a target", "supply a fixture"] {
+            job.id = Uuid::new_v4();
+            let outcome = AgentOutcome::success(
+                format!(r#"{{"status":"blocked","summary":"{action}"}}"#),
+                Duration::ZERO,
+            );
+            d.inner.checkpoint_call(&job, &outcome).unwrap();
+            d.inner.checkpoint_call(&job, &outcome).unwrap();
+        }
+        let store = SessionStore::open(dir.path()).unwrap();
+        let calls = store.calls.lock().unwrap();
+        let id = job.call.as_ref().unwrap().id;
+        let notices = &calls.records[&id].notices;
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].body.contains("select a target"));
+        assert!(notices[1].body.contains("supply a fixture"));
+        assert_ne!(notices[0].turn, notices[1].turn);
+    }
+
+    #[tokio::test]
+    async fn outstanding_children_hold_only_their_own_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dispatcher_for(explicit_config(dir.path()), dir.path());
+        let parent = assignment("shylock-bot");
+        let other = assignment("shylock-bot");
+        let mut child = assignment("shylock-reviewer");
+        let call = child.call.as_mut().unwrap();
+        call.parent = Some(parent.id);
+        call.caller = parent.user_id.clone();
+        let mut calls = d.inner.sessions.calls.lock().unwrap();
+        for job in [&parent, &other, &child] {
+            calls.register(job).unwrap();
+        }
+        for job in [&parent, &other] {
+            d.inner
+                .record_result(
+                    &mut calls,
+                    job,
+                    Some(Report::new(Status::Complete, "done")),
+                    job.id,
+                )
+                .unwrap();
+        }
+        assert!(calls.records[&other.id].pending_reply());
+        assert_eq!(
+            calls.records[&parent.id].result.as_ref().unwrap().status,
+            Status::Waiting
+        );
+        let mut worker = calls.records[&child.id].clone();
+        worker.result = Some(Report::new(Status::Blocked, "needs access"));
+        calls.put(worker).unwrap();
+        d.inner
+            .record_result(
+                &mut calls,
+                &parent,
+                Some(Report::new(Status::Complete, "done")),
+                Uuid::new_v4(),
+            )
+            .unwrap();
+        assert_eq!(
+            calls.records[&parent.id].result.as_ref().unwrap().status,
+            Status::Blocked
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_drains_every_queued_return_before_archiving_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = explicit_config(dir.path());
+        let agent = config.agents.overrides.get_mut("custom").unwrap();
+        agent.command = Some("sh".into());
+        agent.args = Some(vec![
+            "-c".into(),
+            r#"cat >/dev/null; echo '{"status":"complete","summary":"verified"}'"#.into(),
+        ]);
+        let parent = assignment("shylock-bot");
+        let mut expected = vec![];
+        {
+            let store = SessionStore::open(dir.path()).unwrap();
+            store.calls.lock().unwrap().register(&parent).unwrap();
+            for n in [2, 3] {
+                let mut wake = parent.clone();
+                wake.id = Uuid::new_v4();
+                wake.created_at = Utc::now();
+                wake.call.as_mut().unwrap().returned = Some(format!("child {n}"));
+                expected.push(wake.id);
+                store.save_job(&wake).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            let d = dispatcher_for(config.clone(), dir.path());
+            wait_for_drain(&d.inner.sessions).await;
+            let runs = d.session(&parent.session_key()).unwrap().runs;
+            assert_eq!(runs.iter().map(|r| r.job_id).collect::<Vec<_>>(), expected);
+            assert!(
+                d.inner
+                    .sessions
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .archived(parent.id)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn return_reads_current_workflow_offset_without_restoring_dispatch_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dispatcher_for(explicit_config(dir.path()), dir.path());
+        let store = &d.inner.sessions;
+        let mut parent = assignment("shylock-bot");
+        parent.mention.ascension = Some(1);
+        store
+            .select_conversation(&mut parent, |_| Ok(true))
+            .unwrap();
+        for offset in [0, -2] {
+            let mut update = assignment("shylock-bot");
+            update.mention.ascension = Some(offset);
+            store
+                .select_conversation(&mut update, |_| Ok(true))
+                .unwrap();
+            let mut wake = parent.clone();
+            d.inner.refresh_wake(&mut wake, Uuid::new_v4()).unwrap();
+            assert_eq!(wake.mention.ascension, update.mention.ascension);
+            let mut later = assignment("shylock-bot");
+            SessionStore::open(dir.path())
+                .unwrap()
+                .select_conversation(&mut later, |_| Ok(true))
+                .unwrap();
+            assert_eq!(later.mention.ascension, update.mention.ascension);
+        }
+    }
+}

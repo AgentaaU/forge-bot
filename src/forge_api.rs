@@ -71,12 +71,22 @@ pub trait ForgeApi: Send + Sync {
         Err(BotError::ForgeApi("comment recovery unavailable".into()))
     }
 
+    /// Look for a marked reply in the same thread used by `reply`.
+    async fn has_reply(&self, message: &ForgeMessage, login: &str, marker: &str) -> Result<bool> {
+        self.has_issue_comment(message, login, marker).await
+    }
+
     /// Whether a repository is visible on a configured forge. Fail closed when
     /// validation is unavailable rather than persisting an unchecked scope.
     async fn repository_exists(&self, _repository: &str) -> Result<bool> {
         Err(BotError::ForgeApi(
             "repository validation is unavailable".into(),
         ))
+    }
+
+    /// Only a confirmed merge has a merged head.
+    async fn merged_head(&self, _repo: &str, _number: u64) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// Read the PR author's login when supported by the forge.
@@ -131,6 +141,26 @@ pub struct HttpForgeApi {
 }
 
 impl HttpForgeApi {
+    async fn pull_details(&self, repository: &str, number: u64) -> Result<serde_json::Value> {
+        let cfg = self
+            .config
+            .forges
+            .forgejo
+            .as_ref()
+            .ok_or_else(|| BotError::ForgeApi("forgejo is not configured".into()))?;
+        let url = format!(
+            "{}/api/v1/repos/{}/pulls/{number}",
+            cfg.base_url.trim_end_matches('/'),
+            repository
+        );
+        let mut request = self.client.get(url);
+        if let Some(token) = &self.forgejo_token {
+            request = request.header("Authorization", format!("token {token}"));
+        }
+        let pr: serde_json::Value = request.send().await?.error_for_status()?.json().await?;
+        Ok(pr)
+    }
+
     pub fn new(config: Config) -> Result<Self> {
         let token = config.forges.forgejo.as_ref().and_then(|c| c.token.clone());
         Self::with_forgejo_token(config, token)
@@ -168,19 +198,28 @@ impl HttpForgeApi {
         method: reqwest::Method,
         suffix: &str,
     ) -> Result<reqwest::RequestBuilder> {
+        self.repo_request(parent, method, &format!("issues{suffix}"))
+    }
+
+    fn repo_request(
+        &self,
+        parent: &ForgeMessage,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder> {
         let cfg = self
             .config
             .forges
             .forgejo
             .as_ref()
             .filter(|_| matches!(parent.forge, ForgeKind::Forgejo | ForgeKind::Gitea))
-            .ok_or_else(|| BotError::ForgeApi("Navigator needs Forgejo or Gitea".into()))?;
+            .ok_or_else(|| BotError::ForgeApi("request needs Forgejo or Gitea".into()))?;
         let token = self
             .forgejo_token
             .as_ref()
-            .ok_or_else(|| BotError::ForgeApi("Navigator token missing".into()))?;
+            .ok_or_else(|| BotError::ForgeApi("Forgejo token missing".into()))?;
         let url = format!(
-            "{}/api/v1/repos/{}/issues{suffix}",
+            "{}/api/v1/repos/{}/{path}",
             cfg.base_url.trim_end_matches('/'),
             parent.repository
         );
@@ -188,6 +227,79 @@ impl HttpForgeApi {
             .client
             .request(method, url)
             .header("Authorization", format!("token {token}")))
+    }
+
+    async fn find_comment(
+        &self,
+        message: &ForgeMessage,
+        login: &str,
+        marker: &str,
+        inline: Option<&ReviewCommentTarget>,
+    ) -> Result<bool> {
+        let mut page = 1u64;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let request = if let Some(target) = inline {
+                let number = message
+                    .number
+                    .ok_or_else(|| BotError::ForgeApi("missing PR number".into()))?;
+                self.repo_request(
+                    message,
+                    reqwest::Method::GET,
+                    &format!("pulls/{number}/reviews/{}/comments", target.review_id),
+                )?
+            } else {
+                self.comments_request(message, reqwest::Method::GET)?
+            };
+            let response = request
+                .query(&[("page", page)])
+                .send()
+                .await?
+                .error_for_status()?;
+            let next = next_comment_page(&response)?;
+            let total = response
+                .headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            let comments: Vec<serde_json::Value> = response.json().await?;
+            if comments.iter().any(|comment| {
+                authored_marker(comment, login, marker)
+                    && inline.is_none_or(|target| {
+                        crate::forge::forgejo::review_reply_target_with_id(
+                            comment,
+                            Some(target.review_id),
+                        )
+                        .as_ref()
+                            == Some(&message.reply_target)
+                    })
+            }) {
+                return Ok(true);
+            }
+            if comments.is_empty() {
+                return Ok(false);
+            }
+
+            // Forgejo can ignore page and return the entire conversation.
+            // A nonempty response alone is not evidence of another page.
+            let previous = seen.len();
+            for comment in comments {
+                seen.insert(comment.get("id").cloned().unwrap_or(comment));
+            }
+            let Some(candidate) = next.or_else(|| {
+                total
+                    .filter(|count| *count > seen.len())
+                    .and_then(|_| page.checked_add(1))
+            }) else {
+                return Ok(false);
+            };
+            if candidate <= page || seen.len() == previous {
+                // An incomplete scan cannot establish that a POST is safe.
+                return Err(BotError::ForgeApi(
+                    "comment pagination made no progress".into(),
+                ));
+            }
+            page = candidate;
+        }
     }
 
     /// Replace the body of a Forgejo issue comment.
@@ -439,9 +551,26 @@ impl HttpForgeApi {
 
 #[async_trait]
 impl ForgeApi for HttpForgeApi {
+    async fn merged_head(&self, repo: &str, number: u64) -> Result<Option<String>> {
+        let pr = self.pull_details(repo, number).await?;
+        Ok(if pr["merged"] == true && pr["number"] == number {
+            pr["head"]["sha"].as_str().map(str::to_owned)
+        } else {
+            None
+        })
+    }
+
     async fn post_issue_comment(&self, message: &ForgeMessage, body: &str) -> Result<()> {
         let request = self.comments_request(message, reqwest::Method::POST)?;
         send(request.json(&serde_json::json!({"body":body}))).await
+    }
+
+    async fn has_reply(&self, message: &ForgeMessage, login: &str, marker: &str) -> Result<bool> {
+        let inline = match &message.reply_target {
+            ReplyTarget::ReviewComment(target) if target.line != 0 => Some(target),
+            _ => None,
+        };
+        self.find_comment(message, login, marker, inline).await
     }
 
     async fn has_issue_comment(
@@ -450,52 +579,7 @@ impl ForgeApi for HttpForgeApi {
         login: &str,
         marker: &str,
     ) -> Result<bool> {
-        let mut page = 1u64;
-        let mut seen = std::collections::HashSet::new();
-        loop {
-            let response = self
-                .comments_request(message, reqwest::Method::GET)?
-                .query(&[("page", page)])
-                .send()
-                .await?
-                .error_for_status()?;
-            let next = next_comment_page(&response)?;
-            let total = response
-                .headers()
-                .get("x-total-count")
-                .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-            let comments: Vec<serde_json::Value> = response.json().await?;
-            if comments
-                .iter()
-                .any(|comment| authored_marker(comment, login, marker))
-            {
-                return Ok(true);
-            }
-            if comments.is_empty() {
-                return Ok(false);
-            }
-
-            // Forgejo can ignore page and return the entire conversation.
-            // A nonempty response alone is not evidence of another page.
-            let previous = seen.len();
-            for comment in comments {
-                seen.insert(comment.get("id").cloned().unwrap_or(comment));
-            }
-            let Some(candidate) = next.or_else(|| {
-                total
-                    .filter(|count| *count > seen.len())
-                    .and_then(|_| page.checked_add(1))
-            }) else {
-                return Ok(false);
-            };
-            if candidate <= page || seen.len() == previous {
-                // An incomplete scan cannot establish that a POST is safe.
-                return Err(BotError::ForgeApi(
-                    "comment pagination made no progress".into(),
-                ));
-            }
-            page = candidate;
-        }
+        self.find_comment(message, login, marker, None).await
     }
 
     async fn create_issue(&self, parent: &ForgeMessage, title: &str, body: &str) -> Result<u64> {
@@ -666,22 +750,7 @@ impl ForgeApi for HttpForgeApi {
         let Some(number) = message.number else {
             return Ok(None);
         };
-        let cfg = self
-            .config
-            .forges
-            .forgejo
-            .as_ref()
-            .ok_or_else(|| BotError::ForgeApi("forgejo is not configured".into()))?;
-        let url = format!(
-            "{}/api/v1/repos/{}/pulls/{number}",
-            cfg.base_url.trim_end_matches('/'),
-            message.repository
-        );
-        let mut request = self.client.get(url);
-        if let Some(token) = &self.forgejo_token {
-            request = request.header("Authorization", format!("token {token}"));
-        }
-        let pr: serde_json::Value = request.send().await?.error_for_status()?.json().await?;
+        let pr = self.pull_details(&message.repository, number).await?;
         Ok(pr
             .pointer("/user/login")
             .and_then(serde_json::Value::as_str)
@@ -1115,6 +1184,39 @@ mod tests {
         let mut issue = review_message();
         issue.is_pull_request = false;
         assert!(api.pull_request_author(&issue).await.unwrap().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reply_recovery_checks_inline_thread_and_author() {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new().route(
+            "/api/v1/repos/a/b/pulls/22/reviews/103/comments",
+            get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["authorization"], "token reviewer-token");
+                Json(serde_json::json!([
+                    {"user":{"login":"reviewer"}, "path":"src/agent/registry.rs", "position":30, "body":"done\nmarker"},
+                    {"user":{"login":"reviewer"}, "path":"src/agent/registry.rs", "position":31, "body":"other-line"},
+                    {"user":{"login":"other"}, "path":"src/agent/registry.rs", "position":30, "body":"wrong-user"}
+                ]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.forges.forgejo = Some(ForgejoConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = HttpForgeApi::with_forgejo_token(config, Some("reviewer-token".into())).unwrap();
+        for marker in ["marker", "other-line", "wrong-user"] {
+            assert_eq!(
+                api.has_reply(&review_message(), "reviewer", marker)
+                    .await
+                    .unwrap(),
+                marker == "marker"
+            );
+        }
         server.abort();
     }
 

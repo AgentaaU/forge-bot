@@ -1,0 +1,9 @@
+Resume your original assignment at {{ location }} in {{ repository }}. Working directory {{ working_directory }}.
+Original request:
+{{ message }}
+
+{{ returned }}
+This is a child result. Never reply to the child.
+For findings, fix and validate the change, update the PR and request re-review of the new head in a fresh top-level PR comment mentioning only @{{ reviewer }}{{ option }} with changes and checks.
+For approval, do not request review again. If merge is required, return {"status":"wait_merge","summary":"Awaiting merge","pr":123,"head":"full reviewed SHA"} with the actual approved PR number and final reviewed head. Only confirmed merge satisfies that requirement.
+Reconcile remaining work. Report blockers or the verified result on the original dispatch thread without mentions. Never ping a human for progress or completion.

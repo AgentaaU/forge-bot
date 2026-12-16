@@ -56,6 +56,32 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             }
         };
     }
+    if let Some(call) = &context.call {
+        if call.caller.is_some() && context.is_reviewer && context.is_pull_request {
+            return template!("reviewer/call");
+        }
+        if call.returned.is_some() {
+            if context.planner_target.is_some() {
+                return template!("planner/return");
+            }
+            if context.orchestrator_target.is_none() {
+                return template!("default/return");
+            }
+        }
+        if !matches!(
+            context.requester_role,
+            Some(UserRole::Planner | UserRole::Navigator | UserRole::Orchestrator)
+        ) && !context.is_reviewer
+            && context.planner_target.is_none()
+            && context.orchestrator_target.is_none()
+        {
+            return if context.reviewer.is_some() {
+                phase!("default", "-direct-with-reviewer")
+            } else {
+                phase!("default", "-direct")
+            };
+        }
+    }
     if context.orchestrator_target.is_some() {
         return phase!("orchestrator", "");
     }
@@ -178,8 +204,19 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         _ => None,
     };
     let automatic = context.automatic_event;
-    render(template, |name| {
+    let value = |name: &str| {
         Some(match name {
+            "call_id" => context.call.as_ref()?.id.to_string(),
+            "returned" => context.call.as_ref()?.returned.clone()?,
+            "root_result" => context.call.as_ref()?.caller.is_none().then(|| {
+                concat!(
+                    "At this human root, the queue posts your blocker, failure or final summary ",
+                    "without mentions on the original thread. Put the full result and any action ",
+                    "needed in the JSON summary. Leave these posts to the queue even if earlier ",
+                    "instructions request a separate reply."
+                )
+                .to_owned()
+            })?,
             "location" => request.location.to_string(),
             "message" if context.navigator.is_some() => request.message.clone(),
             "message" => request.message.trim().into(),
@@ -223,7 +260,12 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
             "line" => inline?.line.to_string(),
             _ => panic!("unknown prompt field {name}"),
         })
-    })
+    };
+    let mut output = render(template, value);
+    if context.call.is_some() && context.navigator.is_none() {
+        output.push_str(&render(template!("call"), value));
+    }
+    output
 }
 
 pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
@@ -385,7 +427,7 @@ mod tests {
             assert!(text.contains("Reconcile the existing checklist on the parent"));
             assert!(text.contains(concat!(
                 "report results or blockers in a new top-level comment ",
-                "on that same child issue mentioning only you"
+                "on that same child issue without mentions"
             )));
             assert!(!text.contains("report back to you on the parent"));
             assert!(text.contains(report));
@@ -398,8 +440,8 @@ mod tests {
             assert!(text.contains("Never poll, set timers or schedule retries"));
             assert!(text.contains("Resume on a child report or a parent mention"));
             assert!(text.contains(concat!(
-                "After integrated acceptance or an unresolved blocker, follow any reporting ",
-                "instructions in the original parent request. If you reported a blocker, ",
+                "After integrated acceptance or an unresolved blocker, return the result ",
+                "to your caller even without explicit instructions. If you reported a blocker, ",
                 "report the verified result when it clears. Avoid duplicate reports."
             )));
             assert!(!text.contains("Navigator"));
@@ -419,7 +461,7 @@ mod tests {
                 let text = prompt(&request, &worker, follow_up);
                 assert!(text.contains(&format!(
                     "Report results or blockers in a new top-level comment in the conversation \
-                     containing the dispatch at {dispatch}, mentioning only @lead"
+                     containing the dispatch at {dispatch} without mentions"
                 )));
                 assert!(!text.contains("on the linked parent thread"));
                 assert!(text.contains("Implement and validate the dispatched task"));
@@ -466,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn navigator_handoff_requests_one_separate_callback() {
+    fn navigator_handoff_returns_through_queue() {
         let (request, mut context) = sample();
         context.requester = "nav".into();
         context.requester_role = Some(UserRole::Navigator);
@@ -476,24 +518,19 @@ mod tests {
             build_prompt(&request, &context),
             build_follow_up_prompt(&request, &context),
         ] {
-            assert!(
-                prompt
-                    .contains("Mention only @nav followed immediately by the exact resume command")
-            );
-            assert!(prompt.contains("separate top-level comment"));
-            assert!(prompt.contains("Do not request review from Navigator"));
-            assert_eq!(prompt.matches("@nav").count(), 1);
+            assert!(prompt.contains("Return the result to Navigator through the queue"));
+            assert!(!prompt.contains("@nav"));
         }
     }
 
     #[test]
-    fn planner_handoff_during_a_run_does_not_reinvoke_the_planner() {
+    fn planner_handoff_returns_to_planner() {
         let (request, mut context) = sample();
         context.requester = "plan-bot".into();
         context.requester_role = Some(UserRole::Planner);
         let prompt = build_follow_up_prompt(&request, &context);
         assert!(prompt.contains(
-            "Read the planner's linked plan and implement it. Report results without mentioning the planner or requesting their review.\n\n"
+            "Read the planner's linked plan and implement it. Return results to the planner through the queue. Do not bypass the planner or request their review.\n\n"
         ));
         assert!(!prompt.contains("@plan-bot"));
     }

@@ -27,6 +27,9 @@ pub use store::{RunRecord, Session, SessionStore, UserAgentSettings};
 /// One unit of work handed to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
+    /// Original dispatch identity survives resumptions and recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<Box<queue::calls::Call>>,
     /// One durable cursor for all jobs in a feedback sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigator: Option<Box<queue::navigator::Navigation>>,

@@ -11,7 +11,7 @@ Use "$TMPDIR" for scratch files. Keep work needed by later runs in the checkout.
 Requested work:
 {{ message }}
 
-Use the available tools and forge credentials in the environment to gather context. You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps on this issue or PR without mentions. After posting the plan, add a separate top-level conversation comment on the same issue or PR mentioning only @{{ target }}, linking to the plan and asking them to implement it and run the checks. Stop after the handoff. Do not implement changes, commit, push, or open a pull request.
+Use the available tools and forge credentials in the environment to gather context. You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps on this issue or PR without mentions. After posting the plan, add a separate top-level conversation comment on the same issue or PR mentioning only @{{ target }}, linking to the plan and asking them to implement it and run the checks. End this turn after dispatch. Resume only to relay the worker result or blocker to your own caller. Do not implement changes, commit, push, or open a pull request.
 Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
 
 Reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use new top-level PR conversation comments for agent handoffs (POST /repos/{owner}/{repo}/issues/{index}/comments).

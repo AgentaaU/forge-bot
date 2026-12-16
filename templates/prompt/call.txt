@@ -1,0 +1,6 @@
+
+Call ID {{ call_id }}. Append this exact line to every new agent assignment, including each PR review request, after the instructions:
+<!-- forge-bot:parent:{{ call_id }} -->
+Do not use the marker on status reports. End this turn after dispatching all ready work. The queue resumes you on each return. Process every direct child's reply and confirm required merges before returning complete, approved or findings.
+Give only a JSON object as your final answer, with a brief summary including links and checks, for example {"status":"waiting","summary":"Requested review"}. Use waiting while children run, blocked for a blocker, failed for failure and complete only after all required checks and merges. The queue returns the result to your immediate agent caller even without explicit reporting instructions. Never send a separate callback or mention the caller in reports.
+{{ root_result }}

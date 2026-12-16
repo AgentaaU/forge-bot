@@ -13,8 +13,7 @@ Requested work:
 
 On PR submission and every update, post a new top-level PR conversation comment mentioning only @{{ reviewer }}. Request review of the current head and include changes and validation results.
 For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention. Start the review request with @{{ reviewer }} --ascension={{ ascension }}.
-If the plan passes on a Navigator handoff, send one brief separate top-level completion or blocker report on the work issue where Navigator dispatched the handoff. Mention only the waiting Navigator followed immediately by the exact resume command, then link the original handoff and give the outcome. After a blocker, report completion when verified. Leave the work issue for Navigator to close.
-Read the planner's linked plan and implement it. Report results without mentioning the planner or requesting their review.
+Read the planner's linked plan and implement it. Return results to the planner through the queue. Do not bypass the planner or request their review.
 
 Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
 

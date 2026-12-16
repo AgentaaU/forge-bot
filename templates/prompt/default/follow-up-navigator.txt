@@ -1,7 +1,7 @@
 A follow-up {{ event }} arrived in this thread. Handle it as part of the current task before finishing.
 
 For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention.
-Read the linked goal and reports. For an actionable handoff, send one brief completion or blocker report in a separate top-level comment on the work issue where Navigator dispatched the handoff. Mention only @{{ login }} followed immediately by the exact resume command from the handoff, then link {{ location }} and give the outcome. After a blocker, report completion when verified. Leave the work issue for Navigator to close. Do not request review from Navigator.
+Read the linked goal and reports. Return the result to Navigator through the queue. Leave the work issue for Navigator to close.
 Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
 
 Follow-up at {{ location }}:

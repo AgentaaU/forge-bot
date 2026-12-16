@@ -100,6 +100,7 @@ impl Poller {
 
     /// One polling pass over every repository in scope.
     pub async fn tick(&self) -> Result<()> {
+        self.dispatcher.reconcile_merges(None).await;
         let forgejo = self
             .config
             .forges

@@ -637,7 +637,808 @@ async fn automatic_conflict_with_planner_named_forgejo_event_keeps_event_guidanc
 }
 
 #[tokio::test]
-async fn planner_hands_off_to_effective_default_login_without_calling_itself_back() {
+async fn review_waits_for_its_last_child_before_returning() {
+    for status in ["approved", "findings", "complete"] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let result =
+            json!({"status":status,"summary":"review finished","pr":7,"head":"a".repeat(40)})
+                .to_string();
+        let h = harness_with_api(
+            dir.path(),
+            |config| {
+                add_planner(config, "review-bot");
+                config.users.get_mut("review-bot").unwrap().role = UserRole::Reviewer;
+                let agent = config.agents.overrides.get_mut("custom").unwrap();
+                agent.command = Some("sh".into());
+                agent
+                    .env
+                    .insert("STATE".into(), dir.path().display().to_string());
+                agent.env.insert("RESULT".into(), result.clone());
+                agent.args = Some(vec![
+                    "-c".into(),
+                    r#"
+                set -eu
+                cd "$STATE"
+                cat > prompt
+                n=$FORGE_BOT_ISSUE_NUMBER
+                echo "$n" >> runs
+                grep '^<!-- forge-bot:parent:' prompt | tail -1 > "marker-$n"
+                grep '^Call ID ' prompt | cut -d' ' -f3 | tr -d . > "id-$n"
+                if [ "$n" = 7 ]; then
+                    grep -q 'acting as a reviewer' prompt
+                    if grep -q '^Return from' prompt; then
+                        grep -q 'child verified' prompt
+                    else
+                        touch ready
+                        while [ ! -f release ]; do sleep 0.01; done
+                    fi
+                    echo "$RESULT"
+                elif [ "$n" = 1 ] && grep -q '^Return from' prompt; then
+                    grep -q 'review finished' prompt
+                    echo '{"status":"complete","summary":"all done"}'
+                else
+                    echo '{"status":"waiting","summary":"waiting"}'
+                fi
+            "#
+                    .into(),
+                ]);
+            },
+            api.clone(),
+        );
+        let read = |file: &str| {
+            std::fs::read_to_string(dir.path().join(file))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        let event = |id, n, author: &str, body: &str| {
+            let mut event = work_event(n);
+            if n == 7 {
+                event["issue"]["pull_request"] = json!({"url":"x"});
+                event["issue"]["html_url"] =
+                    json!("http://forge.local:3000/shylock/forge-bot/pulls/7");
+            }
+            thread_comment(event, id, author, body).to_string()
+        };
+        let send = |payload: String| {
+            let app = &h.app;
+            async move { accepted(app, "issue_comment", &payload).await }
+        };
+        assert_eq!(
+            send(event(77, 1, "shylock", "@shylock-bot implement")).await,
+            1
+        );
+        assert_idle(&h).await;
+        assert_eq!(
+            send(event(
+                78,
+                7,
+                "shylock-bot",
+                &format!("@review-bot review\n{}", read("marker-1"))
+            ))
+            .await,
+            1
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            send(event(
+                79,
+                3,
+                "review-bot",
+                &format!("@shylock-bot check\n{}", read("marker-7"))
+            ))
+            .await,
+            1
+        );
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        assert_idle(&h).await;
+        assert_eq!(read("runs"), "1\n7\n3", "{status}");
+        assert!(api.comments().is_empty());
+        let early = format!("@shylock-bot return {} {result}", read("id-7"));
+        assert_eq!(send(event(80, 7, "review-bot", &early)).await, 0);
+        assert_idle(&h).await;
+        assert_eq!(read("runs"), "1\n7\n3");
+        assert!(api.comments().is_empty());
+        let child = format!(
+            r#"@review-bot return {} {{"status":"complete","summary":"child verified"}}"#,
+            read("id-3")
+        );
+        assert_eq!(send(event(81, 3, "shylock-bot", &child)).await, 1);
+        assert_idle(&h).await;
+        assert_eq!(read("runs"), "1\n7\n3\n7\n1");
+        let posts = api.comments();
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].0.path().ends_with("/issues/1"));
+        assert!(posts[0].1.contains("all done"));
+    }
+}
+
+struct InterruptedReply {
+    api: Arc<forge_bot::forge_api::RecordingForgeApi>,
+    accepted: bool,
+}
+#[async_trait::async_trait]
+impl forge_bot::forge_api::ForgeApi for InterruptedReply {
+    async fn post_comment(&self, location: &url::Url, body: &str) -> forge_bot::error::Result<()> {
+        if self.accepted {
+            self.api.post_comment(location, body).await?;
+        }
+        Err(forge_bot::error::BotError::ForgeApi("response lost".into()))
+    }
+    async fn has_issue_comment(
+        &self,
+        _: &forge_bot::forge::ForgeMessage,
+        _: &str,
+        _: &str,
+    ) -> forge_bot::error::Result<bool> {
+        Err(forge_bot::error::BotError::ForgeApi(
+            "offline until restart".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn root_reply_is_confirmed_once_even_after_a_lost_response() {
+    use forge_bot::forge_api::{ForgeApi, RecordingForgeApi};
+
+    for result in [false, true] {
+        for delivery in ["confirmed", "response lost", "not sent"] {
+            let dir = tempfile::tempdir().unwrap();
+            let api = Arc::new(RecordingForgeApi::new());
+            let configure = |config: &mut Config| {
+                add_planner(config, "plan-bot");
+                config.reply.result = result;
+                let agent = config.agents.overrides.get_mut("custom").unwrap();
+                agent.command = Some("sh".into());
+                agent.args = Some(vec![
+                    "-c".into(),
+                    r#"cat >/dev/null; echo '{"status":"complete","summary":"all done @someone"}'"#
+                        .into(),
+                ]);
+            };
+            let first: Arc<dyn ForgeApi> = if delivery == "confirmed" {
+                api.clone()
+            } else {
+                Arc::new(InterruptedReply {
+                    api: api.clone(),
+                    accepted: delivery == "response lost",
+                })
+            };
+            let h = harness_with_api(dir.path(), configure, first);
+            let event = thread_comment(work_event(1), 77, "shylock", "@plan-bot plan").to_string();
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+            assert_idle(&h).await;
+            assert_eq!(api.comments().len(), usize::from(delivery != "not sent"));
+            let path = std::fs::read_dir(dir.path().join("calls"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(
+                path.extension().unwrap(),
+                if delivery == "confirmed" {
+                    "done"
+                } else {
+                    "json"
+                }
+            );
+            drop(h);
+            let h = harness_with_api(dir.path(), configure, api.clone());
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !path.with_extension("done").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+            assert_idle(&h).await;
+            let posts = api.comments();
+            assert_eq!(posts.len(), 1);
+            assert!(posts[0].0.path().ends_with("/issues/1"));
+            assert!(posts[0].1.contains("all done"));
+            assert!(!posts[0].1.contains('@'));
+            assert_eq!(
+                h.sessions
+                    .get("user:plan-bot:forgejo:shylock/forge-bot:issue:1")
+                    .unwrap()
+                    .runs
+                    .len(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_human_root_result_posts_one_blocker() {
+    for result in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let h = harness_with_api(
+            dir.path(),
+            |config| {
+                add_planner(config, "plan-bot");
+                config.reply.result = result;
+                let agent = config.agents.overrides.get_mut("custom").unwrap();
+                agent.command = Some("sh".into());
+                agent.args = Some(vec![
+                    "-c".into(),
+                    "cat >/dev/null; echo 'looks good'".into(),
+                ]);
+            },
+            api.clone(),
+        );
+        let event = thread_comment(work_event(1), 77, "shylock", "@plan-bot plan").to_string();
+        for expected in [1, 0] {
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, expected);
+            assert_idle(&h).await;
+        }
+        let session = h
+            .sessions
+            .get("user:plan-bot:forgejo:shylock/forge-bot:issue:1")
+            .unwrap();
+        assert_eq!(session.runs.len(), 1);
+        assert_eq!(session.runs[0].success, Some(false));
+        let posts = api.comments();
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].0.path().ends_with("/issues/1"));
+        assert!(posts[0].1.contains("Missing or invalid agent result"));
+        assert!(!posts[0].1.contains('@'));
+    }
+}
+
+#[tokio::test]
+async fn queued_sibling_returns_reach_the_parent_before_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path(), |config| {
+        add_planner(config, "lead-bot");
+        config.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
+        let agent = config.agents.overrides.get_mut("custom").unwrap();
+        agent.command = Some("sh".into());
+        agent
+            .env
+            .insert("STATE".into(), dir.path().display().to_string());
+        agent.args = Some(vec![
+            "-c".into(),
+            r#"
+            set -eu
+            cd "$STATE"
+            cat > prompt
+            n=$FORGE_BOT_ISSUE_NUMBER
+            echo "$n" >> runs
+            if [ "$n" = 1 ]; then
+                if grep -q '^Return from' prompt; then
+                    grep '^Return from' prompt >> returns
+                    echo '{"status":"complete","summary":"verified"}'
+                else
+                    grep '^<!-- forge-bot:parent:' prompt > marker
+                    echo '{"status":"waiting","summary":"delegated both"}'
+                fi
+            else
+                if [ "$n" = 2 ]; then
+                    touch started
+                    while [ ! -f release ]; do sleep 0.01; done
+                fi
+                echo "{\"status\":\"complete\",\"summary\":\"result-$n\"}"
+            fi
+        "#
+            .into(),
+        ]);
+    });
+    let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+    let root = thread_comment(work_event(1), 77, "shylock", "@lead-bot coordinate");
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &root.to_string()).await,
+        1
+    );
+    assert_idle(&h).await;
+    queue_siblings(&h, dir.path(), &read("marker")).await;
+    assert_eq!(read("runs"), "1\n2\n3\n1\n1\n");
+    let returns = read("returns");
+    for n in [2, 3] {
+        assert_eq!(returns.matches(&format!("result-{n}")).count(), 1);
+    }
+}
+
+async fn queue_siblings(h: &Harness, dir: &std::path::Path, marker: &str) -> Vec<String> {
+    let mut dispatches = Vec::new();
+    for n in [2, 3] {
+        let event = thread_comment(
+            work_event(n),
+            77 + n,
+            "lead-bot",
+            &format!("@shylock-bot implement\n{marker}"),
+        )
+        .to_string();
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        dispatches.push(event);
+        if n == 2 {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !dir.join("started").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+    std::fs::write(dir.join("release"), "").unwrap();
+    assert_idle(h).await;
+    dispatches
+}
+
+#[tokio::test]
+async fn distinct_sibling_blockers_reach_the_requester_once() {
+    for result in [false, true] {
+        for upstream in [false, true] {
+            sibling_blockers(result, upstream).await;
+        }
+    }
+}
+
+async fn sibling_blockers(result: bool, upstream: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+    let configure = |config: &mut Config| {
+        config.reply.result = result;
+        add_planner(config, "lead-bot");
+        config.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
+        let agent = config.agents.overrides.get_mut("custom").unwrap();
+        agent.command = Some("sh".into());
+        agent
+            .env
+            .insert("STATE".into(), dir.path().display().to_string());
+        agent.args = Some(vec![
+            "-c".into(),
+            r#"
+            set -eu
+            cd "$STATE"
+            cat > prompt
+            n=$FORGE_BOT_ISSUE_NUMBER
+            echo "$n" >> runs
+            case "$n" in
+                2|3)
+                    grep '^Call ID ' prompt | cut -d' ' -f3 | tr -d . > "id-$n"
+                    if [ "$n" = 2 ]; then
+                        touch started
+                        while [ ! -f release ]; do sleep 0.01; done
+                        echo '{"status":"blocked","summary":"Choose a target for child 2"}'
+                    else
+                        echo '{"status":"failed","summary":"Provide a fixture for child 3"}'
+                    fi
+                    ;;
+                1|4)
+                    if grep -q '^Return from' prompt; then
+                        grep '^Return from' prompt >> "returns-$n"
+                        if grep -q '^Return from .*"status":"complete"' prompt; then
+                            echo '{"status":"complete","summary":"verified both children"}'
+                        else
+                            grep '^Return from' prompt | sed 's/^[^{]*//'
+                        fi
+                    else
+                        grep '^<!-- forge-bot:parent:' prompt > "marker-$n"
+                        echo '{"status":"waiting","summary":"delegated"}'
+                    fi
+                    ;;
+            esac
+        "#
+            .into(),
+        ]);
+    };
+    let start = || harness_with_api(dir.path(), configure, api.clone());
+    let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+    let h = start();
+    let root = if upstream { 4 } else { 1 };
+    let event = if upstream {
+        thread_comment(work_event(4), 75, "shylock", "@shylock-bot delegate")
+    } else {
+        thread_comment(work_event(1), 75, "shylock", "@lead-bot coordinate")
+    };
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &event.to_string()).await,
+        1
+    );
+    assert_idle(&h).await;
+    if upstream {
+        let body = format!("@lead-bot coordinate\n{}", read("marker-4"));
+        let event = thread_comment(work_event(1), 76, "shylock-bot", &body);
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &event.to_string()).await,
+            1
+        );
+        assert_idle(&h).await;
+    }
+    let dispatches = queue_siblings(&h, dir.path(), &read("marker-1")).await;
+    let runs = read("runs");
+    // The upstream conversation can run between the two coordinator turns.
+    assert_eq!(runs.replace("4\n", ""), "1\n2\n3\n1\n1\n");
+    if upstream {
+        assert_eq!(runs.lines().filter(|n| *n == "4").count(), 3);
+    }
+    let notices = api.comments();
+    assert_eq!(
+        notices.len(),
+        2,
+        "reply.result={result}, upstream={upstream}"
+    );
+    for (index, action) in [
+        "Choose a target for child 2",
+        "Provide a fixture for child 3",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (url, body) = &notices[index];
+        assert!(
+            url.as_str()
+                .ends_with(&format!("/issues/{root}#issuecomment-75"))
+        );
+        assert!(body.contains(action) && !body.contains('@'));
+        assert_eq!(read("returns-1").matches(action).count(), 1);
+        if upstream {
+            assert_eq!(read("returns-4").matches(action).count(), 1);
+        }
+    }
+    drop(h);
+    let h = start();
+    for event in dispatches {
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    }
+    assert_idle(&h).await;
+    assert_eq!(read("runs"), runs);
+    assert_eq!(api.comments(), notices);
+    // Resolve in both orders. The first completion must leave the other
+    // request outstanding without sending it a second time.
+    let order = if upstream { [3, 2] } else { [2, 3] };
+    for n in order {
+        let id = read(&format!("id-{n}"));
+        let body = format!(
+            r#"@lead-bot return {} {{"status":"complete","summary":"resolved {n}"}}"#,
+            id.trim()
+        );
+        let event = thread_comment(work_event(n), 90 + n, "shylock-bot", &body).to_string();
+        for expected in [1, 0] {
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, expected);
+            assert_idle(&h).await;
+            if n == order[0] {
+                assert_eq!(api.comments(), notices);
+            }
+        }
+    }
+    let posts = api.comments();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[..2], notices);
+    assert_eq!(posts[2].0, notices[0].0);
+    assert!(posts[2].1.contains("verified both children") && !posts[2].1.contains('@'));
+}
+
+#[tokio::test]
+async fn navigator_accepts_fresh_agent_evidence_only_after_pending_reconciliation() {
+    for (mode, reporter, retry) in [
+        ("verified", "shylock-bot", "return"),
+        ("verified", "shylock-bot", "resume"),
+        ("orchestrator", "lead-bot", "return"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let start = || navigator_harness(dir.path(), api.clone(), mode);
+        let h = start();
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &nav_payload("--max_round=1")).await,
+            1
+        );
+        assert_idle(&h).await;
+        let handoff = api.comments()[8].1.clone();
+        let resume = raw_resume_command(&handoff);
+        std::fs::write(
+            dir.path().join("pending"),
+            r#"{"status":"pending","summary":"evidence unavailable"}"#,
+        )
+        .unwrap();
+        deliver_navigator_handoff_twice(&h, work_event(105), &handoff).await;
+        let prompt = std::fs::read_to_string(dir.path().join("handoff-prompt")).unwrap();
+        let id = prompt
+            .lines()
+            .find_map(|l| l.strip_prefix("Call ID "))
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap();
+        let report = format!(r#"@nav return {id} {{"status":"complete","summary":"verified"}}"#);
+        let manual = format!("@nav {resume} further evidence");
+        let event = |n, num, author: &str, body: &str| {
+            thread_comment(work_event(num), n, author, body).to_string()
+        };
+        let first = event(80, 105, reporter, &report);
+        if mode != "verified" {
+            assert_eq!(
+                accepted(&h.app, "issue_comment", &event(79, 105, reporter, &manual)).await,
+                0
+            );
+            assert_eq!(accepted(&h.app, "issue_comment", &first).await, 1);
+        }
+        assert_idle(&h).await;
+        assert!(
+            api.comments()
+                .last()
+                .unwrap()
+                .1
+                .contains("evidence unavailable")
+        );
+        drop(h);
+        let h = start();
+        if mode != "verified" {
+            assert_eq!(accepted(&h.app, "issue_comment", &first).await, 0);
+        }
+        let body = if retry == "return" { &report } else { &manual };
+        for (num, author) in [(106, reporter), (105, "plan-bot")] {
+            assert_eq!(
+                accepted(&h.app, "issue_comment", &event(81, num, author, body)).await,
+                0
+            );
+        }
+        let fresh = event(82, 105, reporter, body);
+        assert_eq!(accepted(&h.app, "issue_comment", &fresh).await, 1);
+        assert_idle(&h).await;
+        drop(h);
+        std::fs::remove_file(dir.path().join("pending")).unwrap();
+        let h = start();
+        // The sequence is still waiting, but a replay is not fresh evidence.
+        assert_eq!(accepted(&h.app, "issue_comment", &fresh).await, 0);
+        let resolved = event(83, 105, reporter, body);
+        assert_eq!(accepted(&h.app, "issue_comment", &resolved).await, 1);
+        assert_idle(&h).await;
+        for body in [&report, &manual] {
+            assert_eq!(
+                accepted(&h.app, "issue_comment", &event(84, 105, reporter, body)).await,
+                0
+            );
+        }
+        assert_eq!(api.closed_issues(), [101, 102, 103, 104, 105]);
+        assert_eq!(
+            api.comments()
+                .iter()
+                .filter(|(_, b)| b.contains("Navigator finished"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn planner_relays_worker_result_once_and_allows_blocker_resolution() {
+    for (mode, result, lost_response) in [
+        ("complete", false, false),
+        ("missing", false, false),
+        ("exit", false, false),
+        ("cancelled", false, false),
+        ("blocked", false, false),
+        ("blocked", true, false),
+        ("failed", false, false),
+        ("failed", true, false),
+        ("failed", true, true),
+    ] {
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let dir = tempfile::tempdir().unwrap();
+        let configure = |config: &mut Config| {
+            config.reply.result = result;
+            add_planner(config, "plan-bot");
+            add_planner(config, "other-bot");
+            let agent = config.agents.overrides.get_mut("custom").unwrap();
+            agent.command = Some("sh".into());
+            agent
+                .env
+                .insert("STATE".into(), dir.path().display().to_string());
+            agent.env.insert("MODE".into(), mode.into());
+            agent.args = Some(vec![
+                "-c".into(),
+                r#"
+                set -eu
+                cd "$STATE"
+                cat > prompt
+                if grep -q 'Relay the worker' prompt; then
+                    grep -q 'human root' prompt
+                    grep -q '/issues/1#issuecomment-77' prompt
+                    ! grep -q '@shylock' prompt
+                    if grep -q '"status":"complete"' prompt; then
+                        echo verified >> summary
+                        echo '{"status":"complete","summary":"verified"}'
+                    else
+                        grep -E '"status":"(failed|blocked)"' prompt >> blockers
+                        if grep -q '"status":"failed"' prompt; then
+                            echo '{"status":"failed","summary":"cannot verify @someone"}'
+                        else
+                            echo '{"status":"blocked","summary":"cannot verify @someone"}'
+                        fi
+                    fi
+                elif grep -q 'acting as a planner' prompt; then
+                    grep '^<!-- forge-bot:parent:' prompt >> plans
+                    echo '{"status":"waiting","summary":"delegated"}'
+                else
+                    grep '^Call ID ' prompt | cut -d' ' -f3 | tr -d . > worker
+                    case "$MODE" in
+                        cancelled) exec sleep 30;;
+                        exit) exit 1;;
+                        missing) echo 'looks good';;
+                        *) echo "{\"status\":\"$MODE\",\"summary\":\"checks\"}";;
+                    esac
+                fi
+            "#
+                .into(),
+            ]);
+        };
+        let start = || harness_with_api(dir.path(), configure, api.clone());
+        // In one case the notice reaches the forge, but neither its response
+        // nor the marker lookup is available until after the worker resolves.
+        let mut h = if lost_response {
+            harness_with_api(
+                dir.path(),
+                configure,
+                Arc::new(InterruptedReply {
+                    api: api.clone(),
+                    accepted: true,
+                }),
+            )
+        } else {
+            start()
+        };
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        let event = |id, n, author: &str, body: &str| {
+            thread_comment(work_event(n), id, author, body).to_string()
+        };
+        let root = event(77, 1, "shylock", "@plan-bot plan");
+        assert_eq!(accepted(&h.app, "issue_comment", &root).await, 1);
+        assert_idle(&h).await;
+        assert!(api.comments().is_empty());
+        let request = format!("@shylock-bot implement\n{}", read("plans"));
+        for (n, author) in [(1, "other-bot"), (2, "plan-bot"), (1, "shylock")] {
+            assert_eq!(
+                accepted(&h.app, "issue_comment", &event(78, n, author, &request)).await,
+                0
+            );
+        }
+        let dispatch = event(79, 1, "plan-bot", &request);
+        assert_eq!(accepted(&h.app, "issue_comment", &dispatch).await, 1);
+        if mode == "cancelled" {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !dir.path().join("worker").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                h.dispatcher
+                    .terminate("user:default:forgejo:shylock/forge-bot:issue:1")
+            );
+        }
+        assert_idle(&h).await;
+        let prior = api.comments();
+        if matches!(mode, "blocked" | "failed") {
+            assert_eq!(prior.len(), 1, "{mode}, reply.result={result}");
+            let (url, notice) = &prior[0];
+            assert!(url.as_str().ends_with("/issues/1#issuecomment-77"));
+            assert!(notice.contains("cannot verify"));
+            assert!(!notice.contains('@'));
+            assert!(notice.contains(if mode == "blocked" {
+                "Blocked"
+            } else {
+                "Failed"
+            }));
+        }
+        if !lost_response {
+            drop(h);
+            h = start();
+        }
+        for replay in [&root, &dispatch] {
+            assert_eq!(accepted(&h.app, "issue_comment", replay).await, 0);
+        }
+        assert_idle(&h).await;
+        assert_eq!(api.comments(), prior);
+        let id = read("worker");
+        let id = id.trim();
+        let report =
+            format!(r#"@plan-bot return {id} {{"status":"complete","summary":"resolved"}}"#);
+        if mode != "complete" {
+            let blockers = read("blockers");
+            assert_eq!(blockers.lines().count(), 1);
+            assert_eq!(blockers.contains("Missing or invalid"), mode == "missing");
+            assert!(!dir.path().join("summary").exists());
+            for (n, author) in [(1, "other-bot"), (2, "shylock-bot"), (1, "shylock")] {
+                assert_eq!(
+                    accepted(&h.app, "issue_comment", &event(80, n, author, &report)).await,
+                    0
+                );
+            }
+            assert_eq!(
+                accepted(
+                    &h.app,
+                    "issue_comment",
+                    &event(
+                        81,
+                        1,
+                        "shylock-bot",
+                        &report.replace("@plan-bot", "@other-bot")
+                    )
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                accepted(
+                    &h.app,
+                    "issue_comment",
+                    &event(82, 1, "shylock-bot", &report)
+                )
+                .await,
+                1
+            );
+            assert_idle(&h).await;
+        }
+        drop(h);
+        if lost_response {
+            assert_eq!(api.comments(), prior);
+            let recovered = start();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while api.comments().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_idle(&recovered).await;
+        }
+        let delivered = api.comments();
+        assert_eq!(
+            delivered.len(),
+            prior.len() + usize::from(mode != "complete")
+        );
+        assert_eq!(&delivered[..prior.len()], prior);
+        let (url, body) = delivered.last().unwrap();
+        assert!(url.as_str().ends_with("/issues/1#issuecomment-77"));
+        assert!(body.contains("verified"));
+        assert!(!body.contains('@'));
+        if matches!(mode, "blocked" | "failed") {
+            assert_ne!(prior[0].1.lines().last(), body.lines().last());
+        }
+        let h = start();
+        assert_eq!(accepted(&h.app, "issue_comment", &dispatch).await, 0);
+        assert_eq!(
+            accepted(
+                &h.app,
+                "issue_comment",
+                &event(82, 1, "shylock-bot", &report)
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            accepted(
+                &h.app,
+                "issue_comment",
+                &event(83, 1, "shylock-bot", &report)
+            )
+            .await,
+            0
+        );
+        assert_idle(&h).await;
+        assert_eq!(api.comments(), delivered);
+        assert_eq!(read("plans").lines().count(), 1);
+        assert_eq!(read("summary"), "verified\n");
+    }
+}
+
+#[tokio::test]
+async fn planner_hands_off_to_effective_default_login() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness_with(dir.path(), |config| {
         config.policy.allow_all = false;
@@ -886,7 +1687,7 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
                 continue;
             }
             assert!(prompt.contains(&format!(
-                "dispatch at {url}#issuecomment-{id}, mentioning only @lead-bot"
+                "dispatch at {url}#issuecomment-{id} without mentions"
             )));
             assert!(prompt.contains("mentioning only @review-bot"));
             assert!(prompt.contains("Keep the report brief"));
@@ -947,102 +1748,184 @@ async fn assert_idle(h: &Harness) {
 
 #[tokio::test]
 async fn one_worker_orchestrator_sleeps_between_dispatch_waves() {
+    for delivery in ["webhook", "poll", "already merged", "restart"] {
+        review_and_merge(delivery).await;
+    }
+}
+
+async fn review_and_merge(delivery: &str) {
+    use forge_bot::forge_api::HttpForgeApi;
     let dir = tempfile::tempdir().unwrap();
-    // Simulate the coordinator's parent checklist and forge merge state.
-    // Feed its dispatches back through signed child webhooks below.
-    let h = harness_with(dir.path(), |config| {
+    let state = dir.path().to_owned();
+    let app = Router::new()
+        .route(
+            "/api/v1/repos/shylock/forge-bot/issues/comments",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/api/v1/repos/shylock/forge-bot/issues",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/api/v1/repos/shylock/forge-bot/pulls/7/reviews",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/api/v1/repos/shylock/forge-bot/pulls/7",
+            get(move || {
+                let merged = state.join("merged").exists();
+                async move {
+                    Json(
+                        json!({"number":7,"state":"closed","merged":merged,"auto_merge":true,
+            "head":{"sha":"a".repeat(40)}}),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::default();
+    cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        ..Default::default()
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = cfg.forges.forgejo.as_ref().unwrap().base_url.clone();
+    cfg.session.dir = dir.path().to_owned();
+    cfg.poller.repositories = vec!["shylock/forge-bot".into()];
+    let api = Arc::new(HttpForgeApi::new(cfg.clone()).unwrap());
+    let configure = |config: &mut Config| {
+        config.forges.forgejo.as_mut().unwrap().base_url = base.clone();
+        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
         add_planner(config, "lead-bot");
         config.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
+        add_planner(config, "review-bot");
+        config.users.get_mut("review-bot").unwrap().role = UserRole::Reviewer;
         let agent = config.agents.overrides.get_mut("custom").unwrap();
         agent.command = Some("sh".into());
         agent
             .env
             .insert("STATE".into(), dir.path().display().to_string());
-        agent.args = Some(vec!["-c".into(), r#"
+        agent.args=Some(vec!["-c".into(),r#"
             set -eu
             cd "$STATE"
             n=$FORGE_BOT_ISSUE_NUMBER
             cat > prompt
             echo "$n" >> runs
+            marker=$(grep '^<!-- forge-bot:parent:' prompt | tail -1)
+            waiting() { echo '{"status":"waiting","summary":"delegated"}'; }
             if grep -q 'acting as an orchestrator' prompt; then
-                grep -q 'end the turn immediately to release the worker' prompt
-                if [ "$n" != 1 ]; then
-                    grep -q 'follow its parent link' prompt
-                    touch "reported-$n"
+                test "$n" = 1
+                grep -q 'dispatch each newly ready task once' prompt
+                if grep -q '^Return from' prompt; then
+                    for child in 2 3 4; do
+                        if grep -q "done-$child" prompt; then touch "reported-$child"; fi
+                    done
                 fi
                 for child in 2 3 4; do
-                    if [ "$child" = 4 ]; then
-                        grep -q 'An open PR with passing checks does not satisfy' prompt
-                        [ -f reported-2 ] && [ -f merged ] || continue
-                    fi
+                    if [ "$child" = 4 ] && [ ! -f reported-2 ]; then continue; fi
                     if [ ! -f sent-$child ]; then
-                        touch sent-$child
-                        echo "$child @shylock-bot implement for #1" >> dispatches
+                        echo "$child" >> dispatches
+                        printf '@shylock-bot implement for #1 and merge\n%s\n' "$marker" > "sent-$child"
                     fi
                 done
-                if [ -f reported-3 ] && [ -f reported-4 ] && [ -f merged ]; then
-                    grep -q 'verify the integrated result against the original acceptance checks' prompt
+                if [ -f reported-3 ] && [ -f reported-4 ]; then
+                    grep -q 'verify the integrated result' prompt
                     echo validated >> acceptance
+                    echo '{"status":"complete","summary":"integrated"}'
+                else waiting; fi
+            elif [ "$n" = 7 ]; then
+                grep -q 'acting as a reviewer' prompt
+                if [ -f fixed ]; then
+                    echo '{"status":"approved","summary":"passed","pr":7,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+                else
+                    echo '{"status":"findings","summary":"fix regression"}'
                 fi
+            elif [ "$n" = 2 ] && ! grep -q '^Confirmed merge' prompt; then
+                if grep -q 'fix regression' prompt; then
+                    grep -q 'request re-review' prompt
+                    touch fixed
+                elif grep -q '"approved"' prompt; then
+                    grep -q 'do not request review again' prompt
+                    echo '{"status":"wait_merge","summary":"waiting","pr":7,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+                    exit
+                fi
+                printf '@review-bot review current head\n%s\n' "$marker" > review
+                waiting
             else
-                grep -q "dispatch at .*/issues/$n#.*mentioning only @lead-bot" prompt
-                echo "@lead-bot completed #$n" > "report-$n"
+                echo "{\"status\":\"complete\",\"summary\":\"done-$n\"}"
             fi
         "#.into()]);
-    });
+    };
+    let h = harness_with_api(dir.path(), configure, api.clone());
     let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
     let send = |id, n, author: &'static str, body: String| {
-        let mut event: Value = serde_json::from_str(PAYLOAD).unwrap();
-        event["issue"]["number"] = json!(n);
-        event["issue"]["html_url"] = json!(format!(
-            "http://forge.local:3000/shylock/forge-bot/issues/{n}"
-        ));
+        let mut event = work_event(n);
+        if n == 7 {
+            event["issue"]["pull_request"] = json!({"url":"x"});
+            event["issue"]["html_url"] = json!("http://forge.local:3000/shylock/forge-bot/pulls/7");
+        }
         let payload = thread_comment(event, id, author, &body).to_string();
         let h = &h;
         async move {
             assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
             assert_idle(h).await;
+            assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
         }
     };
     send(77, 1, "shylock", "@lead-bot coordinate".into()).await;
-    let first = read("dispatches");
-    assert_eq!(first.lines().count(), 2);
-    for (i, line) in first.lines().enumerate() {
-        let (n, body) = line.split_once(' ').unwrap();
-        send(
-            78 + i as u64,
-            n.parse::<u64>().unwrap(),
-            "lead-bot",
-            body.into(),
-        )
-        .await;
+    send(78, 3, "lead-bot", read("sent-3")).await;
+    send(79, 2, "lead-bot", read("sent-2")).await;
+    send(80, 7, "shylock-bot", read("review")).await;
+    assert!(dir.path().join("fixed").exists());
+    let merge = || std::fs::write(dir.path().join("merged"), "").unwrap();
+    if delivery == "already merged" {
+        merge();
     }
-    send(80, 2, "shylock-bot", read("report-2")).await;
-    send(81, 3, "shylock-bot", read("report-3")).await;
-    std::fs::write(dir.path().join("merged"), "").unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(read("runs"), "1\n2\n3\n2\n3\n");
-    assert_eq!(read("dispatches"), first);
-    send(82, 1, "shylock", "@lead-bot merged, resume".into()).await;
-    send(83, 1, "shylock", "@lead-bot check again".into()).await;
-    let all = read("dispatches");
-    assert_eq!(all.lines().count(), 3);
-    assert!(!dir.path().join("acceptance").exists());
-    send(
-        84,
-        4,
-        "lead-bot",
-        all.lines()
-            .last()
-            .unwrap()
-            .strip_prefix("4 ")
-            .unwrap()
-            .into(),
-    )
-    .await;
-    send(85, 4, "shylock-bot", read("report-4")).await;
+    send(81, 7, "shylock-bot", read("review")).await;
+    let event=json!({"action":"closed","repository":{"full_name":"shylock/forge-bot"},"pull_request":{"number":7,"merged":true}}).to_string();
+    if delivery != "already merged" {
+        assert_eq!(read("runs"), "1\n3\n1\n2\n7\n2\n7\n2\n");
+        accepted(&h.app, "pull_request", &event).await;
+        assert_idle(&h).await;
+        assert_eq!(read("dispatches"), "2\n3\n");
+        merge();
+    }
+    let h = match delivery {
+        "restart" => harness_with_api(dir.path(), configure, api),
+        "poll" => {
+            let poller =
+                forge_bot::poller::Poller::new(Arc::new(cfg), h.dispatcher.clone()).unwrap();
+            poller.tick().await.unwrap();
+            poller.tick().await.unwrap();
+            h
+        }
+        "webhook" => {
+            for _ in 0..2 {
+                accepted(&h.app, "pull_request", &event).await;
+            }
+            h
+        }
+        _ => h,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dir.path().join("sent-4").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_idle(&h).await;
+    assert_eq!(read("runs"), "1\n3\n1\n2\n7\n2\n7\n2\n2\n1\n");
+    assert_eq!(read("dispatches"), "2\n3\n4\n");
+    let last = thread_comment(work_event(4), 84, "lead-bot", &read("sent-4"));
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &last.to_string()).await,
+        1
+    );
+    assert_idle(&h).await;
     assert_eq!(read("acceptance"), "validated\n");
-    assert_eq!(read("dispatches"), all);
+    assert_eq!(read("dispatches"), "2\n3\n4\n");
+    server.abort();
 }
 
 #[test]
@@ -2131,10 +3014,19 @@ async fn duplicate_deliveries_are_ignored() {
 
 #[tokio::test]
 async fn webhook_and_poller_accept_one_job_for_the_same_comment() {
-    for (poll_first, navigator) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (poll_first, navigator, peer) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
         let payload = if navigator {
             nav_payload("--max_round=1").replace("--model=chosen", "")
+        } else if peer {
+            thread_comment(work_event(1), 77, "plan-bot", "@shylock-bot implement").to_string()
         } else {
             PAYLOAD.into()
         };
@@ -2153,6 +3045,9 @@ async fn webhook_and_poller_accept_one_job_for_the_same_comment() {
         let harness = harness_with_api(
             dir.path(),
             |config| {
+                if peer {
+                    add_planner(config, "plan-bot");
+                }
                 if navigator {
                     let mut nav = config.users["default"].clone();
                     nav.role = UserRole::Navigator;
@@ -2176,7 +3071,9 @@ async fn webhook_and_poller_accept_one_job_for_the_same_comment() {
             poller.tick().await.unwrap();
         }
         wait_for_jobs(&harness.sessions).await;
-        assert_eq!(harness.sessions.list()[0].runs.len(), 1);
+        let sessions = harness.sessions.list();
+        assert_eq!(sessions.len(), if peer { 2 } else { 1 });
+        assert!(sessions.iter().all(|s| s.runs.len() == 1));
         // The echo fixture halts Navigator at the first malformed report.
         assert_eq!(api.issues().len(), usize::from(navigator));
         server.abort();
@@ -3815,6 +4712,7 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
         );
     });
     let mut job = Job {
+        call: None,
         navigator: None,
         auto_key: None,
         recovered_effort: None,
@@ -5295,6 +6193,20 @@ fn navigator_harness(
                 fi
                 exit 0
             fi
+            if grep -q '^Call ID ' "$TRACE/$n"; then
+                cp "$TRACE/$n" "$TRACE/handoff-prompt"
+                if [ "$MODE" = verified ]; then
+                    echo '{"status":"complete","summary":"verified"}'
+                elif grep -q "Relay the worker" "$TRACE/$n"; then
+                    cp "$TRACE/$n" "$TRACE/relay"
+                    echo '{"status":"complete","summary":"implemented and checked"}'
+                elif grep -q "Read the planner" "$TRACE/$n"; then
+                    echo '{"status":"complete","summary":"worker validated"}'
+                else
+                    echo '{"status":"waiting","summary":"delegated"}'
+                fi
+                exit
+            fi
             case $MODE in
                 cancel) exec sleep 30;;
                 fail) exit 1;;
@@ -5524,39 +6436,64 @@ async fn check_navigator_report(
     let url = event["issue"]["html_url"].as_str().unwrap();
     let link = format!("{url}#issuecomment-78");
     let command = raw_resume_command(body);
-    let reporter = match login {
-        "plan-bot" => {
-            let dispatch = thread_comment(
-                event.clone(),
-                79,
-                login,
-                &format!(
-                    "@shylock-bot implement the plan. Report to nav with {command} for {link}"
-                ),
-            );
-            assert_eq!(
-                accepted(&h.app, "issue_comment", &dispatch.to_string()).await,
-                1
-            );
-            assert_idle(h).await;
-            let prompt = std::fs::read_to_string(dir.join("105")).unwrap();
-            assert!(prompt.contains("Mention only the waiting Navigator"));
-            assert!(prompt.contains(command) && prompt.contains(&link));
-            "shylock-bot"
+    let prompt = std::fs::read_to_string(dir.join("105")).unwrap();
+    let marker = prompt
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("<!-- forge-bot:parent:"))
+        .unwrap();
+    if login == "plan-bot" {
+        let spoof = thread_comment(
+            event.clone(),
+            89,
+            "shylock-bot",
+            &format!("@nav {command} bypass"),
+        );
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &spoof.to_string()).await,
+            0
+        );
+        let dispatch = thread_comment(
+            event.clone(),
+            79,
+            login,
+            &format!("@shylock-bot implement the plan {link}\n{marker}"),
+        );
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &dispatch.to_string()).await,
+            1
+        );
+        assert_idle(h).await;
+        let relay = std::fs::read_to_string(dir.join("relay")).unwrap();
+        assert!(
+            relay.contains("worker validated")
+                && !relay.contains("post an actionable implementation plan")
+        );
+        let sequence = std::fs::read_to_string(dir.join("sequence")).unwrap();
+        assert_eq!(sequence.lines().count(), 8);
+        assert!(sequence.lines().nth(6).unwrap().contains("user:plan-bot:"));
+    } else {
+        let id = marker
+            .split(':')
+            .next_back()
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let report = thread_comment(
+            event,
+            80,
+            login,
+            &format!(
+                r#"@nav return {id} {{"status":"complete","summary":"implemented and checked"}}"#
+            ),
+        )
+        .to_string();
+        for expected in [1, 0] {
+            assert_eq!(accepted(&h.app, "issue_comment", &report).await, expected);
         }
-        _ => login,
-    };
-    let report = thread_comment(
-        event,
-        80,
-        reporter,
-        &format!("@nav {command} {link} implemented and checked"),
-    )
-    .to_string();
-    for expected in [1, 0] {
-        assert_eq!(accepted(&h.app, "issue_comment", &report).await, expected);
+        assert_idle(h).await;
     }
-    assert_idle(h).await;
     assert_eq!(api.issues().len(), 5);
     let prompt = std::fs::read_to_string(dir.join("105")).unwrap();
     assert!(prompt.contains("resuming a Navigator handoff"));
@@ -5905,9 +6842,7 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         assert!(body.contains("/pulls/1#issuecomment-77"));
         assert!(body.contains("#101, #102, #103, #104"));
         if id == "plan-bot" {
-            assert!(body.contains(
-                "Pass this reporting instruction and a link to this handoff to the implementer"
-            ));
+            assert!(body.contains("return the verified result yourself"));
         }
         deliver_navigator_handoff_twice(&h, event.clone(), body).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
@@ -5916,7 +6851,7 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         assert!(worker.contains(" --model recipient "), "{worker}");
         assert!(worker.contains(&format!("user:{id}:forgejo:")));
         let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
-        assert_eq!(prompt.contains("@nav"), id == "default");
+        assert!(!prompt.contains("@nav"));
         assert!(prompt.contains(raw_resume_command(body)));
         check_navigator_report(&h, dir.path(), &api, event, login, body).await;
         assert_eq!(api.issues().len(), 5);

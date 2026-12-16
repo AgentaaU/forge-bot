@@ -250,7 +250,7 @@ most important options:
 | `[forgejo]` | `base_url`, `webhook_secret`, `token`, `bot_username`. |
 | `[policy]` | `allow_all`, `allowed_users`, `allowed_repos`. |
 | `[workspace]` | Whether to clone a checkout, where to keep it, and how long to keep idle checkouts under `root` (`retention_secs`, default seven days). |
-| `[reply]` | `ack` defaults to true; the acknowledgement and any fallback notices share one status comment. `result` defaults to false because agents normally reply themselves; set `result = true` to also post completion summaries. Failures always post a brief notice; provider diagnostics stay in server logs and run history. |
+| `[reply]` | `ack` defaults to true. The acknowledgement and fallback notices share a status comment. Tracked calls always publish one final reply at the human root. For untracked runs, `result = true` adds a completion summary (default false). Failures always post a brief notice. Provider diagnostics stay in server logs and run history. |
 | `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
@@ -324,8 +324,12 @@ CLI credentials stored in their home directory.
 Mention `@forge-planner` on an issue or PR to request a plan. Its prompt asks
 it to post the plan and validation steps without mentions, then link the plan
 in a separate top-level comment asking only the default agent to implement it.
-The planner stops there. The default agent reports results without mentioning
-the planner again. Direct requests to the default agent bypass the planner.
+The planner releases the worker. When implementation finishes, the queue
+resumes the planner to relay the result or blocker to its own caller.
+For a human request, the queue posts the planner’s final summary without
+mentions and confirms delivery before archiving the call. This applies to
+all tracked root calls regardless of `reply.result`.
+Direct requests to the default agent bypass the planner.
 
 Mention `@forge-orchestrator` on a parent issue or PR to coordinate a larger
 job. Give this account permission to create issues and comment on them.
@@ -335,24 +339,25 @@ Its prompt asks it to keep a plan and checklist on the parent, link child
 issues with their prerequisites, and call the default agent on each ready
 issue. The worker validates its work, keeps detailed results on the PR
 and requests review there if a reviewer is configured. In a new top-level
-comment on the dispatching child issue, the worker mentions only the
-orchestrator and briefly reports status, a PR link if available, the check
-outcome and any blockers or remaining work.
+comment on the dispatching child issue, the worker briefly reports status,
+a PR link if available, the check outcome and any blockers or remaining work.
 
-The orchestrator follows the parent link in the dispatch, updates the
+The queue resumes the orchestrator on its original parent. It updates the
 checklist from reports and resolves blockers. It checks only the status
 needed to dispatch each newly ready task once, including confirmation of
 required merges. It skips individual reviews and child check reruns.
 Once all required work and merges are complete, it verifies the combined
 result against the parent’s original acceptance checks. It delegates any
 gaps through focused follow-up issues and repeats verification until the
-checks pass, then posts a mention-free parent summary with links and results.
+checks pass, then returns a summary with links and results. The queue
+publishes it without mentions on the original human request.
 
 After dispatching all ready children, the orchestrator records what will
 unblock each outstanding task and ends the turn. This frees even a single
 worker to run the children. A child report or parent mention wakes it to
-recheck prerequisites. If a required merge happens without a report, mention
-the orchestrator on the parent to resume from the checklist.
+recheck prerequisites. For a required merge the bot checks the PR through
+the Forgejo API at registration, on signed PR events, during polling and
+on recovery. It resumes the worker when the reviewed head merges.
 
 Use a Forgejo issue or PR as the goal record and mention
 `@forge-navigator --min_round=2 assess onboarding for first-time users`.
@@ -374,9 +379,11 @@ first user ID in the selected role receiving the request. Research-only
 requests and satisfied goals end with the summary.
 
 After an actionable handoff and confirmed research issue closure, Navigator
-waits without occupying a worker or polling. The implementer or orchestrator
-posts a separate top-level completion or blocker report on the work issue.
-Mention only the waiting account, copy the handoff’s `resume <sequence-id>`
+waits without occupying a worker. Each result goes back to the immediate
+caller. Navigator receives the result from the agent it called on the work
+issue, including the planner when it delegated implementation.
+For manual recovery on the work issue, mention only the waiting account,
+copy the handoff’s `resume <sequence-id>`
 command immediately after the mention and link that handoff. For example,
 `@forge-navigator resume <sequence-id> [handoff](URL) merged and checked`.
 An authorized user can do the same after an unreported merge. This resumes
@@ -413,9 +420,11 @@ of changes and checks. Forge-bot picks the first `role = "reviewer"` account
 in user ID order, excluding the running account. With no reviewer configured,
 it skips this instruction.
 
-For a review invoked by a comment, the reviewer is asked to send findings to
-the **caller** in a new top-level comment and ask for another review after
-fixes. For automatic events the reviewer prompt targets the **PR author**.
+For an agent-requested review, the reviewer posts findings without mentions.
+The [call protocol](WORKFLOW.md#returning-to-the-caller) resumes the worker
+for fixes and re-review on an updated head. Approval also resumes the worker,
+which finishes its assignment without calling the reviewer back.
+For automatic events the reviewer prompt targets the **PR author**.
 On success the reviewer is asked to rebase and squash to one commit, verify
 the final diff and checks, enable fast-forward-only auto-merge, then
 approve that head. The reviewer's approval and completion messages should contain

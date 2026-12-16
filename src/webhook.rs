@@ -1502,6 +1502,17 @@ async fn receive(
         }
     };
 
+    if forge == "forgejo"
+        && event == "pull_request"
+        && let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body)
+        && let Some(repo) = payload["repository"]["full_name"].as_str()
+        && let Some(number) = payload["pull_request"]["number"].as_u64()
+    {
+        state
+            .dispatcher
+            .reconcile_merges(Some((repo, number)))
+            .await;
+    }
     // Some forges omit part of an event from the payload; let the adapter fill
     // it in (Forgejo inline review comments).
     if let Err(error) = adapter.enrich(&mut messages, &headers, &body).await {

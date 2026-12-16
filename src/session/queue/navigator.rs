@@ -184,6 +184,29 @@ impl Navigation {
         }
     }
 
+    pub(super) fn valid_dispatch(
+        original: &Job,
+        message: &ForgeMessage,
+        login: &str,
+        author: &str,
+    ) -> bool {
+        let Some(nav) = original.navigator.as_ref() else {
+            return false;
+        };
+        original.user_id.as_deref() == Some(author)
+            && nav
+                .handoff
+                .as_ref()
+                .is_some_and(|h| h.recipient.eq_ignore_ascii_case(login))
+            && nav.work == message.number
+            && nav.parent.repository == message.repository
+            && nav.parent.forge == message.forge
+            && !message.is_pull_request
+            && message.comment_id.is_some()
+            && message.reply_target == crate::forge::ReplyTarget::Conversation
+            && matches!(&nav.phase, Phase::PostingHandoff {body,..} if body.trim()==message.body.trim())
+    }
+
     pub(super) fn resume(
         mut original: Job,
         user: &str,
@@ -239,6 +262,11 @@ impl Navigation {
             },
             _ => None,
         }
+    }
+
+    pub(in crate::session) fn pending_update(&self, message: &str, sequence: Uuid) -> bool {
+        matches!(self.phase, Phase::PostingSummary(_))
+            && self.callback_sequence(message) == Some(sequence)
     }
 
     fn final_marker(sequence: Uuid) -> String {
@@ -388,28 +416,20 @@ impl Navigation {
                     .ascension
                     .map(|n| format!(" --ascension={n:+}"))
                     .unwrap_or_default();
-                let reporter = if target.role == UserRole::Planner {
-                    identities.default_user()
-                } else {
-                    target
-                };
                 nav.handoff = Some(Handoff {
                     recipient: target.login.clone(),
-                    reporter: reporter.login.clone(),
+                    reporter: target.login.clone(),
                 });
-                let callback = if target.role == UserRole::Planner {
-                    "Pass this reporting instruction and a link to this handoff to the implementer"
-                } else {
-                    "After implementation or coordination"
-                };
+                let callback = "After implementation or coordination, return the verified result yourself. For manual recovery only";
                 let instructions = format!(
                     "for the [original goal]({}). Ensure the work linked in the final round reports {links} is finished and validated.\n\nNext action: {}",
                     nav.parent.location.as_str().replace('@', "%40"),
                     report.next_action
                 );
                 let dispatch = format!(
-                    "{}{offset} {action} {instructions}\n\n{callback}: send a brief completion or blocker report in a separate top-level comment here. Mention only {login}, immediately followed by `resume {}`, then link this handoff and give the result. After a blocker, report again when resolved.\n\n{}",
+                    "{}{offset} {action} {instructions}\n\n{callback}: send a brief completion or blocker report in a separate top-level comment here. Mention only {login}, immediately followed by `resume {}`, then link this handoff and give the result. After a blocker, report again when resolved.\n\n<!-- forge-bot:parent:{} -->\n{}",
                     target.trigger(),
+                    nav.id,
                     nav.id,
                     nav.report_marker("handoff")
                 );
@@ -735,6 +755,7 @@ impl Inner {
             .has_issue_comment(&nav.parent, login, &Navigation::final_marker(sequence))
             .await?
         {
+            self.return_navigation(job, true, "Navigator delivery verified and published")?;
             self.sessions.complete_navigation(sequence)?;
             return Ok(false);
         }
@@ -787,6 +808,10 @@ impl Inner {
                 )
                 .await;
             }
+        }
+        if let Err(error) = self.return_navigation(job, false, reason) {
+            tracing::error!(%error,"could not return halted Navigator call");
+            return;
         }
         if let Err(error) = self.sessions.archive_navigation(id) {
             tracing::error!(%error, %id, "could not archive Navigator sequence");
@@ -945,6 +970,7 @@ impl Inner {
             );
             api.post_issue_comment(&nav.parent, &body).await?;
         }
+        self.return_navigation(job, false, summary)?;
         self.sessions.archive_navigation(nav.id)
     }
 
@@ -990,6 +1016,7 @@ impl Inner {
             job.message.location
         );
         api.post_issue_comment(&nav.parent, &body).await?;
+        self.return_navigation(job, true, summary)?;
         self.sessions.complete_navigation(sequence)?;
         self.sessions.archive_navigation(job.id)
     }
@@ -1068,9 +1095,11 @@ impl Inner {
                 }
                 api.post_issue_comment(&nav.parent, body).await?;
             }
+            self.return_navigation(job, true, body)?;
             return self.sessions.archive_navigation(nav.id);
         }
-        if let Phase::Stopped(_) = nav.phase {
+        if let Phase::Stopped(reason) = &nav.phase {
+            self.return_navigation(job, false, reason)?;
             let id = nav.id;
             if !halting {
                 self.sessions.save_job(job)?;
@@ -1249,6 +1278,7 @@ mod tests {
 
     fn pending_job(user: &str, parent: &ForgeMessage, nav: Navigation) -> Job {
         Job {
+            call: None,
             id: nav.id,
             navigator: Some(Box::new(nav)),
             message: parent.clone(),
