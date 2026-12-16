@@ -5904,6 +5904,11 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         assert_eq!(body.matches('@').count(), 1);
         assert!(body.contains("/pulls/1#issuecomment-77"));
         assert!(body.contains("#101, #102, #103, #104"));
+        if id == "plan-bot" {
+            assert!(body.contains(
+                "Pass this reporting instruction and a link to this handoff to the implementer"
+            ));
+        }
         deliver_navigator_handoff_twice(&h, event.clone(), body).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
         assert_eq!(trace.lines().count(), 5);

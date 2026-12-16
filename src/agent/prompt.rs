@@ -349,6 +349,9 @@ mod tests {
             for text in [initial, follow_up] {
                 assert_eq!(text.contains("acting as a planner"), planner);
                 assert_eq!(text.contains("acting as an orchestrator"), !planner);
+                if planner {
+                    assert!(!text.contains("Navigator"));
+                }
                 assert!(text.contains("@worker"));
                 assert_eq!(text.matches("{%").count(), 1); // Only the supplied message.
             }
