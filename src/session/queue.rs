@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::agent::capacity::is_capacity_limited;
@@ -52,6 +52,9 @@ struct MentionDelivery {
 /// Routes jobs from webhooks to agents.
 pub struct Dispatcher {
     pub(crate) auto: AutoTrigger,
+    // Background tasks retain Inner. Only the dispatcher owns this receiver,
+    // so dropping the last dispatcher cancels timers on the old call records.
+    _lifetime: watch::Receiver<()>,
     inner: Arc<Inner>,
 }
 
@@ -99,6 +102,7 @@ struct Inner {
     /// Active adapter choices, initialized from explicitly saved defaults.
     user_agents: Mutex<HashMap<String, String>>,
     tx: mpsc::Sender<Job>,
+    dispatcher: watch::Sender<()>,
     merge_check: tokio::sync::Notify,
     pressure: pressure::Gate,
     admissions: Mutex<Admissions>,
@@ -258,6 +262,7 @@ impl Dispatcher {
                 .is_some_and(|user| user.role.is_agent())
                 && agents.get(agent).is_ok()
         });
+        let (dispatcher, lifetime) = watch::channel(());
         let inner = Arc::new(Inner {
             workspaces: WorkspaceManager::new(&config.workspace, executor.clone())
                 .with_users(&identities),
@@ -277,6 +282,7 @@ impl Dispatcher {
             accepted: Mutex::new(RecentComments::new(1024)),
             user_agents: Mutex::new(user_agents),
             tx,
+            dispatcher,
             merge_check: Default::default(),
             pressure: pressure::Gate::new(sampler),
             admissions: Mutex::default(),
@@ -341,6 +347,7 @@ impl Dispatcher {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "failed to load pending jobs"),
             }
+            inner.restore_waits()?;
         }
 
         let monitor = inner.clone();
@@ -365,7 +372,11 @@ impl Dispatcher {
             tokio::spawn(workspace_eviction_loop(inner.clone()));
         }
 
-        Ok(Arc::new(Self { inner, auto }))
+        Ok(Arc::new(Self {
+            inner,
+            auto,
+            _lifetime: lifetime,
+        }))
     }
 
     /// Authorize and enqueue a delivery. A recently accepted duplicate returns `None`.
@@ -2525,10 +2536,8 @@ impl Inner {
         self.persist_outcome(key, job, agent, outcome);
         if let Some(call) = &job.call
             && call.caller.is_none()
-            && let Err(error) = self.publish_root(call.id, false).await
         {
-            tracing::warn!(id = %call.id, %error, "root reply pending");
-            self.retry_root(call.id, Duration::from_secs(5));
+            self.publish_root_result(call.id).await;
         }
 
         if let Some(failure) = outcome.follow_up_failure {
@@ -2601,7 +2610,7 @@ impl Inner {
     /// The reply names the reason each configured agent is out of rotation
     /// when the registry knows it (issue #94).
     async fn finish_no_agent(
-        &self,
+        self: &Arc<Self>,
         key: &str,
         job: &Job,
         failures: &[String],
@@ -2633,7 +2642,13 @@ impl Inner {
             .await;
     }
 
-    fn persist_outcome(&self, key: &str, job: &Job, agent: &str, outcome: &AgentOutcome) {
+    fn persist_outcome(
+        self: &Arc<Self>,
+        key: &str,
+        job: &Job,
+        agent: &str,
+        outcome: &AgentOutcome,
+    ) {
         if !outcome.success {
             tracing::warn!(job = %job.id, agent, summary = %outcome.summary, "agent run failed");
         }
@@ -2680,7 +2695,7 @@ impl Inner {
 
     /// Record and announce a run stopped by [`Dispatcher::terminate`]. The
     /// agent process is already gone when this runs.
-    async fn terminated(&self, job: &Job) {
+    async fn terminated(self: &Arc<Self>, job: &Job) {
         let key = job.session_key();
         let agent = self
             .sessions

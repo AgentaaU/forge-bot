@@ -157,7 +157,10 @@ pub async fn serve(config: Config) -> Result<()> {
 }
 
 /// Run only the polling ingester (no webhook listener).
-pub async fn poll(config: Config) -> Result<()> {
+pub async fn poll(mut config: Config) -> Result<()> {
+    // The poll command always polls. Recovery needs the effective mode when
+    // it computes deadlines for calls waiting on a delayed assignment.
+    config.poller.enabled = true;
     let app = build_app(config)?;
     let poller = Arc::new(poller::Poller::new(
         app.config.clone(),

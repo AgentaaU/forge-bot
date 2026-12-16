@@ -47,18 +47,26 @@ and has no inferred upstream caller.
 
 End the turn with a JSON object such as
 `{"status":"waiting","summary":"Requested review of PR #42"}`.
-Use `waiting` after delegation, `findings` for changes requested, `approved`
-for a verified review, `blocked` or `failed` for problems and `complete`
-for verified completion. Approval includes the PR number in `pr` and full
-reviewed commit SHA in `head`. If merge is required, the resumed worker
-returns `wait_merge` with those same fields. Approval, auto-merge enablement
-and closing without merge leave the requirement outstanding. Forge-bot
-checks the PR immediately, on PR events, on poll passes and after restart.
+Use `waiting` only while a child you dispatched is working. Use `findings`
+for changes requested, `approved` for a verified review, `blocked` or `failed`
+for problems and `complete` for verified completion. Approval includes the PR
+number in `pr` and full reviewed commit SHA in `head`. If merge is required,
+the resumed worker returns `wait_merge` with those same fields. Approval,
+auto-merge enablement and closing without merge leave the requirement
+outstanding. Forge-bot checks the PR immediately, on PR events, on poll
+passes and after restart.
 
 The queue saves the result and caller wake-up together under the session
 directory. Each caller must process every reply from its direct children
 and confirm required merges before it can finish. This includes reviews
 and explicit returns. Waiting calls occupy no worker.
+
+If an agent reports `waiting` without a registered child, queued reply,
+pending wake-up or required merge, the queue allows 30 seconds for delayed
+delivery plus one poll interval when polling is enabled. Restarting preserves
+the deadline. If the wait still has no dependency at expiry, the queue sends
+one blocker to the immediate caller and keeps the call open for resolution.
+A reviewer should return the review outcome or a concrete blocker.
 
 At a human root, `blocked` and `failed` publish a mention-free notice on
 the original thread and keep the call open. Include what needs to change

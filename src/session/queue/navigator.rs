@@ -832,7 +832,12 @@ impl Inner {
         ).await;
     }
 
-    pub(super) async fn finish_navigation(&self, job: &Job, agent: &str, outcome: &AgentOutcome) {
+    pub(super) async fn finish_navigation(
+        self: &Arc<Self>,
+        job: &Job,
+        agent: &str,
+        outcome: &AgentOutcome,
+    ) {
         let mut next = job.clone();
         let nav = next.navigator.as_mut().unwrap();
         if let Phase::Resume { sequence, .. } = nav.phase {

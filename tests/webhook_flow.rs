@@ -636,6 +636,175 @@ async fn automatic_conflict_with_planner_named_forgejo_event_keeps_event_guidanc
     assert!(!prompt.contains("Reply to the caller"));
 }
 
+fn review_event(id: u64, n: u64, author: &str, body: &str) -> String {
+    let mut event = work_event(n);
+    if n == 7 {
+        event["issue"]["pull_request"] = json!({"url":"x"});
+        event["issue"]["body"] = json!("Fixes #1");
+        event["issue"]["html_url"] = json!("http://forge.local:3000/shylock/forge-bot/pulls/7");
+    }
+    thread_comment(event, id, author, body).to_string()
+}
+
+#[tokio::test]
+async fn review_wait_without_a_child_blocks_once_and_accepts_a_later_result() {
+    review_wait(false, false).await;
+    review_wait(false, true).await;
+}
+
+#[tokio::test]
+async fn review_wait_accepts_a_child_delivered_during_grace() {
+    review_wait(true, false).await;
+    review_wait(true, true).await;
+}
+
+async fn review_wait(late_child: bool, restart: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+    let start = || {
+        harness_with_api(
+            dir.path(),
+            |config| {
+                config.reply.ack = true;
+                add_planner(config, "review-bot");
+                config.users.get_mut("review-bot").unwrap().role = UserRole::Reviewer;
+                let agent = config.agents.overrides.get_mut("custom").unwrap();
+                agent.command = Some("sh".into());
+                agent
+                    .env
+                    .insert("STATE".into(), dir.path().display().to_string());
+                agent.args = Some(vec!["-c".into(), r#"
+            set -eu
+            cd "$STATE"
+            n=$FORGE_BOT_ISSUE_NUMBER
+            cat > prompt
+            echo "$n" >> runs
+            grep '^<!-- forge-bot:parent:' prompt | tail -1 > "marker-$n"
+            grep '^Call ID ' prompt | cut -d' ' -f3 | tr -d . > "id-$n"
+            if grep -q '^Return from.*no child was registered' prompt; then
+                echo '{"status":"blocked","summary":"Need review result"}'
+            elif grep -q '^Return from.*child verified' prompt; then
+                echo '{"status":"findings","summary":"review finished"}'
+            elif grep -q '^Return from.*review finished' prompt; then
+                echo '{"status":"complete","summary":"all done"}'
+            elif [ "$n" = 7 ]; then
+                echo '{"status":"waiting","pr":7,"summary":"Dispatched review. Diff inspection and validation checks are pending."}'
+            else
+                echo '{"status":"waiting","summary":"delegated"}'
+            fi
+        "#.into()]);
+            },
+            api.clone(),
+        )
+    };
+    let read = |name: &str| {
+        std::fs::read_to_string(dir.path().join(name))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let mut h = start();
+    let root = review_event(77, 1, "shylock", "@shylock-bot implement");
+    assert_eq!(accepted(&h.app, "issue_comment", &root).await, 1);
+    assert_idle(&h).await;
+    let review = review_event(
+        78,
+        7,
+        "shylock-bot",
+        &format!("@review-bot review\n{}", read("marker-1")),
+    );
+    assert_eq!(accepted(&h.app, "issue_comment", &review).await, 1);
+    assert_idle(&h).await;
+    let prompt = read("prompt");
+    assert!(prompt.contains(r#"{"status":"findings","summary":"#));
+    assert!(!prompt.contains("Requested review"));
+    let reviewer = read("id-7");
+    if restart {
+        // Reopen in the same runtime while the original timers are pending.
+        drop(h);
+        h = start();
+        assert_eq!(accepted(&h.app, "issue_comment", &review).await, 0);
+        assert_idle(&h).await;
+    }
+
+    async fn advance(seconds: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+    }
+    advance(20).await;
+    assert_idle(&h).await;
+    assert_eq!(read("runs"), "1\n7");
+    if late_child {
+        let child = review_event(
+            79,
+            3,
+            "review-bot",
+            &format!("@shylock-bot check\n{}", read("marker-7")),
+        );
+        assert_eq!(accepted(&h.app, "issue_comment", &child).await, 1);
+        assert_idle(&h).await;
+    }
+    advance(15).await;
+    let (resolution, expected) = if late_child {
+        assert_idle(&h).await;
+        assert_eq!(read("runs"), "1\n7\n3");
+        let body = format!(
+            r#"@review-bot return {} {{"status":"complete","summary":"child verified"}}"#,
+            read("id-3")
+        );
+        (review_event(80, 3, "shylock-bot", &body), "1\n7\n3\n7\n1")
+    } else {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while read("runs") == "1\n7" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_idle(&h).await;
+        assert_eq!(read("runs"), "1\n7\n1");
+        let worker = h
+            .sessions
+            .get("user:default:forgejo:shylock/forge-bot:issue:1")
+            .unwrap();
+        let prompt = worker.runs[1].prompt.as_deref().unwrap();
+        assert!(prompt.contains(&format!("pulls/7#issuecomment-78 (call {reviewer})")));
+        assert!(prompt.contains(r#""status":"blocked""#));
+        assert!(prompt.contains("no child was registered"));
+        drop(h);
+        h = start();
+        assert_eq!(accepted(&h.app, "issue_comment", &review).await, 0);
+        advance(60).await;
+        assert_idle(&h).await;
+        assert_eq!(read("runs"), "1\n7\n1");
+        let body = format!(
+            r#"@shylock-bot return {reviewer} {{"status":"findings","summary":"review finished"}}"#
+        );
+        (review_event(80, 7, "review-bot", &body), "1\n7\n1\n1")
+    };
+    assert_eq!(accepted(&h.app, "issue_comment", &resolution).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(accepted(&h.app, "issue_comment", &resolution).await, 0);
+    assert_eq!(read("runs"), expected);
+    let posts = api.comments();
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|(_, body)| body.contains("Need review result"))
+            .count(),
+        usize::from(!late_child)
+    );
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|(_, body)| body.contains("all done"))
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn review_waits_for_its_last_child_before_returning() {
     for status in ["approved", "findings", "complete"] {
@@ -692,26 +861,17 @@ async fn review_waits_for_its_last_child_before_returning() {
                 .trim()
                 .to_owned()
         };
-        let event = |id, n, author: &str, body: &str| {
-            let mut event = work_event(n);
-            if n == 7 {
-                event["issue"]["pull_request"] = json!({"url":"x"});
-                event["issue"]["html_url"] =
-                    json!("http://forge.local:3000/shylock/forge-bot/pulls/7");
-            }
-            thread_comment(event, id, author, body).to_string()
-        };
         let send = |payload: String| {
             let app = &h.app;
             async move { accepted(app, "issue_comment", &payload).await }
         };
         assert_eq!(
-            send(event(77, 1, "shylock", "@shylock-bot implement")).await,
+            send(review_event(77, 1, "shylock", "@shylock-bot implement")).await,
             1
         );
         assert_idle(&h).await;
         assert_eq!(
-            send(event(
+            send(review_event(
                 78,
                 7,
                 "shylock-bot",
@@ -728,7 +888,7 @@ async fn review_waits_for_its_last_child_before_returning() {
         .await
         .unwrap();
         assert_eq!(
-            send(event(
+            send(review_event(
                 79,
                 3,
                 "review-bot",
@@ -742,7 +902,7 @@ async fn review_waits_for_its_last_child_before_returning() {
         assert_eq!(read("runs"), "1\n7\n3", "{status}");
         assert!(api.comments().is_empty());
         let early = format!("@shylock-bot return {} {result}", read("id-7"));
-        assert_eq!(send(event(80, 7, "review-bot", &early)).await, 0);
+        assert_eq!(send(review_event(80, 7, "review-bot", &early)).await, 0);
         assert_idle(&h).await;
         assert_eq!(read("runs"), "1\n7\n3");
         assert!(api.comments().is_empty());
@@ -750,7 +910,7 @@ async fn review_waits_for_its_last_child_before_returning() {
             r#"@review-bot return {} {{"status":"complete","summary":"child verified"}}"#,
             read("id-3")
         );
-        assert_eq!(send(event(81, 3, "shylock-bot", &child)).await, 1);
+        assert_eq!(send(review_event(81, 3, "shylock-bot", &child)).await, 1);
         assert_idle(&h).await;
         assert_eq!(read("runs"), "1\n7\n3\n7\n1");
         let posts = api.comments();

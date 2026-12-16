@@ -207,6 +207,10 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
     let value = |name: &str| {
         Some(match name {
             "call_id" => context.call.as_ref()?.id.to_string(),
+            "result_example" if context.is_reviewer => {
+                r#"{"status":"findings","summary":"Fix the failing regression test described in the review"}"#.into()
+            }
+            "result_example" => r#"{"status":"waiting","summary":"Requested review"}"#.into(),
             "returned" => context.call.as_ref()?.returned.clone()?,
             "root_result" => context.call.as_ref()?.caller.is_none().then(|| {
                 concat!(

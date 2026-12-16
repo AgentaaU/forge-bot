@@ -91,6 +91,12 @@ struct Notice {
     body: String,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+struct Wait {
+    turn: Uuid,
+    deadline: chrono::DateTime<Utc>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     dispatch: Job,
@@ -100,6 +106,8 @@ struct Record {
     #[serde(skip)]
     pending_returns: HashSet<Uuid>,
     result: Option<Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait: Option<Wait>,
     // Keep notices independent of the latest result. A resolution can arrive
     // while publication of the blocker is still awaiting confirmation.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
@@ -112,6 +120,13 @@ struct Record {
 }
 
 impl Record {
+    fn is_child_of(&self, id: Uuid) -> bool {
+        self.dispatch
+            .call
+            .as_ref()
+            .is_some_and(|c| c.parent == Some(id))
+    }
+
     fn is_root(&self) -> bool {
         self.dispatch.navigator.is_none()
             && self
@@ -189,11 +204,23 @@ impl Calls {
                 notices: VecDeque::new(),
                 publishing: false,
                 result: None,
+                wait: None,
                 merges: vec![],
                 wake: None,
             })?;
         }
         Ok(())
+    }
+
+    fn unsupported_wait(&self, id: Uuid, record: &Record) -> bool {
+        record
+            .result
+            .as_ref()
+            .is_some_and(|r| r.status == Status::Waiting)
+            && record.pending_returns.is_empty()
+            && record.wake.is_none()
+            && record.merges.is_empty()
+            && !self.records.values().any(|r| r.is_child_of(id))
     }
 
     fn track_return(&mut self, job: &Job) {
@@ -516,7 +543,14 @@ impl Inner {
             .collect())
     }
 
-    pub(super) async fn publish_root(&self, id: Uuid, mut recovering: bool) -> Result<()> {
+    pub(super) async fn publish_root_result(self: &Arc<Self>, id: Uuid) {
+        if let Err(error) = self.publish_root(id, false).await {
+            tracing::warn!(%id, %error, "root reply pending");
+            self.retry_root(id, Duration::from_secs(5));
+        }
+    }
+
+    async fn publish_root(&self, id: Uuid, mut recovering: bool) -> Result<()> {
         let (message, user) = {
             let mut calls = self.sessions.calls.lock().unwrap();
             let Some(record) = calls.records.get_mut(&id) else {
@@ -582,7 +616,11 @@ impl Inner {
         let inner = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = inner.dispatcher.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
                 match inner.publish_root(id, true).await {
                     Ok(()) => break,
                     Err(error) => tracing::warn!(%id, %error, "root reply pending"),
@@ -756,13 +794,7 @@ impl Inner {
         }
         // Reviews and explicit returns must drain the same work as completions.
         if report.status.closes_call() {
-            let children = calls.records.values().filter(|r| {
-                r.dispatch
-                    .call
-                    .as_ref()
-                    .is_some_and(|c| c.parent == Some(call.id))
-            });
-            for child in children {
+            for child in calls.records.values().filter(|r| r.is_child_of(call.id)) {
                 if let Some(blocker) = &child.result
                     && blocker.status.is_blocker()
                 {
@@ -787,6 +819,18 @@ impl Inner {
                 report = Report::new(Status::Waiting, "Awaiting confirmed merges");
             }
         }
+        self.save_result(calls, record, turn, report, reported)
+    }
+
+    fn save_result(
+        &self,
+        calls: &mut Calls,
+        mut record: Record,
+        turn: Uuid,
+        report: Report,
+        reported: bool,
+    ) -> Result<Option<Uuid>> {
+        let id = record.dispatch.call.as_ref().unwrap().id;
         if reported && record.is_root() && report.status.is_blocker() {
             let label = if report.status == Status::Blocked {
                 "Blocked"
@@ -802,8 +846,11 @@ impl Inner {
             record.wake = self.wake_job(calls, &record.dispatch, &report)?;
         }
         record.result = Some(report);
+        record.wait = calls
+            .unsupported_wait(id, &record)
+            .then(|| self.new_wait(turn));
         calls.put(record)?;
-        if let Some(wake) = calls.publish(&self.sessions, call.id)? {
+        if let Some(wake) = calls.publish(&self.sessions, id)? {
             let id = wake.id;
             self.enqueue_wake(wake);
             return Ok(Some(id));
@@ -811,7 +858,97 @@ impl Inner {
         Ok(None)
     }
 
-    pub(super) fn checkpoint_call(&self, job: &Job, outcome: &AgentOutcome) -> Result<()> {
+    fn new_wait(&self, turn: Uuid) -> Wait {
+        let poller = &self.config.poller;
+        let interval = if poller.enabled {
+            poller.interval_secs
+        } else {
+            0
+        };
+        // Leave time for delayed webhooks and for the poll itself to run.
+        let grace = Duration::from_secs(interval.saturating_add(30));
+        let deadline = chrono::Duration::from_std(grace)
+            .ok()
+            .and_then(|d| Utc::now().checked_add_signed(d))
+            .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC);
+        Wait { turn, deadline }
+    }
+
+    // Run only after recovery has replayed wakes, rebuilt the inboxes and
+    // admitted saved jobs. Otherwise an overdue wake could be admitted twice.
+    pub(super) fn restore_waits(self: &Arc<Self>) -> Result<()> {
+        let mut calls = self.sessions.calls.lock().unwrap();
+        let stranded: Vec<_> = calls
+            .records
+            .iter()
+            .filter_map(|(&id, r)| calls.unsupported_wait(id, r).then_some(id))
+            .collect();
+        for id in stranded {
+            let record = &calls.records[&id];
+            let wait = match record.wait {
+                Some(wait) => wait,
+                None => {
+                    // Legacy turns are unordered. If the last one is unknown,
+                    // persist a fresh identity so we never reuse a notice marker.
+                    let mut record = record.clone();
+                    let turn = if record.turns.len() == 1 {
+                        *record.turns.iter().next().unwrap()
+                    } else {
+                        Uuid::new_v4()
+                    };
+                    let wait = self.new_wait(turn);
+                    record.wait = Some(wait);
+                    calls.put(record)?;
+                    wait
+                }
+            };
+            self.schedule_wait(id, wait);
+        }
+        Ok(())
+    }
+
+    fn schedule_wait(self: &Arc<Self>, id: Uuid, wait: Wait) {
+        let delay = (wait.deadline - Utc::now()).to_std().unwrap_or_default();
+        let timer = tokio::time::sleep(delay);
+        let inner = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = inner.dispatcher.closed() => return,
+                _ = timer => {}
+            }
+            match inner.expire_wait(id, wait) {
+                Ok(true) => inner.publish_root_result(id).await,
+                Ok(false) => {}
+                Err(error) => tracing::error!(%id, %error, "wait reconciliation pending recovery"),
+            }
+        });
+    }
+
+    fn expire_wait(&self, id: Uuid, wait: Wait) -> Result<bool> {
+        let mut calls = self.sessions.calls.lock().unwrap();
+        let Some(record) = calls.records.get(&id) else {
+            return Ok(false);
+        };
+        if record.wait != Some(wait) || !calls.unsupported_wait(id, record) {
+            return Ok(false);
+        }
+        let summary = format!(
+            "Dispatch {} (call {id}) reported waiting but no child was registered. Return the actual review or task result, or describe the concrete obstacle.",
+            record.dispatch.message.location
+        );
+        let report = Report::new(Status::Blocked, &summary);
+        let root = record.is_root();
+        let record = record.clone();
+        self.save_result(&mut calls, record, wait.turn, report, true)?;
+        Ok(root)
+    }
+
+    pub(super) fn checkpoint_call(
+        self: &Arc<Self>,
+        job: &Job,
+        outcome: &AgentOutcome,
+    ) -> Result<()> {
         let Some(call) = &job.call else { return Ok(()) };
         let report = outcome.success.then(|| {
             Report::from_outcome(outcome)
@@ -820,12 +957,15 @@ impl Inner {
         let mut calls = self.sessions.calls.lock().unwrap();
         calls.register(job)?;
         self.record_result(&mut calls, job, report, job.id)?;
-        if calls
-            .records
-            .get(&call.id)
-            .is_some_and(|r| !r.merges.is_empty())
-        {
-            self.merge_check.notify_one();
+        if let Some(record) = calls.records.get(&call.id) {
+            if let Some(wait) = record.wait
+                && wait.turn == job.id
+            {
+                self.schedule_wait(call.id, wait);
+            }
+            if !record.merges.is_empty() {
+                self.merge_check.notify_one();
+            }
         }
         Ok(())
     }
@@ -930,6 +1070,175 @@ mod tests {
         }
     }
 
+    fn waiting() -> AgentOutcome {
+        AgentOutcome::success(
+            r#"{"status":"waiting","summary":"delegated"}"#,
+            Duration::ZERO,
+        )
+    }
+
+    #[tokio::test]
+    async fn polling_only_includes_the_interval_when_recovering_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = explicit_config(dir.path());
+        config.agents.overrides.clear();
+        config.users.get_mut("shylock-bot").unwrap().agent = None;
+        config.poller.interval_secs = 90;
+        assert!(!config.poller.enabled);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.forges.forgejo.as_mut().unwrap().base_url =
+            format!("http://{}", listener.local_addr().unwrap());
+        let job = assignment("shylock-bot");
+        {
+            let store = SessionStore::open(dir.path()).unwrap();
+            let mut calls = store.calls.lock().unwrap();
+            calls.register(&job).unwrap();
+            let mut record = calls.records[&job.id].clone();
+            record.turns.insert(job.id);
+            record.result = Report::from_outcome(&waiting());
+            calls.put(record).unwrap();
+        }
+
+        // Recovery runs before the first request in the polling-only command.
+        let before = Utc::now();
+        tokio::select! {
+            result = crate::poll(config) => panic!("poll exited early: {result:?}"),
+            request = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => {
+                request.unwrap().unwrap();
+            }
+        }
+        let store = SessionStore::open(dir.path()).unwrap();
+        let calls = store.calls.lock().unwrap();
+        let wait = calls.records[&job.id].wait.unwrap();
+        assert!(wait.deadline >= before + chrono::Duration::seconds(120));
+        assert!(wait.deadline <= Utc::now() + chrono::Duration::seconds(120));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_preserves_deadlines_and_gives_legacy_waits_one_grace_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = explicit_config(dir.path());
+        config.poller.enabled = true;
+        config.poller.interval_secs = 90;
+        let future = assignment("shylock-bot");
+        let overdue = assignment("shylock-bot");
+        let legacy = assignment("shylock-bot");
+        let now = Utc::now();
+        {
+            let store = SessionStore::open(dir.path()).unwrap();
+            let mut calls = store.calls.lock().unwrap();
+            for (job, seconds) in [(&future, Some(10)), (&overdue, Some(-10)), (&legacy, None)] {
+                calls.register(job).unwrap();
+                let mut record = calls.records[&job.id].clone();
+                record.turns.insert(job.id);
+                if seconds.is_none() {
+                    record.turns.insert(Uuid::new_v4());
+                }
+                record.result = Report::from_outcome(&waiting());
+                record.wait = seconds.map(|s| Wait {
+                    turn: job.id,
+                    deadline: now + chrono::Duration::seconds(s),
+                });
+                calls.put(record).unwrap();
+            }
+        }
+        let api = Arc::new(crate::forge_api::RecordingForgeApi::new());
+        let config = Arc::new(config);
+        let start = || {
+            Dispatcher::new(
+                config.clone(),
+                Arc::new(crate::agent::fixtures::registry(&config)),
+                Arc::new(SessionStore::open(dir.path()).unwrap()),
+                api.clone(),
+                Policy::new(&config.policy),
+            )
+            .unwrap()
+        };
+        let first = start();
+        let persisted = || {
+            let store = SessionStore::open(dir.path()).unwrap();
+            store.calls.lock().unwrap().records[&legacy.id]
+                .wait
+                .unwrap()
+        };
+        let grace = persisted();
+        assert!(grace.deadline >= now + chrono::Duration::seconds(120));
+        assert_ne!(grace.turn, legacy.id);
+        drop(first);
+        let d = start();
+        d.inner.restore_waits().unwrap();
+        assert_eq!(persisted(), grace);
+        for (elapsed, job, turn, count) in [
+            (1, &overdue, overdue.id, 1),
+            (10, &future, future.id, 2),
+            (110, &legacy, grace.turn, 3),
+        ] {
+            tokio::time::sleep(Duration::from_secs(elapsed)).await;
+            let posts = api.comments();
+            assert_eq!(posts.len(), count);
+            let body = &posts[count - 1].1;
+            assert!(body.contains("no child was registered"));
+            assert!(body.contains(&format!(":notice:{turn} -->")));
+            let calls = d.inner.sessions.calls.lock().unwrap();
+            let record = &calls.records[&job.id];
+            assert_eq!(record.result.as_ref().unwrap().status, Status::Blocked);
+            assert!(record.wait.is_none());
+            assert!(record.notices.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_expiry_rechecks_inbox_merge_and_latest_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dispatcher_for(explicit_config(dir.path()), dir.path());
+        let queued = assignment("shylock-bot");
+        let merging = assignment("shylock-bot");
+        let unpublished = assignment("shylock-bot");
+        let newer = assignment("shylock-bot");
+        for job in [&queued, &merging, &unpublished, &newer] {
+            d.inner.checkpoint_call(job, &waiting()).unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut reply = queued.clone();
+        reply.id = Uuid::new_v4();
+        reply.call.as_mut().unwrap().returned = Some("verified".into());
+        {
+            let mut calls = d.inner.sessions.calls.lock().unwrap();
+            calls.track_return(&reply);
+            calls
+                .records
+                .get_mut(&merging.id)
+                .unwrap()
+                .merges
+                .push(Merge {
+                    pr: 7,
+                    head: "a".repeat(40),
+                });
+            calls.records.get_mut(&unpublished.id).unwrap().wake = Some(reply.clone());
+        }
+        let mut next = newer.clone();
+        next.id = Uuid::new_v4();
+        d.inner.checkpoint_call(&next, &waiting()).unwrap();
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        {
+            let calls = d.inner.sessions.calls.lock().unwrap();
+            for record in calls.records.values() {
+                assert_eq!(record.result.as_ref().unwrap().status, Status::Waiting);
+            }
+            assert_eq!(calls.records[&newer.id].wait.unwrap().turn, next.id);
+        }
+        // Consuming the last queued reply must allow a fresh deadline.
+        d.inner.checkpoint_call(&reply, &waiting()).unwrap();
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let calls = d.inner.sessions.calls.lock().unwrap();
+        for id in [queued.id, newer.id] {
+            assert_eq!(
+                calls.records[&id].result.as_ref().unwrap().status,
+                Status::Blocked
+            );
+        }
+    }
+
     #[tokio::test]
     async fn restart_materializes_one_wake_on_either_side_of_job_write() {
         for written in [false, true] {
@@ -956,6 +1265,7 @@ mod tests {
                         notices: VecDeque::new(),
                         publishing: false,
                         result: Some(report),
+                        wait: None,
                         merges: vec![],
                         wake: Some(wake.clone()),
                     })
