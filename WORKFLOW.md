@@ -75,6 +75,10 @@ An unverified merge blocks its dependents and final acceptance while
 independent tasks can proceed. Conversation choices still follow the
 agent user and its linked issue and PR.
 
+The [Lean model](lean/README.md) checks when work finishes, even with a
+single worker. It shows why a reviewed issue can stay open after the last
+agent exits and which assumptions guarantee eventual closure.
+
 ### Upgrading in-flight work
 
 Drain active jobs on the old instance before upgrading. Back up the session
