@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::agent::capacity::is_capacity_limited;
 use crate::agent::{
     Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, FollowUpFailure, OriginalTurn,
-    UnavailableReason,
+    UnavailableReason, build_follow_up_prompt, build_prompt,
 };
 use crate::auto_trigger::{AUTO_TRIGGER_AUTHOR, AutoTrigger};
 use crate::config::{Config, UserRole};
@@ -144,7 +144,9 @@ struct ActiveRun {
 }
 
 /// The agent currently running a conversation, with the context it was given.
+#[derive(Clone)]
 struct RunningAgent {
+    job_id: Uuid,
     /// Registry name, which can differ from the adapter implementation name.
     name: String,
     /// Adapter selected before capacity/startup fallback.
@@ -164,23 +166,12 @@ impl<'a> RunningGuard<'a> {
     fn enter(
         running: &'a Mutex<HashMap<String, RunningAgent>>,
         key: String,
-        name: String,
-        requested_agent: String,
-        agent: Arc<dyn Agent>,
-        context: AgentContext,
+        entry: RunningAgent,
     ) -> Self {
         running
             .lock()
             .expect("running agent mutex poisoned")
-            .insert(
-                key.clone(),
-                RunningAgent {
-                    name,
-                    requested_agent,
-                    agent,
-                    context,
-                },
-            );
+            .insert(key.clone(), entry);
         Self { running, key }
     }
 }
@@ -1680,18 +1671,20 @@ impl Inner {
             return false;
         }
         let key = job.session_key();
-        let running = {
-            let agents = self.running.lock().expect("running agent mutex poisoned");
-            agents.get(&key).map(|running| {
-                (
-                    running.name.clone(),
-                    running.requested_agent.clone(),
-                    running.agent.clone(),
-                    running.context.clone(),
-                )
-            })
-        };
-        let Some((name, requested_agent, agent, mut context)) = running else {
+        let running = self
+            .running
+            .lock()
+            .expect("running agent mutex poisoned")
+            .get(&key)
+            .cloned();
+        let Some(RunningAgent {
+            job_id,
+            name,
+            requested_agent,
+            agent,
+            mut context,
+        }) = running
+        else {
             return false;
         };
 
@@ -1746,6 +1739,13 @@ impl Inner {
         context.requester_role = self.requester_role(&job.message);
         match agent.follow_up(&request, &context).await {
             Ok(Some(receipt)) => {
+                if let Err(error) = self.sessions.record_follow_up(
+                    &key,
+                    job_id,
+                    build_follow_up_prompt(&request, &context),
+                ) {
+                    tracing::warn!(%error, %job_id, "failed to persist follow-up prompt");
+                }
                 tracing::info!(
                     job = %job.id,
                     agent = %agent.name(),
@@ -2139,7 +2139,12 @@ impl Inner {
                 tracing::warn!(agent = %name, "agent does not support the configured effort; using its default");
             }
 
-            if let Err(error) = self.sessions.set_running_agent(&key, job.id, name) {
+            if let Err(error) = self.sessions.set_running_agent(
+                &key,
+                job.id,
+                name,
+                build_prompt(&request, &context),
+            ) {
                 tracing::warn!(%error, "failed to persist running agent");
             }
 
@@ -2157,10 +2162,13 @@ impl Inner {
             let _running = RunningGuard::enter(
                 &self.running,
                 key.clone(),
-                name.clone(),
-                job.agent.clone(),
-                agent.clone(),
-                context.clone(),
+                RunningAgent {
+                    job_id: job.id,
+                    name: name.clone(),
+                    requested_agent: job.agent.clone(),
+                    agent: agent.clone(),
+                    context: context.clone(),
+                },
             );
 
             // An RPC error can arrive after the adapter has resolved its model.
@@ -3036,6 +3044,7 @@ mod tests {
         dispatcher.inner.running.lock().unwrap().insert(
             "conversation".into(),
             RunningAgent {
+                job_id: Uuid::new_v4(),
                 name: "custom".into(),
                 requested_agent: "custom".into(),
                 agent: dispatcher.inner.agents.get("custom").unwrap(),
@@ -3110,6 +3119,7 @@ mod tests {
         dispatcher.inner.running.lock().unwrap().insert(
             job.session_key(),
             RunningAgent {
+                job_id: job.id,
                 name: "codex".into(),
                 requested_agent: "codex".into(),
                 agent: dispatcher.inner.agents.get("codex").unwrap(),
@@ -4110,6 +4120,24 @@ mod tests {
             "the queued follow-up must not launch a second run"
         );
         assert_eq!(steering.steers(), vec!["second".to_owned()]);
+        let stored = SessionStore::open(dir.path())
+            .unwrap()
+            .list()
+            .pop()
+            .unwrap();
+        assert_eq!(stored.runs.len(), 1);
+        let run = &stored.runs[0];
+        assert!(
+            run.prompt
+                .as_deref()
+                .unwrap()
+                .contains("Requested work:\nfirst")
+        );
+        assert_eq!(run.follow_up_prompts.len(), 1);
+        assert!(
+            run.follow_up_prompts[0]
+                .contains("Follow-up at http://forge.local/o/r/issues/1:\nsecond")
+        );
         assert_eq!(dispatcher.inner.waiting_jobs.load(Ordering::SeqCst), 0);
     }
 
@@ -4710,6 +4738,7 @@ mod tests {
         dispatcher.inner.running.lock().unwrap().insert(
             key,
             RunningAgent {
+                job_id: Uuid::new_v4(),
                 name: "plain".into(),
                 requested_agent: "plain".into(),
                 agent: plain,
@@ -6634,6 +6663,14 @@ mod tests {
         );
         assert_eq!(session.runs[0].success, Some(terminal == "settlement"));
         if expected == 2 {
+            assert!(session.runs[0].follow_up_prompts.is_empty());
+            assert!(
+                session.runs[1]
+                    .prompt
+                    .as_deref()
+                    .unwrap()
+                    .contains(&follow_up)
+            );
             assert_eq!(session.runs[1].success, Some(true));
         }
     }

@@ -35,7 +35,7 @@ use crate::error::Result;
 use crate::forge::{IssueRef, ReplyTarget};
 use crate::location::ForgeKind;
 
-pub(crate) use prompt::role_prompts;
+pub(crate) use prompt::{build_follow_up_prompt, role_prompts};
 pub use registry::{AgentRegistry, UnavailableReason};
 
 /// Reasoning effort levels shared by the supported adapters.

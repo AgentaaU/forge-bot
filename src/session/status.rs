@@ -545,6 +545,19 @@ pub fn render_details(
                 .message
                 .as_deref()
                 .unwrap_or("Unavailable for this run.");
+            let prompt = run.prompt.as_deref().unwrap_or("Unavailable for this run.");
+            let follow_ups: String = run
+                .follow_up_prompts
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    format!(
+                        include_str!("../../web/details-follow-up.html"),
+                        number = index + 1,
+                        prompt = escape_html(text)
+                    )
+                })
+                .collect();
             let summary = run.summary.as_deref().unwrap_or("No result yet.");
             let finished = run
                 .finished_at
@@ -571,6 +584,8 @@ pub fn render_details(
                 finished = escape_html(&finished),
                 cache = escape_html(&cache_text(run.cache)),
                 message = escape_html(message),
+                prompt = escape_html(prompt),
+                follow_ups = follow_ups,
                 summary = escape_html(summary),
                 live = live,
             ));
@@ -697,6 +712,8 @@ mod tests {
             job_id: uuid::Uuid::new_v4(),
             agent: "codex".into(),
             message: Some("fix the issue".into()),
+            prompt: None,
+            follow_up_prompts: Vec::new(),
             started_at: Utc::now() - chrono::Duration::seconds(30),
             finished_at: Some(Utc::now() - chrono::Duration::seconds(10)),
             success: Some(success),
@@ -719,6 +736,8 @@ mod tests {
             job_id: uuid::Uuid::new_v4(),
             agent: "pi-rpc".into(),
             message: Some("continue".into()),
+            prompt: None,
+            follow_up_prompts: Vec::new(),
             started_at: Utc::now() - chrono::Duration::seconds(5),
             finished_at: None,
             success: None,
@@ -1003,12 +1022,17 @@ mod tests {
         let key = "forgejo:owner/repo:issue:1";
         let mut record = finished(true);
         record.message = Some("<script>alert(1)</script>".into());
+        record.prompt = Some("Task:\n</pre><script>run()</script>".into());
+        record.follow_up_prompts = vec!["one & two".into(), "<script>three</script>".into()];
         record.summary = Some("<img src=x>".into());
         let stored = session(key, vec![record]);
         let threads = snapshot(vec![stored.clone()], vec![]);
         let html = render_details(&threads[0], Some(&stored), None);
         assert!(html.contains("Run 1: codex · Succeeded"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("Task:\n&lt;/pre&gt;&lt;script&gt;run()&lt;/script&gt;"));
+        assert!(html.contains("Follow-up prompt 1</h3>\n<pre>one &amp; two</pre>"));
+        assert!(html.contains("Follow-up prompt 2</h3>\n<pre>&lt;script&gt;three&lt;/script&gt;"));
         assert!(html.contains("&lt;img src=x&gt;"));
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<img"));
@@ -1020,6 +1044,7 @@ mod tests {
         let threads = snapshot(vec![stored.clone()], vec![]);
         let html = render_details(&threads[0], Some(&stored), Some("<script>live</script>"));
         assert!(html.contains("http-equiv=\"refresh\" content=\"2\""));
+        assert!(html.contains("<h3>Final prompt</h3>\n<pre>Unavailable for this run.</pre>"));
         assert!(html.contains("<h3>Live output</h3>"));
         assert!(html.contains("class=\"live-output\""));
         assert!(html.contains("&lt;script&gt;live&lt;/script&gt;"));

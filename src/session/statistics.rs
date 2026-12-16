@@ -267,6 +267,8 @@ mod tests {
             job_id: Uuid::new_v4(),
             agent: "pi".into(),
             message: None,
+            prompt: None,
+            follow_up_prompts: Vec::new(),
             started_at: Utc::now(),
             finished_at: Some(Utc::now()),
             success: Some(true),

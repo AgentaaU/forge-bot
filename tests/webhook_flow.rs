@@ -3445,9 +3445,13 @@ async fn details_show_output_while_the_agent_is_running() {
     let harness = harness_with(dir.path(), |config| {
         let agent = config.agents.overrides.get_mut("custom").unwrap();
         agent.command = Some("sh".into());
+        agent.env.insert(
+            "PROMPT_FILE".into(),
+            dir.path().join("input").display().to_string(),
+        );
         agent.args = Some(vec![
             "-c".into(),
-            "printf 'live tick\\n'; sleep 1; printf 'finished\\n'".into(),
+            "cat > \"$PROMPT_FILE\"; printf 'live tick\\n'; sleep 1; printf 'finished\\n'".into(),
         ]);
     });
     let response = harness
@@ -3497,6 +3501,11 @@ async fn details_show_output_while_the_agent_is_running() {
         Some("no-store")
     );
     let html = body_text(response).await;
+    let input = std::fs::read_to_string(dir.path().join("input")).unwrap();
+    assert!(input.contains("Title: initial plan"));
+    assert!(input.contains("Requested work:\nplease do the thing"));
+    assert!(html.contains("<h3>Final prompt</h3>"));
+    assert!(html.contains("Title: initial plan"));
     assert!(html.contains("<h3>Live output</h3>"), "{html}");
     assert!(html.contains("live tick"), "{html}");
 
@@ -3511,6 +3520,7 @@ async fn details_show_output_while_the_agent_is_running() {
     assert_eq!(details["thread"]["key"], key);
     assert_eq!(details["thread"]["state"], "running");
     assert_eq!(details["runs"][0]["job_id"], job_id.to_string());
+    assert_eq!(details["runs"][0]["prompt"], input);
     assert!(
         details["live_output"]
             .as_str()
@@ -3528,6 +3538,11 @@ async fn details_show_output_while_the_agent_is_running() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(harness.sessions.live_output(job_id).is_none());
+    let reopened = SessionStore::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(key).unwrap().runs[0].prompt.as_ref(),
+        Some(&input)
+    );
 }
 
 #[tokio::test]

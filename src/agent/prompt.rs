@@ -273,7 +273,7 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
 }
 
 /// A same-thread follow-up only needs the new instruction and where it came from.
-pub(super) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentContext) -> String {
+pub(crate) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     prompt(request, context, true)
 }
 

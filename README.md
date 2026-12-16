@@ -831,9 +831,12 @@ filters the rows and the counts above them to that thread. Scripts can use
 `GET /status.json?q=<url>`.
 
 The **View** link opens `/status/details?key=...` to show each run's request,
-agent, timestamps and result summary. Requests are saved for new
-runs; older runs show “Unavailable for this run.” The result is the summary
-recorded by the agent adapter, which may be shorter than its full transcript.
+agent, timestamps, final prompt and result summary. The final prompt includes
+the role instructions and thread context rendered at dispatch. Merged follow-up
+prompts appear separately in order. The same text is available in
+`/status/details.json?key=...` as `prompt` and, when present, `follow_up_prompts`
+on each run. Missing requests or prompts in older runs show “Unavailable for
+this run.” The adapter’s result summary may be shorter than the full transcript.
 While a run is active, the details page refreshes every two seconds and shows
 recent command output or Pi RPC assistant text as it arrives. For Codex
 app-server runs, it shows assistant messages, plans, and timestamped tool
@@ -1153,8 +1156,8 @@ The mention is matched case-insensitively and only at a word boundary, so
   access the forge themselves.
 - Status pages, details/live output, and notification APIs have no authentication.
   Protect all non-webhook routes with reverse proxy authentication or keep the
-  listener internal. Requests and agent output can contain sensitive data;
-  webhook signatures do not protect these routes.
+  listener internal. Requests, rendered prompts and agent output can contain
+  sensitive data. Webhook signatures do not protect these routes.
 
 ## Project layout
 

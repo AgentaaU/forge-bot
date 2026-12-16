@@ -23,6 +23,12 @@ pub struct RunRecord {
     /// The instruction from the triggering mention. Older records omit it.
     #[serde(default)]
     pub message: Option<String>,
+    /// Fully rendered input for the run, absent before dispatch and in older sessions.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Additional inputs merged into this run, in delivery order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_prompts: Vec<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     pub success: Option<bool>,
@@ -604,6 +610,8 @@ impl SessionStore {
             job_id: job.id,
             agent: job.agent.clone(),
             message: Some(job.mention.message.clone()),
+            prompt: None,
+            follow_up_prompts: Vec::new(),
             started_at: now,
             finished_at: None,
             success: None,
@@ -622,9 +630,14 @@ impl SessionStore {
         Ok(session.clone())
     }
 
-    /// Persist the adapter about to run, including a fallback, so status
-    /// snapshots identify it while the job is still in flight.
-    pub fn set_running_agent(&self, key: &str, job_id: Uuid, agent: &str) -> Result<()> {
+    /// Snapshot the adapter and its rendered input together, including on fallback.
+    pub fn set_running_agent(
+        &self,
+        key: &str,
+        job_id: Uuid,
+        agent: &str,
+        prompt: String,
+    ) -> Result<()> {
         let mut sessions = self.sessions.lock().expect("session mutex poisoned");
         let Some(session) = sessions.get_mut(key) else {
             return Ok(());
@@ -637,10 +650,29 @@ impl SessionStore {
         else {
             return Ok(());
         };
+        run.prompt = Some(prompt);
         run.agent = agent.to_owned();
         session.agent = agent.to_owned();
         session.updated_at = Utc::now();
         self.persist_locked(session)
+    }
+
+    /// The run may have finished while the adapter acknowledged the follow-up.
+    pub(super) fn record_follow_up(&self, key: &str, job_id: Uuid, prompt: String) -> Result<()> {
+        let mut sessions = self.sessions.lock().expect("session mutex poisoned");
+        let Some(session) = sessions.get_mut(key) else {
+            return Ok(());
+        };
+        if let Some(run) = session
+            .runs
+            .iter_mut()
+            .rev()
+            .find(|run| run.job_id == job_id)
+        {
+            run.follow_up_prompts.push(prompt);
+            self.persist_locked(session)?;
+        }
+        Ok(())
     }
 
     /// Record the outcome of a run. `agent` is the adapter that actually ran,
@@ -1917,7 +1949,10 @@ mod tests {
         );
         legacy.as_object_mut().unwrap().remove("context_usage");
         legacy.as_object_mut().unwrap().remove("effort");
+        legacy.as_object_mut().unwrap().remove("prompt");
         let legacy = serde_json::from_value::<RunRecord>(legacy).unwrap();
+        assert_eq!(legacy.prompt, None);
+        assert!(legacy.follow_up_prompts.is_empty());
         assert_eq!(legacy.effort, None);
         assert_eq!(legacy.context_usage, None);
     }
