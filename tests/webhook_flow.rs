@@ -5912,7 +5912,7 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         assert!(worker.contains(&format!("user:{id}:forgejo:")));
         let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
         assert_eq!(prompt.contains("@nav"), id == "default");
-        assert!(prompt.contains("resume command"));
+        assert!(prompt.contains(raw_resume_command(body)));
         check_navigator_report(&h, dir.path(), &api, event, login, body).await;
         assert_eq!(api.issues().len(), 5);
     }

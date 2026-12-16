@@ -394,7 +394,12 @@ mod tests {
             assert!(text.contains("end the turn immediately to release the worker"));
             assert!(text.contains("Never poll, set timers or schedule retries"));
             assert!(text.contains("Resume on a child report or a parent mention"));
-            assert!(text.contains("After integrated acceptance or an unresolved blocker"));
+            assert!(text.contains(concat!(
+                "After integrated acceptance or an unresolved blocker, follow any reporting ",
+                "instructions in the original parent request. If you reported a blocker, ",
+                "report the verified result when it clears. Avoid duplicate reports."
+            )));
+            assert!(!text.contains("Navigator"));
             assert!(text.contains("Only after all required work and merges are complete"));
             assert!(
                 text.contains(
