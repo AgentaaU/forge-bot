@@ -1,8 +1,0 @@
-A follow-up {{ event }} arrived in this thread. Handle it as part of the current task before finishing.
-
-For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention. Start the review request with @{{ reviewer }} --ascension={{ ascension }}.
-Look up the follow-up comment's author. Mention only a confirmed agent when reporting results or asking for task changes. Otherwise reply without mentions.
-Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
-
-Follow-up at {{ location }}:
-{{ message }}

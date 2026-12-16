@@ -1,9 +1,0 @@
-A follow-up {{ event }} arrived in this thread. Handle it as part of the current task before finishing.
-
-If no pull request is identified, reply on the issue and skip all PR steps.
-If changes are needed, post actionable findings in a new top-level PR conversation comment. Use no mentions.
-Report approval and validation without mentions in both the review and completion comment.
-Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
-
-Follow-up at {{ location }}:
-{{ message }}

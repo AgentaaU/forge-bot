@@ -442,14 +442,13 @@ impl Navigation {
                     recipient: target.login.clone(),
                     reporter: target.login.clone(),
                 });
-                let callback = "After implementation or coordination, return the verified result yourself. For manual recovery only";
                 let instructions = format!(
                     "for the [original goal]({}). Ensure the work linked in the final round reports {links} is finished and validated.\n\nNext action: {}",
                     nav.parent.location.as_str().replace('@', "%40"),
                     report.next_action
                 );
                 let dispatch = format!(
-                    "{}{offset} {action} {instructions}\n\n{callback}: send a brief completion or blocker report in a separate top-level comment here. Mention only {login}, immediately followed by `resume {}`, then link this handoff and give the result. After a blocker, report again when resolved.\n\n<!-- forge-bot:parent:{} -->\n{}",
+                    "{}{offset} {action} {instructions}\n\nReturn the verified result or blocker through the queue. For manual recovery only, start a new top-level comment here mentioning only {login} followed by `resume {}`, the handoff link and evidence.\n\n<!-- forge-bot:parent:{} -->\n{}",
                     target.trigger(),
                     nav.id,
                     nav.id,

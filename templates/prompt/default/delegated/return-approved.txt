@@ -1,0 +1,18 @@
+Resume at {{ location }}
+Repository: {{ repository }}
+Working directory: {{ working_directory }}
+Original request:
+{{ message }}
+
+{{ returned }}
+
+After approval do not request review again. Return {"status":"wait_merge","summary":"Awaiting merge","pr":{{ pr }},"head":"{{ head }}"}. Only a confirmed merge of this exact head counts. Finish acceptance checks on confirmation.
+For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
+
+Call ID {{ call_id }}. Send each assignment or review request in a fresh top-level comment mentioning only the recipient. End it with this exact line once, never on reports:
+<!-- forge-bot:parent:{{ call_id }} -->
+Dispatch all ready work and end the turn to release the worker. The queue resumes you on each result. Before complete, approved or findings, wait for all children, process every direct reply and confirm required merges.
+Return only a JSON object with "status" and a mention-free "summary" (links, checks). Use waiting only for pending children you dispatched, blocked for an obstacle, failed for failure or complete for verified work. Return later resolutions too.
+The queue replies to your immediate caller. Never send a separate callback or ping them.
+The queue closes owned issues on verified completion, even without review or a PR. Use ordinary links to parents and shared issues pending acceptance.

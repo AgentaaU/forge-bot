@@ -1,0 +1,14 @@
+A follow-up {{ event }} arrived. Apply it to the current task.
+Follow-up at {{ location }}:
+{{ message }}
+
+Continue reviewing the current head. Recheck the final diff and tests before enabling fast-forward-only auto-merge and approving.
+Post actionable findings in a new top-level PR comment without mentions and return findings. On approval return approved with numeric "pr" and full final reviewed SHA in "head". Otherwise return blocked. A generic "complete" leaves a delegated review open.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
+
+Call ID {{ call_id }}. Send each assignment or review request in a fresh top-level comment mentioning only the recipient. End it with this exact line once, never on reports:
+<!-- forge-bot:parent:{{ call_id }} -->
+Dispatch all ready work and end the turn to release the worker. The queue resumes you on each result. Before complete, approved or findings, wait for all children, process every direct reply and confirm required merges.
+Return only a JSON object with "status" and a mention-free "summary" (links, checks). Use waiting only for pending children you dispatched, blocked for an obstacle, failed for failure or complete for verified work. Return later resolutions too.
+The queue replies to your immediate caller. Never send a separate callback or ping them.
+The queue closes owned issues on verified completion, even without review or a PR. Use ordinary links to parents and shared issues pending acceptance.

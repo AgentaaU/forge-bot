@@ -351,8 +351,9 @@ CLI credentials stored in their home directory.
 Mention `@forge-planner` on an issue or PR to request a plan. Its prompt asks
 it to post the plan and validation steps without mentions, then link the plan
 in a separate top-level comment asking only the default agent to implement it.
-The planner releases the worker. When implementation finishes, the queue
-resumes the planner to relay the result or blocker to its own caller.
+The planner ends its turn. The queue resumes it on each result or blocker.
+The planner checks delivery against the plan, validation evidence and required
+merges before accepting the shared issue and returning upstream.
 For a human request, the queue posts the planner’s final summary without
 mentions and confirms delivery before archiving the call. This applies to
 all tracked root calls regardless of `reply.result`.
@@ -377,12 +378,12 @@ Mention `@forge-orchestrator` on a parent issue or PR to coordinate a larger
 job. Give this account permission to create issues and comment on them.
 For native Forgejo dependency links, also grant the account
 [write access to issues](#forgejo-issue-dependencies).
-Its prompt asks it to keep a plan and checklist on the parent, link child
-issues with their prerequisites, and call the default agent on each ready
-issue. The worker validates its work, keeps detailed results on the PR
-and requests review there if a reviewer is configured. In a new top-level
-comment on the dispatching child issue, the worker briefly reports status,
-a PR link if available, the check outcome and any blockers or remaining work.
+The orchestrator keeps the plan and checklist on the parent. It creates or
+reuses linked child issues, lists prerequisite issue numbers and records
+native dependencies where available. It assigns each ready issue to the
+default agent and dispatches it once on that issue. The worker keeps
+detailed validation on the PR and returns status, links, checks and blockers
+through the queue.
 
 The queue resumes the orchestrator on its original parent. It updates the
 checklist from reports and resolves blockers. It checks only the status
@@ -469,14 +470,14 @@ it skips this instruction.
 For an agent-requested review, the reviewer posts findings without mentions.
 The [call protocol](WORKFLOW.md#returning-to-the-caller) resumes the worker
 for fixes and re-review on an updated head. A generic `complete` leaves a
-delegated PR review blocked. Approval resumes the worker, which verifies
-that the reviewed head merged before finishing its assignment.
+delegated PR review blocked. Approval resumes the worker with the PR number
+and full reviewed SHA. The worker returns `wait_merge` for that pair and
+finishes acceptance checks after merge confirmation, without another review.
 For automatic events the reviewer prompt targets the **PR author**.
 On success the reviewer is asked to rebase and squash to one commit, verify
 the final diff and checks, enable fast-forward-only auto-merge, then
-approve that head. The reviewer's approval and completion messages should contain
-no mentions to avoid another agent run. These steps depend on the agent
-following its prompt and on forge permissions.
+approve that head without mentions. These steps depend on the agent following
+its prompt and on forge permissions.
 
 Configured agents can mention peers within the repository policy even when
 `allowed_users` lists only humans. Forge-bot ignores self-mentions, comments
@@ -931,8 +932,9 @@ every thread forever.
 
 ## Human notifications
 
-Agents are prompted to post progress, test results and completion reports
-without mentioning configured humans, even when a human started the task.
+Routine progress, checks and results never require a human mention.
+For a tracked human request, the queue posts the blocker, failure or final
+summary on the original thread. Agents leave those posts to the queue.
 Only when a required check or action needs a person should the agent mention
 the first configured `role = "human"` account and explain what it needs and why.
 The gateway records the mention as a notification without routing another agent run.

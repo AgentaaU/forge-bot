@@ -51,7 +51,7 @@ can share context and explicit agent/model choices within one agent user.
 A new planner would need to pass its conclusions to another user through the
 forge. The implementer would still need to inspect the code and verify them.
 
-There is also a routing problem. The [prompt](../templates/prompt/default/initial-caller-with-reviewer.txt) directs
+There is also a routing problem. The [prompt](https://forgejo.shylockhg.me/shylock/forge-bot/src/commit/d8f53a773598ea1bd589d24c6098945c92572f97/src/agent/prompt.rs#L41-L49) directs
 the implementer to reply to its caller and request that caller's review on a
 new PR originating from an issue. If a planner invoked the implementer, those
 requests would go back to the planner. A reply mentioning it could start

@@ -1,7 +1,7 @@
-A follow-up {{ event }} arrived in this thread. Handle it as part of the current task before finishing.
-
-You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps on this issue or PR without mentions. After posting the plan, add a separate top-level conversation comment on the same issue or PR mentioning only @{{ target }}, linking to the plan and asking them to implement it and run the checks. End this turn after dispatch. Resume to verify the result against the plan and relay it or a blocker to your caller. The queue keeps the shared issue open until your acceptance. Do not implement changes, commit, push, or open a pull request.
-Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
-
+A follow-up {{ event }} arrived. Apply it to the current task.
 Follow-up at {{ location }}:
 {{ message }}
+
+Update the existing plan and checks as needed. Delegate only outstanding, undispatched work in a separate top-level comment here linking the plan and mentioning only @{{ target }}{{ option }}. Verify delivery before acceptance.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
+After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this issue or PR.

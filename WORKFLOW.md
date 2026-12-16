@@ -38,14 +38,18 @@ At the original human request, put the final result in the JSON summary.
 The queue posts it without mentions on the original thread. Do not send a
 separate completion comment.
 
-The prompt supplies a `<!-- forge-bot:parent:UUID -->` line. Copy that exact
-line into each outgoing assignment, including reviews on separate PRs.
+Each tracked prompt supplies a `<!-- forge-bot:parent:UUID -->` line, as in
+the [delegated worker prompt](templates/prompt/default/delegated/initial-direct.txt).
+End every assignment, including each PR review request, with that exact
+line once. Omit it from reports.
 Each accepted dispatch has a separate call ID. The saved parent identifies
 the caller conversation even when several children finish out of order.
 An untagged agent assignment returns to the author on the dispatch thread
 and has no inferred upstream caller.
 
-End the turn with a JSON object such as
+Dispatch all ready work and end the turn to release the worker. The queue
+resumes you on each result. Report blockers and their later resolutions
+through the queue without a separate callback. Return only JSON, for example
 `{"status":"waiting","summary":"Requested review of PR #42"}`.
 Use `waiting` only while a child you dispatched is working. Use `findings`
 for changes requested, `approved` for a verified review, `blocked` or `failed`
@@ -55,8 +59,9 @@ review that returns `complete` stays open as a blocker. The reviewer can
 resolve it by returning findings or approval on the original call.
 The queue records the approved PR and head on the implementing call even
 if the worker tries to finish early. The resumed worker returns `wait_merge`
-with those same fields. Findings require fixes
-and a fresh review. A different merged head blocks completion. Approval,
+with those same fields, without requesting another review. Findings require
+fixes and a fresh review of the updated head. A different merged head blocks
+completion. Approval,
 auto-merge enablement and closing without merge leave the requirement
 outstanding. Forge-bot checks the PR immediately, on PR events, on poll
 passes and after restart.
@@ -116,11 +121,20 @@ Missing or invalid output, failure and cancellation surface a blocker
 even with `reply.result` off. At a human root, invalid output marks the run
 unsuccessful and posts a mention-free blocker on the original thread.
 
-Routine returns need no mention. To resolve a previously reported blocker,
-the callee can post a top-level comment on the original dispatch thread
+For manual recovery of a previously reported blocker, the callee can
+post a top-level comment on the original dispatch thread
 using `@caller return <call-id> {"status":"complete","summary":"Checks passed"}`.
 Use the caller's login and the original call ID. The queue checks the
 author, recipient, repository and thread and ignores duplicate completions.
+
+### Calls without queue tracking
+
+When the prompt has no call ID, agents report directly on the forge.
+Reviewers who find no PR post their assessment on the original issue.
+Planners and orchestrators end the turn after dispatching ready work.
+When resumed, they post blockers and verified results without mentions.
+Planners use the original issue or PR and orchestrators use the parent
+thread. Navigator research uses its own reporting protocol.
 
 ## Adjust reasoning effort across a workflow
 
@@ -163,9 +177,9 @@ On an issue or PR, give the default agent a change and a way to verify it.
    approve the final head. Approval and completion carry no mentions.
    The worker resumes to finish its assignment without another review request.
 
-See the [default agent](templates/prompt/default/initial-direct-with-reviewer.txt) and
-[reviewer](templates/prompt/reviewer/call.txt) prompts. The reviewer needs
-permission to update the branch, enable auto-merge and approve the PR.
+See the [review request](templates/prompt/default/root/initial-direct.txt) and
+[reviewer duties](templates/prompt/reviewer/delegated/initial-pr.txt). The reviewer
+needs permission to update the branch, enable auto-merge and approve the PR.
 
 ## Planner · prepare one task for implementation
 
@@ -180,8 +194,9 @@ On the same issue or PR, the planner posts an implementation plan with
 validation steps and no mentions. It then posts a second comment linking
 the plan and asking only the default agent to implement and test it. The
 planner releases the worker. The default agent follows the usual PR review
-process and returns to the planner. The planner relays the result or blocker
-without creating another plan or dispatch.
+process and returns to the planner. The planner checks delivery against
+the plan, validation evidence and required merges before returning the
+result or blocker. It keeps the shared issue open through acceptance.
 
 **A planner request includes the handoff.** For a plan you want to inspect
 before implementation, ask the default agent to plan only and stop.
@@ -197,13 +212,13 @@ config first, then update the guide and test it from a clean checkout.
 
 | Where | What happens |
 | --- | --- |
-| Parent | The orchestrator maintains a plan, acceptance checks and a progress checklist. It creates or reuses linked child issues with scope, validation steps and prerequisites by issue number. |
-| Ready child | After verifying prerequisites, including required merges, the orchestrator mentions only the default agent. It links the parent for coordination and asks for implementation, validation and a report on this child issue. |
-| Child's PR | The default agent validates its work, records detailed results on the PR and requests review if a reviewer is configured. |
-| Same child | In a new top-level comment, the default agent briefly reports without mentions task status, a PR link if available, the check outcome and any blockers or remaining work. |
+| Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates or reuses linked child issues with scope, validation steps, prerequisite numbers and native dependencies where available. |
+| Ready child | Once prerequisites and required merges are confirmed, the orchestrator assigns the issue to the default agent. It dispatches once on the child, linking the parent and mentioning only that agent. |
+| Child's PR | The worker records validation on the PR and requests review on each new head when configured. |
+| Child result | The worker returns status, links, checks and blockers in JSON. On verified completion the queue confirms closure of the worker's issue before returning success. |
 
-The queue resumes the orchestrator on the original parent to update the checklist. The report
-stays on the child. The orchestrator resolves blockers and checks only
+The queue resumes the orchestrator on the original parent to update the
+checklist. The orchestrator resolves blockers and checks only
 the status needed for coordination. It skips individual reviews, diffs,
 logs and child check reruns. For example, if the guide needs a config fix
 on the default branch, passing checks on an open PR leave the guide task
@@ -276,8 +291,8 @@ to fix the link and verify the setup instructions.
 The recipient uses its own agent and model settings and inherits the signed
 Ascension offset. Navigator saves the waiting sequence and releases the worker.
 The agent Navigator called returns its completion or blocker report.
-A planner waits for the implementer and relays its report to Navigator. An orchestrator reports upstream after integrated validation
-or when blocked, keeping individual worker reports on their children.
+A planner verifies implementation before returning to Navigator.
+An orchestrator returns after integrated validation or when blocked.
 
 For manual recovery, use a separate top-level comment on that exact work issue.
 Mention only the waiting Navigator and copy its `resume` command exactly,

@@ -1,8 +1,9 @@
-A follow-up {{ event }} arrived in this thread. Handle it as part of the current task before finishing.
-
-For a handoff on a separate PR without a known issue link, put --ascension={{ ascension }} immediately after the recipient mention.
-Read the linked goal and reports. Return the result to Navigator through the queue. Your role owns the work issue. The queue closes it after verified completion. Navigator waits for closure.
-Do not mention humans for progress, tests or completion, even if they called you. If required verification or action needs human help, post a comment mentioning only @{{ human }} explaining what you need and why. Continue unblocked work.
-
+A follow-up {{ event }} arrived. Apply it to the current task.
 Follow-up at {{ location }}:
 {{ message }}
+
+Read the linked goal and reports. You own the work issue. Navigator waits for verified delivery and closure.
+For each new PR head, request review in a fresh top-level PR comment mentioning only @{{ reviewer }}{{ option }} with changes and checks.
+For handoffs on an unlinked PR, put --ascension={{ ascension }} immediately after the recipient mention.
+Reply on the forge without mentions.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.

@@ -613,6 +613,14 @@ impl Job {
 }
 
 impl Call {
+    pub(crate) fn approved_head(&self) -> Option<(u64, &str)> {
+        self.approval.as_ref().map(|m| (m.pr, m.head.as_str()))
+    }
+
+    pub(crate) fn has_review_findings(&self) -> bool {
+        self.findings_pr.is_some()
+    }
+
     /// Register retries at durable admission like agent returns. Steering a
     /// live run with a retry would discard the new owner's call frame.
     pub(super) fn requires_own_turn(&self) -> bool {

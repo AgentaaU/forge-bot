@@ -577,6 +577,72 @@ fn plan_bot_comment(url: &str, id: u64, body: &str) -> Value {
     })
 }
 
+async fn send_github_comment(harness: &Harness, payload: String) {
+    let signature = hmac_sha256_hex(SECRET.as_bytes(), payload.as_bytes());
+    let request = Request::post("/webhooks/github")
+        .header("x-github-event", "issue_comment")
+        .header("x-hub-signature-256", format!("sha256={signature}"))
+        .header("content-type", "application/json")
+        .body(Body::from(payload))
+        .unwrap();
+    let response = harness.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    wait_for_jobs(&harness.sessions).await;
+}
+
+#[tokio::test]
+async fn github_issue_reviews_and_coordination_keep_direct_forge_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = harness_with(dir.path(), |config| {
+        config.forges.github = Some(forge_bot::config::GithubConfig {
+            webhook_secret: Some(SECRET.into()),
+            ..Default::default()
+        });
+        for (login, role) in [
+            ("review-bot", UserRole::Reviewer),
+            ("plan-bot", UserRole::Planner),
+            ("lead-bot", UserRole::Orchestrator),
+        ] {
+            add_planner(config, login);
+            config.users.get_mut(login).unwrap().role = role;
+        }
+    });
+    for (id, login, task, destination) in [
+        (
+            77,
+            "review-bot",
+            "Review this proposal. No PR exists.",
+            "post your assessment on the original issue",
+        ),
+        (
+            78,
+            "plan-bot",
+            "Plan the change",
+            "without mentions on this issue or PR",
+        ),
+        (
+            79,
+            "lead-bot",
+            "Coordinate the work",
+            "without mentions on the parent thread",
+        ),
+    ] {
+        let mut event = work_event(1);
+        event["issue"]["html_url"] = json!("https://github.com/shylock/forge-bot/issues/1");
+        let payload = thread_comment(event, id, "shylock", &format!("@{login} {task}"));
+        send_github_comment(&harness, payload.to_string()).await;
+        let session = harness
+            .sessions
+            .get(&format!("user:{login}:github:shylock/forge-bot:issue:1"))
+            .unwrap();
+        let prompt = session.runs[0].prompt.as_deref().unwrap();
+        assert!(prompt.contains(destination), "{prompt}");
+        assert_eq!(prompt.contains("release the worker"), login != "review-bot");
+        assert!(!prompt.contains("forge-bot:parent:"));
+        assert!(!prompt.contains("JSON"));
+    }
+}
+
 #[tokio::test]
 async fn github_comment_with_forgejo_planner_login_keeps_caller_guidance() {
     let dir = tempfile::tempdir().unwrap();
@@ -593,16 +659,7 @@ async fn github_comment_with_forgejo_planner_login_keeps_caller_guidance() {
         "@shylock-bot Explain the failing test. Do not make changes.",
     )
     .to_string();
-    let signature = hmac_sha256_hex(SECRET.as_bytes(), payload.as_bytes());
-    let request = Request::post("/webhooks/github")
-        .header("x-github-event", "issue_comment")
-        .header("x-hub-signature-256", format!("sha256={signature}"))
-        .header("content-type", "application/json")
-        .body(Body::from(payload))
-        .unwrap();
-    let response = harness.app.oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    wait_for_jobs(&harness.sessions).await;
+    send_github_comment(&harness, payload).await;
     let session = harness
         .sessions
         .get("user:default:github:shylock/forge-bot:issue:1")
@@ -720,8 +777,8 @@ async fn review_wait(late_child: bool, restart: bool) {
     assert_eq!(accepted(&h.app, "issue_comment", &review).await, 1);
     assert_idle(&h).await;
     let prompt = read("prompt");
-    assert!(prompt.contains(r#"{"status":"findings","summary":"#));
-    assert!(prompt.contains(r#"A generic "complete" leaves the review open"#));
+    assert!(prompt.contains("without mentions and return findings"));
+    assert!(prompt.contains(r#"A generic "complete" leaves a delegated review open"#));
     assert!(!prompt.contains("Requested review"));
     let reviewer = read("id-7");
     if restart {
@@ -810,52 +867,127 @@ async fn review_wait(late_child: bool, restart: bool) {
     );
 }
 
+#[derive(Default)]
+struct ReviewDelivery {
+    events: std::sync::Mutex<Vec<String>>,
+    merged: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl forge_bot::forge_api::ForgeApi for ReviewDelivery {
+    async fn post_comment(&self, location: &url::Url, body: &str) -> forge_bot::error::Result<()> {
+        assert!(location.path().ends_with("/issues/1"));
+        self.events
+            .lock()
+            .unwrap()
+            .push(body.lines().next().unwrap().to_owned());
+        Ok(())
+    }
+    async fn close_dispatch(
+        &self,
+        message: &forge_bot::forge::ForgeMessage,
+        _: Option<(&str, &str)>,
+    ) -> forge_bot::error::Result<()> {
+        assert_eq!(message.number, Some(1));
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("close from {}", message.comment_id.unwrap()));
+        Ok(())
+    }
+    async fn merged_head(&self, _: &str, number: u64) -> forge_bot::error::Result<Option<String>> {
+        assert_eq!(number, 7);
+        Ok(self
+            .merged
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| "a".repeat(40)))
+    }
+}
+
+#[tokio::test]
+async fn planner_accepts_shared_issue_only_after_worker_review_and_matching_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(ReviewDelivery::default());
+    let h = harness_with_api(
+        dir.path(),
+        |config| {
+            config.policy.auto_allowed_repos.clear();
+            config.poller.enabled = false;
+            add_planner(config, "plan-bot");
+            add_planner(config, "review-bot");
+            config.users.get_mut("review-bot").unwrap().role = UserRole::Reviewer;
+            let agent = config.agents.overrides.get_mut("custom").unwrap();
+            agent.command = Some("sh".into());
+            agent
+                .env
+                .insert("STATE".into(), dir.path().display().to_string());
+            agent.args = Some(vec!["-c".into(), r#"
+            set -eu
+            cd "$STATE"
+            cat > prompt
+            test "$(grep -c '^<!-- forge-bot:parent:' prompt)" = 1
+            if grep -q 'Verify the worker' prompt; then
+                grep -q 'worker verified' prompt
+                echo '{"status":"complete","summary":"plan accepted"}'
+            elif grep -q '^Confirmed merge' prompt; then
+                echo '{"status":"complete","summary":"worker verified"}'
+            elif grep -q 'acting as a reviewer' prompt; then
+                grep -q 'enable fast-forward-only auto-merge, then approve' prompt
+                if test -f fixed; then
+                    echo '{"status":"approved","summary":"passed","pr":7,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+                else
+                    echo '{"status":"findings","summary":"fix regression"}'
+                fi
+            elif grep -q '^Return from.*"approved"' prompt; then
+                grep -q 'do not request review again' prompt
+                grep -o '{"status":"wait_merge".*}' prompt
+            else
+                if grep -q 'fix regression' prompt; then
+                    grep -q 'request re-review' prompt
+                    touch fixed
+                fi
+                grep '^<!-- forge-bot:parent:' prompt > marker
+                echo '{"status":"waiting","summary":"delegated"}'
+            fi
+        "#.into()]);
+        },
+        api.clone(),
+    );
+    for (id, n, author, task) in [
+        (77, 1, "shylock", "@plan-bot plan"),
+        (78, 1, "plan-bot", "@shylock-bot implement the plan"),
+        (79, 7, "shylock-bot", "@review-bot review"),
+        (80, 7, "shylock-bot", "@review-bot review new head"),
+    ] {
+        let marker = std::fs::read_to_string(dir.path().join("marker")).unwrap_or_default();
+        let payload = review_event(id, n, author, &format!("{task}\n{marker}")).replace(
+            "Fixes #1",
+            "http://forge.local:3000/shylock/forge-bot/issues/1",
+        );
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+        assert_idle(&h).await;
+        assert!(api.events.lock().unwrap().is_empty());
+    }
+    assert!(dir.path().join("fixed").exists());
+    let prompt = std::fs::read_to_string(dir.path().join("prompt")).unwrap();
+    assert!(prompt.contains(r#""status":"wait_merge""#));
+    assert!(!prompt.contains("@review-bot"));
+    api.merged.store(true, std::sync::atomic::Ordering::SeqCst);
+    let merged = json!({"action":"closed","repository":{"full_name":"shylock/forge-bot"},"pull_request":{"number":7,"merged":true}}).to_string();
+    accepted(&h.app, "pull_request", &merged).await;
+    assert_idle(&h).await;
+    assert_eq!(
+        *api.events.lock().unwrap(),
+        ["plan accepted", "close from 77"]
+    );
+}
+
 #[tokio::test]
 async fn original_owner_waits_for_valid_review_and_merge_across_issue_reentry() {
-    use forge_bot::error::Result;
-    use forge_bot::forge::ForgeMessage;
-    use forge_bot::forge_api::ForgeApi;
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    #[derive(Default)]
-    struct Delivery {
-        events: Mutex<Vec<String>>,
-        merged: AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl ForgeApi for Delivery {
-        async fn post_comment(&self, location: &url::Url, body: &str) -> Result<()> {
-            assert!(location.path().ends_with("/issues/1"));
-            self.events
-                .lock()
-                .unwrap()
-                .push(body.lines().next().unwrap().to_owned());
-            Ok(())
-        }
-        async fn close_dispatch(
-            &self,
-            message: &ForgeMessage,
-            _: Option<(&str, &str)>,
-        ) -> Result<()> {
-            assert_eq!(message.number, Some(1));
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("close from {}", message.comment_id.unwrap()));
-            Ok(())
-        }
-        async fn merged_head(&self, _: &str, number: u64) -> Result<Option<String>> {
-            assert_eq!(number, 7);
-            Ok(self.merged.load(Ordering::SeqCst).then(|| "a".repeat(40)))
-        }
-    }
+    use std::sync::atomic::Ordering;
 
     let dir = tempfile::tempdir().unwrap();
-    let api = Arc::new(Delivery::default());
+    let api = Arc::new(ReviewDelivery::default());
     let start = || {
         harness_with_api(
             dir.path(),
@@ -1660,7 +1792,7 @@ async fn planner_relays_worker_result_once_and_allows_blocker_resolution() {
                 set -eu
                 cd "$STATE"
                 cat > prompt
-                if grep -q 'Relay the worker' prompt; then
+                if grep -q 'Verify the worker' prompt; then
                     grep -q 'human root' prompt
                     grep -q '/issues/1#issuecomment-77' prompt
                     ! grep -q '@shylock' prompt
@@ -2104,19 +2236,17 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             if id == 82 {
                 continue;
             }
-            assert!(prompt.contains(&format!(
-                "dispatch at {url}#issuecomment-{id} without mentions"
-            )));
+            assert!(prompt.contains(&format!("{url}#issuecomment-{id}")));
             assert!(prompt.contains("mentioning only @review-bot"));
-            assert!(prompt.contains("Keep the report brief"));
+            assert!(prompt.contains("You own this child issue"));
             assert!(prompt.contains("Keep detailed validation on the PR"));
+            assert!(prompt.contains("The queue replies to your immediate caller"));
+            assert!(!prompt.contains("@lead-bot"));
             assert!(!prompt.contains("request a review from the caller"));
         } else {
             assert!(prompt.contains("acting as an orchestrator"));
-            assert!(
-                prompt.contains("An open PR with passing checks does not satisfy a required merge")
-            );
-            assert!(prompt.contains("dispatch each newly ready task once"));
+            assert!(prompt.contains("Verify prerequisites and required merges"));
+            assert!(prompt.contains("assign each ready issue to shylock-bot and dispatch it once"));
             assert!(prompt.contains("Do not review individual results"));
             assert!(
                 prompt.contains(
@@ -2129,7 +2259,7 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             assert!(!prompt.contains("commit/push"));
             if id == 79 {
                 assert!(prompt.contains("follow its parent link"));
-                assert!(prompt.contains("Reconcile the existing checklist on the parent"));
+                assert!(prompt.contains("progress checklist on this parent"));
                 let parent = harness
                     .sessions
                     .get("user:lead-bot:forgejo:shylock/forge-bot:issue:1")
@@ -2452,7 +2582,7 @@ async fn review_and_merge(delivery: &str) {
             waiting() { echo '{"status":"waiting","summary":"delegated"}'; }
             if grep -q 'acting as an orchestrator' prompt; then
                 test "$n" = 1
-                grep -q 'dispatch each newly ready task once' prompt
+                grep -q 'assign each ready issue to shylock-bot and dispatch it once' prompt
                 if grep -q '^Return from' prompt; then
                     for child in 2 3 4; do
                         if grep -q "done-$child" prompt; then touch "reported-$child"; fi
@@ -3511,14 +3641,18 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert!(!planner.contains("@{reviewer}"));
     for instruction in [
         "linked child issues",
-        "explicit dependencies",
-        "Dispatch only ready tasks",
+        "acceptance checks and progress checklist",
+        "Update the existing parent checklist",
+    ] {
+        assert_eq!(orchestrator.matches(instruction).count(), 1);
+    }
+    for instruction in [
+        "use native dependencies",
         "mentioning only @{default}",
-        "including any required merges",
-        "Use brief worker reports to update the parent checklist",
+        "Verify prerequisites and required merges",
+        "assign each ready issue to {default} and dispatch it once",
         "Do not review individual results",
-        "Only after all required work and merges are complete",
-        "create or reuse a focused follow-up issue",
+        "verify the integrated result",
         "original acceptance checks",
     ] {
         assert_eq!(orchestrator.matches(instruction).count(), 2);
@@ -6932,7 +7066,7 @@ fn navigator_harness(
                 cp "$TRACE/$n" "$TRACE/handoff-prompt"
                 if [ "$MODE" = verified ]; then
                     echo '{"status":"complete","summary":"verified"}'
-                elif grep -q "Relay the worker" "$TRACE/$n"; then
+                elif grep -q "Verify the worker" "$TRACE/$n"; then
                     cp "$TRACE/$n" "$TRACE/relay"
                     echo '{"status":"complete","summary":"implemented and checked"}'
                 elif grep -q "Read the planner" "$TRACE/$n"; then
@@ -7573,9 +7707,7 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
         wait_for_jobs(&h.sessions).await;
         let step_four = std::fs::read_to_string(dir.path().join("104")).unwrap();
-        assert!(
-            step_four.contains(r#"list every actionable item in priority order in "next_action""#)
-        );
+        assert!(step_four.contains(r#""next_action" (all actions in priority order)"#));
 
         let comments = api.comments();
         assert_eq!(comments.len(), 8 + usize::from(login.is_some()));
@@ -7667,7 +7799,8 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         assert!(body.contains("/pulls/1#issuecomment-77"));
         assert!(body.contains("#101, #102, #103, #104"));
         if id == "plan-bot" {
-            assert!(body.contains("return the verified result yourself"));
+            assert!(body.contains("Return the verified result or blocker through the queue"));
+            assert!(!body.contains("send a brief completion"));
         }
         deliver_navigator_handoff_twice(&h, event.clone(), body).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();

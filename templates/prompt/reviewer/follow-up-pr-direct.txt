@@ -1,0 +1,8 @@
+A follow-up {{ event }} arrived. Apply it to the current task.
+Follow-up at {{ location }}:
+{{ message }}
+
+Continue reviewing the current head. Recheck the final diff and tests before enabling fast-forward-only auto-merge and approving.
+Post actionable findings on a PR in a new top-level comment without mentions.
+Report approval and validation without mentions.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
