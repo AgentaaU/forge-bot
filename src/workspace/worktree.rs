@@ -63,38 +63,77 @@ pub(super) async fn add(
 ) -> Result<()> {
     let absolute = fs::canonicalize(checkout)?;
     let path = absolute.to_string_lossy();
-    let head = "refs/remotes/origin/HEAD";
     let mut args = vec!["-c", "worktree.useRelativePaths=false", "worktree", "add"];
     let branch;
-    if run_git(
-        executor,
-        host,
-        repo,
-        &["for-each-ref", "--count=1", "refs/remotes/origin/"],
-    )
-    .await?
-    .is_empty()
-    {
+    let oid = fetch_checkout(executor, host, repo, credentials)
+        .await
+        .map_err(|error| BotError::Agent {
+            name: "workspace".into(),
+            reason: error.to_string(),
+        })?;
+    if let Some(commit) = &oid {
+        args.extend(["--detach", &path, commit]);
+    } else {
         // An empty remote has no commit to detach at.
         branch = format!("forge-bot/{}", Uuid::new_v4());
         args.extend(["--orphan", "-b", &branch, &path]);
-    } else {
-        // Fetch may leave a still-valid origin/HEAD pointing at the former default.
-        run_git_with_credentials(
-            executor,
-            host,
-            repo,
-            &["remote", "set-head", "origin", "--auto"],
-            credentials,
-        )
-        .await?;
-        args.extend(["--detach", &path, head]);
     }
     run_git(executor, host, repo, &args).await?;
     let admin = check_backing(checkout, repo)?;
     // Only worktrees we create receive a marker. Git removes it along with
     // the registration if the user later replaces this checkout.
     executor.create_dir_all(&admin.join(MARKER), host).await
+}
+
+// The setup lock protects this private ref. An empty refmap prevents Git
+// from also updating tracking refs via remote.origin.fetch.
+async fn fetch_checkout(
+    executor: &Executor,
+    host: Option<&str>,
+    repo: &Path,
+    credentials: &[(String, String)],
+) -> Result<Option<String>> {
+    // Git can resolve a HEAD refspec to refs/tags/HEAD. Use the exact
+    // advertised name and inspect all refs to distinguish an empty remote.
+    let refs =
+        run_git_with_credentials(executor, host, repo, &["ls-remote", "origin"], credentials)
+            .await?;
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let head = refs
+        .lines()
+        .find_map(|line| line.strip_suffix("\tHEAD"))
+        .ok_or_else(|| anyhow::anyhow!("nonempty remote does not advertise HEAD"))?;
+
+    run_git_with_credentials(
+        executor,
+        host,
+        repo,
+        &[
+            "fetch",
+            "--no-auto-maintenance",
+            "--no-tags",
+            "--no-prune",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "origin",
+            &format!("+{head}:refs/forge-bot/checkout"),
+        ],
+        credentials,
+    )
+    .await?;
+    let oid = run_git(
+        executor,
+        host,
+        repo,
+        &["rev-parse", "--verify", "refs/forge-bot/checkout^{commit}"],
+    )
+    .await?;
+    if oid.trim() != head {
+        return Err(anyhow::anyhow!("checkout commit does not match advertised HEAD").into());
+    }
+    Ok(Some(head.to_owned()))
 }
 
 pub(super) fn check_backing(checkout: &Path, repo: &Path) -> io::Result<PathBuf> {

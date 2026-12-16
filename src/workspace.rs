@@ -268,6 +268,11 @@ impl WorkspaceManager {
             )
             .await?;
         }
+        if !existing {
+            worktree::add(&self.executor, host_user, repo, &dir, credentials).await?;
+        }
+        // Tracking refs are shared with running agents, which can update
+        // them outside the setup lock. Refresh them only as a convenience.
         if !existing || self.reuse {
             let args: &[_] = if standalone {
                 &["fetch", "--all", "--prune"]
@@ -277,18 +282,8 @@ impl WorkspaceManager {
             if let Err(error) =
                 run_git_with_credentials(&self.executor, host_user, repo, args, credentials).await
             {
-                if !existing {
-                    return Err(BotError::Agent {
-                        name: "workspace".into(),
-                        reason: error.to_string(),
-                    });
-                }
-                // Follow-ups must retain local edits even when offline.
                 tracing::warn!(%error, "git fetch failed");
             }
-        }
-        if !existing {
-            worktree::add(&self.executor, host_user, repo, &dir, credentials).await?;
         }
 
         Ok(dir)

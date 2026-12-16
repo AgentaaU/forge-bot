@@ -289,6 +289,125 @@ async fn new_checkout_tracks_changed_default_without_moving_existing_head() {
 }
 
 #[tokio::test]
+async fn locked_tracking_ref_and_stale_origin_head_do_not_block_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let remote = temp.path();
+    let (manager, mut message) = fixture(remote).await;
+    let old = manager.prepare(&message, &[], None, None).await.unwrap();
+    assert_eq!(
+        git(&old, &["rev-parse", "origin/trunk"]).await,
+        git(&old, &["rev-parse", "HEAD"]).await
+    );
+    git(
+        &old,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+    )
+    .await;
+    let lock = common(&old).await.join("refs/remotes/origin/topic.lock");
+    File::create_new(&lock).unwrap();
+
+    git(remote, &["switch", "-c", "main"]).await;
+    commit(remote, "new default").await;
+    git(remote, &["branch", "topic"]).await;
+    git(remote, &["update-server-info"]).await;
+    message.number = Some(4);
+    let new = manager.prepare(&message, &[], None, None).await.unwrap();
+    assert!(lock.exists());
+    assert_eq!(git(&new, &["branch", "--show-current"]).await, "");
+    assert_eq!(
+        git(&new, &["rev-parse", "HEAD"]).await,
+        git(remote, &["rev-parse", "HEAD"]).await
+    );
+}
+
+#[tokio::test]
+async fn broken_remote_head_cannot_reuse_previous_checkout_ref() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, mut message) = fixture(temp.path()).await;
+    let old = manager.prepare(&message, &[], None, None).await.unwrap();
+    assert_eq!(
+        git(&old, &["rev-parse", "refs/forge-bot/checkout"]).await,
+        git(&old, &["rev-parse", "HEAD"]).await
+    );
+    git(temp.path(), &["symbolic-ref", "HEAD", "refs/heads/missing"]).await;
+    message.number = Some(4);
+    let error = manager
+        .prepare(&message, &[], None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("does not advertise HEAD"),
+        "{error}"
+    );
+    assert!(!manager.path_for(&message, None).join(".git").exists());
+}
+
+#[tokio::test]
+async fn failed_fetch_cannot_reuse_previous_checkout_ref() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, mut message) = fixture(temp.path()).await;
+    let old = manager.prepare(&message, &[], None, None).await.unwrap();
+    File::create_new(common(&old).await.join("refs/forge-bot/checkout.lock")).unwrap();
+    commit(temp.path(), "new head").await;
+    git(temp.path(), &["update-server-info"]).await;
+
+    message.number = Some(4);
+    let error = manager
+        .prepare(&message, &[], None, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("git fetch failed"), "{error}");
+    assert!(!manager.path_for(&message, None).join(".git").exists());
+}
+
+#[tokio::test]
+async fn tag_named_head_cannot_substitute_for_missing_remote_head() {
+    let temp = tempfile::tempdir().unwrap();
+    let remote = temp.path();
+    let (manager, mut message) = fixture(remote).await;
+    manager.prepare(&message, &[], None, None).await.unwrap();
+    git(remote, &["push", ".", "refs/heads/trunk:refs/tags/HEAD"]).await;
+    commit(remote, "new trunk").await;
+    git(remote, &["symbolic-ref", "HEAD", "refs/heads/missing"]).await;
+    git(remote, &["update-server-info"]).await;
+
+    message.number = Some(4);
+    assert!(manager.prepare(&message, &[], None, None).await.is_err());
+    assert!(!manager.path_for(&message, None).join(".git").exists());
+}
+
+#[tokio::test]
+async fn empty_remote_gets_unique_unborn_branches_even_after_previous_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, mut message) = fixture(temp.path()).await;
+    manager.prepare(&message, &[], None, None).await.unwrap();
+    git(temp.path(), &["update-ref", "-d", "refs/heads/trunk"]).await;
+    git(temp.path(), &["update-server-info"]).await;
+    let mut branches = HashSet::new();
+    for number in [4, 5] {
+        message.number = Some(number);
+        let dir = manager.prepare(&message, &[], None, None).await.unwrap();
+        let branch = git(&dir, &["symbolic-ref", "HEAD"]).await;
+        assert!(branch.starts_with("refs/heads/forge-bot/"));
+        assert!(branches.insert(branch));
+        assert!(
+            run_git(
+                &Executor::direct(),
+                None,
+                &dir,
+                &["rev-parse", "--verify", "HEAD"]
+            )
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn managed_links_stay_absolute_when_git_prefers_relative_paths() {
     let temp = tempfile::tempdir().unwrap();
     let (manager, mut message) = fixture(temp.path()).await;

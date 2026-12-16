@@ -273,7 +273,10 @@ account prefers relative links. Before reuse, forge-bot checks that the
 registration points back to that checkout.
 
 Each worktree has its own files, index and HEAD. New worktrees start detached
-at the remote default branch, so concurrent issues can commit independently.
+at the remote default commit, so concurrent issues can commit independently.
+Forge-bot fetches that commit into `refs/forge-bot/checkout` under the
+repository setup lock. It refreshes remote-tracking refs separately, so a
+concurrent update to one of those refs cannot prevent checkout.
 Create a branch with `git switch -c <name>` before pushing by branch name.
 Empty repositories start on a unique unborn branch. Branch names, remotes
 and repository configuration are shared within a backing repository. Build
