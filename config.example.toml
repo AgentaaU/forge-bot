@@ -132,7 +132,7 @@ allowed_users = ["admin"]
 allowed_repos = ["org/repo"]
 
 [workspace]
-# Clone the repository before invoking an agent.
+# Prepare a Git checkout before invoking an agent.
 enabled = true
 # `~` expands to the service account's home for a run without a `host_user`.
 # Explicit `[users.*]` runs ignore this and check out directly in the

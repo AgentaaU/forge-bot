@@ -621,7 +621,7 @@ impl PolicyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
-    /// Clone the repository before invoking an agent.
+    /// Prepare a Git checkout before invoking an agent.
     pub enabled: bool,
     /// Checkout root for a run without a `host_user`; an explicit
     /// `[users.*]` run ignores it and checks out directly in its `host_user`'s

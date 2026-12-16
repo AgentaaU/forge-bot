@@ -249,7 +249,7 @@ most important options:
 | `agent_sequence` | Ordered agent names for unqualified mentions and capacity fallback. The first registered name becomes the default; only listed agents are fallback candidates. When omitted, the built-in order starts with `codex`. Explicit `@agent --agent=<name>` still takes priority. |
 | `[forgejo]` | `base_url`, `webhook_secret`, `token`, `bot_username`. |
 | `[policy]` | `allow_all`, `allowed_users`, `allowed_repos`. |
-| `[workspace]` | Whether to clone a checkout, where to keep it, and how long to keep idle checkouts under `root` (`retention_secs`, default seven days). |
+| `[workspace]` | Whether to prepare a checkout, where to keep it, and how long to keep idle checkouts under `root` (`retention_secs`, default seven days). |
 | `[reply]` | `ack` defaults to true. The acknowledgement and fallback notices share a status comment. Tracked calls always publish one final reply at the human root. For untracked runs, `result = true` adds a completion summary (default false). Failures always post a brief notice. Provider diagnostics stay in server logs and run history. |
 | `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
@@ -262,17 +262,41 @@ Configuration is loaded from `FORGE_BOT_CONFIG` (or `--config`), falling back to
 `forge-bot.toml`, falling back to defaults. Environment variables override file
 values.
 
+### Git workspaces
+
+New checkouts use linked Git worktrees. Each agent user gets one bare
+repository per forge and repository URL in `.forge-bot-repo-<hash>.git`
+under the checkout root or host account's home. This keeps Git objects
+separate across users even on a shared account. Existing standalone clones
+stay in place. Managed worktrees use absolute Git links even when the
+account prefers relative links. Before reuse, forge-bot checks that the
+registration points back to that checkout.
+
+Each worktree has its own files, index and HEAD. New worktrees start detached
+at the remote default branch, so concurrent issues can commit independently.
+Create a branch with `git switch -c <name>` before pushing by branch name.
+Empty repositories start on a unique unborn branch. Branch names, remotes
+and repository configuration are shared within a backing repository. Build
+outputs such as `target/` still occupy space in each worktree. With
+`reuse = true`, follow-ups fetch updates and keep local edits and HEAD.
+
 At startup and once a day, forge-bot removes idle Git checkouts
 from `[workspace].root` (`~/.local/state/forge-bot/workspaces` in the
 example config). Cleanup includes checkouts left by older deployments and
 keeps checkouts needed by queued or running jobs, checkouts with registered
-linked worktrees, and checkouts with nested mounts. The idle period is measured
+linked worktrees, and checkouts with nested mounts. Cleanup removes the
+registration of each expired managed worktree and leaves user-created
+worktrees and bare repositories in place. A nested Git checkout protects
+its parent even when it belongs to another repository. The idle period is measured
 from the last workspace or Git directory modification. Expiration deletes
 the local checkout, including any unpushed changes. Set
 `[workspace] retention_secs = 0` to disable cleanup. The scan is confined to
 the configured root. If a checkout is replaced during the move to trash or
 cleanup stops before verification, the checkout stays in
-`.forge-bot-trash` with an `unverified-` prefix for recovery.
+`.forge-bot-trash` with an `unverified-` prefix for recovery. If cleanup
+stops between moving a verified checkout and its registration, the checkout
+stays under `pending-worktree-`. The next sweep or preparation of that
+workspace retries the move after checking the pair and its locks.
 
 ### Agent users
 
@@ -1150,7 +1174,7 @@ The mention is matched case-insensitively and only at a word boundary, so
   environment. They are *not* given an administrator token; grant only the
   scopes needed to comment and push.
 - Workspace Git commands use an environment-backed credential helper. Tokens
-  never enter clone arguments or remote URLs; configured credential-store
+  never enter Git arguments or remote URLs; configured credential-store
   helpers are disabled for these commands, and errors redact token values.
 - `workspace.enabled = false` runs agents in an empty directory and lets them
   access the forge themselves.

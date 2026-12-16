@@ -28,6 +28,8 @@ use crate::executor::{ExecSpec, Executor, Prepared};
 use crate::forge::ForgeMessage;
 use crate::location::ForgeKind;
 
+mod worktree;
+
 const TRASH_DIR: &str = ".forge-bot-trash";
 const UNVERIFIED_PREFIX: &str = "unverified-";
 const VERIFIED_PREFIX: &str = "verified-";
@@ -86,7 +88,7 @@ impl WorkspaceManager {
     /// An explicit `[users.*]` run gets its checkout directly in the
     /// `host_user`'s home. That is the only directory the dropped-privilege
     /// process is guaranteed to own end to end, so no root-owned intermediate
-    /// directory can block `git clone`.
+    /// directory can block Git.
     pub(crate) fn path_for_run(
         &self,
         message: &ForgeMessage,
@@ -94,18 +96,17 @@ impl WorkspaceManager {
         user_id: Option<&str>,
         navigation: Option<(Uuid, u32)>,
     ) -> PathBuf {
-        let (root, scope) = match host_user.and_then(|user| self.executor.account(user)) {
-            Some(account) => {
-                // Shared accounts need separate working trees for each logical user.
-                let scope = user_id.filter(|_| self.shared_hosts.contains(&account.name));
-                (account.home.clone(), scope)
-            }
-            None => (
-                user_id.map_or_else(|| self.root.clone(), |id| self.root.join(id)),
-                None,
-            ),
-        };
+        let root = self.checkout_root(host_user, user_id);
+        let scope =
+            user_id.filter(|_| host_user.is_some_and(|host| self.shared_hosts.contains(host)));
         root.join(scoped_workspace_dir_name(message, scope, navigation))
+    }
+
+    fn checkout_root(&self, host_user: Option<&str>, user_id: Option<&str>) -> PathBuf {
+        match host_user.and_then(|user| self.executor.account(user)) {
+            Some(account) => account.home.clone(),
+            None => user_id.map_or_else(|| self.root.clone(), |id| self.root.join(id)),
+        }
     }
 
     /// Refresh the idle timer before a job stops protecting this checkout.
@@ -177,7 +178,10 @@ impl WorkspaceManager {
         }
         let mounts = read_mounts()?;
         let trash = match WorkspaceTrash::open(&root) {
-            Ok(trash) => Some(trash),
+            Ok(trash) => {
+                worktree::retry_pending(&trash, &root, None, &mounts)?;
+                Some(trash)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
@@ -223,72 +227,69 @@ impl WorkspaceManager {
 
         let clone_url = clean_clone_url(message);
 
-        if !dir.join(".git").exists() {
-            tracing::info!(dir = %dir.display(), repo = %message.repository, "cloning repository");
-            run_git_with_credentials(
-                &self.executor,
-                host_user,
-                dir.parent().unwrap_or(Path::new(".")),
-                &["clone", &clone_url, dir.to_string_lossy().as_ref()],
-                credentials,
-            )
-            .await
-            .map_err(|e| BotError::Agent {
-                name: "workspace".into(),
-                reason: format!("git clone failed: {e}"),
-            })?;
-        } else if self.reuse {
-            run_git_with_credentials(
-                &self.executor,
-                host_user,
-                &dir,
-                &["remote", "set-url", "origin", &clone_url],
-                &[],
-            )
-            .await?;
-            tracing::info!(dir = %dir.display(), "updating existing workspace");
-            // Best effort: a dirty workspace or a detached HEAD must not stop
-            // the job.
-            if let Err(e) = run_git_with_credentials(
-                &self.executor,
-                host_user,
-                &dir,
-                &["fetch", "--all", "--prune"],
-                credentials,
-            )
-            .await
-            {
-                tracing::warn!(error = %e, "git fetch failed");
+        // Preserve existing standalone clones, including their local branches.
+        let standalone = dir.join(".git").is_dir();
+        let backing = self
+            .checkout_root(host_user, user_id)
+            .join(worktree::backing_name(message.forge, user_id, &clone_url));
+        let repo = if standalone {
+            &dir
+        } else {
+            self.executor.create_dir_all(&backing, host_user).await?;
+            &backing
+        };
+        // Serialize initialization, shared config writes and fetches, including
+        // across gateway processes. No lock is held while the agent runs.
+        let lock = worktree::lock(repo).await?;
+        let existing = dir.join(".git").try_exists()?;
+        if !standalone {
+            if existing {
+                worktree::check_backing(&dir, repo)?;
+            } else {
+                if let Ok(root) = open_directory(&self.root)
+                    && let Ok(trash) = WorkspaceTrash::open(&root)
+                {
+                    worktree::retry_pending(&trash, &root, Some((&lock, &dir)), &read_mounts()?)?;
+                }
+                worktree::initialize(&self.executor, host_user, repo).await?;
             }
         }
-
-        // Make sure the agent can create commits.
-        let _ = run_git_with_credentials(
-            &self.executor,
-            host_user,
-            &dir,
-            &["config", "user.name", &self.git_author_name],
-            &[],
-        )
-        .await;
-        let _ = run_git_with_credentials(
-            &self.executor,
-            host_user,
-            &dir,
-            &["config", "user.email", &self.git_author_email],
-            &[],
-        )
-        .await;
-        // Origin always contains a clean URL, including on a failed clone.
-        let clean_url = clean_clone_url(message);
-        let _ = run_git_with_credentials(
-            &self.executor,
-            host_user,
-            &dir,
-            &["remote", "set-url", "origin", &clean_url],
-            &[],
-        )
-        .await;
+        // Setting the URL separately makes an interrupted initialization retryable.
+        for (key, value) in [
+            ("remote.origin.url", &clone_url),
+            ("user.name", &self.git_author_name),
+            ("user.email", &self.git_author_email),
+        ] {
+            run_git(
+                &self.executor,
+                host_user,
+                repo,
+                &["config", "--local", "--replace-all", key, value],
+            )
+            .await?;
+        }
+        if !existing || self.reuse {
+            let args: &[_] = if standalone {
+                &["fetch", "--all", "--prune"]
+            } else {
+                &["fetch", "--prune", "--no-auto-maintenance", "origin"]
+            };
+            if let Err(error) =
+                run_git_with_credentials(&self.executor, host_user, repo, args, credentials).await
+            {
+                if !existing {
+                    return Err(BotError::Agent {
+                        name: "workspace".into(),
+                        reason: error.to_string(),
+                    });
+                }
+                // Follow-ups must retain local edits even when offline.
+                tracing::warn!(%error, "git fetch failed");
+            }
+        }
+        if !existing {
+            worktree::add(&self.executor, host_user, repo, &dir, credentials).await?;
+        }
 
         Ok(dir)
     }
@@ -318,12 +319,12 @@ impl WorkspaceSweep<'_> {
             let child = open_child_directory(dir, OsStr::new(name))?;
             if has_git_marker(&child)? {
                 if checkout {
-                    self.checkout(&child, path, logical)?;
+                    self.checkout(dir, &child, path, logical)?;
                 }
                 return Ok(());
             }
             if gitlab_namespace {
-                self.gitlab_projects(&child, logical)?;
+                self.gitlab_projects(dir, &child, logical)?;
             }
             if user_namespace {
                 self.namespace(&child, logical, false)?;
@@ -332,7 +333,7 @@ impl WorkspaceSweep<'_> {
         })
     }
 
-    fn gitlab_projects(&mut self, dir: &File, logical: &Path) -> io::Result<()> {
+    fn gitlab_projects(&mut self, namespace: &File, dir: &File, logical: &Path) -> io::Result<()> {
         visit_directories(dir, logical, |name, _, logical| {
             if name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 let project = open_child_directory(dir, OsStr::new(name))?;
@@ -344,7 +345,7 @@ impl WorkspaceSweep<'_> {
                         matches!(kind, "issue" | "mr") && is_checkout_suffix(suffix)
                     }) {
                         let checkout = open_child_directory(&project, OsStr::new(name))?;
-                        self.checkout(&checkout, path, logical)?;
+                        self.checkout(namespace, &checkout, path, logical)?;
                     }
                     Ok(())
                 })?;
@@ -353,22 +354,29 @@ impl WorkspaceSweep<'_> {
         })
     }
 
-    fn checkout(&mut self, dir: &File, path: &Path, logical: &Path) -> io::Result<()> {
+    fn checkout(
+        &mut self,
+        namespace: &File,
+        dir: &File,
+        path: &Path,
+        logical: &Path,
+    ) -> io::Result<()> {
         let metadata = dir.metadata()?;
         if self.protected.contains(logical)
             || self.protected_ids.contains(&directory_identity(&metadata))
         {
             return Ok(());
         }
-        let git = match open_child_directory(dir, OsStr::new(".git")) {
-            Ok(git) => git,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(());
+        let (git, registration) = match open_child_directory(dir, OsStr::new(".git")) {
+            Ok(git) => (git, None),
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                let Some(link) = worktree::Registration::open(namespace, dir)? else {
+                    return Ok(());
+                };
+                if has_mount_at_or_below(&link.admin, &self.mounts)? {
+                    return Ok(());
+                }
+                (link.admin.try_clone()?, Some(link))
             }
             Err(error) => return Err(error),
         };
@@ -385,11 +393,24 @@ impl WorkspaceSweep<'_> {
             && !has_registered_worktrees(&git)?
             && !has_mount_at_or_below(dir, &self.mounts)?
         {
+            if let Some(link) = &registration
+                && !link.removable()?
+            {
+                return Ok(());
+            }
+            if has_nested_checkout(dir)? {
+                return Ok(());
+            }
             let trash = match &self.trash {
                 Some(trash) => trash,
                 None => self.trash.insert(WorkspaceTrash::get_or_create(self.root)?),
             };
-            trash.retire(path, dir)?;
+            if let Some(link) = registration {
+                let pending = link.stage(trash, path, dir)?;
+                link.finish(trash, &pending)?;
+            } else {
+                trash.retire(path, dir)?;
+            }
             tracing::info!(dir = %logical.display(), "retired stale workspace");
         }
         Ok(())
@@ -404,6 +425,32 @@ fn has_git_marker(dir: &File) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+// A nested checkout may be registered in an entirely different repository.
+// Inspect only expired candidates, keeping parents pinned and skipping the
+// checkout's own Git metadata. A failed lookup must abort retirement.
+fn has_nested_checkout(dir: &File) -> io::Result<bool> {
+    let mut stack = vec![(dir.try_clone()?, fs::read_dir(directory_path(dir))?)];
+    while let Some((parent, entries)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
+        let entry = entry?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        if name == ".git" {
+            if stack.len() > 1 && !kind.is_symlink() {
+                return Ok(true);
+            }
+        } else if kind.is_dir() {
+            let child = open_child_directory(parent, &name)?;
+            let entries = fs::read_dir(directory_path(&child))?;
+            stack.push((child, entries));
+        }
+    }
+    Ok(false)
 }
 
 fn has_registered_worktrees(git: &File) -> io::Result<bool> {
@@ -449,8 +496,15 @@ impl WorkspaceTrash {
     }
 
     fn retire(&self, source: &Path, inspected: &File) -> io::Result<()> {
-        let id = Uuid::new_v4();
-        let staged_name = self.stage(source, id)?;
+        self.retire_as(
+            source,
+            inspected,
+            &format!("{VERIFIED_PREFIX}{}", Uuid::new_v4()),
+        )
+    }
+
+    fn retire_as(&self, source: &Path, inspected: &File, destination: &str) -> io::Result<()> {
+        let staged_name = self.stage(source, Uuid::new_v4())?;
         // The source name may have been replaced after inspection. The
         // private trash name becomes eligible for purge only after we verify
         // the move against the still-open directory.
@@ -467,7 +521,7 @@ impl WorkspaceTrash {
                 &self.0,
                 staged_name.as_str(),
                 &self.0,
-                format!("{VERIFIED_PREFIX}{id}").as_str(),
+                destination,
                 RenameFlags::NOREPLACE,
             )?;
             Ok(())
@@ -887,7 +941,6 @@ fn redact_git_error(text: &str, credentials: &[(String, String)]) -> String {
     redacted
 }
 
-#[cfg(test)]
 async fn run_git(
     executor: &Executor,
     host_user: Option<&str>,
@@ -899,6 +952,7 @@ async fn run_git(
 
 #[cfg(test)]
 mod tests {
+    mod worktrees;
     use super::*;
 
     fn workspace_manager(config: &WorkspaceConfig) -> WorkspaceManager {
@@ -1638,8 +1692,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(origin.trim(), format!("http://{addr}/Org/My-Repo.git"));
+        let common = run_git(
+            &Executor::direct(),
+            None,
+            &checkout,
+            &["rev-parse", "--git-common-dir"],
+        )
+        .await
+        .unwrap();
         assert!(
-            !std::fs::read_to_string(checkout.join(".git/config"))
+            !std::fs::read_to_string(Path::new(common.trim()).join("config"))
                 .unwrap()
                 .contains("synthetic-token")
         );
