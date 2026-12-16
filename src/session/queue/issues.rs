@@ -1,0 +1,694 @@
+//! Reconstruct work from Forgejo. Events only select what to read again.
+//! A dependency snapshot is an ordinary deduplicated queue delivery.
+use super::*;
+use crate::forge::reference;
+use crate::forge_api::{Issue, Issues};
+use crate::location::ForgeKind;
+
+pub(super) const UPDATE: &str = "issue_dependencies";
+
+impl Dispatcher {
+    fn reader(&self) -> &dyn ForgeApi {
+        self.inner
+            .api_for(Some(&self.identities().default_user().id))
+            .as_ref()
+    }
+
+    pub(super) async fn recover_issues(&self) {
+        let config = &self.inner.config;
+        let mut repos: HashSet<_> = config
+            .policy
+            .allowed_repos
+            .iter()
+            .chain(&config.poller.repositories)
+            .cloned()
+            .collect();
+        for session in self.inner.sessions.list() {
+            if session.key.contains(":forgejo:") {
+                repos.insert(session.repository);
+            }
+        }
+        for repo in repos {
+            self.reconcile_repo(&repo).await;
+        }
+    }
+
+    pub(crate) async fn reconcile_repo(&self, repo: &str) {
+        let Some(scope) = self.inner.issue_message(repo, 1) else {
+            return;
+        };
+        let _guard = self.inner.reconciliation.lock().await;
+        // A crash can separate the close from the resolution comment.
+        // Search the forge for candidates even with no retained sessions.
+        if self
+            .identities()
+            .reviewer_for(&self.identities().default_user().login)
+            .is_some()
+        {
+            match self
+                .reader()
+                .issues_for(&scope, Issues::ClosureBlockers)
+                .await
+            {
+                Ok(issues) => {
+                    for issue in issues.into_iter().filter(|i| i.closed) {
+                        if let Some(message) = self.inner.issue_message(repo, issue.number)
+                            && let Err(error) = self.repair_resolution(&message).await
+                        {
+                            tracing::warn!(%error,repo,number=issue.number,"closure resolution pending");
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%error,repo,"cannot search for closure blockers"),
+            }
+        }
+        let open = match self.reader().issues_for(&scope, Issues::Open).await {
+            Ok(issues) => issues,
+            Err(error) => {
+                tracing::warn!(%error, repo, "cannot list open workflow issues");
+                return;
+            }
+        };
+        for issue in open {
+            if issue.closed {
+                continue;
+            }
+            let [login] = issue.assignees.as_slice() else {
+                continue;
+            };
+            let Some(user) = self.identities().by_login(login) else {
+                continue;
+            };
+            let Some(message) = self.inner.issue_message(repo, issue.number) else {
+                continue;
+            };
+            let result = match user.role {
+                UserRole::Default if self.identities().reviewer_for(login).is_some() => {
+                    match self.reader().conversation(&message).await {
+                        Ok(comments) => {
+                            if let Some(pr) = implementation_pr(&comments, login) {
+                                self.check_merge(&message, pr).await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                UserRole::Planner | UserRole::Orchestrator | UserRole::Navigator => {
+                    self.resume_parent(message, None).await
+                }
+                _ => continue,
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error,repo,number=issue.number,"issue reconciliation pending");
+            }
+        }
+    }
+
+    pub(crate) async fn issue_closed(&self, repo: &str, number: u64) {
+        let Some(message) = self.inner.issue_message(repo, number) else {
+            return;
+        };
+        let _guard = self.inner.reconciliation.lock().await;
+        if let Err(error) = self.wake_dependents(&message).await {
+            tracing::warn!(%error,repo,number,"dependency check pending");
+        }
+        if let Err(error) = self.repair_resolution(&message).await {
+            tracing::warn!(%error,repo,number,"closure resolution pending");
+        }
+    }
+
+    async fn wake_dependents(&self, message: &ForgeMessage) -> Result<()> {
+        let Some(child) = self.reader().issue(message).await? else {
+            return Ok(());
+        };
+        if !child.closed {
+            return Ok(());
+        }
+        let mut parents = Vec::new();
+        for dependent in self
+            .reader()
+            .issues_for(message, Issues::Dependents)
+            .await?
+        {
+            if dependent.closed {
+                continue;
+            }
+            if dependent.assignees.is_empty() {
+                // An unassigned task can depend on a prerequisite outside
+                // the parent's own list. Wake its coordinator, not the task.
+                if let Some(task) = self
+                    .inner
+                    .issue_message(&message.repository, dependent.number)
+                {
+                    parents.extend(self.reader().issues_for(&task, Issues::Dependents).await?);
+                }
+            } else {
+                parents.push(dependent);
+            }
+        }
+        let mut visited = HashSet::new();
+        for parent in parents {
+            if !parent.closed
+                && visited.insert(parent.number)
+                && let Some(target) = self.inner.issue_message(&message.repository, parent.number)
+                && let Err(error) = self.resume_parent(target, Some(child.number)).await
+            {
+                tracing::warn!(%error, parent=parent.number, "could not resume parent");
+            }
+        }
+        Ok(())
+    }
+
+    async fn resume_parent(&self, message: ForgeMessage, changed: Option<u64>) -> Result<()> {
+        let Some(update) = self.inner.parent_update(message, changed).await? else {
+            return Ok(());
+        };
+        if !self.inner.auto.is_seen(&update.key)
+            && let Some((mention, agent)) = self.route(&update.message)?
+        {
+            self.enqueue(update.message, mention, &agent, None, Some(update.key))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn pull_changed(&self, repo: &str, pr: u64) {
+        let Some(message) = self.inner.issue_message(repo, pr) else {
+            return;
+        };
+        let _guard = self.inner.reconciliation.lock().await;
+        if let Err(error) = self.check_merge(&message, pr).await {
+            tracing::warn!(%error,repo,pr,"merge check pending");
+        }
+    }
+
+    async fn check_merge(&self, scope: &ForgeMessage, pr: u64) -> Result<()> {
+        let worker = self.identities().default_user();
+        let Some(reviewer) = self.identities().reviewer_for(&worker.login) else {
+            return Ok(());
+        };
+        if self.policy().is_ignored(&reviewer.login) {
+            return Ok(());
+        }
+        let api = self.inner.api_for(Some(&reviewer.id));
+        let Some((number, author)) = api.approved_merge(scope, pr, &reviewer.login).await? else {
+            return Ok(());
+        };
+        if !worker.login.eq_ignore_ascii_case(&author) {
+            return Ok(());
+        }
+        let Some(message) = self.inner.issue_message(&scope.repository, number) else {
+            return Ok(());
+        };
+        let Some(issue) = api.issue(&message).await? else {
+            return Ok(());
+        };
+        let comments = api.conversation(&message).await?;
+        if implementation_pr(&comments, &author) != Some(pr) {
+            return Ok(());
+        }
+        let notice = ClosureNotice::new(pr, &reviewer.login, &comments);
+        if !issue.closed {
+            if !issue.assigned_to(&author)
+                || !self
+                    .inner
+                    .prerequisites_met(
+                        &message.repository,
+                        &api.issues_for(&message, Issues::Dependencies).await?,
+                    )
+                    .await?
+            {
+                return Ok(());
+            }
+            if let Err(error) = api.close_dispatch(&message, None).await
+                && !api
+                    .issue(&message)
+                    .await
+                    .is_ok_and(|state| state.is_some_and(|issue| issue.closed))
+            {
+                if !notice.outstanding {
+                    api.post_issue_comment(&message, &notice.blocker).await?;
+                }
+                return Err(error);
+            }
+        }
+        // A comment failure must never suppress the next ready tasks, nor
+        // should a graph read failure prevent the resolution from being sent.
+        let wake = self.wake_dependents(&message).await;
+        if notice.outstanding {
+            api.post_issue_comment(&message, &notice.resolution).await?;
+        }
+        wake
+    }
+
+    /// An issue event or search hit is never authority to close anything.
+    /// Only repair the comment on this exact, already closed delivery.
+    async fn repair_resolution(&self, message: &ForgeMessage) -> Result<()> {
+        let worker = self.identities().default_user();
+        let Some(reviewer) = self.identities().reviewer_for(&worker.login) else {
+            return Ok(());
+        };
+        if self.policy().is_ignored(&reviewer.login) {
+            return Ok(());
+        }
+        let api = self.inner.api_for(Some(&reviewer.id));
+        let comments = api.conversation(message).await?;
+        let Some(pr) = implementation_pr(&comments, &worker.login) else {
+            return Ok(());
+        };
+        let notice = ClosureNotice::new(pr, &reviewer.login, &comments);
+        if notice.outstanding
+            && api
+                .approved_merge(message, pr, &reviewer.login)
+                .await?
+                .is_some_and(|(number, author)| {
+                    Some(number) == message.number && worker.login.eq_ignore_ascii_case(&author)
+                })
+            && api.issue(message).await?.is_some_and(|issue| issue.closed)
+        {
+            api.post_issue_comment(message, &notice.resolution).await?;
+        }
+        Ok(())
+    }
+}
+
+struct ClosureNotice {
+    blocker: String,
+    resolution: String,
+    outstanding: bool,
+}
+
+impl ClosureNotice {
+    fn new(pr: u64, reviewer: &str, comments: &[(String, String)]) -> Self {
+        let blocker = format!(
+            "The reviewed head of PR #{pr} merged, but issue closure could not be confirmed. Check reviewer permissions and retry."
+        );
+        let resolution = format!("Closure confirmed after the reviewed merge of PR #{pr}.");
+        let outstanding = comments
+            .iter()
+            .rev()
+            .filter(|(login, _)| login.eq_ignore_ascii_case(reviewer))
+            .find(|(_, body)| body == &blocker || body == &resolution)
+            .is_some_and(|(_, body)| body == &blocker);
+        Self {
+            blocker,
+            resolution,
+            outstanding,
+        }
+    }
+}
+
+fn implementation_pr(comments: &[(String, String)], login: &str) -> Option<u64> {
+    comments
+        .iter()
+        .rev()
+        .filter(|(author, _)| author.eq_ignore_ascii_case(login))
+        .find_map(|(_, body)| reference(body, "Implementation PR: #"))
+}
+
+type Closure = (u64, Option<String>);
+
+fn actionable(
+    closed: &[Closure],
+    prerequisites: &[Closure],
+    ready: &[u64],
+    pending: &[u64],
+    changed: Option<u64>,
+) -> bool {
+    let relevant = closed
+        .iter()
+        .chain(prerequisites)
+        .any(|(n, _)| changed.is_none_or(|id| id == *n));
+    relevant && (!ready.is_empty() || pending.is_empty())
+}
+
+struct ParentUpdate {
+    message: ForgeMessage,
+    instruction: String,
+    key: String,
+    owner: String,
+}
+
+impl Inner {
+    async fn ready_prerequisites(
+        &self,
+        api: &dyn ForgeApi,
+        task: &ForgeMessage,
+    ) -> Result<Option<Vec<Issue>>> {
+        let blockers = api.issues_for(task, Issues::Dependencies).await?;
+        Ok(self
+            .prerequisites_met(&task.repository, &blockers)
+            .await?
+            .then_some(blockers))
+    }
+
+    async fn parent_update(
+        &self,
+        mut message: ForgeMessage,
+        changed: Option<u64>,
+    ) -> Result<Option<ParentUpdate>> {
+        let Some(parent) = self
+            .api_for(Some(&self.identities.default_user().id))
+            .issue(&message)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let [login] = parent.assignees.as_slice() else {
+            return Ok(None);
+        };
+        let Some(owner) = self.identities.by_login(login) else {
+            return Ok(None);
+        };
+        if parent.closed
+            || !matches!(
+                owner.role,
+                UserRole::Orchestrator | UserRole::Planner | UserRole::Navigator
+            )
+            || self.policy.is_ignored(login)
+        {
+            return Ok(None);
+        }
+        let api = self.api_for(Some(&owner.id));
+        let dependencies = api.issues_for(&message, Issues::Dependencies).await?;
+        let mut closed = Vec::new();
+        let mut ready = Vec::new();
+        let mut pending = Vec::new();
+        let mut prerequisites = Vec::new();
+        for child in dependencies {
+            if child.closed {
+                // A failed review holds this branch and final acceptance.
+                // Independent children can still become ready.
+                match self.verified_dependency(&message.repository, &child).await {
+                    Ok(true) => {
+                        closed.push((child.number, child.closed_at));
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, number=child.number, "unverified dependency")
+                    }
+                    Ok(false) => {}
+                }
+            } else if child.assignees.is_empty()
+                && let Some(task) = self.issue_message(&message.repository, child.number)
+            {
+                match self.ready_prerequisites(api.as_ref(), &task).await {
+                    Ok(Some(blockers)) => {
+                        prerequisites.extend(blockers.into_iter().map(|d| (d.number, d.closed_at)));
+                        ready.push(child.number);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, number=child.number, "cannot verify prerequisites")
+                    }
+                    Ok(None) => {}
+                }
+            }
+            pending.push(child.number);
+        }
+        if !actionable(&closed, &prerequisites, &ready, &pending, changed) {
+            return Ok(None);
+        }
+        // Assignment alone is not authorization. Require a visible request
+        // from an allowed participant to this specific coordinator.
+        let comments = api.conversation(&message).await?;
+        let authorized = std::iter::once(&(parent.author, parent.body))
+            .chain(comments.iter())
+            .any(|(author, body)| {
+                message.author.clone_from(author);
+                !author.is_empty()
+                    && !author.eq_ignore_ascii_case(login)
+                    && self
+                        .identities
+                        .recipient(body)
+                        .is_ok_and(|r| r.id == owner.id)
+                    && self
+                        .policy
+                        .authorize_with_agent(
+                            &message,
+                            self.identities
+                                .by_login(author)
+                                .is_some_and(|u| u.is_agent()),
+                        )
+                        .is_ok()
+            });
+        if !authorized {
+            return Ok(None);
+        }
+        closed.sort_unstable();
+        prerequisites.sort_unstable();
+        ready.sort_unstable();
+        pending.sort_unstable();
+        let action = if ready.is_empty() {
+            "accept"
+        } else {
+            "dispatch"
+        };
+        let key = format!(
+            "dependencies:{}:{}:{}:{action}:{closed:?}:{prerequisites:?}:{ready:?}:{pending:?}",
+            message.repository.to_lowercase(),
+            parent.number,
+            owner.id
+        );
+        message.author = AUTO_TRIGGER_AUTHOR.into();
+        message.title = parent.title;
+        let done: Vec<_> = closed.iter().map(|(n, _)| *n).collect();
+        let instruction = format!(
+            "Recheck the original request and current issue links. Closed dependencies {done:?}. Ready and unassigned {ready:?}. Still pending {pending:?}. Keep pending or unverified work blocked. Check existing dispatch comments before assigning work. Do not dispatch twice."
+        );
+        message.body = format!("{} {instruction}", owner.trigger());
+        Ok(Some(ParentUpdate {
+            message,
+            instruction,
+            key,
+            owner: owner.id.clone(),
+        }))
+    }
+
+    /// Regenerate the instruction after a queue hold or restart. Never
+    /// transfer a persisted job's credentials or model to another owner.
+    pub(super) async fn refresh_update(&self, job: &mut Job) -> Result<bool> {
+        let Some(message) = job
+            .message
+            .number
+            .and_then(|n| self.issue_message(&job.message.repository, n))
+        else {
+            return Ok(false);
+        };
+        let Some(update) = self.parent_update(message, None).await? else {
+            return Ok(false);
+        };
+        if job.user_id.as_ref() != Some(&update.owner) {
+            return Ok(false);
+        }
+        job.message = update.message;
+        job.mention.message = update.instruction;
+        if job.auto_key.as_ref() != Some(&update.key) {
+            // Serialize the replacement with admission. A poll may already
+            // have queued this snapshot, in which case its job wins.
+            let _accepted = self.accepted.lock().expect("delivery mutex poisoned");
+            if self.auto.is_seen(&update.key) {
+                return Ok(false);
+            }
+            let old = job.auto_key.replace(update.key.clone());
+            self.sessions.save_job(job)?;
+            self.auto.remember(&update.key)?;
+            if let Some(key) = old {
+                self.auto.forget(&key)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn issue_message(&self, repo: &str, number: u64) -> Option<ForgeMessage> {
+        let mut parts = repo.split('/');
+        for part in [parts.next()?, parts.next()?] {
+            if matches!(part, "" | "." | "..")
+                || !part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_.".contains(c))
+            {
+                return None;
+            }
+        }
+        if parts.next().is_some() || number == 0 {
+            return None;
+        }
+        let base = self
+            .config
+            .forges
+            .forgejo
+            .as_ref()?
+            .web_base()
+            .trim_end_matches('/');
+        let message = ForgeMessage {
+            repository: repo.into(),
+            number: Some(number),
+            location: format!("{base}/{repo}/issues/{number}").parse().ok()?,
+            forge: ForgeKind::Forgejo,
+            author: self.identities.default_user().login.clone(),
+            body: String::new(),
+            event: UPDATE.into(),
+            is_pull_request: false,
+            comment_id: None,
+            review_id: None,
+            linked_issue: None,
+            title: None,
+            reply_target: Default::default(),
+        };
+        self.policy.authorize_with_agent(&message, true).ok()?;
+        Some(message)
+    }
+
+    // A manual or premature close cannot stand in for the required merge.
+    async fn verified_dependency(&self, repo: &str, child: &Issue) -> Result<bool> {
+        let worker = self.identities.default_user();
+        let Some(reviewer) = self.identities.reviewer_for(&worker.login) else {
+            return Ok(true);
+        };
+        // A reassignment does not erase implementation evidence.
+        let Some(message) = self.issue_message(repo, child.number) else {
+            return Ok(false);
+        };
+        let api = self.api_for(Some(&reviewer.id));
+        let Some(pr) = implementation_pr(&api.conversation(&message).await?, &worker.login) else {
+            return Ok(true);
+        };
+        Ok(api
+            .approved_merge(&message, pr, &reviewer.login)
+            .await?
+            .is_some_and(|(number, author)| {
+                number == child.number && worker.login.eq_ignore_ascii_case(&author)
+            }))
+    }
+
+    async fn prerequisites_met(&self, repo: &str, dependencies: &[Issue]) -> Result<bool> {
+        for dependency in dependencies {
+            if !dependency.closed || !self.verified_dependency(repo, dependency).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Check the actual destination just before a queued handoff runs. A
+    /// delayed delivery may now point to a closed or reassigned issue.
+    pub(super) async fn assignment_ready(&self, job: &Job, login: &str) -> Result<bool> {
+        let api = self.api_for(job.user_id.as_deref());
+        let Some(issue) = api.issue(&job.message).await? else {
+            return Ok(true);
+        };
+        if issue.closed {
+            return Ok(false);
+        }
+        if self.requester_role(&job.message) == Some(UserRole::Orchestrator)
+            && !api
+                .issues_for(&job.message, Issues::Dependents)
+                .await?
+                .iter()
+                .any(|parent| !parent.closed && parent.assigned_to(&job.message.author))
+        {
+            return Err(BotError::ForgeApi(
+                "missing coordination parent dependency".into(),
+            ));
+        }
+        if !issue.assigned_to(login)
+            || !self
+                .prerequisites_met(
+                    &job.message.repository,
+                    &api.issues_for(&job.message, Issues::Dependencies).await?,
+                )
+                .await?
+        {
+            return Err(BotError::ForgeApi(
+                "incorrect assignment or incomplete prerequisites".into(),
+            ));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{dispatcher_for, explicit_config};
+    use super::*;
+
+    #[test]
+    fn only_relevant_closures_release_a_wave_or_final_acceptance() {
+        let closed = [(2, Some("2026-12-16T00:00:00Z".into()))];
+        assert!(!actionable(&[], &[], &[3], &[], None));
+        assert!(!actionable(&closed, &[], &[], &[3], Some(2)));
+        assert!(!actionable(&closed, &[], &[3], &[], Some(4)));
+        assert!(actionable(&[], &closed, &[3], &[4], Some(2)));
+        assert!(actionable(&closed, &[], &[], &[], None));
+    }
+
+    #[test]
+    fn only_reviewer_comments_on_the_matching_delivery_settle_a_blocker() {
+        let current = ClosureNotice::new(7, "review", &[]);
+        let other = ClosureNotice::new(8, "review", &[]);
+        let mut comments = vec![("other".into(), current.blocker.clone())];
+        assert!(!ClosureNotice::new(7, "review", &comments).outstanding);
+        comments.extend([
+            ("Review".into(), current.blocker),
+            ("review".into(), other.resolution),
+            ("other".into(), current.resolution.clone()),
+        ]);
+        assert!(ClosureNotice::new(7, "review", &comments).outstanding);
+        comments.push(("review".into(), current.resolution));
+        assert!(!ClosureNotice::new(7, "review", &comments).outstanding);
+    }
+
+    #[test]
+    fn latest_worker_link_is_distinct_from_comments_and_parent_links() {
+        let comments = [
+            ("worker".into(), "Implementation PR: #5".into()),
+            (
+                "WORKER".into(),
+                "Checks passed.\nImplementation PR: #8".into(),
+            ),
+            ("human".into(), "Implementation PR: #9".into()),
+            ("worker".into(), "See parent #12".into()),
+        ];
+        assert_eq!(implementation_pr(&comments, "worker"), Some(8));
+        assert_eq!(implementation_pr(&comments, "unknown"), None);
+        assert_eq!(
+            reference(
+                "Implementation issue: #3\nImplementation issue: #4",
+                "Implementation issue: #"
+            ),
+            None
+        );
+        assert_eq!(
+            reference("Implementation issue: #0", "Implementation issue: #"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn restrict_graph_reads_to_valid_allowed_repository_and_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = explicit_config(dir.path());
+        cfg.forges.forgejo.as_mut().unwrap().base_url = "https://forge.test".into();
+        cfg.policy.allow_all = false;
+        cfg.policy.allowed_repos = vec!["o/r".into()];
+        let dispatcher = dispatcher_for(cfg, dir.path());
+        for repo in [
+            "other/repo",
+            "o/r/other",
+            "o/..",
+            "o/%2f",
+            "o/r?x=1",
+            "o",
+            "/r",
+        ] {
+            assert!(dispatcher.inner.issue_message(repo, 7).is_none(), "{repo}");
+        }
+        assert!(dispatcher.inner.issue_message("o/r", 0).is_none());
+        let target = dispatcher.inner.issue_message("o/r", 7).unwrap();
+        assert_eq!(target.location.as_str(), "https://forge.test/o/r/issues/7");
+        assert!(!target.is_pull_request);
+    }
+}

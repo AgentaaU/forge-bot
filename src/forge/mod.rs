@@ -343,7 +343,11 @@ pub(crate) fn parse_comment_payload(
         issue
             .and_then(|i| i.get("body"))
             .and_then(Value::as_str)
-            .and_then(linked_issue_ref)
+            .and_then(if forge == ForgeKind::Forgejo {
+                forgejo_issue_ref
+            } else {
+                linked_issue_ref
+            })
     } else {
         None
     };
@@ -437,7 +441,11 @@ pub(crate) fn parse_description_payload(
         .map(str::to_owned);
 
     let linked_issue = if is_pull_request {
-        linked_issue_ref(body_text)
+        if forge == ForgeKind::Forgejo {
+            forgejo_issue_ref(body_text)
+        } else {
+            linked_issue_ref(body_text)
+        }
     } else {
         None
     };
@@ -466,6 +474,25 @@ pub(crate) fn parse_description_payload(
         title,
         reply_target: ReplyTarget::Conversation,
     }])
+}
+
+/// Only an explicit standalone line can designate an implementation. A
+/// reference elsewhere in prose (especially a shared parent) cannot close it.
+pub(crate) fn reference(body: &str, prefix: &str) -> Option<u64> {
+    let mut links = body
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(prefix));
+    let number = links.next()?.parse::<u64>().ok()?;
+    (number > 0 && links.next().is_none()).then_some(number)
+}
+
+pub(crate) fn forgejo_issue_ref(body: &str) -> Option<IssueRef> {
+    reference(body, "Implementation issue: #")
+        .map(|number| IssueRef {
+            repository: None,
+            number,
+        })
+        .or_else(|| linked_issue_ref(body))
 }
 
 /// Find the first issue referenced with a closing keyword or `addresses`.

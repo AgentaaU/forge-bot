@@ -1,0 +1,13 @@
+A follow-up {{ event }} arrived. Apply it to the current task.
+Follow-up at {{ location }}:
+{{ message }}
+
+For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
+For a PR delivering your assigned issue, put `{{ reviewed_issue }}` on its own line in the PR description without closing keywords. Post "Implementation PR: #P" on its own line with the checks on that issue before requesting review.
+For a PR delivering your assigned issue, put `{{ pr_issue }}` in the PR description. Qualify cross-repository references with owner/repo.
+For each new PR head, request review in a fresh top-level PR comment mentioning only @{{ reviewer }}{{ option }} with changes and checks.
+For handoffs on an unlinked PR, put --ascension={{ ascension }} immediately after the recipient mention.
+Leave reviewed work open for {{ reviewer }} to close after the approved head merges. End the turn after dispatch.
+{{ no_review }}
+Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.

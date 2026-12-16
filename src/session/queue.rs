@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::agent::capacity::is_capacity_limited;
@@ -37,24 +37,13 @@ use crate::session::status::{self, ThreadStatus};
 use crate::session::{Job, SessionStore, UserAgentSettings};
 use crate::workspace::WorkspaceManager;
 
-pub mod calls;
+mod issues;
 pub mod navigator;
 mod pressure;
-use navigator::{Navigation, NavigationRequest};
-
-/// Preserve the authorization decision for real comments, even when a
-/// configured agent's login matches the synthetic automatic-event author.
-struct MentionDelivery {
-    key: String,
-    author_is_agent: bool,
-}
+use navigator::Navigation;
 
 /// Routes jobs from webhooks to agents.
 pub struct Dispatcher {
-    pub(crate) auto: AutoTrigger,
-    // Background tasks retain Inner. Only the dispatcher owns this receiver,
-    // so dropping the last dispatcher cancels timers on the old call records.
-    _lifetime: watch::Receiver<()>,
     inner: Arc<Inner>,
 }
 
@@ -73,6 +62,7 @@ struct Recheck {
 }
 
 struct Inner {
+    auto: AutoTrigger,
     config: Arc<Config>,
     agents: Arc<AgentRegistry>,
     sessions: Arc<SessionStore>,
@@ -102,8 +92,7 @@ struct Inner {
     /// Active adapter choices, initialized from explicitly saved defaults.
     user_agents: Mutex<HashMap<String, String>>,
     tx: mpsc::Sender<Job>,
-    dispatcher: watch::Sender<()>,
-    merge_check: tokio::sync::Notify,
+    reconciliation: tokio::sync::Mutex<()>,
     pressure: pressure::Gate,
     admissions: Mutex<Admissions>,
     /// Conversation key -> agent currently running for it, so a follow-up can
@@ -189,6 +178,17 @@ impl Drop for RunningGuard<'_> {
     }
 }
 
+impl Job {
+    fn is_assignment(&self) -> bool {
+        !self.message.is_pull_request
+            && self.message.reply_target == crate::forge::ReplyTarget::Conversation
+            && self
+                .auto_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("handoff:"))
+    }
+}
+
 impl Dispatcher {
     /// Create the dispatcher and start its worker pool.
     pub fn new(
@@ -262,8 +262,8 @@ impl Dispatcher {
                 .is_some_and(|user| user.role.is_agent())
                 && agents.get(agent).is_ok()
         });
-        let (dispatcher, lifetime) = watch::channel(());
         let inner = Arc::new(Inner {
+            auto: AutoTrigger::new(&config),
             workspaces: WorkspaceManager::new(&config.workspace, executor.clone())
                 .with_users(&identities),
             workspace_cleanup: tokio::sync::Mutex::new(()),
@@ -282,8 +282,7 @@ impl Dispatcher {
             accepted: Mutex::new(RecentComments::new(1024)),
             user_agents: Mutex::new(user_agents),
             tx,
-            dispatcher,
-            merge_check: Default::default(),
+            reconciliation: Default::default(),
             pressure: pressure::Gate::new(sampler),
             admissions: Mutex::default(),
             running: Mutex::new(HashMap::new()),
@@ -292,13 +291,11 @@ impl Dispatcher {
             waiting_jobs: AtomicUsize::new(0),
         });
 
-        let auto = AutoTrigger::new(&config);
         // Start the consumer before feeding persisted jobs. Recovery can exceed
         // the bounded channel capacity, so await space instead of dropping jobs.
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         tokio::spawn(scheduler_loop(inner.clone(), rx, done_tx, done_rx));
         if config.session.recover {
-            let finalizations = inner.recover_calls()?;
             match inner.sessions.recover_jobs(|job| {
                 inner
                     .user_for(job.user_id.as_deref())
@@ -322,7 +319,7 @@ impl Dispatcher {
                             }
                             admissions.order.entry(key).or_default().push_back(job.id);
                             if let Some(key) = &job.auto_key {
-                                auto.remember(key)?;
+                                inner.auto.remember(key)?;
                             } else if !is_auto_trigger(&job.message) {
                                 accepted.insert(&delivery_key(&job.message));
                             }
@@ -345,19 +342,7 @@ impl Dispatcher {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "failed to load pending jobs"),
             }
-            inner.restore_waits()?;
-            for id in finalizations {
-                inner.retry_finalization(id, Duration::ZERO);
-            }
         }
-
-        let monitor = inner.clone();
-        tokio::spawn(async move {
-            loop {
-                monitor.check_merges(None).await;
-                monitor.merge_check.notified().await;
-            }
-        });
         // Thread status is rebuilt from the persisted sessions, so an
         // always-on process would otherwise accumulate one record per thread
         // forever and eventually run out of memory (issue #119). Drop the
@@ -373,18 +358,23 @@ impl Dispatcher {
             tokio::spawn(workspace_eviction_loop(inner.clone()));
         }
 
-        Ok(Arc::new(Self {
-            inner,
-            auto,
-            _lifetime: lifetime,
-        }))
+        let dispatcher = Arc::new(Self { inner });
+        if config.session.recover {
+            let recovery = dispatcher.clone();
+            tokio::spawn(async move { recovery.recover_issues().await });
+        }
+        Ok(dispatcher)
+    }
+
+    pub(crate) fn auto(&self) -> &AutoTrigger {
+        &self.inner.auto
     }
 
     /// Authorize and enqueue a delivery. A recently accepted duplicate returns `None`.
     pub async fn submit(
         &self,
         message: ForgeMessage,
-        mut mention: Mention,
+        mention: Mention,
         agent_name: &str,
     ) -> Result<Option<Uuid>> {
         let author = (message.forge == crate::location::ForgeKind::Forgejo)
@@ -405,37 +395,15 @@ impl Dispatcher {
         self.inner
             .policy
             .authorize_with_agent(&message, author_is_agent)?;
-        if let Some(text) = mention.message.strip_prefix("return ")
-            && (author_is_agent
-                || text
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|s| Uuid::parse_str(s).is_ok()))
-        {
-            if !author_is_agent {
-                return Ok(None);
+        let key = delivery_key(&message);
+        let durable = (message.forge == crate::location::ForgeKind::Forgejo).then(|| {
+            if author_is_agent {
+                format!("handoff:{key}")
+            } else {
+                format!("delivery:{key}")
             }
-            match self.explicit_return(&message, text)? {
-                calls::ReturnRoute::Ignored => return Ok(None),
-                calls::ReturnRoute::Finalize(id) => {
-                    self.inner.finalize_call(id).await;
-                    return Ok(Some(id));
-                }
-                calls::ReturnRoute::Queued(id) => return Ok(Some(id)),
-                calls::ReturnRoute::Reconcile(sequence) => {
-                    mention.message = format!("resume {sequence} {text}");
-                    mention.agent = None;
-                    mention.model = None;
-                    mention.effort = None;
-                    mention.ascension = None;
-                }
-            }
-        }
-        let delivery = MentionDelivery {
-            key: delivery_key(&message),
-            author_is_agent,
-        };
-        self.enqueue(message, mention, agent_name, Some(delivery), None)
+        });
+        self.enqueue(message, mention, agent_name, Some(key), durable)
             .await
     }
 
@@ -466,7 +434,7 @@ impl Dispatcher {
         message: ForgeMessage,
         mention: Mention,
         agent_name: &str,
-        delivery: Option<MentionDelivery>,
+        delivery: Option<String>,
         auto_key: Option<String>,
     ) -> Result<Option<Uuid>> {
         let user = self.inner.recipient_for(&message);
@@ -497,7 +465,6 @@ impl Dispatcher {
             .unwrap_or_else(|| self.inner.agents.default_name());
         let mut id = Uuid::new_v4();
         let mut navigator = None;
-        let mut call = None;
         if user.role == UserRole::Navigator
             && let Some(delivery) = &delivery
         {
@@ -507,7 +474,7 @@ impl Dispatcher {
             if let Some(range) = crate::mention::find_user_mention(&message.body, &user.login) {
                 parse_options(&message.body, range, Some(&mut bounds));
             }
-            id = Navigation::sequence_id(&user.id, &delivery.key);
+            id = Navigation::sequence_id(&user.id, delivery);
             if !bounds.valid() {
                 if self.inner.sessions.reject_navigation(id)? {
                     let error = "Invalid Navigator bounds. Supply each of --min_round and --max_round at most once, as positive integers up to 4294967295, with minimum <= maximum.";
@@ -515,39 +482,9 @@ impl Dispatcher {
                 }
                 return Ok(None);
             }
-            navigator = Some(match NavigationRequest::parse(&mention.message) {
-                NavigationRequest::Research => {
-                    Box::new(Navigation::new(id, message.clone(), bounds))
-                }
-                NavigationRequest::InvalidResume => return Ok(None),
-                NavigationRequest::Resume(sequence) => {
-                    let Some(original) = self.inner.sessions.navigation_job(sequence)? else {
-                        return Ok(None);
-                    };
-                    call = original.call.clone();
-                    if delivery.author_is_agent
-                        && self.inner.tracked_handoff(&user.id, sequence)?
-                        && !self.inner.sessions.awaiting_navigation_evidence(sequence)?
-                    {
-                        // Only reopen reporting after a committed pending update.
-                        // Navigation::resume still verifies the reporter and thread.
-                        return Ok(None);
-                    }
-                    let Some(nav) = Navigation::resume(
-                        original,
-                        &user.id,
-                        &message,
-                        delivery.author_is_agent,
-                        id,
-                    ) else {
-                        return Ok(None);
-                    };
-                    nav
-                }
-            });
+            navigator = Some(Box::new(Navigation::new(id, message.clone(), bounds)));
         }
         let mut job = Job {
-            call,
             navigator,
             auto_key,
             recovered_effort: None,
@@ -568,12 +505,6 @@ impl Dispatcher {
             waiting,
         };
 
-        if let Some(delivery) = &delivery
-            && !self.attach_call(&mut job, delivery)?
-        {
-            return Ok(None);
-        }
-
         // Resolve and validate under the selection lock before saving a choice:
         // typos must not replace a working conversation preference.
         let permit = self
@@ -586,7 +517,7 @@ impl Dispatcher {
         let saved = {
             let _cleanup = self.inner.workspace_cleanup.lock().await;
             let mut accepted = self.inner.accepted.lock().expect("delivery mutex poisoned");
-            if delivery.as_ref().is_some_and(|d| accepted.contains(&d.key))
+            if delivery.as_ref().is_some_and(|d| accepted.contains(d))
                 || (job.navigator.is_some() && self.inner.sessions.navigation_exists(id)?)
             {
                 return Ok(None);
@@ -596,16 +527,10 @@ impl Dispatcher {
             if job
                 .auto_key
                 .as_ref()
-                .is_some_and(|key| self.auto.is_seen(key))
+                .is_some_and(|key| self.inner.auto.is_seen(key))
             {
                 return Ok(None);
             }
-            // Lock calls before admissions, just as the return path does.
-            // Reserve ownership before acknowledging the first request. A
-            // different account can run on the same issue during that POST.
-            let mut calls = job
-                .needs_call_reservation()
-                .then(|| self.inner.sessions.calls.lock().unwrap());
             let mut admissions = self.inner.admissions.lock().unwrap();
             // Recovery sorts by this timestamp, so stamp under the same lock.
             job.created_at = Utc::now();
@@ -617,14 +542,9 @@ impl Dispatcher {
                         .get(name)
                         .map(|agent| agent.supports_effort())
                 },
-                |key| self.auto.remember(key).map(|_| ()),
+                |key| self.inner.auto.remember(key).map(|_| ()),
             );
             if saved.is_ok() {
-                if let Some(calls) = calls.as_mut()
-                    && let Err(error) = calls.register(&job)
-                {
-                    tracing::warn!(%error,"call registration will retry from the durable job");
-                }
                 // Replace a held checkpoint at durable acceptance, before the
                 // forge acknowledgement can block. Its queue slot transfers
                 // to this update even if the recovery producer is still busy.
@@ -640,7 +560,7 @@ impl Dispatcher {
                 }
                 admissions.order.entry(key).or_default().push_back(job.id);
                 if let Some(delivery) = delivery {
-                    accepted.insert(&delivery.key);
+                    accepted.insert(&delivery);
                 }
             }
             saved
@@ -1678,7 +1598,7 @@ impl Inner {
     /// queue the job. An adapter with no live process
     /// returns `None`, keeping the existing "queue the next turn" behaviour.
     async fn try_merge_follow_up(&self, job: &Job) -> bool {
-        if job.navigator.is_some() || job.needs_call_reservation() {
+        if job.navigator.is_some() || job.message.event == issues::UPDATE || job.is_assignment() {
             return false;
         }
         // Steering an existing turn cannot change its launch settings.
@@ -1703,13 +1623,6 @@ impl Inner {
             return false;
         };
 
-        if context
-            .call
-            .as_ref()
-            .is_some_and(calls::Call::requires_own_turn)
-        {
-            return false;
-        }
         // A linked PR in another repository has the same conversation key as
         // its issue, but it needs its own checkout and repository environment.
         // Steering would silently run it in the issue's workspace, so queue it
@@ -1720,7 +1633,10 @@ impl Inner {
             job.user_id.as_deref(),
             None,
         );
-        if context.repository != job.message.repository || context.workspace != workspace {
+        if context.dependency_update
+            || context.repository != job.message.repository
+            || context.workspace != workspace
+        {
             return false;
         }
 
@@ -1812,15 +1728,7 @@ impl Inner {
         }
     }
 
-    async fn handle(self: &Arc<Self>, job: Job) {
-        match self.register_call(&job) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                tracing::error!(%error,"could not register call, job retained for recovery");
-                return;
-            }
-        }
+    async fn handle(self: &Arc<Self>, mut job: Job) {
         let key = job.session_key();
         let user_id = job.user_id.clone();
 
@@ -1842,28 +1750,45 @@ impl Inner {
             }
         };
 
-        if user.role == UserRole::Navigator
-            && let Some(nav) = &job.navigator
-            && let Some(sequence) = nav.callback_sequence(&job.mention.message)
-        {
-            match self.prepare_callback(&job, &user.login, sequence).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    if self.claim_outcome(&job)
-                        && let Err(error) = self.sessions.archive_navigation(nav.id)
-                    {
-                        tracing::warn!(%error, %sequence, "could not archive obsolete Navigator callback");
-                    }
-                    return;
+        if job.message.event == issues::UPDATE {
+            let current = self.refresh_update(&mut job).await;
+            if !matches!(current, Ok(true)) {
+                if let Err(error) = current {
+                    tracing::warn!(%error, job=%job.id, "cannot refresh dependency update");
                 }
-                Err(error) => {
-                    self.claim_outcome(&job);
-                    tracing::warn!(%error, %sequence, "Navigator callback pending recovery");
+                if self.claim_outcome(&job) {
+                    if let Err(error) = self.sessions.remove_job(job.id) {
+                        tracing::warn!(%error, "could not remove obsolete update");
+                    } else if let Some(key) = &job.auto_key
+                        && let Err(error) = self.auto.forget(key)
+                    {
+                        tracing::warn!(%error, "could not release obsolete update receipt");
+                    }
+                }
+                return;
+            }
+        }
+        if job.is_assignment() && job.navigator.is_none() && user.role != UserRole::Reviewer {
+            match self.assignment_ready(&job, &user.login).await {
+                Ok(true) => {}
+                result => {
+                    if self.claim_outcome(&job) {
+                        if let Err(error) = result {
+                            tracing::warn!(%error, job=%job.id, "assignment blocked");
+                            self.reply(
+                                &job.message,
+                                "Cannot verify assignment or dependencies. Check permissions and parent links, assign the ready issue and dispatch again.",
+                                user_id.as_deref(),
+                            ).await;
+                        }
+                        if let Err(error) = self.sessions.remove_job(job.id) {
+                            tracing::warn!(%error,"could not remove obsolete delivery");
+                        }
+                    }
                     return;
                 }
             }
         }
-
         if let Some(nav) = &job.navigator
             && (user.role != UserRole::Navigator || !nav.active())
         {
@@ -1996,9 +1921,8 @@ impl Inner {
             } else {
                 None
             };
-        let requester_role = self.requester_role(&job.message);
         let mut context = AgentContext {
-            call: job.call.as_deref().cloned(),
+            dependency_update: job.message.event == issues::UPDATE,
             explicit_model: false,
             explicit_effort: false,
             ascension: job.mention.ascension.unwrap_or_default(),
@@ -2008,13 +1932,6 @@ impl Inner {
             requester: job.message.author.clone(),
             automatic_event: is_auto_trigger(&job.message),
             issue_number: job.message.number,
-            non_closing_issue: !job.message.is_pull_request
-                && self
-                    .sessions
-                    .calls
-                    .lock()
-                    .unwrap()
-                    .requires_non_closing_link(&job, requester_role),
             is_pull_request: job.message.is_pull_request,
             linked_issue: job.message.linked_issue.clone(),
             title: job.message.title.clone(),
@@ -2039,7 +1956,7 @@ impl Inner {
             navigator: job.navigator.as_deref().map(Navigation::context),
             orchestrator_target: (user.role == crate::config::UserRole::Orchestrator)
                 .then(|| self.identities.default_user().login.clone()),
-            requester_role,
+            requester_role: self.requester_role(&job.message),
             humans: self
                 .identities
                 .humans()
@@ -2535,20 +2452,7 @@ impl Inner {
             self.finish_navigation(job, agent, outcome).await;
             return;
         }
-        if let Some(error) = self.root_report_error(job, outcome) {
-            // There is no caller to surface a malformed final item. Preserve
-            // the raw output for diagnosis but never post it to the forge.
-            let mut failed = outcome.clone();
-            failed.success = false;
-            self.persist_outcome(key, job, agent, &failed);
-            self.reply(&job.message, error, job.user_id.as_deref())
-                .await;
-            return;
-        }
         self.persist_outcome(key, job, agent, outcome);
-        if let Some(call) = &job.call {
-            self.finalize_call(call.id).await;
-        }
 
         if let Some(failure) = outcome.follow_up_failure {
             let notice = match failure {
@@ -2575,12 +2479,11 @@ impl Inner {
             }
         }
 
-        // Tracked calls use the return protocol above. Untracked successes
-        // get an optional summary. A failed agent may have missed the task and
-        // cannot reply, so failures are always surfaced; otherwise the thread
-        // would go silent. This mirrors `finish_no_agent`, which is likewise
-        // posted unconditionally.
-        if outcome.success && (!self.config.reply.result || job.call.is_some()) {
+        // Forgejo agents publish results directly, including inline replies.
+        if outcome.success
+            && (!self.config.reply.result
+                || job.message.forge == crate::location::ForgeKind::Forgejo)
+        {
             return;
         }
 
@@ -2689,12 +2592,6 @@ impl Inner {
             && let Some(workspace) = self.job_workspace(job)
         {
             self.workspaces.record_use(&workspace);
-        }
-        if job.navigator.is_none()
-            && let Err(error) = self.checkpoint_call(job, outcome)
-        {
-            tracing::error!(%error,"could not checkpoint call, job retained for recovery");
-            return;
         }
         if job.navigator.is_none()
             && let Err(error) = self.sessions.remove_job(job.id)
@@ -2960,6 +2857,7 @@ fn auto_trigger_origin(message: &ForgeMessage) -> Option<&'static str> {
     Some(match message.event.as_str() {
         "action_run_failure" => "a failed CI run",
         "merge_conflict" => "a merge conflict",
+        issues::UPDATE => "a dependency change",
         _ => "an automatic forge event",
     })
 }
@@ -2970,7 +2868,12 @@ fn merged_notice(job: &Job, notice: &str) -> String {
     match auto_trigger_origin(&job.message) {
         Some(origin) => format!("{notice} Triggered by {origin}."),
         None if !job.message.author.is_empty() => {
-            format!("{notice} Follow-up from @{}.", job.message.author)
+            let prefix = if job.message.forge == crate::location::ForgeKind::Forgejo {
+                ""
+            } else {
+                "@"
+            };
+            format!("{notice} Follow-up from {prefix}{}.", job.message.author)
         }
         None => notice.to_owned(),
     }
@@ -3087,7 +2990,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher = dispatcher_for(test_config(dir.path()), dir.path());
         let job = Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3163,8 +3065,6 @@ mod tests {
         }
     }
 
-    // Exercise plain adapter output and optional reply settings outside
-    // the structured issue completion protocol.
     fn untracked_pr() -> ForgeMessage {
         ForgeMessage {
             is_pull_request: true,
@@ -3447,7 +3347,6 @@ mod tests {
         // earlier human mention with `--agent=custom` would have.
         let user = dispatcher.inner.recipient_for(&auto);
         let job = Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3478,7 +3377,6 @@ mod tests {
         removed.number = Some(2);
         let user = dispatcher.inner.recipient_for(&removed);
         let job = Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3581,7 +3479,10 @@ mod tests {
 
         dispatcher
             .submit(
-                untracked_pr(),
+                ForgeMessage {
+                    forge: ForgeKind::GitHub,
+                    ..untracked_pr()
+                },
                 Mention {
                     ascension: None,
                     model: None,
@@ -3708,10 +3609,7 @@ mod tests {
             "custom".into(),
             crate::config::AgentConfig {
                 command: Some("sh".into()),
-                args: Some(vec![
-                    "-c".into(),
-                    r#"cat >/dev/null; echo '{"status":"complete","summary":"verified"}'"#.into(),
-                ]),
+                args: Some(vec!["-c".into(), r#"cat >/dev/null; echo verified"#.into()]),
                 ..Default::default()
             },
         );
@@ -3828,7 +3726,6 @@ mod tests {
     #[test]
     fn permission_failure_is_user_facing() {
         let job = Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -4232,7 +4129,6 @@ mod tests {
         assert_eq!(steering.runs(), 1);
 
         let mut settings_job = Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -4338,7 +4234,7 @@ mod tests {
         let comments = api.comments();
         assert!(
             comments.iter().any(|(_, body)| body
-                == "forge-bot: 📎 Merged into the current run. Follow-up from @other-bot."),
+                == "forge-bot: 📎 Merged into the current run. Follow-up from other-bot."),
             "the thread should show the merge notice and its author: {comments:?}"
         );
     }
@@ -4477,7 +4373,7 @@ mod tests {
             );
             assert!(dispatcher.inner.sessions.pending_jobs().unwrap().is_empty());
             assert!(dispatcher.sessions().is_empty());
-            assert!(!dispatcher.auto.is_seen("ci:o/r:88:1"));
+            assert!(!dispatcher.auto().is_seen("ci:o/r:88:1"));
         };
         check(&dispatcher);
         let agent = dispatcher.auto_trigger_agent(&event);
@@ -4575,7 +4471,7 @@ mod tests {
                     .is_err()
             );
             assert!(sessions.pending_jobs().unwrap().is_empty());
-            assert!(!dispatcher.auto.is_seen("initial"));
+            assert!(!dispatcher.auto().is_seen("initial"));
             std::fs::remove_dir(&blocked).unwrap();
             dispatcher
                 .submit_auto(first, mention, "steering", "trusted", "initial".into())
@@ -4622,7 +4518,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(sessions.pending_jobs().unwrap().len(), 1);
-        assert!(!dispatcher.auto.is_seen("event"));
+        assert!(!dispatcher.auto().is_seen("event"));
         std::fs::remove_dir(&blocked).unwrap();
         dispatcher
             .submit_auto(auto, resolve, "steering", "trusted", "event".into())
@@ -4668,7 +4564,6 @@ mod tests {
     #[test]
     fn merged_notice_names_the_trigger() {
         let auto_job = |event: &str| Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -4721,7 +4616,7 @@ mod tests {
         human.message.author = "shylock".into();
         assert_eq!(
             merged_notice(&human, notice),
-            "📎 Merged into the current run. Follow-up from @shylock."
+            "📎 Merged into the current run. Follow-up from shylock."
         );
     }
 
@@ -4751,7 +4646,6 @@ mod tests {
         .unwrap();
 
         let job = Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -5431,7 +5325,6 @@ mod tests {
                 }
                 for (number, agent) in [(1, "secondary"), (2, "primary")] {
                     let pending = Job {
-                        call: None,
                         navigator: None,
                         auto_key: None,
                         recovered_effort: None,
@@ -5536,7 +5429,6 @@ mod tests {
         // the shape produced before effort inheritance had a source marker.
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let seed = Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -6272,7 +6164,6 @@ mod tests {
                 .set_user_settings("default", UserAgentSettings::default())
                 .unwrap();
             let pending = Job {
-                call: None,
                 navigator: None,
                 auto_key: None,
                 recovered_effort: None,
@@ -7034,16 +6925,7 @@ mod tests {
             let session = sessions.get(&key).unwrap();
             assert_eq!(session.runs.len(), 1);
             let run = &session.runs[0];
-            // Neither final answer is a valid call result. Surface the
-            // blocker once without interpreting the agent's retry request.
-            assert_eq!(run.success, Some(false));
-            assert_eq!(
-                api.comments()
-                    .iter()
-                    .filter(|body| body.contains(calls::INVALID_REPORT))
-                    .count(),
-                1
-            );
+            assert_eq!(run.success, Some(true));
             let pending = sessions.pending_jobs().unwrap();
             let marker = r#"{"defer":"host_load"}"#;
             let expected = if mode == "hold_last" {
@@ -8112,12 +7994,11 @@ mod tests {
     /// token lets a test hold several runs open and observe their overlap.
     const GATE_AGENT: &str = r#"
 prompt=$(cat)
-case "$prompt" in *"Return from "*) echo '{"status":"complete","summary":"acknowledged"}'; exit;; esac
 token=$(printf '%s' "$prompt" | grep -o 'TOKEN_[A-Z]' | head -n1)
 echo "start:$token" >> "$AGENT_LOG"
 while [ ! -e "$AGENT_RELEASE/$token" ]; do sleep 0.02; done
 echo "end:$token" >> "$AGENT_LOG"
-echo '{"status":"complete","summary":"finished"}'
+echo finished
 "#;
 
     fn gated_config(
@@ -8233,9 +8114,14 @@ echo '{"status":"complete","summary":"finished"}'
     }
 
     async fn submit_token(dispatcher: &Dispatcher, repo: &str, number: u64, token: &str) {
+        let mut message = message_at(repo, number);
+        if dispatcher.inner.config.reply.result {
+            // Exercise queue-owned success replies on a forge that uses them.
+            message.forge = ForgeKind::GitHub;
+        }
         dispatcher
             .submit(
-                message_at(repo, number),
+                message,
                 Mention {
                     ascension: None,
                     model: None,
@@ -9372,7 +9258,6 @@ echo '{"status":"complete","summary":"finished"}'
 
         for (number, token) in [(1, "TOKEN_A"), (2, "TOKEN_B"), (3, "TOKEN_C")] {
             let job = Job {
-                call: None,
                 navigator: None,
                 auto_key: Some(format!("ci:o/r:88:{number}")),
                 recovered_effort: None,
@@ -9408,7 +9293,7 @@ echo '{"status":"complete","summary":"finished"}'
         wait_for_log(&log, "start:TOKEN_A").await;
         // A crash after saving the job but before checkpointing dedupe state
         // must not allow a second delivery to start the same work.
-        assert!(dispatcher.auto.is_seen("ci:o/r:88:1"));
+        assert!(dispatcher.auto().is_seen("ci:o/r:88:1"));
         assert!(AutoTrigger::new(&config).is_seen("ci:o/r:88:1"));
         assert_eq!(
             dispatcher.capacity(),
@@ -9482,7 +9367,7 @@ echo '{"status":"complete","summary":"finished"}'
         }
 
         async fn reply(&self, _message: &ForgeMessage, body: &str) -> crate::error::Result<()> {
-            if body.contains(":final -->") {
+            if body.contains("✅ finished") {
                 self.reached.notify_one();
                 self.release.notified().await;
             }
@@ -9527,7 +9412,7 @@ echo '{"status":"complete","summary":"finished"}'
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|body| body.contains(":final -->"))
+                .any(|body| body.contains("✅ finished"))
             {
                 break;
             }
@@ -9962,7 +9847,6 @@ echo '{"status":"complete","summary":"finished"}'
         // restart with a job still in flight would.
         for (index, token) in ["TOKEN_A", "TOKEN_B"].into_iter().enumerate() {
             let mut job = Job {
-                call: None,
                 navigator: None,
                 auto_key: None,
                 recovered_effort: None,
@@ -10133,7 +10017,6 @@ echo '{"status":"complete","summary":"finished"}'
         };
         sessions
             .save_job(&Job {
-                call: None,
                 id: Uuid::new_v4(),
                 message: pull_request,
                 mention: Mention {

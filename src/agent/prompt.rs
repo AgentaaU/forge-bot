@@ -30,76 +30,15 @@ fn review_author(context: &AgentContext) -> Option<&str> {
 
 // Choose one complete file. The macros expand only file paths at compile time.
 fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
-    if let Some(nav) = &context.navigator {
-        return if nav.resume.is_some() {
-            template!("navigator-resume")
-        } else {
-            template!("navigator")
-        };
+    if context.navigator.is_some() {
+        return template!("navigator");
     }
-
-    // A follow-up steers the current turn. It must not replay an earlier return
-    // or change the reply route to the follow-up author.
-    if let Some(call) = &context.call {
-        macro_rules! tracked {
-            ($role:literal, $file:expr) => {
-                if call.caller.is_some() {
-                    template!(concat!($role, "/delegated/", $file))
-                } else {
-                    template!(concat!($role, "/root/", $file))
-                }
-            };
-        }
-        macro_rules! phase {
-            ($role:literal, $suffix:literal) => {
-                if follow_up {
-                    tracked!($role, concat!("follow-up", $suffix))
-                } else if call.returned.is_some() {
-                    tracked!($role, concat!("return", $suffix))
-                } else {
-                    tracked!($role, concat!("initial", $suffix))
-                }
-            };
-        }
-        if context.orchestrator_target.is_some() {
-            return phase!("orchestrator", "");
-        }
-        if context.planner_target.is_some() {
-            return phase!("planner", "");
-        }
-        if context.is_reviewer {
-            return if context.is_issue() {
-                phase!("reviewer", "-issue")
-            } else {
-                phase!("reviewer", "-pr")
-            };
-        }
-        if !follow_up && call.returned.is_some() {
-            return if call.approved_head().is_some() {
-                tracked!("default", "return-approved")
-            } else if call.has_review_findings() {
-                tracked!("default", "return-findings")
-            } else {
-                tracked!("default", "return")
-            };
-        }
-        macro_rules! worker {
-            ($suffix:literal) => {
-                if follow_up {
-                    tracked!("default", concat!("follow-up-", $suffix))
-                } else {
-                    tracked!("default", concat!("initial-", $suffix))
-                }
-            };
-        }
-        return match context.requester_role {
-            Some(UserRole::Planner) => worker!("planner"),
-            Some(UserRole::Navigator) => worker!("navigator"),
-            Some(UserRole::Orchestrator) => worker!("orchestrator"),
-            _ => worker!("direct"),
-        };
+    if context.dependency_update && context.planner_target.is_some() {
+        return template!("forgejo/resume-planner");
     }
-
+    if context.dependency_update && context.orchestrator_target.is_none() {
+        return template!("navigator-resume");
+    }
     macro_rules! direct {
         ($role:literal, $suffix:literal) => {
             if follow_up {
@@ -109,6 +48,17 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             }
         };
     }
+    if context.forge == Some(crate::location::ForgeKind::Forgejo) {
+        if context.orchestrator_target.is_some() {
+            return direct!("forgejo", "-orchestrator");
+        }
+        if context.planner_target.is_some() {
+            return direct!("forgejo", "-planner");
+        }
+        if !context.is_reviewer {
+            return direct!("forgejo", "-worker");
+        }
+    }
     if context.orchestrator_target.is_some() {
         return direct!("orchestrator", "");
     }
@@ -117,7 +67,11 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     }
     if context.is_reviewer {
         let author = review_author(context);
-        let direct_reply = context.requester_role == Some(UserRole::Navigator)
+        let direct_reply = (context.forge == Some(crate::location::ForgeKind::Forgejo)
+            && context.requester_role.is_none()
+            && !context.automatic_event
+            && author.is_some())
+            || context.requester_role == Some(UserRole::Navigator)
             || author.is_some_and(|login| is_human(context, login));
         return match (context.is_issue(), direct_reply, author) {
             (true, true, _) => direct!("reviewer", "-issue-direct"),
@@ -168,7 +122,6 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         orchestrator_target: (role == UserRole::Orchestrator).then(|| "{default}".into()),
         navigator: (role == UserRole::Navigator).then(|| super::NavigatorContext {
             sequence_id: uuid::Uuid::nil(),
-            resume: None,
             parent: "{parent}".into(),
             round: 1,
             step: 1,
@@ -220,24 +173,38 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
     let automatic = context.automatic_event;
     let value = |name: &str| {
         Some(match name {
-            "call_id" => context.call.as_ref()?.id.to_string(),
             "pr_issue" => {
-                let number = context
+                let n = context
                     .issue_number
                     .filter(|&n| context.is_issue() && n > 0)?;
-                if context.non_closing_issue {
-                    format!("Addresses #{number}")
-                } else {
-                    format!("Closes #{number}")
+                if context.forge == Some(crate::location::ForgeKind::Forgejo)
+                    && context.reviewer.is_some()
+                {
+                    return None;
                 }
+                format!("Closes #{n}")
             }
-            "pr" => context.call.as_ref()?.approved_head()?.0.to_string(),
-            "head" => context.call.as_ref()?.approved_head()?.1.to_owned(),
-            "returned" => context.call.as_ref()?.returned.clone()?,
+            "reviewed_issue" => {
+                context.reviewer.as_ref()?;
+                let n = context
+                    .issue_number
+                    .filter(|&n| context.is_issue() && n > 0)?;
+                format!("Implementation issue: #{n}")
+            }
+            "plan" => (context.requester_role == Some(UserRole::Planner))
+                .then_some(template!("forgejo/plan").trim_end())?
+                .into(),
+            "no_review" => context
+                .reviewer
+                .is_none()
+                .then_some(template!("forgejo/no-review").trim_end())?
+                .into(),
+            "review_merge" => (context.forge == Some(crate::location::ForgeKind::Forgejo))
+                .then_some(template!("forgejo/review-merge").trim_end())?
+                .into(),
             "location" => request.location.to_string(),
             "message" if context.navigator.is_some() => request.message.clone(),
             "message" => request.message.trim().into(),
-            "resume" => context.navigator.as_ref()?.resume.clone()?,
             "parent" => context.navigator.as_ref()?.parent.clone(),
             "decisions" => context.navigator.as_ref()?.decisions.clone(),
             "round" => context.navigator.as_ref()?.round.to_string(),
@@ -363,7 +330,7 @@ mod tests {
         assert!(prompt.contains("Requested work:\nKeep {title}, {{location}} and {caller}\n\n"));
         let next = build_follow_up_prompt(&request, &context);
         assert!(next.contains("Keep {title}, {{location}} and {caller}\n"));
-        assert!(next.contains("Reply to the caller (@{human})"));
+        assert!(!next.contains("@{human}"));
         assert!(next.contains("mentioning only @admin"));
     }
 
@@ -404,104 +371,34 @@ mod tests {
         }
     }
 
-    fn call(caller: Option<&str>) -> crate::session::queue::calls::Call {
-        serde_json::from_value(serde_json::json!({
-            "id": uuid::Uuid::nil(),
-            "caller": caller,
-        }))
-        .unwrap()
-    }
-
-    fn assert_contract(text: &str, root: bool) {
-        let marker = format!("<!-- forge-bot:parent:{} -->", uuid::Uuid::nil());
-        assert_eq!(text.matches("forge-bot:parent:").count(), 1);
-        assert!(text.lines().any(|l| l == marker));
-        for rule in [
-            "fresh top-level comment mentioning only the recipient",
-            "End it with this exact line once, never on reports",
-            "end the turn to release the worker",
-            "resumes you on each result",
-            "Before complete, approved or findings",
-            "process every direct reply and confirm required merges",
-            "waiting only for pending children you dispatched",
-            "blocked for an obstacle, failed for failure",
-            "Return later resolutions",
-            "even without review or a PR",
-            "ordinary links to parents and shared issues",
-        ] {
-            assert!(text.contains(rule), "{rule} missing from {text}");
-        }
-        assert_eq!(text.matches("Return only a JSON object").count(), 1);
-        assert_eq!(text.contains("human root"), root);
-        assert_eq!(text.contains("Do not post it yourself"), root);
-        assert_eq!(text.contains("Never send a separate callback"), !root);
-        assert!(!text.contains("Reply on the forge"));
-        assert!(!text.contains("Reply to the caller"));
-    }
-
-    #[test]
-    fn complete_templates_share_the_same_queue_rules_for_each_reply_route() {
-        let (request, mut context) = sample();
-        for caller in [None, Some("alice")] {
-            context.call = Some(call(caller));
-            let mut contract = None;
-            for role in [
-                UserRole::Default,
-                UserRole::Planner,
-                UserRole::Orchestrator,
-                UserRole::Reviewer,
-            ] {
-                context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
-                context.orchestrator_target =
-                    (role == UserRole::Orchestrator).then(|| "worker".into());
-                context.is_reviewer = role == UserRole::Reviewer;
-                for is_pr in [false, true] {
-                    context.is_pull_request = is_pr;
-                    for returned in [None, Some("Child result")] {
-                        context.call.as_mut().unwrap().returned = returned.map(str::to_owned);
-                        for follow_up in [false, true] {
-                            let template = select_template(&context, follow_up);
-                            assert_eq!(template.matches("{{ message }}").count(), 1);
-                            let (_, rules) = template.split_once("\nCall ID ").unwrap();
-                            assert_eq!(rules, *contract.get_or_insert(rules));
-                            let text = prompt(&request, &context, follow_up);
-                            assert_contract(&text, caller.is_none());
-                            assert_eq!(
-                                text.contains("Child result"),
-                                returned.is_some() && !follow_up
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn worker_pr_description_targets_only_the_implementation_issue() {
         let (request, mut context) = sample();
         context.issue_number = Some(467);
-        for caller in [None, Some("agent")] {
-            for tracked in [false, true] {
-                context.call = tracked.then(|| call(caller));
-                for role in [
-                    None,
-                    Some(UserRole::Planner),
-                    Some(UserRole::Navigator),
-                    Some(UserRole::Orchestrator),
-                ] {
-                    context.requester_role = role;
-                    context.requester = caller.unwrap_or_default().into();
-                    for follow_up in [false, true] {
+        for role in [
+            None,
+            Some(UserRole::Planner),
+            Some(UserRole::Navigator),
+            Some(UserRole::Orchestrator),
+        ] {
+            context.requester_role = role;
+            for follow_up in [false, true] {
+                for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
+                    context.forge = Some(forge);
+                    for reviewed in [false, true] {
+                        context.reviewer = reviewed.then(|| "review-bot".into());
                         context.is_pull_request = false;
                         let text = prompt(&request, &context, follow_up);
-                        assert!(text.contains("Closes #467"), "{text}");
-                        assert!(!text.contains("Addresses #467"), "{text}");
+                        let reviewer_closes = reviewed && forge == ForgeKind::Forgejo;
+                        assert_eq!(text.contains("Closes #467"), !reviewer_closes, "{text}");
+                        assert_eq!(
+                            text.contains("Implementation issue: #467"),
+                            reviewer_closes,
+                            "{text}"
+                        );
                         assert!(text.contains("PR description"));
-
                         context.is_pull_request = true;
-                        let text = prompt(&request, &context, follow_up);
-                        assert!(!text.contains("#467"), "{text}");
+                        assert!(!prompt(&request, &context, follow_up).contains("#467"));
                     }
                 }
             }
@@ -509,203 +406,38 @@ mod tests {
     }
 
     #[test]
-    fn queue_workers_have_one_return_route_with_or_without_review() {
-        let (request, mut context) = sample();
-        context.ascension = 1;
-        for (role, guidance) in [
-            (None, "verified completion"),
-            (Some(UserRole::Default), "immediate caller"),
-            (Some(UserRole::Planner), "planner owns the shared issue"),
-            (
-                Some(UserRole::Navigator),
-                "Navigator waits for verified delivery and closure",
-            ),
-            (Some(UserRole::Orchestrator), "You own this child issue"),
+    fn forgejo_roles_use_visible_issue_state_on_every_turn() {
+        for role in [
+            UserRole::Planner,
+            UserRole::Orchestrator,
+            UserRole::Default,
+            UserRole::Reviewer,
         ] {
-            context.requester_role = role;
-            context.call = Some(call(role.map(|_| "alice")));
-            for reviewer in [None, Some("reviewer")] {
-                context.reviewer = reviewer.map(str::to_owned);
-                for follow_up in [false, true] {
-                    let text = prompt(&request, &context, follow_up);
-                    assert_contract(&text, role.is_none());
-                    assert!(text.contains(guidance));
-                    assert!(!text.contains("@alice"));
-                    assert_eq!(
-                        text.contains("@reviewer --ascension=+1"),
-                        reviewer.is_some()
-                    );
-                    assert_eq!(
-                        text.contains("On PR submission and every update"),
-                        !follow_up && reviewer.is_some()
-                    );
-                    assert_eq!(text.contains("Follow-up at"), follow_up);
-                    assert!(!text.contains("Post results or blockers"));
+            let (first, next) = role_prompts(role);
+            for text in [first, next] {
+                for old in [
+                    "Call ID",
+                    "forge-bot:parent:",
+                    "JSON",
+                    "return through",
+                    "Reply to the caller",
+                ] {
+                    assert!(!text.contains(old), "{text}");
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn worker_resumes_only_the_current_review_step() {
-        let (request, mut context) = sample();
-        context.reviewer = Some("reviewer".into());
-        context.ascension = -1;
-        let head = "a".repeat(40);
-        for (findings, approval, result) in [
-            (Some(4), None, "Return from reviewer: fix {{ title }}"),
-            (
-                None,
-                Some(serde_json::json!({"pr":4, "head":head})),
-                "Return from reviewer: approved",
-            ),
-            (None, None, "Confirmed merge of PR #4"),
-        ] {
-            context.call = Some(
-                serde_json::from_value(serde_json::json!({
-                    "id": uuid::Uuid::nil(), "caller":"alice", "returned":result,
-                    "approval":approval, "findings_pr":findings,
-                }))
-                .unwrap(),
-            );
-            let text = build_prompt(&request, &context);
-            assert_contract(&text, false);
-            assert!(text.contains(result));
-            assert!(!text.contains("On PR submission"));
-            assert_eq!(text.contains("request re-review"), findings.is_some());
-            assert_eq!(
-                text.contains("@reviewer --ascension=-1"),
-                findings.is_some()
-            );
-            assert_eq!(
-                text.contains("do not request review again"),
-                approval.is_some()
-            );
-            assert_eq!(
-                text.contains(&format!(r#""pr":4,"head":"{head}""#)),
-                approval.is_some()
-            );
-            assert_eq!(text.contains("wait_merge"), approval.is_some());
-            let next = build_follow_up_prompt(&request, &context);
-            assert!(!next.contains(result));
-            assert!(!next.contains("wait_merge"));
-        }
-        context.reviewer = None;
-        let text = build_prompt(&request, &context);
-        assert!(text.contains("Finish acceptance checks"));
-        assert!(!text.contains("request re-review"));
-    }
-
-    #[test]
-    fn queue_review_has_no_implementation_or_separate_callback() {
-        let (request, mut context) = sample();
-        context.is_reviewer = true;
-        context.humans = vec!["admin".into()];
-        for caller in [Some("alice"), None] {
-            context.call = Some(call(caller));
-            for returned in [None, Some("Return from helper")] {
-                context.call.as_mut().unwrap().returned = returned.map(str::to_owned);
-                let text = build_prompt(&request, &context);
-                assert_contract(&text, caller.is_none());
-                assert_eq!(text.contains("Return from helper"), returned.is_some());
-                assert!(text.contains("enable fast-forward-only auto-merge, then approve"));
-                assert!(text.contains("numeric \"pr\""));
-                assert!(text.contains("full final reviewed SHA"));
-                assert!(text.contains("without mentions and return findings"));
-                assert!(text.contains("mentioning only @admin"));
-                assert!(!text.contains("@alice"));
-                assert!(!text.contains("make the needed changes"));
-                assert!(!text.contains("completion comment"));
-            }
-        }
-        context.is_pull_request = false;
-        let issue = build_prompt(&request, &context);
-        assert!(issue.contains("skip all PR steps"));
-        assert!(!issue.contains("return approved"));
-        assert!(!issue.contains("@alice"));
-    }
-
-    #[test]
-    fn untracked_coordinators_release_the_worker_and_report_on_their_own_thread() {
-        let (request, mut context) = sample();
-        for (planner, thread) in [(true, "this issue or PR"), (false, "the parent thread")] {
-            context.planner_target = planner.then(|| "worker".into());
-            context.orchestrator_target = (!planner).then(|| "worker".into());
-            for follow_up in [false, true] {
-                let text = prompt(&request, &context, follow_up);
-                assert!(text.contains("end the turn to release the worker"));
-                assert!(text.contains(&format!(
-                    "post blockers and verified results without mentions on {thread}"
-                )));
-                assert!(!text.contains("forge-bot:parent:"));
-                assert!(!text.contains("JSON"));
-            }
-        }
-    }
-
-    #[test]
-    fn coordination_dispatches_once_and_accepts_after_verification() {
-        let (request, mut context) = sample();
-        context.call = Some(call(None));
-        context.reviewer = Some("reviewer".into());
-        context.ascension = 1;
-        for planner in [true, false] {
-            context.planner_target = planner.then(|| "worker".into());
-            context.orchestrator_target = (!planner).then(|| "worker".into());
-            context.call.as_mut().unwrap().returned = None;
-            let initial = build_prompt(&request, &context);
-            let follow_up = build_follow_up_prompt(&request, &context);
-            context.call.as_mut().unwrap().returned = Some("Return from worker".into());
-            let resumed = build_prompt(&request, &context);
-            assert!(resumed.contains("Return from worker"));
-            assert!(!resumed.contains("post an actionable implementation plan"));
-            assert!(!follow_up.contains("post an actionable implementation plan"));
-            for text in [&initial, &follow_up, &resumed] {
-                assert_contract(text, true);
-                assert!(!text.contains("post blockers and verified results"));
-                assert!(!text.contains("@reviewer"));
-                assert!(!text.contains("make the needed changes"));
-                assert_eq!(
-                    text.contains("mentioning only @worker --ascension=+1"),
-                    !planner || text != &resumed
+                assert!(
+                    text.contains(match role {
+                        UserRole::Planner => "assign",
+                        UserRole::Orchestrator => "parent depends on",
+                        UserRole::Reviewer => "after that head merges",
+                        _ => "Implementation issue: #",
+                    }),
+                    "{text}"
                 );
-                if !planner {
-                    assert!(text.contains("native dependencies"));
-                    assert!(text.contains("prerequisites and required merges"));
-                    assert!(
-                        text.contains("assign each ready issue to worker and dispatch it once")
-                    );
-                    assert!(
-                        text.contains(
-                            "After all dependencies finish, verify the integrated result"
-                        )
-                    );
-                }
-            }
-            if planner {
-                assert!(initial.contains("validation steps here without mentions"));
-                assert!(initial.contains("separate top-level comment here, link the plan"));
-                assert!(resumed.contains("Verify the worker's result against the plan"));
-                assert!(resumed.contains("before accepting the shared issue"));
-            } else {
-                assert!(initial.contains("Create or reuse linked child issues"));
-                assert!(resumed.contains("Update the parent checklist"));
             }
         }
-    }
-
-    #[test]
-    fn legacy_orchestrator_reports_stay_on_the_child() {
         let (request, mut context) = sample();
-        context.requester_role = Some(UserRole::Orchestrator);
-        for follow_up in [false, true] {
-            let text = prompt(&request, &context, follow_up);
-            assert!(
-                text.contains("without mentions in a new top-level comment on this dispatch issue")
-            );
-            assert!(!text.contains("@alice"));
-            assert!(!text.contains("Call ID"));
-        }
+        context.dependency_update = true;
+        assert!(build_prompt(&request, &context).contains("integrated result"));
     }
 
     #[test]
@@ -714,7 +446,6 @@ mod tests {
         request.message = "  {decisions}  ".into();
         context.navigator = Some(crate::agent::NavigatorContext {
             sequence_id: uuid::Uuid::nil(),
-            resume: None,
             parent: "parent".into(),
             round: 3,
             step: 4,
@@ -783,6 +514,7 @@ mod tests {
                     )]),
                 )),
                 requester: "alice".into(),
+                requester_role: Some(UserRole::Default),
                 is_pull_request: true,
                 reply_target: ReplyTarget::ReviewComment(ReviewCommentTarget {
                     review_id: 7,
@@ -824,27 +556,13 @@ mod tests {
             ..Default::default()
         };
 
-        for tracked in [false, true] {
-            context.call = tracked.then(|| call(None));
-            for follow_up in [false, true] {
-                let text = prompt(&request, &context, follow_up);
-                assert!(text.contains("Review the proposed plan"));
-                if !follow_up {
-                    assert!(text.contains("Inspect the PR diff"));
-                }
-                assert!(text.contains("If no PR is identified"));
-                assert!(text.contains("skip all PR steps"));
-                assert_eq!(
-                    text.contains("post your assessment on the original issue"),
-                    !tracked
-                );
-                if tracked {
-                    assert_contract(&text, true);
-                } else {
-                    assert!(!text.contains("forge-bot:parent:"));
-                    assert!(!text.contains("JSON"));
-                }
-            }
+        context.forge = Some(ForgeKind::Forgejo);
+        for follow_up in [false, true] {
+            let text = prompt(&request, &context, follow_up);
+            assert!(text.contains("Review the proposed plan"));
+            assert!(text.contains("If no PR is identified"));
+            assert!(text.contains("skip all PR steps"));
+            assert!(text.contains("post your assessment on the original issue"));
         }
     }
 
@@ -959,6 +677,7 @@ mod tests {
     #[test]
     fn missing_follow_up_caller_requires_a_confirmed_agent_for_mentions() {
         let (request, mut context) = sample();
+        context.forge = Some(ForgeKind::GitHub);
         context.humans = vec!["admin".into(), "alice".into()];
         context.requester.clear();
         let prompt = build_follow_up_prompt(&request, &context);
@@ -1041,6 +760,7 @@ mod tests {
     #[test]
     fn real_follow_up_names_its_own_caller() {
         let (request, mut context) = sample();
+        context.forge = Some(ForgeKind::GitHub);
         context.requester = "other-bot".into();
         let prompt = build_follow_up_prompt(&request, &context);
         assert!(prompt.contains("Reply to the caller (@other-bot)"));
@@ -1075,7 +795,7 @@ mod tests {
             "Repository: o/r\nTitle: A title\nYour working directory: /srv/worker",
             "Use \"$TMPDIR\"",
             "Requested work:\nfix this",
-            "Reply to the caller (@alice)",
+            "without mentions",
             "same review thread (review id 7, file `src/lib.rs`, line 42)",
             "top-level PR conversation comments for agent handoffs",
         ] {

@@ -18,22 +18,24 @@ or capacity fallbacks.
 
 Models reported by agents may be stored and displayed in forge-bot status.
 
-## Recursive agent replies
+## Forgejo issue workflow
 
-Every agent call returns to its immediate agent caller exactly once. A turn
-that delegates work releases the worker and leaves the call pending. Resume
-the caller on its original conversation with the result or blocker. Each
-caller finishes its own work before returning upstream, including planners
-and orchestrators. Report a later resolution after a blocker.
+Keep requests, plans, assignments, dependencies, results and blockers on
+Forgejo. Use one issue per distinct task. The parent depends on every
+child and each child depends on its prerequisites. Keep the parent assigned
+to the coordinator. Assign ready work to its recipient before dispatching
+once in a new top-level comment linking the task or plan. End the turn.
 
-Keep each caller open until every direct child has finished, the caller
-has received and processed every reply, and all required merges are
-confirmed. This applies to `complete`, `approved` and `findings`, including
-explicit returns. A caller may report a blocker while it stays open.
+Post checks and results directly without mentions. Leave blocked issues
+open and report the resolution when verified. Close only the assigned
+issue after verification. Keep separate parents open for integrated
+acceptance. Never close a PR through the issue API.
 
-Review findings resume the worker for fixes and a new review of the updated
-head. Approval resumes the worker without calling the reviewer again. When
-merge is required, confirm the reviewed head actually merged before reporting
-completion. At a human root, the queue must confirm one mention-free final
-reply on the original thread before archiving the call. Put the result in
-the JSON summary and leave that final post to the queue.
+For a reviewed implementation use the reciprocal links described in
+[the workflow](WORKFLOW.md#implementation-and-review). Request fresh
+review of every updated head. Address findings on the PR. The reviewer's
+account closes the implementation issue only after the approved head
+actually merges. Use ordinary links for coordination parents.
+
+Follow the protocol of the running queue for assignments already in flight
+during an upgrade.

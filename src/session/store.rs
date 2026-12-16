@@ -158,13 +158,9 @@ struct Selections {
 
 /// Persists sessions and pending jobs under a directory.
 pub struct SessionStore {
-    pub(super) calls: Mutex<super::queue::calls::Calls>,
     dir: PathBuf,
     sessions: Mutex<HashMap<String, Session>>,
     live_output: Mutex<HashMap<Uuid, LiveOutput>>,
-    // A Completing job remains on disk. Recovery rechecks it and rebuilds
-    // this one-shot index, so an issue event never needs to scan the backlog.
-    work_waits: Mutex<HashMap<(String, u64), Uuid>>,
     user_settings: Mutex<BTreeMap<String, StoredUserSettings>>,
     repository_settings: Mutex<BTreeMap<String, UserAgentSettings>>,
     conversation_selections: Mutex<Selections>,
@@ -244,11 +240,9 @@ impl SessionStore {
             Err(error) => return Err(error.into()),
         };
         let store = Self {
-            calls: Mutex::new(super::queue::calls::Calls::open(dir.join("calls"))?),
             dir,
             sessions: Mutex::new(sessions),
             live_output: Mutex::new(HashMap::new()),
-            work_waits: Mutex::default(),
             user_settings: Mutex::new(user_settings),
             repository_settings: Mutex::new(repository_settings),
             conversation_selections: Mutex::new(conversation_selections),
@@ -432,14 +426,7 @@ impl SessionStore {
         persist_job: bool,
         checkpoint: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
-        // A Navigator callback runs on the work issue but continues the
-        // original user's selection. The recipient has its own selection.
-        let conversation = job
-            .navigator
-            .as_ref()
-            .and_then(|nav| nav.selection_parent())
-            .unwrap_or(&job.message);
-        let key = Self::selection_key(conversation, job.user_id.as_deref());
+        let key = Self::selection_key(&job.message, job.user_id.as_deref());
         let mut selections = self
             .conversation_selections
             .lock()
@@ -992,134 +979,6 @@ impl SessionStore {
         }
     }
 
-    /// A fast report can arrive while the handoff or final close is still
-    /// being confirmed. Read the live cursor first, then its atomic rename.
-    pub(crate) fn navigation_job(&self, id: Uuid) -> Result<Option<Job>> {
-        let path = self.dir.join("jobs").join(format!("{id}.json"));
-        for path in [&path, &path.with_extension("waiting")] {
-            match std::fs::read(path) {
-                Ok(bytes) => return Ok(Some(serde_json::from_slice(&bytes)?)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        // Archived parent-only handoffs still accept legacy updates.
-        Ok(self
-            .archived_navigation(id)?
-            .filter(|job| !job.navigator.as_ref().is_some_and(|nav| nav.has_work())))
-    }
-
-    /// The dispatch checkpoint doubles as the durable waiting record.
-    /// Neither waiting nor completed records are runnable on restart.
-    pub(crate) fn wait_navigation(&self, id: Uuid) -> Result<()> {
-        let path = self.navigation_path(id)?;
-        match std::fs::rename(&path, path.with_extension("waiting")) {
-            // A fast callback may already have completed the sequence.
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && path.with_extension("done").try_exists()? =>
-            {
-                Ok(())
-            }
-            result => Ok(result?),
-        }
-    }
-
-    pub(crate) fn watch_work(&self, repo: &str, number: u64, id: Uuid) {
-        self.work_waits
-            .lock()
-            .unwrap()
-            .insert((repo.to_lowercase(), number), id);
-    }
-
-    pub(crate) fn take_work_wait(&self, repo: &str, number: u64) -> Option<Uuid> {
-        self.work_waits
-            .lock()
-            .unwrap()
-            .remove(&(repo.to_lowercase(), number))
-    }
-
-    /// Callback jobs have distinct delivery IDs. Keep the latest one even
-    /// after its job is archived, so an interrupted older write cannot win
-    /// on restart. The work issue queue serializes updates to this pointer.
-    pub(crate) fn current_reconciliation(
-        &self,
-        sequence: Uuid,
-    ) -> Result<Option<(Uuid, DateTime<Utc>)>> {
-        let path = self.dir.join("jobs").join(format!("{sequence}.current"));
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    pub(crate) fn archived_navigation(&self, id: Uuid) -> Result<Option<Job>> {
-        let path = self.dir.join("jobs").join(format!("{id}.done"));
-        match std::fs::read(path) {
-            Ok(bytes) if bytes.is_empty() => Ok(None), // rejected bounds
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// An archived pending update leaves the original sequence in waiting.
-    /// An active callback or uncertain publication is still being processed.
-    pub(crate) fn awaiting_navigation_evidence(&self, sequence: Uuid) -> Result<bool> {
-        let Some((id, _)) = self.current_reconciliation(sequence)? else {
-            return Ok(false);
-        };
-        Ok(self.archived_navigation(id)?.is_some_and(|job| {
-            job.navigator
-                .as_ref()
-                .is_some_and(|nav| nav.pending_update(&job.mention.message, sequence))
-        }))
-    }
-
-    pub(crate) fn begin_reconciliation(
-        &self,
-        sequence: Uuid,
-        job: &Job,
-        previous: Option<Uuid>,
-    ) -> Result<()> {
-        let path = self.dir.join("jobs").join(format!("{sequence}.current"));
-        let tmp = path.with_added_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&(job.id, job.created_at))?)?;
-        std::fs::rename(tmp, path)?;
-        // Publish the pointer first. Recovery can discard a superseded
-        // checkpoint even if the process dies before this rename.
-        if let Some(previous) = previous {
-            self.retire_reconciliation(previous)?;
-        }
-        Ok(())
-    }
-
-    fn retire_reconciliation(&self, id: Uuid) -> Result<()> {
-        let path = self.dir.join("jobs").join(format!("{id}.json"));
-        match std::fs::rename(&path, path.with_extension("done")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => Ok(result?),
-        }
-    }
-
-    pub(crate) fn complete_navigation(&self, id: Uuid) -> Result<()> {
-        let path = self.navigation_path(id)?;
-        let done = path.with_extension("done");
-        for source in [&path, &path.with_extension("waiting")] {
-            match std::fs::rename(source, &done) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                result => return Ok(result?),
-            }
-        }
-        if !done.try_exists()? {
-            return Err(crate::error::BotError::InvalidPayload(
-                "missing Navigator sequence".into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) fn archive_navigation(&self, id: Uuid) -> Result<()> {
         let path = self.navigation_path(id)?;
         std::fs::rename(&path, path.with_extension("done"))?;
@@ -1159,7 +1018,7 @@ impl SessionStore {
         Ok(jobs)
     }
 
-    /// Discard superseded Navigator callbacks and old Orchestrator timers
+    /// Discard superseded Orchestrator timers
     /// before admitting the remaining jobs in their original order.
     pub(super) fn recover_jobs(
         &self,
@@ -1167,22 +1026,6 @@ impl SessionStore {
     ) -> Result<Vec<RecoveredJob>> {
         let mut pending = self.read_pending_jobs()?;
         pending.sort_by_key(|(_, record)| record.job.created_at);
-        // A newer report can be durable before its worker updates .current.
-        // Select the last admission for each sequence before replaying any
-        // earlier closure or publication, even with a one-slot queue.
-        let callback = |job: &Job| {
-            let sequence = job
-                .navigator
-                .as_ref()?
-                .callback_sequence(&job.mention.message)?;
-            Some((sequence, job.id))
-        };
-        let mut latest = HashMap::new();
-        for (_, record) in &pending {
-            if let Some((sequence, id)) = callback(&record.job) {
-                latest.insert(sequence, id);
-            }
-        }
         // A real update wins even if its file is read after the old checkpoint.
         let mut occupied: HashSet<_> = pending
             .iter()
@@ -1192,12 +1035,6 @@ impl SessionStore {
         let mut jobs = Vec::new();
         for (path, record) in pending {
             let job = &record.job;
-            if let Some((sequence, id)) = callback(job)
-                && latest[&sequence] != id
-            {
-                self.retire_reconciliation(id)?;
-                continue;
-            }
             if record.load_recheck.is_some()
                 && (!is_orchestrator(job) || !occupied.insert(job.session_key()))
             {
@@ -1264,7 +1101,6 @@ mod tests {
 
     fn job() -> Job {
         Job {
-            call: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,

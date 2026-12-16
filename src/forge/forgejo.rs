@@ -7,7 +7,7 @@ use url::Url;
 use crate::config::ForgejoConfig;
 use crate::error::{BotError, Result};
 use crate::forge::{
-    ForgeAdapter, ForgeMessage, ReplyTarget, ReviewCommentTarget, linked_issue_ref,
+    ForgeAdapter, ForgeMessage, ReplyTarget, ReviewCommentTarget, forgejo_issue_ref,
     parse_comment_payload, parse_description_payload, verify_hmac_sha256,
 };
 use crate::location::ForgeKind;
@@ -424,7 +424,7 @@ fn review_message(payload: &Value, comment: Option<&Value>, body: &str) -> Optio
     let linked_issue = pull_request
         .get("body")
         .and_then(Value::as_str)
-        .and_then(linked_issue_ref);
+        .and_then(forgejo_issue_ref);
 
     // A review body has no code line to anchor to, so only inline comments get
     // a review-thread reply target.

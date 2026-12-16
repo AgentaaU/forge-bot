@@ -14,6 +14,9 @@ use crate::error::{BotError, Result};
 use crate::forge::{ForgeMessage, ReplyTarget, ReviewCommentTarget};
 use crate::location::{ForgeKind, ForgeLocation};
 
+mod workflow;
+pub use workflow::{Issue, Issues};
+
 /// Minimal forge API used by the gateway.
 #[async_trait]
 pub trait ForgeApi: Send + Sync {
@@ -92,9 +95,35 @@ pub trait ForgeApi: Send + Sync {
         ))
     }
 
-    /// Only a confirmed merge has a merged head.
-    async fn merged_head(&self, _repo: &str, _number: u64) -> Result<Option<String>> {
+    /// Fetch and validate a single issue. Unsupported clients return None.
+    async fn issue(&self, _message: &ForgeMessage) -> Result<Option<Issue>> {
         Ok(None)
+    }
+    /// List repository issues or one direction of an issue dependency.
+    async fn issues_for(&self, _message: &ForgeMessage, _relation: Issues) -> Result<Vec<Issue>> {
+        Ok(vec![])
+    }
+    /// Top-level comment authors and bodies in publication order.
+    async fn conversation(&self, _message: &ForgeMessage) -> Result<Vec<(String, String)>> {
+        Ok(vec![])
+    }
+    /// Implementation issue and PR author for a verified reviewed merge.
+    async fn approved_merge(
+        &self,
+        _message: &ForgeMessage,
+        _pr: u64,
+        _reviewer: &str,
+    ) -> Result<Option<(u64, String)>> {
+        Ok(None)
+    }
+    async fn assign_work(
+        &self,
+        _parent: &ForgeMessage,
+        _child: &ForgeMessage,
+        _caller: &str,
+        _callee: &str,
+    ) -> Result<()> {
+        Err(BotError::ForgeApi("issue assignment unavailable".into()))
     }
 
     /// Read the PR author's login when supported by the forge.
@@ -578,13 +607,31 @@ impl HttpForgeApi {
 
 #[async_trait]
 impl ForgeApi for HttpForgeApi {
-    async fn merged_head(&self, repo: &str, number: u64) -> Result<Option<String>> {
-        let pr = self.pull_details(repo, number).await?;
-        Ok(if pr["merged"] == true && pr["number"] == number {
-            pr["head"]["sha"].as_str().map(str::to_owned)
-        } else {
-            None
-        })
+    async fn issue(&self, message: &ForgeMessage) -> Result<Option<Issue>> {
+        self.read_issue(message).await.map(Some)
+    }
+    async fn issues_for(&self, message: &ForgeMessage, relation: Issues) -> Result<Vec<Issue>> {
+        self.read_issues(message, relation).await
+    }
+    async fn conversation(&self, message: &ForgeMessage) -> Result<Vec<(String, String)>> {
+        self.issue_comments(message).await
+    }
+    async fn approved_merge(
+        &self,
+        message: &ForgeMessage,
+        pr: u64,
+        reviewer: &str,
+    ) -> Result<Option<(u64, String)>> {
+        self.reviewed_merge(message, pr, reviewer).await
+    }
+    async fn assign_work(
+        &self,
+        parent: &ForgeMessage,
+        child: &ForgeMessage,
+        caller: &str,
+        callee: &str,
+    ) -> Result<()> {
+        self.bind_work(parent, child, caller, callee).await
     }
 
     async fn post_issue_comment(&self, message: &ForgeMessage, body: &str) -> Result<()> {
@@ -927,6 +974,15 @@ impl RecordingForgeApi {
 
 #[async_trait]
 impl ForgeApi for RecordingForgeApi {
+    async fn assign_work(
+        &self,
+        parent: &ForgeMessage,
+        child: &ForgeMessage,
+        _: &str,
+        _: &str,
+    ) -> Result<()> {
+        child_number(parent, child).map(|_| ())
+    }
     async fn has_issue_comment(
         &self,
         message: &ForgeMessage,

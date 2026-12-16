@@ -250,7 +250,7 @@ most important options:
 | `[forgejo]` | `base_url`, `webhook_secret`, `token`, `bot_username`. |
 | `[policy]` | `allow_all`, `allowed_users`, `allowed_repos`. |
 | `[workspace]` | Whether to prepare a checkout, where to keep it, and how long to keep idle checkouts under `root` (`retention_secs`, default seven days). |
-| `[reply]` | `ack` defaults to true. The acknowledgement and fallback notices share a status comment. Tracked calls always publish one final reply at the human root. For untracked runs, `result = true` adds a completion summary (default false). Failures always post a brief notice. Provider diagnostics stay in server logs and run history. |
+| `[reply]` | `ack` defaults to true. The acknowledgement and fallback notices share a status comment. Forgejo agents post their own results. On other forges, `result = true` adds a completion summary (default false). Failures always post a brief notice. Provider diagnostics stay in server logs and run history. |
 | `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
@@ -348,64 +348,26 @@ Use separate Linux accounts when roles need different permissions or private
 files. Roles sharing an account can read each other's files and use the same
 CLI credentials stored in their home directory.
 
-Mention `@forge-planner` on an issue or PR to request a plan. Its prompt asks
-it to post the plan and validation steps without mentions, then link the plan
-in a separate top-level comment asking only the default agent to implement it.
-The planner ends its turn. The queue resumes it on each result or blocker.
-The planner checks delivery against the plan, validation evidence and required
-merges before accepting the shared issue and returning upstream.
-For a human request, the queue posts the planner’s final summary without
-mentions and confirms delivery before archiving the call. This applies to
-all tracked root calls regardless of `reply.result`.
-Direct requests to the default agent bypass the planner.
+Mention `@forge-planner` to get a plan and validation steps. The planner
+can assign the same implementation issue to the default agent, then link
+the plan in a separate top-level comment mentioning only that agent.
+For dependent tasks, mention `@forge-orchestrator` on a separate parent.
+The coordinator keeps that issue assigned to itself and makes it depend
+on the child issues. Each child depends on its prerequisites. Assign
+ready issues to one agent each, dispatch once on each and end the turn.
 
-Give each agent account permission to read and close its assigned Forgejo
-issues. This includes a lone default agent and work without a PR or reviewer.
-The queue closes the original issue only on verified `complete`, after all
-child replies, required merges, acceptance checks and any final human reply.
-A worker owns a separate child issue. The planner owns a shared implementation
-issue and the orchestrator owns the parent through integrated acceptance.
-Status requests and nested calls back to an active issue leave closure
-to the original owner. After a standalone request fails or research
-halts, mention the same agent again to [retry on that issue](WORKFLOW.md#issue-ownership).
-An outstanding handoff, review, merge or final write keeps its owner.
+Agents post results and checks directly, without mentions. After verification
+the assignee closes the task, including work without a PR. For reviewed
+PRs the reviewer's account handles closure after merge. Leave blockers
+visible and issues open until resolved. The queue checks native links and
+assignments on child closure, recovery and poll passes. It resumes the
+coordinator on the parent to dispatch newly ready tasks or verify the
+integrated result. Only close a parent after acceptance.
 
-When a PR delivers an issue the worker owns or the owning planner delegated,
-the worker puts a reference such as `Closes #42` in the PR description so the
-forge can close it on merge. The planner still verifies delivery. For nested
-tasks on another call’s issue, `Addresses #42` links the conversation without
-closing the issue. Forge-bot recognizes an already closed issue and
-never closes a PR through the issue API. If closure fails, restore access.
-The saved result waits for confirmation before returning upstream, and
-retries survive restart with session recovery enabled.
-
-Mention `@forge-orchestrator` on a parent issue or PR to coordinate a larger
-job. Give this account permission to create issues and comment on them.
-For native Forgejo dependency links, also grant the account
-[write access to issues](#forgejo-issue-dependencies).
-The orchestrator keeps the plan and checklist on the parent. It creates or
-reuses linked child issues, lists prerequisite issue numbers and records
-native dependencies where available. It assigns each ready issue to the
-default agent and dispatches it once on that issue. The worker keeps
-detailed validation on the PR and returns status, links, checks and blockers
-through the queue.
-
-The queue resumes the orchestrator on its original parent. It updates the
-checklist from reports and resolves blockers. It checks only the status
-needed to dispatch each newly ready task once, including confirmation of
-required merges. It skips individual reviews and child check reruns.
-Once all required work and merges are complete, it verifies the combined
-result against the parent’s original acceptance checks. It delegates any
-gaps through focused follow-up issues and repeats verification until the
-checks pass, then returns a summary with links and results. The queue
-publishes it without mentions on the original human request.
-
-After dispatching all ready children, the orchestrator records what will
-unblock each outstanding task and ends the turn. This frees even a single
-worker to run the children. A child report or parent mention wakes it to
-recheck prerequisites. For a required merge the bot checks the PR through
-the Forgejo API at registration, on signed PR events, during polling and
-on recovery. It resumes the worker when the reviewed head merges.
+Enable [Forgejo issue dependencies](#forgejo-issue-dependencies) and
+grant the participating accounts issue access. See the [workflow and
+upgrade steps](WORKFLOW.md#forgejo-issue-workflow) for permissions,
+recovery scope and how to migrate pending work.
 
 Use a Forgejo issue or PR as the goal record and mention
 `@forge-navigator --min_round=2 assess onboarding for first-time users`.
@@ -426,24 +388,10 @@ Missing roles fall back from orchestrator to planner to default, with the
 first user ID in the selected role receiving the request. Research-only
 requests and satisfied goals end with the summary.
 
-After an actionable handoff and confirmed research issue closure, Navigator
-waits without occupying a worker. Each result goes back to the immediate
-caller. Navigator receives the result from the agent it called on the work
-issue, including the planner when it delegated implementation.
-For manual recovery on the work issue, mention only the waiting account,
-copy the handoff’s `resume <sequence-id>`
-command immediately after the mention and link that handoff. For example,
-`@forge-navigator resume <sequence-id> [handoff](URL) merged and checked`.
-An authorized user can do the same after an unreported merge. This resumes
-one goal across restarts. A blocker, partial delivery or missing evidence
-leaves the goal waiting for a later report. The assigned role owns the work issue.
-Navigator waits for its successful return and verified closure in either
-order. Enable Forgejo issue webhooks so a close wakes a saved report even
-with polling disabled. Recovery rechecks pending closure. Navigator verifies
-delivery, merges, checks and all rounds’ reports, confirms one mention-free
-final result and closes the original goal issue. Research-only goals follow
-the same rule after all reports are verified.
-A new request without the reserved `resume` prefix starts fresh research.
+Navigator records the goal issue's dependency and assigns the work before
+dispatching. Work closure resumes acceptance on the original goal issue.
+A PR can host research and receive a work link. Use an issue for a goal
+requiring automatic resumption and integrated acceptance.
 
 Only leading options count. Combine round bounds with `--agent`, `--model`,
 `--ascension` and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
@@ -472,17 +420,12 @@ of changes and checks. Forge-bot picks the first `role = "reviewer"` account
 in user ID order, excluding the running account. With no reviewer configured,
 it skips this instruction.
 
-For an agent-requested review, the reviewer posts findings without mentions.
-The [call protocol](WORKFLOW.md#returning-to-the-caller) resumes the worker
-for fixes and re-review on an updated head. A generic `complete` leaves a
-delegated PR review blocked. Approval resumes the worker with the PR number
-and full reviewed SHA. The worker returns `wait_merge` for that pair and
-finishes acceptance checks after merge confirmation, without another review.
-For automatic events the reviewer prompt targets the **PR author**.
-On success the reviewer is asked to rebase and squash to one commit, verify
-the final diff and checks, enable fast-forward-only auto-merge, then
-approve that head without mentions. These steps depend on the agent following
-its prompt and on forge permissions.
+The reviewer sends findings to the implementing agent for fixes and
+fresh review. Once clean, it rebases, squashes, retests, enables fast-forward
+auto-merge and approves the tested head. Follow the [implementation link
+format](WORKFLOW.md#implementation-and-review) so the queue can verify
+both links and close the assigned issue as the reviewer after that exact
+head merges. Use ordinary links for coordination parents.
 
 Configured agents can mention peers within the repository policy even when
 `allowed_users` lists only humans. Forge-bot ignores self-mentions, comments
@@ -938,8 +881,7 @@ every thread forever.
 ## Human notifications
 
 Routine progress, checks and results never require a human mention.
-For a tracked human request, the queue posts the blocker, failure or final
-summary on the original thread. Agents leave those posts to the queue.
+Post results and blockers on their issues without mentions.
 Only when a required check or action needs a person should the agent mention
 the first configured `role = "human"` account and explain what it needs and why.
 The gateway records the mention as a notification without routing another agent run.

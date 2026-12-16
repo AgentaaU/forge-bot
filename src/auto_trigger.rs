@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::config::Config;
 use crate::error::{BotError, Result};
-use crate::forge::{ForgeMessage, ReplyTarget, linked_issue_ref};
+use crate::forge::{ForgeMessage, ReplyTarget, forgejo_issue_ref};
 use crate::location::ForgeKind;
 use crate::mention::Mention;
 use crate::policy::Policy;
@@ -357,6 +357,26 @@ impl AutoTrigger {
         }
         let mut next = seen.clone();
         next.insert(key.to_owned());
+        self.save(&next)?;
+        *seen = next;
+        Ok(true)
+    }
+
+    /// An obsolete dependency update never ran. Allow that work to become
+    /// actionable again, e.g. when a temporarily revoked assignment returns.
+    pub(crate) fn forget(&self, key: &str) -> Result<()> {
+        let mut seen = self.seen.lock().expect("auto-trigger state poisoned");
+        if seen.keys.contains(key) {
+            let mut next = seen.clone();
+            next.keys.remove(key);
+            next.order.retain(|stored| stored != key);
+            self.save(&next)?;
+            *seen = next;
+        }
+        Ok(())
+    }
+
+    fn save(&self, next: &Seen) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -364,8 +384,7 @@ impl AutoTrigger {
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, &self.path)?;
-        *seen = next;
-        Ok(true)
+        Ok(())
     }
 
     async fn submit(
@@ -505,7 +524,7 @@ fn auto_message(
         review_id: None,
         number: Some(number),
         is_pull_request: true,
-        linked_issue: linked_issue_ref(body),
+        linked_issue: forgejo_issue_ref(body),
         event: event.to_owned(),
         title: pr.get("title").and_then(Value::as_str).map(str::to_owned),
         reply_target: ReplyTarget::Conversation,

@@ -6,4 +6,5 @@ If no PR is identified, post your assessment on the original issue without menti
 Continue reviewing the current head. Recheck the final diff and tests before enabling fast-forward-only auto-merge and approving.
 Post actionable findings in a new top-level PR comment. Look up {{ source }}. Mention only a confirmed agent for fixes and re-review. Otherwise use no mentions.
 Report approval and validation without mentions.
+{{ review_merge }}
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.

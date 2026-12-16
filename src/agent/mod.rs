@@ -107,7 +107,6 @@ pub struct AgentRequest {
 #[derive(Clone, Debug)]
 pub struct NavigatorContext {
     pub sequence_id: uuid::Uuid,
-    pub resume: Option<String>,
     pub parent: String,
     pub round: u32,
     pub step: u8,
@@ -119,7 +118,8 @@ pub struct NavigatorContext {
 /// while this is convenience metadata.
 #[derive(Debug, Clone, Default)]
 pub struct AgentContext {
-    pub call: Option<crate::session::queue::calls::Call>,
+    /// Resume acceptance on the original parent after dependency changes.
+    pub dependency_update: bool,
     pub workspace: PathBuf,
     pub forge: Option<ForgeKind>,
     pub repository: String,
@@ -143,8 +143,6 @@ pub struct AgentContext {
     /// PR submitter resolved by the gateway, distinct from the comment author.
     pub pull_request_author: Option<String>,
     pub issue_number: Option<u64>,
-    /// This task may link the issue but must leave it open for another call.
-    pub non_closing_issue: bool,
     pub is_pull_request: bool,
     /// Issue a pull request closes, when known. Used to prefer the same pooled
     /// agent for both threads; it is never exposed to the agent.
@@ -506,7 +504,7 @@ mod tests {
             message: "do it".into(),
         };
         let ctx = AgentContext {
-            call: None,
+            dependency_update: false,
             explicit_model: false,
             explicit_effort: false,
             ascension: 0,
@@ -524,7 +522,6 @@ mod tests {
             humans: Vec::new(),
             pull_request_author: None,
             issue_number: Some(1),
-            non_closing_issue: false,
             is_pull_request: false,
             linked_issue: None,
             title: None,

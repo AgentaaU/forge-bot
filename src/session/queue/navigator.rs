@@ -6,39 +6,6 @@ use crate::identity::NavigationScope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(super) enum NavigationRequest {
-    Research,
-    Resume(Uuid),
-    InvalidResume,
-}
-
-impl NavigationRequest {
-    pub(super) fn parse(message: &str) -> Self {
-        // Workers may copy the rendered command or its raw Markdown. Reserve
-        // the keyword even if the closing delimiter or sequence is missing.
-        let text = message.trim_start_matches('`');
-        let opening = message.len() - text.len();
-        let (command, rest) = if opening == 0 {
-            (text, "")
-        } else {
-            text.split_at(text.find('`').unwrap_or(text.len()))
-        };
-        let mut words = command.split_whitespace();
-        let keyword = words.next().unwrap_or_default();
-        if !keyword.trim_end_matches('`').eq_ignore_ascii_case("resume") {
-            return Self::Research;
-        }
-        let Some(sequence) = words.next().and_then(|id| Uuid::parse_str(id).ok()) else {
-            return Self::InvalidResume;
-        };
-        let closing = rest.len() - rest.trim_start_matches('`').len();
-        if keyword.ends_with('`') || opening != closing || (opening > 0 && words.next().is_some()) {
-            return Self::InvalidResume;
-        }
-        Self::Resume(sequence)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Navigation {
     pub(crate) id: Uuid,
@@ -52,14 +19,6 @@ pub struct Navigation {
     work: Option<u64>,
     recent: VecDeque<String>,
     phase: Phase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    handoff: Option<Handoff>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Handoff {
-    recipient: String,
-    reporter: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,10 +29,6 @@ enum Phase {
     // A quarantined creation can only recover a child for cleanup.
     RecoveringHalt,
     Active,
-    // A report owns its own delivery checkpoint, never the research cursor.
-    Resume { sequence: Uuid, recipient: String },
-    PostingSummary(String),
-    Completing { sequence: Uuid, summary: String },
     CreatingWork(Delivery),
     PostingResearch(Delivery),
     Concluding(String),
@@ -81,7 +36,7 @@ enum Phase {
     // Write-ahead checkpoints. On recovery only this destination is uncertain.
     PostingChild(Report),
     PostingParent(Report),
-    PostingHandoff { body: String, reason: String },
+    PostingHandoff { body: String },
     Closing(Continuation),
     Stopped(String),
 }
@@ -91,7 +46,6 @@ enum Continuation {
     Advance,
     Deliver(Delivery),
     Conclude(String),
-    Finish(String),
     Halt(String),
 }
 
@@ -100,20 +54,6 @@ struct Delivery {
     progress: String,
     instructions: String,
     dispatch: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Status {
-    Pending,
-    Complete,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reconciliation {
-    status: Status,
-    summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -180,123 +120,11 @@ impl Navigation {
             work: None,
             recent: VecDeque::new(),
             phase: Phase::Prepare,
-            handoff: None,
         }
-    }
-
-    pub(super) fn assigned_reporter(&self, author: &str) -> bool {
-        self.handoff
-            .as_ref()
-            .is_some_and(|h| h.reporter.eq_ignore_ascii_case(author))
-    }
-
-    pub(super) fn work_marker(&self, sequence: Uuid) -> String {
-        format!(
-            "<!-- forge-bot:navigator:{sequence}:{}:{}:work -->",
-            self.round, self.step
-        )
-    }
-
-    pub(super) fn valid_dispatch(
-        original: &Job,
-        message: &ForgeMessage,
-        login: &str,
-        author: &str,
-    ) -> bool {
-        let Some(nav) = original.navigator.as_ref() else {
-            return false;
-        };
-        original.user_id.as_deref() == Some(author)
-            && nav
-                .handoff
-                .as_ref()
-                .is_some_and(|h| h.recipient.eq_ignore_ascii_case(login))
-            && nav.work == message.number
-            && nav.parent.repository == message.repository
-            && nav.parent.forge == message.forge
-            && !message.is_pull_request
-            && message.comment_id.is_some()
-            && message.reply_target == crate::forge::ReplyTarget::Conversation
-            && matches!(&nav.phase, Phase::PostingHandoff {body,..} if body.trim()==message.body.trim())
-    }
-
-    pub(super) fn resume(
-        mut original: Job,
-        user: &str,
-        message: &ForgeMessage,
-        agent_report: bool,
-        id: Uuid,
-    ) -> Option<Box<Self>> {
-        let mut nav = original.navigator.take()?;
-        let handoff = nav.handoff.take()?;
-        if original.user_id.as_deref() != Some(user)
-            || message.forge != nav.parent.forge
-            || message.repository != nav.parent.repository
-            || message.number != nav.work.or(nav.parent.number)
-            || message.is_pull_request != (nav.work.is_none() && nav.parent.is_pull_request)
-            || !matches!(
-                (&nav.phase, nav.work),
-                (Phase::PostingHandoff { .. }, _)
-                    | (
-                        Phase::Closing(Continuation::Finish(_)) | Phase::Stopped(_),
-                        None
-                    )
-            )
-            || message.comment_id.is_none()
-            || message.reply_target != crate::forge::ReplyTarget::Conversation
-            || (agent_report && !message.author.eq_ignore_ascii_case(&handoff.reporter))
-        {
-            return None;
-        }
-        nav.phase = Phase::Resume {
-            sequence: nav.id,
-            recipient: handoff.recipient,
-        };
-        nav.id = id;
-        Some(nav)
-    }
-
-    pub(crate) fn selection_parent(&self) -> Option<&ForgeMessage> {
-        matches!(self.phase, Phase::Resume { .. }).then_some(&self.parent)
-    }
-
-    pub(crate) fn has_work(&self) -> bool {
-        self.work.is_some()
-    }
-
-    pub(super) fn halted(&self) -> bool {
-        self.work.is_none()
-            && self.handoff.is_none()
-            && matches!(
-                self.phase,
-                Phase::Stopped(_) | Phase::Closing(Continuation::Halt(_))
-            )
-    }
-
-    pub(in crate::session) fn callback_sequence(&self, message: &str) -> Option<Uuid> {
-        self.work?;
-        match self.phase {
-            Phase::Resume { sequence, .. } | Phase::Completing { sequence, .. } => Some(sequence),
-            // PostingSummary checkpoints retain the original resume command.
-            Phase::PostingSummary(_) => match NavigationRequest::parse(message) {
-                NavigationRequest::Resume(sequence) => Some(sequence),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub(in crate::session) fn pending_update(&self, message: &str, sequence: Uuid) -> bool {
-        matches!(self.phase, Phase::PostingSummary(_))
-            && self.callback_sequence(message) == Some(sequence)
-    }
-
-    fn final_marker(sequence: Uuid) -> String {
-        format!("<!-- forge-bot:navigator:{sequence}:final -->")
     }
 
     pub(super) fn active(&self) -> bool {
-        matches!(self.phase, Phase::Active | Phase::Resume { .. })
+        matches!(self.phase, Phase::Active)
     }
 
     pub(super) fn workspace_round(&self) -> (Uuid, u32) {
@@ -306,16 +134,6 @@ impl Navigation {
     pub(super) fn context(&self) -> NavigatorContext {
         NavigatorContext {
             sequence_id: self.id,
-            resume: match &self.phase {
-                Phase::Resume {
-                    sequence,
-                    recipient,
-                } => Some(format!(
-                    "Original request: {}\nHandoff {sequence} to {recipient}",
-                    self.parent.body
-                )),
-                _ => None,
-            },
             parent: format!(
                 "{} ({})",
                 self.parent.location,
@@ -438,20 +256,15 @@ impl Navigation {
                     .ascension
                     .map(|n| format!(" --ascension={n:+}"))
                     .unwrap_or_default();
-                nav.handoff = Some(Handoff {
-                    recipient: target.login.clone(),
-                    reporter: target.login.clone(),
-                });
                 let instructions = format!(
                     "for the [original goal]({}). Ensure the work linked in the final round reports {links} is finished and validated.\n\nNext action: {}",
                     nav.parent.location.as_str().replace('@', "%40"),
                     report.next_action
                 );
                 let dispatch = format!(
-                    "{}{offset} {action} {instructions}\n\nReturn the verified result or blocker through the queue. For manual recovery only, start a new top-level comment here mentioning only {login} followed by `resume {}`, the handoff link and evidence.\n\n<!-- forge-bot:parent:{} -->\n{}",
+                    "{}{offset} {action} using this issue’s prioritized list and the [original goal]({}).\n\n{}",
                     target.trigger(),
-                    nav.id,
-                    nav.id,
+                    nav.parent.location.as_str().replace('@', "%40"),
                     nav.report_marker("handoff")
                 );
                 progress.push_str(&format!(
@@ -488,7 +301,6 @@ impl Navigation {
     }
 
     fn halt(&mut self, reason: &str) {
-        self.handoff = None;
         self.phase = match self.phase {
             Phase::Active
             | Phase::Publishing(_)
@@ -570,7 +382,7 @@ impl Navigation {
         };
         api.close_issue(&self.parent, child, login, &marker, halt.as_deref())
             .await?;
-        if let Continuation::Finish(reason) | Continuation::Halt(reason) = continuation {
+        if let Continuation::Halt(reason) = continuation {
             self.phase = Phase::Stopped(reason.clone());
             return Ok(());
         }
@@ -632,6 +444,7 @@ impl Navigation {
         store: &SessionStore,
         api: &dyn ForgeApi,
         login: &str,
+        identities: &Identities,
     ) -> Result<()> {
         let nav = job.navigator.as_mut().unwrap();
         let mut recovering = true;
@@ -670,6 +483,9 @@ impl Navigation {
             // Verify the work destination before pointing anyone at it.
             api.issue_closed(&nav.parent, &job.message, login, &nav.report_marker("work"))
                 .await?;
+            let recipient = identities.recipient(&delivery.dispatch)?;
+            api.assign_work(&nav.parent, &job.message, login, &recipient.login)
+                .await?;
             let marker = nav.report_marker("parent");
             if !recovering || !api.has_issue_comment(&nav.parent, login, &marker).await? {
                 let progress = format!(
@@ -682,43 +498,36 @@ impl Navigation {
             }
             nav.phase = Phase::PostingHandoff {
                 body: delivery.dispatch.clone(),
-                reason: "waiting for delivery".into(),
             };
             store.save_job(job)?;
             recovering = false;
         }
         let nav = job.navigator.as_mut().unwrap();
-        if let Phase::PostingHandoff { body, reason } = &nav.phase {
-            // Legacy checkpoints dispatched directly on the parent.
-            let destination = if nav.work.is_some() {
-                &job.message
-            } else {
-                &nav.parent
-            };
+        if let Phase::PostingHandoff { body } = &nav.phase {
+            if nav.work.is_none() || nav.work != job.message.number {
+                return Err(BotError::ForgeApi("missing work issue".into()));
+            }
             if !recovering
                 || !api
-                    .has_issue_comment(destination, login, &nav.report_marker("handoff"))
+                    .has_issue_comment(&job.message, login, &nav.report_marker("handoff"))
                     .await?
             {
-                // A missing dispatch may be retried long after PostingResearch
-                // verified the issue. Check the destination again before writing.
-                if recovering && nav.work.is_some() {
-                    api.issue_closed(&nav.parent, destination, login, &nav.report_marker("work"))
+                if recovering {
+                    // A missing dispatch may be retried long after the issue
+                    // was created. Reconfirm the destination and assignment.
+                    if api
+                        .issue_closed(&nav.parent, &job.message, login, &nav.report_marker("work"))
+                        .await?
+                    {
+                        return store.archive_navigation(nav.id);
+                    }
+                    let recipient = identities.recipient(body)?;
+                    api.assign_work(&nav.parent, &job.message, login, &recipient.login)
                         .await?;
                 }
-                api.post_issue_comment(destination, body).await?;
+                api.post_issue_comment(&job.message, body).await?;
             }
-            if nav.work.is_some() {
-                return store.wait_navigation(nav.id);
-            }
-            nav.phase = Phase::Closing(Continuation::Finish(reason.clone()));
-            store.save_job(job)?;
-            job.navigator
-                .as_mut()
-                .unwrap()
-                .close(&job.message, api, login)
-                .await?;
-            store.archive_navigation(job.navigator.as_ref().unwrap().id)?;
+            return store.archive_navigation(nav.id);
         }
         Ok(())
     }
@@ -751,77 +560,7 @@ impl Navigation {
     }
 }
 
-impl Dispatcher {
-    /// A signed event is a wake-up only. The serialized continuation reads
-    /// Forgejo again and verifies the author, marker and actual state.
-    pub(crate) fn work_closed(&self, repo: &str, number: u64) -> Result<()> {
-        let store = &self.inner.sessions;
-        if let Some(id) = store.take_work_wait(repo, number)
-            && let Some(job) = store.navigation_job(id)?
-            && job.navigator.as_ref().is_some_and(|nav| {
-                nav.work == Some(number)
-                    && nav.parent.repository.eq_ignore_ascii_case(repo)
-                    && matches!(nav.phase, Phase::Completing { .. })
-            })
-        {
-            self.inner.enqueue_wake(job);
-        }
-        Ok(())
-    }
-}
-
 impl Inner {
-    /// Called at the front of the work issue queue, including on restart.
-    /// A lost final POST response must be resolved before running an agent
-    /// or replaying any update. A failed lookup leaves the job recoverable.
-    pub(super) async fn prepare_callback(
-        &self,
-        job: &Job,
-        login: &str,
-        sequence: Uuid,
-    ) -> Result<bool> {
-        let nav = job.navigator.as_ref().unwrap();
-        if self.sessions.navigation_job(sequence)?.is_none() {
-            return Ok(false);
-        }
-        let current = self.sessions.current_reconciliation(sequence)?;
-        // An interrupted callback can still be in Resume. Compare the
-        // same admission time used for queue recovery.
-        if let Some((id, admitted)) = current
-            && id != nav.id
-            && (!matches!(nav.phase, Phase::Resume { .. }) || job.created_at < admitted)
-        {
-            return Ok(false);
-        }
-        // Supersede older writes before the first fallible forge lookup.
-        // A failed lookup leaves this callback in Resume for recovery.
-        let previous = current.map(|(id, _)| id);
-        if previous != Some(nav.id) {
-            self.sessions
-                .begin_reconciliation(sequence, job, previous)?;
-        }
-        if let Some(number) = nav.work {
-            self.sessions.take_work_wait(&nav.parent.repository, number);
-        }
-        let api = self.api_for(job.user_id.as_deref());
-        if api
-            .has_issue_comment(&nav.parent, login, &Navigation::final_marker(sequence))
-            .await?
-        {
-            // The final write preceded closure. A recovered marker still
-            // requires closing the original goal before releasing success.
-            self.finish_goal(
-                job,
-                api.as_ref(),
-                "Navigator delivery verified and published",
-            )
-            .await?;
-            self.sessions.complete_navigation(sequence)?;
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
     pub(super) async fn stop_navigation(&self, job: &Job, reason: &str) {
         let mut stopped = job.clone();
         let nav = stopped.navigator.as_mut().unwrap();
@@ -833,7 +572,6 @@ impl Inner {
         {
             nav.halt(reason);
         } else {
-            nav.handoff = None;
             nav.phase = Phase::Stopped(reason.into());
         }
         if let Err(error) = self.sessions.save_job(&stopped) {
@@ -869,10 +607,6 @@ impl Inner {
                 .await;
             }
         }
-        if let Err(error) = self.return_navigation(job, false, reason) {
-            tracing::error!(%error,"could not return halted Navigator call");
-            return;
-        }
         if let Err(error) = self.sessions.archive_navigation(id) {
             tracing::error!(%error, %id, "could not archive Navigator sequence");
         }
@@ -900,40 +634,6 @@ impl Inner {
     ) {
         let mut next = job.clone();
         let nav = next.navigator.as_mut().unwrap();
-        if let Phase::Resume { sequence, .. } = nav.phase {
-            let answer = outcome.final_answer.as_deref().unwrap_or(&outcome.summary);
-            let result = serde_json::from_str::<Reconciliation>(answer)
-                .ok()
-                .filter(|r| outcome.success && !r.summary.trim().is_empty());
-            nav.phase = match result {
-                Some(result) => {
-                    let summary = result.summary.replace('@', "＠");
-                    if nav.work.is_some() && matches!(result.status, Status::Complete) {
-                        Phase::Completing { sequence, summary }
-                    } else {
-                        Phase::PostingSummary(summary)
-                    }
-                }
-                None => Phase::PostingSummary(
-                    "Could not verify delivery. Waiting for another report.".into(),
-                ),
-            };
-            if let Err(error) = self.sessions.save_job(&next) {
-                tracing::error!(%error, "could not checkpoint Navigator summary");
-                self.stop_navigation(job, "Could not save the handoff update")
-                    .await;
-                self.persist_outcome(
-                    &job.session_key(),
-                    job,
-                    agent,
-                    &AgentOutcome::failure("Could not save handoff update", outcome.duration),
-                );
-                return;
-            }
-            self.persist_outcome(&job.session_key(), job, agent, outcome);
-            self.drive_navigation(next).await;
-            return;
-        }
         let report = outcome
             .success
             .then(|| {
@@ -980,11 +680,8 @@ impl Inner {
                 self.report_close_error(&job, &error).await;
                 return;
             }
-            if matches!(
-                nav.phase,
-                Phase::PostingSummary(_) | Phase::Completing { .. } | Phase::Concluding(_)
-            ) {
-                // Retry the marker lookup on recovery, never repeat research.
+            if matches!(nav.phase, Phase::Concluding(_)) {
+                self.reply(&nav.parent, "Could not confirm the research reports and goal closure. Check issue access before recovery.",job.user_id.as_deref()).await;
                 return;
             }
             if matches!(nav.phase, Phase::RecoveringHalt) {
@@ -1003,7 +700,7 @@ impl Inner {
                 // Preserve the checkpoint for author-verified recovery on restart.
                 self.reply(
                     &nav.parent,
-                    "Could not confirm Navigator handoff. Check forge access and comments before retrying.",
+                    "Could not confirm Navigator handoff. Check dependency, assignment and comment permissions. Work remains open.",
                     job.user_id.as_deref(),
                 ).await;
                 return;
@@ -1019,109 +716,9 @@ impl Inner {
         }
     }
 
-    async fn post_navigation_summary(
-        &self,
-        job: &Job,
-        api: &dyn ForgeApi,
-        login: &str,
-        summary: &str,
-    ) -> Result<()> {
-        let nav = job.navigator.as_ref().unwrap();
-        let marker = nav.report_marker("summary");
-        if !api.has_issue_comment(&nav.parent, login, &marker).await? {
-            let body = format!(
-                "[Navigator update]({})\n\n{summary}\n\n{marker}",
-                job.message.location
-            );
-            api.post_issue_comment(&nav.parent, &body).await?;
-        }
-        self.return_navigation(job, false, summary)?;
-        self.sessions.archive_navigation(nav.id)
-    }
-
-    async fn finish_goal(&self, job: &Job, api: &dyn ForgeApi, summary: &str) -> Result<()> {
-        let nav = job.navigator.as_ref().unwrap();
-        if self
-            .sessions
-            .calls
-            .lock()
-            .unwrap()
-            .owns_issue(&nav.parent, job.call.as_deref())
-        {
-            api.close_dispatch(&nav.parent, None).await?;
-        }
-        self.return_navigation(job, true, summary)
-    }
-
-    async fn complete_delivery(
-        &self,
-        job: &mut Job,
-        api: &dyn ForgeApi,
-        login: &str,
-        sequence: Uuid,
-        summary: &str,
-    ) -> Result<()> {
-        let nav = job.navigator.as_ref().unwrap();
-        let marker = Navigation::final_marker(sequence);
-        let number = nav.work.unwrap();
-        let work = nav.issue(number);
-        let ready = nav.reports_closed(sequence, api, login).await;
-        let pending = match ready {
-            Ok(true) if self.handoff_complete(job, sequence)? => None,
-            Ok(true) => Some("Waiting for successful completion from the assigned role."),
-            Ok(false) => Some(
-                "Waiting for verified reports and closure of all research issues. Resume again after verification.",
-            ),
-            Err(error) => {
-                tracing::warn!(%error, %sequence, "cannot verify research issues");
-                Some(
-                    "Could not verify the research issues. Check access and issue markers before resuming.",
-                )
-            }
-        };
-        if let Some(reason) = pending {
-            // An interrupted pending update must never turn into a
-            // successful delivery on restart without another wake.
-            job.navigator.as_mut().unwrap().phase = Phase::PostingSummary(reason.into());
-            self.sessions.save_job(job)?;
-            return self.post_navigation_summary(job, api, login, reason).await;
-        }
-        // Register before GET so a concurrent close cannot be lost.
-        self.sessions
-            .watch_work(&nav.parent.repository, number, nav.id);
-        if !api
-            .issue_closed(&nav.parent, &work, login, &nav.work_marker(sequence))
-            .await?
-        {
-            return Ok(());
-        }
-        self.sessions.take_work_wait(&nav.parent.repository, number);
-        let body = format!(
-            "Navigator finished. [Delivery report]({})\n\n{summary}\n\n{marker}",
-            job.message.location
-        );
-        api.post_issue_comment(&nav.parent, &body).await?;
-        self.finish_goal(job, api, summary).await?;
-        self.sessions.complete_navigation(sequence)?;
-        self.sessions.archive_navigation(job.id)
-    }
-
     async fn advance_navigation(&self, job: &mut Job) -> Result<()> {
         let user = self.user_for(job.user_id.as_deref())?;
         let api = self.api_for(job.user_id.as_deref());
-        match &job.navigator.as_ref().unwrap().phase {
-            Phase::PostingSummary(summary) => {
-                return self
-                    .post_navigation_summary(job, api.as_ref(), &user.login, summary)
-                    .await;
-            }
-            Phase::Completing { sequence, summary } => {
-                return self
-                    .complete_delivery(job, api.as_ref(), &user.login, *sequence, &summary.clone())
-                    .await;
-            }
-            _ => {}
-        }
         Navigation::publish(
             job,
             &self.sessions,
@@ -1164,7 +761,14 @@ impl Inner {
                 | Phase::PostingResearch(_)
                 | Phase::PostingHandoff { .. }
         ) {
-            return Navigation::deliver(job, &self.sessions, api.as_ref(), &user.login).await;
+            return Navigation::deliver(
+                job,
+                &self.sessions,
+                api.as_ref(),
+                &user.login,
+                &self.identities,
+            )
+            .await;
         }
         if let Phase::Concluding(body) = &nav.phase {
             self.sessions.save_job(job)?;
@@ -1182,11 +786,22 @@ impl Inner {
             {
                 api.post_issue_comment(&nav.parent, body).await?;
             }
-            self.finish_goal(job, api.as_ref(), body).await?;
+            // A research-only request can also arrive on an existing
+            // coordination parent. Do not accept someone else's work.
+            if !nav.parent.is_pull_request
+                && api.issue(&nav.parent).await?.is_none_or(|issue| {
+                    !issue.closed && (issue.assignees.is_empty() || issue.assigned_to(&user.login))
+                })
+                && api
+                    .issues_for(&nav.parent, crate::forge_api::Issues::Dependencies)
+                    .await?
+                    .is_empty()
+            {
+                api.close_dispatch(&nav.parent, None).await?;
+            }
             return self.sessions.archive_navigation(nav.id);
         }
-        if let Phase::Stopped(reason) = &nav.phase {
-            self.return_navigation(job, false, reason)?;
+        if let Phase::Stopped(_) = &nav.phase {
             let id = nav.id;
             if !halting {
                 self.sessions.save_job(job)?;
@@ -1240,35 +855,6 @@ mod tests {
     use super::super::tests::{explicit_config, message, wait_for_drain};
     use super::*;
     use crate::forge_api::RecordingForgeApi;
-
-    #[test]
-    fn resume_prefix_requires_a_complete_command() {
-        let id = Uuid::new_v4();
-        for message in [
-            format!("resume {id} checked `main`"),
-            format!("`Resume {id}` checked"),
-            format!("``resume {id}`` checked"),
-        ] {
-            assert!(
-                matches!(NavigationRequest::parse(&message), NavigationRequest::Resume(found) if found == id)
-            );
-        }
-        for message in [
-            format!("`resume {id}``"),
-            format!("resume {id}`"),
-            format!("`resume {id} extra`"),
-            "`resume`".into(),
-        ] {
-            assert!(matches!(
-                NavigationRequest::parse(&message),
-                NavigationRequest::InvalidResume
-            ));
-        }
-        assert!(matches!(
-            NavigationRequest::parse("investigate `resume`"),
-            NavigationRequest::Research
-        ));
-    }
 
     #[tokio::test]
     async fn navigator_routes_after_authorization_and_keeps_other_roles_unchanged() {
@@ -1365,7 +951,6 @@ mod tests {
 
     fn pending_job(user: &str, parent: &ForgeMessage, nav: Navigation) -> Job {
         Job {
-            call: None,
             id: nav.id,
             navigator: Some(Box::new(nav)),
             message: parent.clone(),
@@ -1379,97 +964,6 @@ mod tests {
             configured_model_agent: None,
             recovered_effort: None,
             status_comment: None,
-        }
-    }
-
-    #[test]
-    fn navigator_recovery_prefers_admitted_callback_before_it_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::open(dir.path()).unwrap();
-        let mut parent = message("o/r");
-        parent.body = "@nav research".into();
-        let sequence = Uuid::new_v4();
-        let mut nav = Navigation::new(Uuid::new_v4(), parent.clone(), RoundOptions::default());
-        nav.work = Some(105);
-        nav.phase = Phase::Completing {
-            sequence,
-            summary: "obsolete".into(),
-        };
-        let old = pending_job("nav", &parent, nav.clone());
-        store.save_job(&old).unwrap();
-        store.begin_reconciliation(sequence, &old, None).unwrap();
-
-        // Stop after durable admission, before the worker advances .current.
-        nav.id = Uuid::new_v4();
-        nav.phase = Phase::Resume {
-            sequence,
-            recipient: "worker".into(),
-        };
-        let mut newer = pending_job("nav", &parent, nav);
-        newer.created_at = old.created_at + chrono::Duration::seconds(1);
-        store.save_job(&newer).unwrap();
-
-        let reopened = SessionStore::open(dir.path()).unwrap();
-        let recovered = reopened.recover_jobs(|_| false).unwrap();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].job.id, newer.id);
-        assert!(reopened.navigation_exists(old.id).unwrap());
-        assert_eq!(reopened.pending_jobs().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn navigator_store_keeps_waiting_and_legacy_callbacks_distinct() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::open(dir.path()).unwrap();
-        let mut parent = message("o/r");
-        parent.body = "@nav research".into();
-        for (work, fast) in [(None, false), (Some(105), false), (Some(105), true)] {
-            let id = Uuid::new_v4();
-            let mut nav = Navigation::new(id, parent.clone(), RoundOptions::default());
-            nav.work = work;
-            nav.handoff = Some(Handoff {
-                recipient: "planner".into(),
-                reporter: "worker".into(),
-            });
-            nav.phase = if work.is_some() {
-                Phase::PostingHandoff {
-                    body: "dispatch".into(),
-                    reason: "waiting".into(),
-                }
-            } else {
-                Phase::Stopped("legacy".into())
-            };
-            store.save_job(&pending_job("nav", &parent, nav)).unwrap();
-            if work.is_none() {
-                store.archive_navigation(id).unwrap();
-            } else if !fast {
-                store.wait_navigation(id).unwrap();
-            }
-            let reopened = SessionStore::open(dir.path()).unwrap();
-            assert_eq!(reopened.pending_jobs().unwrap().len(), usize::from(fast));
-            assert!(reopened.navigation_exists(id).unwrap());
-            let original = reopened.navigation_job(id).unwrap().unwrap();
-            let mut report = parent.clone();
-            report.author = "worker".into();
-            report.number = work.or(parent.number);
-            let resume = |message: &ForgeMessage| {
-                Navigation::resume(original.clone(), "nav", message, true, Uuid::new_v4())
-            };
-            assert!(resume(&report).is_some());
-            report.number = if work.is_some() {
-                parent.number
-            } else {
-                Some(105)
-            };
-            assert!(resume(&report).is_none());
-            if work.is_some() {
-                reopened.complete_navigation(id).unwrap();
-                if fast {
-                    store.wait_navigation(id).unwrap();
-                }
-                assert!(store.navigation_job(id).unwrap().is_none());
-                assert!(store.pending_jobs().unwrap().is_empty());
-            }
         }
     }
 
@@ -1532,8 +1026,7 @@ mod tests {
         let config = explicit_config(dir.path());
         let user = "shylock-reviewer";
         assert_eq!(config.users[user].role, UserRole::Reviewer);
-        let (job, api) =
-            pending_child(user, Phase::Closing(Continuation::Finish("done".into()))).await;
+        let (job, api) = pending_child(user, Phase::Closing(Continuation::Advance)).await;
         let parent = &job.navigator.as_ref().unwrap().parent;
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         sessions.save_job(&job).unwrap();

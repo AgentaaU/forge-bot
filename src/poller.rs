@@ -100,7 +100,6 @@ impl Poller {
 
     /// One polling pass over every repository in scope.
     pub async fn tick(&self) -> Result<()> {
-        self.dispatcher.reconcile_merges(None).await;
         let forgejo = self
             .config
             .forges
@@ -118,6 +117,7 @@ impl Poller {
             .map(str::to_owned);
 
         for repo in self.repositories(&base, token.as_deref()).await? {
+            self.dispatcher.reconcile_repo(&repo).await;
             if let Err(error) = self.poll_repo(&base, token.as_deref(), &repo).await {
                 tracing::warn!(repo = %repo, %error, "failed to poll repository");
             }
@@ -300,7 +300,7 @@ impl Poller {
                 let pull: Value = request.send().await?.error_for_status()?.json().await?;
                 message.linked_issue = pull["body"]
                     .as_str()
-                    .and_then(crate::forge::linked_issue_ref);
+                    .and_then(crate::forge::forgejo_issue_ref);
                 message.title = pull["title"].as_str().map(str::to_owned);
             }
             self.dispatch_message(message).await?;
@@ -637,7 +637,7 @@ fn message_from_review(repo: &str, pull: &Value, review: &Value) -> Option<Forge
         is_pull_request: true,
         linked_issue: pull["body"]
             .as_str()
-            .and_then(crate::forge::linked_issue_ref),
+            .and_then(crate::forge::forgejo_issue_ref),
         event: event.into(),
         title: pull["title"].as_str().map(str::to_owned),
         reply_target: Default::default(),
