@@ -369,10 +369,15 @@ Status requests and nested calls back to an active issue leave closure
 to the original owner. After a standalone request fails or research
 halts, mention the same agent again to [retry on that issue](WORKFLOW.md#issue-ownership).
 An outstanding handoff, review, merge or final write keeps its owner.
-Use ordinary links to issues awaiting acceptance. Forge-bot recognizes an
-already closed issue and never closes a PR through the issue API. If closure
-fails, restore access. The saved result waits for confirmation before returning
-upstream, and retries survive restart with session recovery enabled.
+
+When a PR delivers an issue the worker owns or the owning planner delegated,
+the worker puts a reference such as `Closes #42` in the PR description so the
+forge can close it on merge. The planner still verifies delivery. For nested
+tasks on another call’s issue, `Addresses #42` links the conversation without
+closing the issue. Forge-bot recognizes an already closed issue and
+never closes a PR through the issue API. If closure fails, restore access.
+The saved result waits for confirmation before returning upstream, and
+retries survive restart with session recovery enabled.
 
 Mention `@forge-orchestrator` on a parent issue or PR to coordinate a larger
 job. Give this account permission to create issues and comment on them.

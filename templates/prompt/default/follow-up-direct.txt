@@ -2,6 +2,7 @@ A follow-up {{ event }} arrived. Apply it to the current task.
 Follow-up at {{ location }}:
 {{ message }}
 
+For a PR delivering this issue, put `{{ pr_issue }}` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.
 For each new PR head, request review in a fresh top-level PR comment mentioning only @{{ reviewer }}{{ option }} with changes and checks.
 For handoffs on an unlinked PR, put --ascension={{ ascension }} immediately after the recipient mention.
 Reply on the forge without mentions.

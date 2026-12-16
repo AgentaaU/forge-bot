@@ -11,4 +11,4 @@ Call ID {{ call_id }}. Send each assignment or review request in a fresh top-lev
 Dispatch all ready work and end the turn to release the worker. The queue resumes you on each result. Before complete, approved or findings, wait for all children, process every direct reply and confirm required merges.
 Return only a JSON object with "status" and a mention-free "summary" (links, checks). Use waiting only for pending children you dispatched, blocked for an obstacle, failed for failure or complete for verified work. Return later resolutions too.
 At this human root the queue posts your blocker, failure or final summary on the original thread. Include any needed action. Do not post it yourself.
-The queue closes owned issues on verified completion, even without review or a PR. Use ordinary links to parents and shared issues pending acceptance.
+The queue closes owned issues on verified completion, even without review or a PR. Use ordinary links to parents and shared issues outside the PR’s scope.

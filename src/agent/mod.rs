@@ -143,6 +143,8 @@ pub struct AgentContext {
     /// PR submitter resolved by the gateway, distinct from the comment author.
     pub pull_request_author: Option<String>,
     pub issue_number: Option<u64>,
+    /// This task may link the issue but must leave it open for another call.
+    pub non_closing_issue: bool,
     pub is_pull_request: bool,
     /// Issue a pull request closes, when known. Used to prefer the same pooled
     /// agent for both threads; it is never exposed to the agent.
@@ -522,6 +524,7 @@ mod tests {
             humans: Vec::new(),
             pull_request_author: None,
             issue_number: Some(1),
+            non_closing_issue: false,
             is_pull_request: false,
             linked_issue: None,
             title: None,

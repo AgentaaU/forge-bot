@@ -175,6 +175,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
             decisions: "{latest decisions}".into(),
         }),
         is_reviewer,
+        issue_number: Some(1),
         is_pull_request: is_reviewer,
         ..Default::default()
     };
@@ -220,6 +221,16 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
     let value = |name: &str| {
         Some(match name {
             "call_id" => context.call.as_ref()?.id.to_string(),
+            "pr_issue" => {
+                let number = context
+                    .issue_number
+                    .filter(|&n| context.is_issue() && n > 0)?;
+                if context.non_closing_issue {
+                    format!("Addresses #{number}")
+                } else {
+                    format!("Closes #{number}")
+                }
+            }
             "pr" => context.call.as_ref()?.approved_head()?.0.to_string(),
             "head" => context.call.as_ref()?.approved_head()?.1.to_owned(),
             "returned" => context.call.as_ref()?.returned.clone()?,
@@ -460,6 +471,37 @@ mod tests {
                                 returned.is_some() && !follow_up
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_pr_description_targets_only_the_implementation_issue() {
+        let (request, mut context) = sample();
+        context.issue_number = Some(467);
+        for caller in [None, Some("agent")] {
+            for tracked in [false, true] {
+                context.call = tracked.then(|| call(caller));
+                for role in [
+                    None,
+                    Some(UserRole::Planner),
+                    Some(UserRole::Navigator),
+                    Some(UserRole::Orchestrator),
+                ] {
+                    context.requester_role = role;
+                    context.requester = caller.unwrap_or_default().into();
+                    for follow_up in [false, true] {
+                        context.is_pull_request = false;
+                        let text = prompt(&request, &context, follow_up);
+                        assert!(text.contains("Closes #467"), "{text}");
+                        assert!(!text.contains("Addresses #467"), "{text}");
+                        assert!(text.contains("PR description"));
+
+                        context.is_pull_request = true;
+                        let text = prompt(&request, &context, follow_up);
+                        assert!(!text.contains("#467"), "{text}");
                     }
                 }
             }

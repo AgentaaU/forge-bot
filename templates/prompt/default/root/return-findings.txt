@@ -6,6 +6,7 @@ Original request:
 
 {{ returned }}
 
+For a PR delivering this issue, put `{{ pr_issue }}` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.
 Fix the findings, validate and push. Then request re-review of the new head with changes and checks.
 Post a fresh top-level PR comment mentioning only @{{ reviewer }}{{ option }}.
 For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.
@@ -16,4 +17,4 @@ Call ID {{ call_id }}. Send each assignment or review request in a fresh top-lev
 Dispatch all ready work and end the turn to release the worker. The queue resumes you on each result. Before complete, approved or findings, wait for all children, process every direct reply and confirm required merges.
 Return only a JSON object with "status" and a mention-free "summary" (links, checks). Use waiting only for pending children you dispatched, blocked for an obstacle, failed for failure or complete for verified work. Return later resolutions too.
 At this human root the queue posts your blocker, failure or final summary on the original thread. Include any needed action. Do not post it yourself.
-The queue closes owned issues on verified completion, even without review or a PR. Use ordinary links to parents and shared issues pending acceptance.
+The queue closes owned issues on verified completion, even without review or a PR. Use ordinary links to parents and shared issues outside the PR’s scope.

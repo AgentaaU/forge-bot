@@ -317,20 +317,38 @@ impl Calls {
             .map(|r| r.dispatch.call.as_ref().unwrap().id)
     }
 
-    pub(super) fn owns_issue(&self, message: &ForgeMessage, call: Option<&Call>) -> bool {
-        // Navigator callbacks carry the job saved before registration.
+    fn owner_for_call(&self, message: &ForgeMessage, call: Option<&Call>) -> Option<Uuid> {
+        // Jobs and Navigator callbacks can predate registration.
         let call = call.map(|c| {
             self.records
                 .get(&c.id)
                 .and_then(|r| r.dispatch.call.as_deref())
                 .unwrap_or(c)
         });
+        call.and_then(|c| c.issue_owner)
+            .or_else(|| self.issue_owner(message))
+    }
+
+    pub(super) fn owns_issue(&self, message: &ForgeMessage, call: Option<&Call>) -> bool {
         !message.is_pull_request
             && message.forge == crate::location::ForgeKind::Forgejo
-            && call
-                .and_then(|c| c.issue_owner)
-                .or_else(|| self.issue_owner(message))
+            && self
+                .owner_for_call(message, call)
                 .is_none_or(|owner| call.is_some_and(|c| c.id == owner))
+    }
+
+    // A planner delegates delivery of its own issue, but still verifies the
+    // result after merge. A nested planner cannot delegate another call's issue.
+    pub(super) fn requires_non_closing_link(&self, job: &Job, requester: Option<UserRole>) -> bool {
+        let Some(call) = job.call.as_deref() else {
+            return false;
+        };
+        self.owner_for_call(&job.message, Some(call))
+            .is_some_and(|owner| {
+                let planner_handoff =
+                    requester == Some(UserRole::Planner) && call.parent == Some(owner);
+                owner != call.id && !planner_handoff
+            })
     }
 
     fn needs_close(&self, record: &Record) -> bool {
@@ -1352,6 +1370,24 @@ mod tests {
             r#"{"status":"waiting","summary":"delegated"}"#,
             Duration::ZERO,
         )
+    }
+
+    #[test]
+    fn only_the_owning_planner_can_delegate_a_closing_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut calls = Calls::open(dir.path().to_path_buf()).unwrap();
+        let owner = assignment("planner");
+        let mut worker = assignment("worker");
+        worker.call.as_mut().unwrap().parent = Some(owner.id);
+        let mut nested = assignment("worker");
+        nested.call.as_mut().unwrap().parent = Some(worker.id);
+        for job in [&owner, &worker, &nested] {
+            calls.register(job).unwrap();
+        }
+        assert!(!calls.requires_non_closing_link(&worker, Some(UserRole::Planner)));
+        assert!(calls.requires_non_closing_link(&worker, Some(UserRole::Reviewer)));
+        assert!(calls.requires_non_closing_link(&nested, Some(UserRole::Planner)));
+        assert!(!calls.owns_issue(&worker.message, worker.call.as_deref()));
     }
 
     #[test]

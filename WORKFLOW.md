@@ -91,17 +91,20 @@ of the reply and finishes pending issue closure before archiving the call.
 ### Issue ownership
 
 Each account needs permission to read and close its assigned Forgejo issues.
-Only `complete` after acceptance closes an issue. This includes direct requests
-to a lone default agent, work without review or a PR, and explicit returns.
+The queue closes issues on `complete` after acceptance. This includes direct
+requests to a lone default agent, work without review or a PR, and explicit
+returns.
 The queue reserves the issue for the first accepted request before sending
 its acknowledgement. Another account can answer a status request first
 without gaining permission to close the issue.
 A separate child belongs to the worker. On a shared planner and worker issue
-the planner processes the result and verifies the plan before closure. The
+the planner verifies delivery against the plan before accepting it. The
 orchestrator owns its parent through integrated acceptance. Follow-ups and
 subtasks that return to the same issue through another issue or PR can
-report their own results. Only the original owner can close the issue.
-Use ordinary links for parents and shared issues awaiting acceptance.
+report their own results. Only the original owner can close the issue through
+the queue. A PR delivering the worker’s own issue or the owning planner’s
+implementation issue can close it on merge. The queue recognizes an already
+closed issue and still verifies completion.
 
 To retry a failed or blocked standalone request, mention the same agent
 again on the issue. The new request takes ownership once the previous
@@ -160,7 +163,14 @@ On an issue or PR, give the default agent a change and a way to verify it.
 ```
 
 1. The default agent inspects the repository, makes the change, runs checks
-   and opens or updates a PR as needed.
+   and opens or updates a PR as needed. If the PR delivers issue 42, include
+   `Closes #42` as plain text in the PR description and keep it on updates.
+   This includes implementation delegated by the planner who owns issue 42.
+   For an unrelated nested task on the same issue, use `Addresses #42` to
+   link the conversation without closing it. Use non-closing links for
+   parents and partial work too. Across repositories,
+   qualify the issue number with the source repository, as in
+   `Closes owner/repo#42`.
 2. On submission and **every PR update**, the default agent requests review
    of the current head in a new top-level PR comment. It includes the changes
    and validation results and mentions only the selected reviewer. Forge-bot
@@ -196,7 +206,7 @@ the plan and asking only the default agent to implement and test it. The
 planner releases the worker. The default agent follows the usual PR review
 process and returns to the planner. The planner checks delivery against
 the plan, validation evidence and required merges before returning the
-result or blocker. It keeps the shared issue open through acceptance.
+result or blocker, even if the forge already closed the issue on merge.
 
 **A planner request includes the handoff.** For a plan you want to inspect
 before implementation, ask the default agent to plan only and stop.

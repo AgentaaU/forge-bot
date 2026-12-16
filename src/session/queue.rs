@@ -1996,6 +1996,7 @@ impl Inner {
             } else {
                 None
             };
+        let requester_role = self.requester_role(&job.message);
         let mut context = AgentContext {
             call: job.call.as_deref().cloned(),
             explicit_model: false,
@@ -2007,6 +2008,13 @@ impl Inner {
             requester: job.message.author.clone(),
             automatic_event: is_auto_trigger(&job.message),
             issue_number: job.message.number,
+            non_closing_issue: !job.message.is_pull_request
+                && self
+                    .sessions
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .requires_non_closing_link(&job, requester_role),
             is_pull_request: job.message.is_pull_request,
             linked_issue: job.message.linked_issue.clone(),
             title: job.message.title.clone(),
@@ -2031,7 +2039,7 @@ impl Inner {
             navigator: job.navigator.as_deref().map(Navigation::context),
             orchestrator_target: (user.role == crate::config::UserRole::Orchestrator)
                 .then(|| self.identities.default_user().login.clone()),
-            requester_role: self.requester_role(&job.message),
+            requester_role,
             humans: self
                 .identities
                 .humans()

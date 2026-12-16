@@ -960,13 +960,17 @@ async fn planner_accepts_shared_issue_only_after_worker_review_and_matching_merg
         (80, 7, "shylock-bot", "@review-bot review new head"),
     ] {
         let marker = std::fs::read_to_string(dir.path().join("marker")).unwrap_or_default();
-        let payload = review_event(id, n, author, &format!("{task}\n{marker}")).replace(
-            "Fixes #1",
-            "http://forge.local:3000/shylock/forge-bot/issues/1",
-        );
+        let payload = review_event(id, n, author, &format!("{task}\n{marker}"))
+            .replace("Fixes #1", "Closes #1");
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
         assert_idle(&h).await;
         assert!(api.events.lock().unwrap().is_empty());
+        if matches!(id, 78 | 79) {
+            // Both the worker's initial assignment and the findings turn.
+            let prompt = std::fs::read_to_string(dir.path().join("prompt")).unwrap();
+            assert!(prompt.contains("Closes #1"), "{prompt}");
+            assert!(!prompt.contains("Addresses #1"));
+        }
     }
     assert!(dir.path().join("fixed").exists());
     let prompt = std::fs::read_to_string(dir.path().join("prompt")).unwrap();
@@ -1014,6 +1018,7 @@ async fn original_owner_waits_for_valid_review_and_merge_across_issue_reentry() 
             elif grep -q '^Return from' prompt; then
                 echo '{"status":"complete","summary":"premature"}'
             elif grep -q 'nested check' prompt; then
+                grep -q 'Addresses #1' prompt
                 echo '{"status":"complete","summary":"subtask"}'
             elif grep -q 'status request' prompt; then
                 echo '{"status":"complete","summary":"progress"}'
@@ -1051,6 +1056,9 @@ async fn original_owner_waits_for_valid_review_and_merge_across_issue_reentry() 
         );
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
         assert_idle(&h).await;
+        if id == 77 {
+            assert!(read("prompt").contains("Closes #1"));
+        }
     }
     // The nested issue task returned. Neither it nor a generic PR review
     // result authorizes an issue close, even if the worker claims success.

@@ -2,7 +2,8 @@ A follow-up {{ event }} arrived. Apply it to the current task.
 Follow-up at {{ location }}:
 {{ message }}
 
-Read the planner's linked plan and implement it. The planner owns the shared issue through acceptance. Never request their review.
+Read the planner's linked plan and implement it. The planner owns the shared issue and verifies delivery even if the PR closes it on merge. Never request their review.
+For a PR delivering this issue, put `{{ pr_issue }}` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.
 For each new PR head, request review in a fresh top-level PR comment mentioning only @{{ reviewer }}{{ option }} with changes and checks.
 For handoffs on an unlinked PR, put --ascension={{ ascension }} immediately after the recipient mention.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
@@ -12,4 +13,4 @@ Call ID {{ call_id }}. Send each assignment or review request in a fresh top-lev
 Dispatch all ready work and end the turn to release the worker. The queue resumes you on each result. Before complete, approved or findings, wait for all children, process every direct reply and confirm required merges.
 Return only a JSON object with "status" and a mention-free "summary" (links, checks). Use waiting only for pending children you dispatched, blocked for an obstacle, failed for failure or complete for verified work. Return later resolutions too.
 At this human root the queue posts your blocker, failure or final summary on the original thread. Include any needed action. Do not post it yourself.
-The queue closes owned issues on verified completion, even without review or a PR. Use ordinary links to parents and shared issues pending acceptance.
+The queue closes owned issues on verified completion, even without review or a PR. Use ordinary links to parents and shared issues outside the PR’s scope.
