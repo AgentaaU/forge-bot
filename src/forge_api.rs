@@ -32,9 +32,17 @@ pub trait ForgeApi: Send + Sync {
         Err(BotError::ForgeApi("issue lookup unavailable".into()))
     }
 
-    /// Close only the verified Navigator child. A halt note, when supplied,
-    /// ends with its stable marker on a separate line and must be recorded
-    /// on that same issue before closing it.
+    /// Close the original issue under its owner's account. Navigator work
+    /// also requires the creating login and the exact work marker.
+    async fn close_dispatch(
+        &self,
+        _message: &ForgeMessage,
+        _work: Option<(&str, &str)>,
+    ) -> Result<()> {
+        Err(BotError::ForgeApi("issue closure unavailable".into()))
+    }
+
+    /// Finish a verified Navigator research issue. Halt notes leave it open.
     async fn close_issue(
         &self,
         _parent: &ForgeMessage,
@@ -178,6 +186,25 @@ impl HttpForgeApi {
             config,
             forgejo_token: token,
         })
+    }
+
+    async fn issue_state(
+        &self,
+        message: &ForgeMessage,
+        method: reqwest::Method,
+        mark: Option<(&str, &str)>,
+    ) -> Result<bool> {
+        let number = dispatch_number(message)?;
+        let patch = method == reqwest::Method::PATCH;
+        let mut request = self.issues_request(message, method, &format!("/{number}"))?;
+        if patch {
+            request = request.json(&serde_json::json!({"state":"closed"}));
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(forge_error(response.status(), "issue state request failed"));
+        }
+        verified_closed(&response.json().await?, message, number, mark)
     }
 
     fn comments_request(
@@ -604,16 +631,26 @@ impl ForgeApi for HttpForgeApi {
         login: &str,
         marker: &str,
     ) -> Result<bool> {
-        let number = child_number(parent, child)?;
-        let path = format!("/{number}");
-        let response = self
-            .issues_request(parent, reqwest::Method::GET, &path)?
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(forge_error(response.status(), "issue lookup failed"));
+        child_number(parent, child)?;
+        self.issue_state(child, reqwest::Method::GET, Some((login, marker)))
+            .await
+    }
+
+    async fn close_dispatch(
+        &self,
+        message: &ForgeMessage,
+        work: Option<(&str, &str)>,
+    ) -> Result<()> {
+        if self
+            .issue_state(message, reqwest::Method::GET, work)
+            .await?
+            || self
+                .issue_state(message, reqwest::Method::PATCH, work)
+                .await?
+        {
+            return Ok(());
         }
-        verified_closed(&response.json().await?, parent, number, login, marker)
+        Err(BotError::ForgeApi("issue still open".into()))
     }
 
     async fn close_issue(
@@ -624,27 +661,12 @@ impl ForgeApi for HttpForgeApi {
         marker: &str,
         halt: Option<&str>,
     ) -> Result<()> {
-        let number = child_number(parent, child)?;
-        let path = format!("/{number}");
-        let closed = self.issue_closed(parent, child, login, marker).await?;
+        child_number(parent, child)?;
         if let Some(note) = halt {
-            record_halt(self, child, login, note).await?;
+            self.issue_closed(parent, child, login, marker).await?;
+            return record_halt(self, child, login, note).await;
         }
-        if closed {
-            return Ok(());
-        }
-        let response = self
-            .issues_request(parent, reqwest::Method::PATCH, &path)?
-            .json(&serde_json::json!({"state":"closed"}))
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(forge_error(response.status(), "issue closure failed"));
-        }
-        if !verified_closed(&response.json().await?, parent, number, login, marker)? {
-            return Err(BotError::ForgeApi("issue still open".into()));
-        }
-        Ok(())
+        self.close_dispatch(child, Some((login, marker))).await
     }
 
     async fn recover_issue(&self, parent: &ForgeMessage, login: &str, marker: &str) -> Result<u64> {
@@ -847,6 +869,10 @@ pub struct NoopForgeApi;
 
 #[async_trait]
 impl ForgeApi for NoopForgeApi {
+    async fn close_dispatch(&self, message: &ForgeMessage, _: Option<(&str, &str)>) -> Result<()> {
+        dispatch_number(message).map(|_| ())
+    }
+
     async fn repository_exists(&self, _repository: &str) -> Result<bool> {
         Ok(true)
     }
@@ -877,6 +903,13 @@ impl RecordingForgeApi {
             .iter()
             .map(|(_, title, body)| (title.clone(), body.clone()))
             .collect()
+    }
+
+    pub fn mark_closed(&self, number: u64) {
+        let mut closed = self.closed.lock().unwrap();
+        if !closed.contains(&number) {
+            closed.push(number);
+        }
     }
 
     pub fn closed_issues(&self) -> Vec<u64> {
@@ -945,15 +978,25 @@ impl ForgeApi for RecordingForgeApi {
         marker: &str,
         halt: Option<&str>,
     ) -> Result<()> {
-        let number = child_number(parent, child)?;
         self.issue_closed(parent, child, login, marker).await?;
         if let Some(note) = halt {
-            record_halt(self, child, login, note).await?;
+            return record_halt(self, child, login, note).await;
         }
-        let mut closed = self.closed.lock().unwrap();
-        if !closed.contains(&number) {
-            closed.push(number);
+        self.close_dispatch(child, None).await
+    }
+
+    async fn close_dispatch(
+        &self,
+        message: &ForgeMessage,
+        work: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let number = dispatch_number(message)?;
+        if let Some((login, marker)) = work {
+            let mut parent = message.clone();
+            parent.number = None;
+            self.issue_closed(&parent, message, login, marker).await?;
         }
+        self.mark_closed(number);
         Ok(())
     }
 
@@ -1051,29 +1094,35 @@ fn comment_has_marker(body: &str, marker: &str) -> bool {
             && body.trim_end().strip_suffix(marker).is_some_and(|prefix| prefix.ends_with(". ")))
 }
 
+fn dispatch_number(message: &ForgeMessage) -> Result<u64> {
+    message
+        .number
+        .filter(|n| *n > 0 && !message.is_pull_request && message.forge == ForgeKind::Forgejo)
+        .ok_or_else(|| BotError::ForgeApi("expected a Forgejo issue".into()))
+}
+
 fn verified_closed(
     issue: &serde_json::Value,
     parent: &ForgeMessage,
     number: u64,
-    login: &str,
-    marker: &str,
+    mark: Option<(&str, &str)>,
 ) -> Result<bool> {
     if issue["number"] != number
-                || !issue["pull_request"].is_null()
-                || !issue["repository"]["full_name"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(&parent.repository))
-                || !authored_by(issue, login)
-                // The goal text can itself contain a copied marker. Only the
-                // final line is appended by Navigator.
+        || !issue["pull_request"].is_null()
+        || !issue["repository"]["full_name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&parent.repository))
+        || mark.is_some_and(|(login, marker)| {
+            !authored_by(issue, login)
                 || issue["body"].as_str().and_then(|body| body.lines().last()) != Some(marker)
+        })
     {
-        return Err(BotError::ForgeApi("unverified Navigator issue".into()));
+        return Err(BotError::ForgeApi("unverified issue".into()));
     }
     match issue["state"].as_str() {
         Some("closed") => Ok(true),
         Some("open") => Ok(false),
-        _ => Err(BotError::ForgeApi("unknown Navigator issue state".into())),
+        _ => Err(BotError::ForgeApi("unknown issue state".into())),
     }
 }
 
@@ -1701,6 +1750,27 @@ mod tests {
         close().await.unwrap();
         close().await.unwrap();
         assert_eq!(*patches.lock().unwrap(), 3);
+        // The dispatch belongs to the assigned agent, even on an issue
+        // authored by someone else. Already closed needs no second PATCH.
+        api.close_dispatch(&child, None).await.unwrap();
+        let mut pr = child.clone();
+        pr.is_pull_request = true;
+        assert!(api.close_dispatch(&pr, None).await.is_err());
+        for (key, value) in [
+            ("number", json!(43)),
+            ("repository", json!({"full_name":"a/c"})),
+            ("pull_request", json!({})),
+            ("state", json!("unknown")),
+        ] {
+            let saved = issue.lock().unwrap().clone();
+            issue.lock().unwrap()[key] = value;
+            assert!(api.close_dispatch(&child, None).await.is_err());
+            *issue.lock().unwrap() = saved;
+        }
+        assert_eq!(*patches.lock().unwrap(), 3);
+        issue.lock().unwrap()["state"] = json!("open");
+        api.close_dispatch(&child, None).await.unwrap();
+        assert_eq!(*patches.lock().unwrap(), 4);
         server.abort();
     }
 

@@ -5,5 +5,5 @@ Original request:
 {{ returned }}
 This is a child result. Never reply to the child.
 For findings, fix and validate the change, update the PR and request re-review of the new head in a fresh top-level PR comment mentioning only @{{ reviewer }}{{ option }} with changes and checks.
-For approval, do not request review again. If merge is required, return {"status":"wait_merge","summary":"Awaiting merge","pr":123,"head":"full reviewed SHA"} with the actual approved PR number and final reviewed head. Only confirmed merge satisfies that requirement.
+For approval, do not request review again. For reviewed implementation, return {"status":"wait_merge","summary":"Awaiting merge","pr":123,"head":"full reviewed SHA"} with the actual approved PR number and final reviewed head. Only a confirmed merge of the approved head satisfies that requirement. On merge confirmation, finish acceptance checks without requesting another review.
 Reconcile remaining work. Report blockers or the verified result on the original dispatch thread without mentions. Never ping a human for progress or completion.

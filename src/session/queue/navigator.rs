@@ -184,6 +184,19 @@ impl Navigation {
         }
     }
 
+    pub(super) fn assigned_reporter(&self, author: &str) -> bool {
+        self.handoff
+            .as_ref()
+            .is_some_and(|h| h.reporter.eq_ignore_ascii_case(author))
+    }
+
+    pub(super) fn work_marker(&self, sequence: Uuid) -> String {
+        format!(
+            "<!-- forge-bot:navigator:{sequence}:{}:{}:work -->",
+            self.round, self.step
+        )
+    }
+
     pub(super) fn valid_dispatch(
         original: &Job,
         message: &ForgeMessage,
@@ -249,6 +262,15 @@ impl Navigation {
 
     pub(crate) fn has_work(&self) -> bool {
         self.work.is_some()
+    }
+
+    pub(super) fn halted(&self) -> bool {
+        self.work.is_none()
+            && self.handoff.is_none()
+            && matches!(
+                self.phase,
+                Phase::Stopped(_) | Phase::Closing(Continuation::Halt(_))
+            )
     }
 
     pub(in crate::session) fn callback_sequence(&self, message: &str) -> Option<Uuid> {
@@ -580,15 +602,25 @@ impl Navigation {
         api: &dyn ForgeApi,
         login: &str,
     ) -> Result<bool> {
+        if self.step != 4 || self.issues.len() as u64 != u64::from(self.round) * 4 {
+            return Ok(false);
+        }
         for (i, &number) in self.issues.iter().enumerate() {
             let marker = format!(
                 "<!-- forge-bot:navigator:{sequence}:{}:{} -->",
                 i / 4 + 1,
                 i % 4 + 1
             );
+            let child = self.issue(number);
+            let report = format!(
+                "<!-- forge-bot:navigator:{sequence}:{}:{}:child -->",
+                i / 4 + 1,
+                i % 4 + 1
+            );
             if !api
-                .issue_closed(&self.parent, &self.issue(number), login, &marker)
+                .issue_closed(&self.parent, &child, login, &marker)
                 .await?
+                || !api.has_issue_comment(&child, login, &report).await?
             {
                 return Ok(false);
             }
@@ -720,6 +752,25 @@ impl Navigation {
     }
 }
 
+impl Dispatcher {
+    /// A signed event is a wake-up only. The serialized continuation reads
+    /// Forgejo again and verifies the author, marker and actual state.
+    pub(crate) fn work_closed(&self, repo: &str, number: u64) -> Result<()> {
+        let store = &self.inner.sessions;
+        if let Some(id) = store.take_work_wait(repo, number)
+            && let Some(job) = store.navigation_job(id)?
+            && job.navigator.as_ref().is_some_and(|nav| {
+                nav.work == Some(number)
+                    && nav.parent.repository.eq_ignore_ascii_case(repo)
+                    && matches!(nav.phase, Phase::Completing { .. })
+            })
+        {
+            self.inner.enqueue_wake(job);
+        }
+        Ok(())
+    }
+}
+
 impl Inner {
     /// Called at the front of the work issue queue, including on restart.
     /// A lost final POST response must be resolved before running an agent
@@ -750,12 +801,22 @@ impl Inner {
             self.sessions
                 .begin_reconciliation(sequence, job, previous)?;
         }
+        if let Some(number) = nav.work {
+            self.sessions.take_work_wait(&nav.parent.repository, number);
+        }
         let api = self.api_for(job.user_id.as_deref());
         if api
             .has_issue_comment(&nav.parent, login, &Navigation::final_marker(sequence))
             .await?
         {
-            self.return_navigation(job, true, "Navigator delivery verified and published")?;
+            // The final write preceded closure. A recovered marker still
+            // requires closing the original goal before releasing success.
+            self.finish_goal(
+                job,
+                api.as_ref(),
+                "Navigator delivery verified and published",
+            )
+            .await?;
             self.sessions.complete_navigation(sequence)?;
             return Ok(false);
         }
@@ -979,6 +1040,20 @@ impl Inner {
         self.sessions.archive_navigation(nav.id)
     }
 
+    async fn finish_goal(&self, job: &Job, api: &dyn ForgeApi, summary: &str) -> Result<()> {
+        let nav = job.navigator.as_ref().unwrap();
+        if self
+            .sessions
+            .calls
+            .lock()
+            .unwrap()
+            .owns_issue(&nav.parent, job.call.as_deref())
+        {
+            api.close_dispatch(&nav.parent, None).await?;
+        }
+        self.return_navigation(job, true, summary)
+    }
+
     async fn complete_delivery(
         &self,
         job: &mut Job,
@@ -989,17 +1064,15 @@ impl Inner {
     ) -> Result<()> {
         let nav = job.navigator.as_ref().unwrap();
         let marker = Navigation::final_marker(sequence);
-        let work = nav.issue(nav.work.unwrap());
-        let work_marker = format!(
-            "<!-- forge-bot:navigator:{sequence}:{}:{}:work -->",
-            nav.round, nav.step
-        );
+        let number = nav.work.unwrap();
+        let work = nav.issue(number);
         let ready = nav.reports_closed(sequence, api, login).await;
         let pending = match ready {
-            Ok(true) => None,
-            Ok(false) => {
-                Some("Waiting for all research issues to close. Resume again after closure.")
-            }
+            Ok(true) if self.handoff_complete(job, sequence)? => None,
+            Ok(true) => Some("Waiting for successful completion from the assigned role."),
+            Ok(false) => Some(
+                "Waiting for verified reports and closure of all research issues. Resume again after verification.",
+            ),
             Err(error) => {
                 tracing::warn!(%error, %sequence, "cannot verify research issues");
                 Some(
@@ -1014,14 +1087,22 @@ impl Inner {
             self.sessions.save_job(job)?;
             return self.post_navigation_summary(job, api, login, reason).await;
         }
-        api.close_issue(&nav.parent, &work, login, &work_marker, None)
-            .await?;
+        // Register before GET so a concurrent close cannot be lost.
+        self.sessions
+            .watch_work(&nav.parent.repository, number, nav.id);
+        if !api
+            .issue_closed(&nav.parent, &work, login, &nav.work_marker(sequence))
+            .await?
+        {
+            return Ok(());
+        }
+        self.sessions.take_work_wait(&nav.parent.repository, number);
         let body = format!(
             "Navigator finished. [Delivery report]({})\n\n{summary}\n\n{marker}",
             job.message.location
         );
         api.post_issue_comment(&nav.parent, &body).await?;
-        self.return_navigation(job, true, summary)?;
+        self.finish_goal(job, api, summary).await?;
         self.sessions.complete_navigation(sequence)?;
         self.sessions.archive_navigation(job.id)
     }
@@ -1088,19 +1169,21 @@ impl Inner {
         }
         if let Phase::Concluding(body) = &nav.phase {
             self.sessions.save_job(job)?;
+            if !nav
+                .reports_closed(nav.id, api.as_ref(), &user.login)
+                .await?
+            {
+                return Err(BotError::ForgeApi(
+                    "research report missing or issue still open".into(),
+                ));
+            }
             if !api
                 .has_issue_comment(&nav.parent, &user.login, &nav.report_marker("parent"))
                 .await?
             {
-                if !nav
-                    .reports_closed(nav.id, api.as_ref(), &user.login)
-                    .await?
-                {
-                    return Err(BotError::ForgeApi("research issue still open".into()));
-                }
                 api.post_issue_comment(&nav.parent, body).await?;
             }
-            self.return_navigation(job, true, body)?;
+            self.finish_goal(job, api.as_ref(), body).await?;
             return self.sessions.archive_navigation(nav.id);
         }
         if let Phase::Stopped(reason) = &nav.phase {
@@ -1435,7 +1518,7 @@ mod tests {
         .unwrap();
         wait_for_drain(&sessions).await;
         assert!(sessions.list().is_empty());
-        assert_eq!(api.closed_issues(), [job.message.number.unwrap()]);
+        assert!(api.closed_issues().is_empty());
         assert_eq!(api.comments().len(), 2);
         assert!(
             api.comments()
@@ -1534,10 +1617,7 @@ mod tests {
             // match stops after one recovered conversation.
             assert_eq!(sessions.list().len(), usize::from(copies == 1));
             assert_eq!(api.issues().len(), copies);
-            assert_eq!(
-                api.closed_issues(),
-                if copies == 1 { vec![101] } else { vec![] }
-            );
+            assert!(api.closed_issues().is_empty());
             if copies == 1 {
                 let mut worker = job.clone();
                 worker.navigator = None;

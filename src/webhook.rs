@@ -1503,6 +1503,17 @@ async fn receive(
     };
 
     if forge == "forgejo"
+        && event == "issues"
+        && let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body)
+        && payload["action"] == "closed"
+        && payload["issue"]["pull_request"].is_null()
+        && let Some(repo) = payload["repository"]["full_name"].as_str()
+        && let Some(number) = payload["issue"]["number"].as_u64()
+        && let Err(error) = state.dispatcher.work_closed(repo, number)
+    {
+        tracing::warn!(%error, repo, number, "Navigator closure pending recovery");
+    }
+    if forge == "forgejo"
         && event == "pull_request"
         && let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body)
         && let Some(repo) = payload["repository"]["full_name"].as_str()

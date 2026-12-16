@@ -298,9 +298,7 @@ impl Dispatcher {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         tokio::spawn(scheduler_loop(inner.clone(), rx, done_tx, done_rx));
         if config.session.recover {
-            for id in inner.recover_calls()? {
-                inner.retry_root(id, Duration::ZERO);
-            }
+            let finalizations = inner.recover_calls()?;
             match inner.sessions.recover_jobs(|job| {
                 inner
                     .user_for(job.user_id.as_deref())
@@ -348,6 +346,9 @@ impl Dispatcher {
                 Err(error) => tracing::warn!(%error, "failed to load pending jobs"),
             }
             inner.restore_waits()?;
+            for id in finalizations {
+                inner.retry_finalization(id, Duration::ZERO);
+            }
         }
 
         let monitor = inner.clone();
@@ -416,6 +417,10 @@ impl Dispatcher {
             }
             match self.explicit_return(&message, text)? {
                 calls::ReturnRoute::Ignored => return Ok(None),
+                calls::ReturnRoute::Finalize(id) => {
+                    self.inner.finalize_call(id).await;
+                    return Ok(Some(id));
+                }
                 calls::ReturnRoute::Queued(id) => return Ok(Some(id)),
                 calls::ReturnRoute::Reconcile(sequence) => {
                     mention.message = format!("resume {sequence} {text}");
@@ -596,12 +601,11 @@ impl Dispatcher {
                 return Ok(None);
             }
             // Lock calls before admissions, just as the return path does.
-            // A child counts as outstanding before its acknowledgement.
+            // Reserve ownership before acknowledging the first request. A
+            // different account can run on the same issue during that POST.
             let mut calls = job
-                .call
-                .as_ref()
-                .filter(|call| call.is_agent_turn())
-                .map(|_| self.inner.sessions.calls.lock().unwrap());
+                .needs_call_reservation()
+                .then(|| self.inner.sessions.calls.lock().unwrap());
             let mut admissions = self.inner.admissions.lock().unwrap();
             // Recovery sorts by this timestamp, so stamp under the same lock.
             job.created_at = Utc::now();
@@ -1674,7 +1678,7 @@ impl Inner {
     /// queue the job. An adapter with no live process
     /// returns `None`, keeping the existing "queue the next turn" behaviour.
     async fn try_merge_follow_up(&self, job: &Job) -> bool {
-        if job.navigator.is_some() || job.call.as_deref().is_some_and(calls::Call::is_agent_turn) {
+        if job.navigator.is_some() || job.needs_call_reservation() {
             return false;
         }
         // Steering an existing turn cannot change its launch settings.
@@ -1702,7 +1706,7 @@ impl Inner {
         if context
             .call
             .as_ref()
-            .is_some_and(calls::Call::is_agent_turn)
+            .is_some_and(calls::Call::requires_own_turn)
         {
             return false;
         }
@@ -2534,10 +2538,8 @@ impl Inner {
             return;
         }
         self.persist_outcome(key, job, agent, outcome);
-        if let Some(call) = &job.call
-            && call.caller.is_none()
-        {
-            self.publish_root_result(call.id).await;
+        if let Some(call) = &job.call {
+            self.finalize_call(call.id).await;
         }
 
         if let Some(failure) = outcome.follow_up_failure {
@@ -3153,6 +3155,16 @@ mod tests {
         }
     }
 
+    // Exercise plain adapter output and optional reply settings outside
+    // the structured issue completion protocol.
+    fn untracked_pr() -> ForgeMessage {
+        ForgeMessage {
+            is_pull_request: true,
+            location: Url::parse("http://forge.local/o/r/pulls/1").unwrap(),
+            ..message("o/r")
+        }
+    }
+
     pub(super) fn message(repo: &str) -> ForgeMessage {
         static COMMENT_ID: std::sync::atomic::AtomicI64 =
             std::sync::atomic::AtomicI64::new(100_000);
@@ -3514,7 +3526,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -3561,7 +3573,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -3687,8 +3699,11 @@ mod tests {
         config.agents.overrides.insert(
             "custom".into(),
             crate::config::AgentConfig {
-                // `cat` echoes the prompt, so the run succeeds.
-                command: Some("cat".into()),
+                command: Some("sh".into()),
+                args: Some(vec![
+                    "-c".into(),
+                    r#"cat >/dev/null; echo '{"status":"complete","summary":"verified"}'"#.into(),
+                ]),
                 ..Default::default()
             },
         );
@@ -4894,7 +4909,7 @@ mod tests {
             .unwrap();
             dispatcher
                 .submit(
-                    message("o/r"),
+                    untracked_pr(),
                     Mention {
                         ascension: None,
                         model: None,
@@ -4934,7 +4949,7 @@ mod tests {
                 "{error}: {remaining:?}"
             );
             let session = sessions
-                .get(&SessionStore::key(&message("o/r"), Some("default")))
+                .get(&SessionStore::key(&untracked_pr(), Some("default")))
                 .unwrap();
             assert_eq!(session.runs[0].agent, "good-agent");
             assert_eq!(session.runs[0].success, Some(true));
@@ -4959,7 +4974,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -4975,7 +4990,7 @@ mod tests {
         wait_for_drain(&sessions).await;
 
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         assert_eq!(
             session.runs[0].success,
@@ -5098,7 +5113,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -5114,7 +5129,7 @@ mod tests {
         wait_for_drain(&sessions).await;
 
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         assert_eq!(
             session.runs[0].success,
@@ -5155,7 +5170,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -5171,7 +5186,7 @@ mod tests {
         wait_for_drain(&sessions).await;
 
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         assert_eq!(session.runs[0].success, Some(true));
         assert_eq!(session.runs[0].agent, "good-agent");
@@ -5210,7 +5225,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -5237,7 +5252,7 @@ mod tests {
         wait_for_drain(&sessions).await;
 
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         assert_eq!(
             session.runs[0].success,
@@ -6466,7 +6481,7 @@ mod tests {
                 },
             )
             .unwrap();
-        submit(dispatcher, issue).await;
+        submit(dispatcher, message_at("o/r", 1)).await;
         wait_for_drain(&sessions).await;
         assert_eq!(
             recorder.seen.lock().unwrap().last().unwrap(),
@@ -6554,7 +6569,7 @@ mod tests {
             .unwrap();
             dispatcher
                 .submit(
-                    message("o/r"),
+                    untracked_pr(),
                     Mention {
                         ascension: None,
                         model: None,
@@ -6570,7 +6585,7 @@ mod tests {
 
             let reopened = SessionStore::open(dir.path()).unwrap();
             let session = reopened
-                .get(&SessionStore::key(&message("o/r"), Some("default")))
+                .get(&SessionStore::key(&untracked_pr(), Some("default")))
                 .unwrap();
             let run = session.runs.last().unwrap();
             if capacity {
@@ -6651,7 +6666,7 @@ mod tests {
         for text in ["go", &follow_up] {
             dispatcher
                 .submit(
-                    message("o/r"),
+                    untracked_pr(),
                     Mention {
                         ascension: None,
                         model: None,
@@ -6667,7 +6682,7 @@ mod tests {
         }
         wait_for_drain(sessions).await;
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         let expected = if terminal == "disconnect" { 1 } else { 2 };
         assert_eq!(session.runs.len(), expected, "{terminal}");
@@ -6724,7 +6739,7 @@ mod tests {
                 Policy::new(&config.policy),
             )
             .unwrap();
-            let message = message("o/r");
+            let message = untracked_pr();
             dispatcher
                 .submit(
                     message.clone(),
@@ -6974,7 +6989,11 @@ mod tests {
         )
         .unwrap();
         for text in ["INITIAL", "REDIRECT"] {
-            let mut message = message("o/r");
+            let mut message = if orchestrator {
+                message("o/r")
+            } else {
+                untracked_pr()
+            };
             if orchestrator {
                 message.body = format!("@lead {text}");
             }
@@ -7063,7 +7082,7 @@ mod tests {
                 "{comments:?}"
             );
             let session = sessions
-                .get(&SessionStore::key(&message("o/r"), Some("default")))
+                .get(&SessionStore::key(&untracked_pr(), Some("default")))
                 .unwrap();
             assert_eq!(session.runs.len(), 1);
             assert_eq!(session.runs[0].agent, "recorder");
@@ -7080,7 +7099,7 @@ mod tests {
             "INITIAL\n"
         );
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         if mode == "busy" {
             assert_eq!(
@@ -7225,7 +7244,7 @@ mod tests {
             .unwrap();
             dispatcher
                 .submit(
-                    message("o/r"),
+                    untracked_pr(),
                     Mention {
                         ascension: None,
                         model: None,
@@ -7239,7 +7258,7 @@ mod tests {
                 .unwrap();
             wait_for_drain(&sessions).await;
             let session = sessions
-                .get(&SessionStore::key(&message("o/r"), Some("default")))
+                .get(&SessionStore::key(&untracked_pr(), Some("default")))
                 .unwrap();
             assert_eq!(session.runs.len(), 1);
             assert_eq!(session.runs[0].agent, "agy");
@@ -7502,7 +7521,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -7518,7 +7537,7 @@ mod tests {
         wait_for_drain(&sessions).await;
 
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         assert_eq!(session.runs[0].success, Some(true));
         assert_eq!(
@@ -7556,7 +7575,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -7572,7 +7591,7 @@ mod tests {
         wait_for_drain(&sessions).await;
 
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         assert_eq!(session.runs[0].success, Some(true));
         assert_eq!(session.runs[0].agent, "good-agent");
@@ -7848,7 +7867,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -7864,7 +7883,7 @@ mod tests {
         wait_for_drain(&sessions).await;
 
         let session = sessions
-            .get(&SessionStore::key(&message("o/r"), Some("default")))
+            .get(&SessionStore::key(&untracked_pr(), Some("default")))
             .unwrap();
         assert_eq!(session.runs[0].agent, "good-agent");
 
@@ -7915,7 +7934,7 @@ mod tests {
 
         dispatcher
             .submit(
-                message("o/r"),
+                untracked_pr(),
                 Mention {
                     ascension: None,
                     model: None,
@@ -8090,6 +8109,7 @@ token=$(printf '%s' "$prompt" | grep -o 'TOKEN_[A-Z]' | head -n1)
 echo "start:$token" >> "$AGENT_LOG"
 while [ ! -e "$AGENT_RELEASE/$token" ]; do sleep 0.02; done
 echo "end:$token" >> "$AGENT_LOG"
+echo '{"status":"complete","summary":"finished"}'
 "#;
 
     fn gated_config(
@@ -9454,7 +9474,7 @@ echo "end:$token" >> "$AGENT_LOG"
         }
 
         async fn reply(&self, _message: &ForgeMessage, body: &str) -> crate::error::Result<()> {
-            if body.contains("✅ finished") {
+            if body.contains(":final -->") {
                 self.reached.notify_one();
                 self.release.notified().await;
             }
@@ -9499,7 +9519,7 @@ echo "end:$token" >> "$AGENT_LOG"
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|body| body.contains("✅ finished"))
+                .any(|body| body.contains(":final -->"))
             {
                 break;
             }

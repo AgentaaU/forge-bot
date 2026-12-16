@@ -9,9 +9,18 @@ pub struct Call {
     pub(crate) id: Uuid,
     pub(crate) caller: Option<String>,
     parent: Option<Uuid>,
+    // Distinct from the immediate caller. Follow-ups and descendants can
+    // revisit an issue after any number of intervening PRs or issues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue_owner: Option<Uuid>,
+    // A fresh human request made *after* a standalone attempt stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_of: Option<Uuid>,
     pub(crate) returned: Option<String>,
     #[serde(default)]
     approval: Option<Merge>,
+    #[serde(default)]
+    findings_pr: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -115,6 +124,14 @@ struct Record {
     #[serde(skip)]
     publishing: bool,
     merges: Vec<Merge>,
+    #[serde(default)]
+    reviews: HashSet<u64>,
+    #[serde(default)]
+    mismatches: HashSet<u64>,
+    #[serde(default)]
+    reply_confirmed: bool,
+    #[serde(default)]
+    issue_closed: bool,
     // Written atomically with the result, cleared only after save_job.
     wake: Option<Job>,
 }
@@ -136,14 +153,14 @@ impl Record {
                 .is_some_and(|c| c.caller.is_none())
     }
 
-    fn pending_reply(&self) -> bool {
-        self.is_root() && (!self.notices.is_empty() || self.closed())
+    fn pending_finalization(&self) -> bool {
+        (self.is_root() && !self.notices.is_empty()) || self.closed()
     }
 
-    // One publisher per root, including retries. Claim under the calls lock
+    // One publisher per call, including retries. Claim under the calls lock
     // so recovery and a newly arrived resolution cannot race their POSTs.
-    fn claim_reply(&mut self) -> bool {
-        if self.publishing || !self.pending_reply() {
+    fn claim_finalization(&mut self) -> bool {
+        if self.publishing || !self.pending_finalization() {
             return false;
         }
         self.publishing = true;
@@ -192,13 +209,60 @@ impl Calls {
         Ok(self.dir.join(format!("{id}.done")).try_exists()?)
     }
 
+    fn retired(&self, id: Uuid) -> Result<bool> {
+        Ok(self.archived(id)? || self.dir.join(format!("{id}.superseded")).try_exists()?)
+    }
+
+    fn has_dependencies(&self, id: Uuid, record: &Record) -> bool {
+        !record.pending_returns.is_empty()
+            || record.wake.is_some()
+            || !record.merges.is_empty()
+            || self.records.values().any(|child| child.is_child_of(id))
+    }
+
+    fn can_retry(&self, id: Uuid, job: &Job) -> bool {
+        let Some(record) = self.records.get(&id) else {
+            return false;
+        };
+        let original = &record.dispatch;
+        original.user_id == job.user_id
+            && original.navigator.is_some() == job.navigator.is_some()
+            && original.call.as_ref().unwrap().caller.is_none()
+            && record
+                .result
+                .as_ref()
+                .is_some_and(|r| r.status.is_blocker())
+            && !record.publishing
+            && record.notices.is_empty()
+            && record.reviews.is_empty()
+            && record.mismatches.is_empty()
+            && !self.has_dependencies(id, record)
+    }
+
     pub(super) fn register(&mut self, job: &Job) -> Result<()> {
         if let Some(call) = &job.call
             && !self.records.contains_key(&call.id)
-            && !self.archived(call.id)?
+            && !self.retired(call.id)?
         {
+            let mut dispatch = job.clone();
+            if !job.message.is_pull_request && call.issue_owner.is_none() {
+                let mut owner = self.issue_owner(&job.message);
+                // The retry job is durable now. Recheck for late children under
+                // the calls lock. Keep the failed delivery for deduplication
+                // without marking it complete or accepting more handoffs.
+                if let Some(previous) = call.retry_of
+                    && owner == Some(previous)
+                    && self.can_retry(previous, job)
+                {
+                    let path = self.dir.join(format!("{previous}.json"));
+                    fs::rename(&path, path.with_extension("superseded"))?;
+                    self.records.remove(&previous);
+                    owner = None;
+                }
+                dispatch.call.as_mut().unwrap().issue_owner = Some(owner.unwrap_or(call.id));
+            }
             self.put(Record {
-                dispatch: job.clone(),
+                dispatch,
                 turns: HashSet::new(),
                 pending_returns: HashSet::new(),
                 notices: VecDeque::new(),
@@ -206,6 +270,10 @@ impl Calls {
                 result: None,
                 wait: None,
                 merges: vec![],
+                reviews: HashSet::new(),
+                mismatches: HashSet::new(),
+                reply_confirmed: false,
+                issue_closed: false,
                 wake: None,
             })?;
         }
@@ -217,10 +285,7 @@ impl Calls {
             .result
             .as_ref()
             .is_some_and(|r| r.status == Status::Waiting)
-            && record.pending_returns.is_empty()
-            && record.wake.is_none()
-            && record.merges.is_empty()
-            && !self.records.values().any(|r| r.is_child_of(id))
+            && !self.has_dependencies(id, record)
     }
 
     fn track_return(&mut self, job: &Job) {
@@ -233,8 +298,56 @@ impl Calls {
         }
     }
 
+    // Only the first active dispatch on the actual issue owns acceptance.
+    // Use admission order for records written before we saved ownership.
+    fn issue_owner(&self, message: &ForgeMessage) -> Option<Uuid> {
+        if message.is_pull_request {
+            return None;
+        }
+        self.records
+            .values()
+            .filter(|r| same_thread(&r.dispatch.message, message))
+            // A follow-up may outlive its owner. It cannot inherit closure
+            // or reserve the issue against a new assignment.
+            .filter(|r| {
+                let call = r.dispatch.call.as_ref().unwrap();
+                call.issue_owner.is_none_or(|owner| owner == call.id)
+            })
+            .min_by_key(|r| (r.dispatch.created_at, r.dispatch.id))
+            .map(|r| r.dispatch.call.as_ref().unwrap().id)
+    }
+
+    pub(super) fn owns_issue(&self, message: &ForgeMessage, call: Option<&Call>) -> bool {
+        // Navigator callbacks carry the job saved before registration.
+        let call = call.map(|c| {
+            self.records
+                .get(&c.id)
+                .and_then(|r| r.dispatch.call.as_deref())
+                .unwrap_or(c)
+        });
+        !message.is_pull_request
+            && message.forge == crate::location::ForgeKind::Forgejo
+            && call
+                .and_then(|c| c.issue_owner)
+                .or_else(|| self.issue_owner(message))
+                .is_none_or(|owner| call.is_some_and(|c| c.id == owner))
+    }
+
+    fn needs_close(&self, record: &Record) -> bool {
+        !record.issue_closed
+            && record.dispatch.navigator.is_none()
+            && record
+                .result
+                .as_ref()
+                .is_some_and(|r| r.status == Status::Complete)
+            && self.owns_issue(&record.dispatch.message, record.dispatch.call.as_deref())
+    }
+
     fn publish(&mut self, store: &SessionStore, id: Uuid) -> Result<Option<Job>> {
         let mut record = self.records[&id].clone();
+        if self.needs_close(&record) {
+            return Ok(None);
+        }
         let wake = record.wake.take();
         if let Some(job) = &wake {
             store.save_job(job)?;
@@ -258,6 +371,7 @@ impl Calls {
 pub(super) enum ReturnRoute {
     Ignored,
     Queued(Uuid),
+    Finalize(Uuid),
     Reconcile(Uuid),
 }
 
@@ -269,13 +383,14 @@ impl Dispatcher {
                 .navigator
                 .as_ref()
                 .is_some_and(|nav| nav.selection_parent().is_some())
-            || self
-                .identities()
-                .users()
-                .iter()
-                .filter(|u| u.is_agent())
-                .count()
-                < 2
+            || (message.is_pull_request
+                && self
+                    .identities()
+                    .users()
+                    .iter()
+                    .filter(|u| u.is_agent())
+                    .count()
+                    < 2)
         {
             return Ok(true);
         }
@@ -376,16 +491,38 @@ impl Dispatcher {
             }));
         } else if marker.is_some() {
             return Ok(false);
-        } else if job.navigator.is_none() {
+        } else {
             let id = Navigation::sequence_id(
                 job.user_id.as_deref().unwrap(),
                 &format!("root:{}", delivery.key),
             );
             let calls = self.inner.sessions.calls.lock().unwrap();
-            if calls.records.contains_key(&id) || calls.archived(id)? {
+            if calls.records.contains_key(&id) || calls.retired(id)? {
                 return Ok(false);
             }
-            job.call = Some(Box::new(Call::root(id)));
+            // A human follow-up may sit in the queue until after its owner
+            // finishes. Preserve ownership even if the owner archives first.
+            let mut call = Call::root(id);
+            if let Some(owner) = calls.issue_owner(message) {
+                // A pending Navigator update also reports a blocker. Only
+                // a halted research sequence can yield its goal to a retry.
+                if calls.can_retry(owner, job)
+                    && match &calls.records[&owner].dispatch.navigator {
+                        Some(nav) => self
+                            .inner
+                            .sessions
+                            .archived_navigation(nav.id)?
+                            .and_then(|j| j.navigator)
+                            .is_some_and(|n| n.halted()),
+                        None => true,
+                    }
+                {
+                    call.retry_of = Some(owner);
+                } else {
+                    call.issue_owner = Some(owner);
+                }
+            }
+            job.call = Some(Box::new(call));
         }
         Ok(true)
     }
@@ -449,10 +586,13 @@ impl Dispatcher {
             }
             return Ok(ReturnRoute::Ignored);
         }
-        Ok(self
+        let wake = self
             .inner
-            .record_result(&mut calls, &job, Some(report), delivery)?
-            .map_or(ReturnRoute::Ignored, ReturnRoute::Queued))
+            .record_result(&mut calls, &job, Some(report), delivery)?;
+        if calls.records.get(&id).is_some_and(|r| calls.needs_close(r)) {
+            return Ok(ReturnRoute::Finalize(id));
+        }
+        Ok(wake.map_or(ReturnRoute::Ignored, ReturnRoute::Queued))
     }
 
     pub(crate) async fn reconcile_merges(&self, scope: Option<(&str, u64)>) {
@@ -460,10 +600,23 @@ impl Dispatcher {
     }
 }
 
+impl Job {
+    // A new issue owner needs a durable call before scheduling and must
+    // never be steered into another run. A follow-up with an existing
+    // owner can still join the live turn without creating an unused root.
+    pub(super) fn needs_call_reservation(&self) -> bool {
+        self.call.as_ref().is_some_and(|call| {
+            call.requires_own_turn()
+                || (!self.message.is_pull_request && call.issue_owner.is_none())
+        })
+    }
+}
+
 impl Call {
-    /// Ordinary human follow-ups may still steer their original root turn.
-    pub(super) fn is_agent_turn(&self) -> bool {
-        self.caller.is_some() || self.returned.is_some()
+    /// Register retries at durable admission like agent returns. Steering a
+    /// live run with a retry would discard the new owner's call frame.
+    pub(super) fn requires_own_turn(&self) -> bool {
+        self.caller.is_some() || self.returned.is_some() || self.retry_of.is_some()
     }
 
     fn root(id: Uuid) -> Self {
@@ -471,8 +624,11 @@ impl Call {
             id,
             caller: None,
             parent: None,
+            issue_owner: None,
+            retry_of: None,
             returned: None,
             approval: None,
+            findings_pr: None,
         }
     }
 }
@@ -493,6 +649,27 @@ impl Inner {
         let id = handoff_id(user, sequence);
         let calls = self.sessions.calls.lock().unwrap();
         Ok(calls.records.contains_key(&id) || calls.archived(id)?)
+    }
+
+    // A tracked handoff must have committed success. For a manual recovery
+    // without a call record only the assigned reporter can supply the result.
+    pub(super) fn handoff_complete(&self, job: &Job, sequence: Uuid) -> Result<bool> {
+        let user = self.user_for(job.user_id.as_deref())?;
+        let id = handoff_id(&user.id, sequence);
+        let calls = self.sessions.calls.lock().unwrap();
+        if calls.records.contains_key(&id) {
+            return Ok(false);
+        }
+        if calls.archived(id)? {
+            let record: Record =
+                serde_json::from_slice(&fs::read(calls.dir.join(format!("{id}.done")))?)?;
+            return Ok(record.result.is_some_and(|r| r.status == Status::Complete));
+        }
+        Ok(self
+            .sessions
+            .navigation_job(sequence)?
+            .and_then(|j| j.navigator)
+            .is_some_and(|nav| nav.assigned_reporter(&job.message.author)))
     }
 
     pub(super) fn return_navigation(&self, job: &Job, complete: bool, summary: &str) -> Result<()> {
@@ -520,12 +697,12 @@ impl Inner {
             calls.publish(&self.sessions, id)?;
         }
         for job in self.sessions.pending_jobs()? {
-            if job.call.as_deref().is_some_and(Call::is_agent_turn) {
+            if job.needs_call_reservation() {
                 calls.register(&job)?;
             }
             if let Some(call) = &job.call
                 && job.navigator.is_none()
-                && (calls.archived(call.id)?
+                && (calls.retired(call.id)?
                     || calls
                         .records
                         .get(&call.id)
@@ -539,80 +716,133 @@ impl Inner {
         Ok(calls
             .records
             .iter_mut()
-            .filter_map(|(id, r)| r.claim_reply().then_some(*id))
+            .filter_map(|(id, r)| r.claim_finalization().then_some(*id))
             .collect())
     }
 
-    pub(super) async fn publish_root_result(self: &Arc<Self>, id: Uuid) {
-        if let Err(error) = self.publish_root(id, false).await {
-            tracing::warn!(%id, %error, "root reply pending");
-            self.retry_root(id, Duration::from_secs(5));
+    pub(super) async fn finalize_call(self: &Arc<Self>, id: Uuid) {
+        if let Err(error) = self.finalize(id, false).await {
+            tracing::warn!(%id, %error, "call finalization pending");
+            self.retry_finalization(id, Duration::from_secs(5));
         }
     }
 
-    async fn publish_root(&self, id: Uuid, mut recovering: bool) -> Result<()> {
-        let (message, user) = {
+    async fn finalize(&self, id: Uuid, mut recovering: bool) -> Result<()> {
+        let (message, user, root, work) = {
             let mut calls = self.sessions.calls.lock().unwrap();
             let Some(record) = calls.records.get_mut(&id) else {
                 return Ok(());
             };
-            // Recovery claims its roots before the scheduler starts new work.
-            if !recovering && !record.claim_reply() {
+            // Recovery claims pending calls before the scheduler starts new work.
+            if !recovering && !record.claim_finalization() {
                 return Ok(());
             }
             let dispatch = &record.dispatch;
+            let call = dispatch.call.as_ref().unwrap();
+            let work = match (&call.caller, call.parent) {
+                (Some(caller), Some(sequence)) if handoff_id(caller, sequence) == id => {
+                    let original = self
+                        .sessions
+                        .navigation_job(sequence)?
+                        .and_then(|j| j.navigator)
+                        .ok_or_else(|| BotError::ForgeApi("missing Navigator dispatch".into()))?;
+                    Some((
+                        self.user_for(Some(caller))?.login.clone(),
+                        original.work_marker(sequence),
+                    ))
+                }
+                _ => None,
+            };
             (
                 dispatch.message.clone(),
                 self.user_for(dispatch.user_id.as_deref())?,
+                record.is_root(),
+                work,
             )
         };
         let api = self.api_for(Some(&user.id));
-        loop {
-            let (marker, summary, final_reply) = {
+        if root {
+            loop {
+                let (marker, summary, final_reply) = {
+                    let mut calls = self.sessions.calls.lock().unwrap();
+                    let record = calls.records.get_mut(&id).unwrap();
+                    if record.reply_confirmed {
+                        break;
+                    }
+                    if let Some(notice) = record.notices.front() {
+                        (
+                            format!("<!-- forge-bot:call:{id}:notice:{} -->", notice.turn),
+                            notice.body.replace('@', "＠"),
+                            false,
+                        )
+                    } else if let Some(result) =
+                        record.result.as_ref().filter(|r| r.status.closes_call())
+                    {
+                        (
+                            format!("<!-- forge-bot:call:{id}:final -->"),
+                            result.summary.replace('@', "＠"),
+                            true,
+                        )
+                    } else {
+                        record.publishing = false;
+                        return Ok(());
+                    }
+                };
+                // After any interruption, check the specific notice or final reply
+                // under the original identity before retrying.
+                if !recovering || !api.has_reply(&message, &user.login, &marker).await? {
+                    let body = format!("{summary}\n\n{marker}");
+                    if let Err(error) = api.reply(&message, &body).await
+                        && !api.has_reply(&message, &user.login, &marker).await?
+                    {
+                        return Err(error);
+                    }
+                }
                 let mut calls = self.sessions.calls.lock().unwrap();
-                let record = calls.records.get_mut(&id).unwrap();
-                if let Some(notice) = record.notices.front() {
-                    (
-                        format!("<!-- forge-bot:call:{id}:notice:{} -->", notice.turn),
-                        notice.body.replace('@', "＠"),
-                        false,
-                    )
-                } else if let Some(result) =
-                    record.result.as_ref().filter(|r| r.status.closes_call())
-                {
-                    (
-                        format!("<!-- forge-bot:call:{id}:final -->"),
-                        result.summary.replace('@', "＠"),
-                        true,
-                    )
-                } else {
-                    record.publishing = false;
-                    return Ok(());
+                // Start from the latest record to preserve results received during I/O.
+                let mut record = calls.records[&id].clone();
+                if final_reply {
+                    record.reply_confirmed = true;
+                    calls.put(record)?;
+                    break;
                 }
-            };
-            // After any interruption, check the specific notice or final reply
-            // under the original identity before retrying.
-            if !recovering || !api.has_reply(&message, &user.login, &marker).await? {
-                let body = format!("{summary}\n\n{marker}");
-                if let Err(error) = api.reply(&message, &body).await
-                    && !api.has_reply(&message, &user.login, &marker).await?
-                {
-                    return Err(error);
-                }
+                record.notices.pop_front();
+                calls.put(record)?;
+                recovering = false;
             }
-            let mut calls = self.sessions.calls.lock().unwrap();
-            if final_reply {
-                return calls.archive(id);
-            }
-            // Start from the latest record to preserve results received during I/O.
-            let mut record = calls.records[&id].clone();
-            record.notices.pop_front();
-            calls.put(record)?;
-            recovering = false;
         }
+        let close = {
+            let calls = self.sessions.calls.lock().unwrap();
+            calls.needs_close(&calls.records[&id])
+        };
+        if close {
+            api.close_dispatch(
+                &message,
+                work.as_ref()
+                    .map(|(login, marker)| (login.as_str(), marker.as_str())),
+            )
+            .await?;
+        }
+        let mut calls = self.sessions.calls.lock().unwrap();
+        if root {
+            return calls.archive(id);
+        }
+        let mut record = calls.records[&id].clone();
+        record.issue_closed = true;
+        // A denied close may have held this result across later callbacks.
+        // Order it by release, persisting the timestamp with the confirmed
+        // close before publishing the same wake ID, including on recovery.
+        if let Some(wake) = &mut record.wake {
+            wake.created_at = Utc::now();
+        }
+        calls.put(record)?;
+        if let Some(job) = calls.publish(&self.sessions, id)? {
+            self.enqueue_wake(job);
+        }
+        Ok(())
     }
 
-    pub(super) fn retry_root(self: &Arc<Self>, id: Uuid, mut delay: Duration) {
+    pub(super) fn retry_finalization(self: &Arc<Self>, id: Uuid, mut delay: Duration) {
         let inner = self.clone();
         tokio::spawn(async move {
             loop {
@@ -621,9 +851,9 @@ impl Inner {
                     _ = inner.dispatcher.closed() => return,
                     _ = tokio::time::sleep(delay) => {}
                 }
-                match inner.publish_root(id, true).await {
+                match inner.finalize(id, true).await {
                     Ok(()) => break,
-                    Err(error) => tracing::warn!(%id, %error, "root reply pending"),
+                    Err(error) => tracing::warn!(%id, %error, "call finalization pending"),
                 }
                 delay = (delay * 2).clamp(Duration::from_secs(5), Duration::from_secs(300));
             }
@@ -635,7 +865,7 @@ impl Inner {
         calls.register(job)?;
         if job.navigator.is_none()
             && let Some(call) = &job.call
-            && calls.archived(call.id)?
+            && (calls.retired(call.id)? || calls.records.get(&call.id).is_some_and(Record::closed))
         {
             self.sessions.remove_job(job.id)?;
             return Ok(false);
@@ -643,7 +873,7 @@ impl Inner {
         Ok(true)
     }
 
-    fn enqueue_wake(&self, job: Job) {
+    pub(super) fn enqueue_wake(&self, job: Job) {
         self.admissions
             .lock()
             .unwrap()
@@ -682,6 +912,14 @@ impl Inner {
             let mut wake = origin.dispatch.clone();
             let frame = wake.call.as_mut().unwrap();
             frame.returned = Some(details);
+            frame.findings_pr = if report.status == Status::Findings
+                && job.message.is_pull_request
+                && self.user_for(job.user_id.as_deref())?.role == UserRole::Reviewer
+            {
+                job.message.number
+            } else {
+                None
+            };
             frame.approval = (report.status == Status::Approved)
                 .then(|| report.reviewed())
                 .flatten();
@@ -786,9 +1024,14 @@ impl Inner {
         if let Some(error) = self.report_error(job, &report) {
             report = Report::new(Status::Blocked, error);
         }
-        if report.status == Status::WaitMerge
-            && let Some(approved) = &call.approval
-        {
+        // The durable inbox holds the approval until this turn commits.
+        // Install the requirement even on an early complete or failed turn.
+        if let Some(pr) = call.findings_pr {
+            record.reviews.insert(pr);
+        }
+        if let Some(approved) = &call.approval {
+            record.reviews.remove(&approved.pr);
+            record.mismatches.remove(&approved.pr);
             record.merges.retain(|m| m.pr != approved.pr);
             record.merges.push(approved.clone());
         }
@@ -815,9 +1058,33 @@ impl Inner {
                 }
                 report = Report::new(Status::Waiting, "Awaiting outstanding child calls");
             }
+            if report.status.closes_call() && !record.reviews.is_empty() {
+                report = Report::new(
+                    Status::Blocked,
+                    "Resolve findings and request review of the updated PR",
+                );
+            }
+            if report.status.closes_call() && !record.mismatches.is_empty() {
+                report = Report::new(
+                    Status::Blocked,
+                    "PR merged with a different head than the approved commit",
+                );
+            }
             if report.status.closes_call() && !record.merges.is_empty() {
                 report = Report::new(Status::Waiting, "Awaiting confirmed merges");
             }
+        }
+        // Check after draining child replies so an early invalid review
+        // cannot wake the implementer while the reviewer is still working.
+        if report.status == Status::Complete
+            && call.caller.is_some()
+            && job.message.is_pull_request
+            && self.user_for(job.user_id.as_deref())?.role == UserRole::Reviewer
+        {
+            report = Report::new(
+                Status::Blocked,
+                "Delegated PR review requires findings or approval with the PR number and full reviewed head. Return the review outcome on the original call.",
+            );
         }
         self.save_result(calls, record, turn, report, reported)
     }
@@ -918,7 +1185,7 @@ impl Inner {
                 _ = timer => {}
             }
             match inner.expire_wait(id, wait) {
-                Ok(true) => inner.publish_root_result(id).await,
+                Ok(true) => inner.finalize_call(id).await,
                 Ok(false) => {}
                 Err(error) => tracing::error!(%id, %error, "wait reconciliation pending recovery"),
             }
@@ -950,7 +1217,7 @@ impl Inner {
         outcome: &AgentOutcome,
     ) -> Result<()> {
         let Some(call) = &job.call else { return Ok(()) };
-        let report = outcome.success.then(|| {
+        let report = (outcome.success && outcome.follow_up_failure.is_none()).then(|| {
             Report::from_outcome(outcome)
                 .unwrap_or_else(|| Report::new(Status::Blocked, INVALID_REPORT))
         });
@@ -982,9 +1249,10 @@ impl Inner {
                 r.merges
                     .iter()
                     .filter(move |wait| {
-                        scope.is_none_or(|(repo, number)| {
-                            r.dispatch.message.repository == repo && wait.pr == number
-                        })
+                        !r.mismatches.contains(&wait.pr)
+                            && scope.is_none_or(|(repo, number)| {
+                                r.dispatch.message.repository == repo && wait.pr == number
+                            })
                     })
                     .map(move |wait| (*id, r.dispatch.clone(), wait.clone()))
             })
@@ -1006,17 +1274,18 @@ impl Inner {
             let Some(mut record) = calls.records.get(&id).cloned() else {
                 continue;
             };
-            if !record.merges.contains(&wait) {
+            if !record.merges.contains(&wait) || record.mismatches.contains(&wait.pr) {
                 continue;
             }
-            record.merges.retain(|m| m != &wait);
             let frame = job.call.as_mut().unwrap();
             frame.returned = Some(if head == wait.head {
+                record.merges.retain(|m| m != &wait);
                 format!(
                     "Confirmed merge of PR #{} at reviewed head {head}. Finish validation and return upstream.",
                     wait.pr
                 )
             } else {
+                record.mismatches.insert(wait.pr);
                 format!(
                     "Blocked. PR #{} merged with a different head. Verify before proceeding.",
                     wait.pr
@@ -1075,6 +1344,115 @@ mod tests {
             r#"{"status":"waiting","summary":"delegated"}"#,
             Duration::ZERO,
         )
+    }
+
+    #[test]
+    fn retry_rechecks_outstanding_work_before_replacing_a_blocked_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut calls = Calls::open(dir.path().to_path_buf()).unwrap();
+        let owner = assignment("worker");
+        let mut retry = assignment("worker");
+        calls.register(&owner).unwrap();
+        let mut record = calls.records[&owner.id].clone();
+        record.result = Some(Report::new(Status::Blocked, "missing access"));
+        calls.put(record.clone()).unwrap();
+        assert!(calls.can_retry(owner.id, &retry));
+        assert!(!calls.can_retry(owner.id, &assignment("other")));
+        retry.call.as_mut().unwrap().retry_of = Some(owner.id);
+
+        // Each of these can arrive between the mention and durable admission.
+        let mut pending = record.clone();
+        pending.notices.push_back(Notice {
+            turn: owner.id,
+            body: "blocked".into(),
+        });
+        calls.put(pending).unwrap();
+        assert!(!calls.can_retry(owner.id, &retry));
+        let mut review = record.clone();
+        review.reviews.insert(7);
+        calls.put(review).unwrap();
+        assert!(!calls.can_retry(owner.id, &retry));
+        let mut merge = record.clone();
+        merge.merges.push(Merge {
+            pr: 7,
+            head: "a".repeat(40),
+        });
+        calls.put(merge).unwrap();
+        assert!(!calls.can_retry(owner.id, &retry));
+        calls.put(record).unwrap();
+        let mut child = assignment("other");
+        child.call.as_mut().unwrap().parent = Some(owner.id);
+        calls.register(&child).unwrap();
+        calls.register(&retry).unwrap();
+        assert!(calls.owns_issue(&owner.message, owner.call.as_deref()));
+        assert!(!calls.owns_issue(&retry.message, retry.call.as_deref()));
+    }
+
+    #[test]
+    fn durable_retry_recovers_an_interrupted_ownership_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = assignment("worker");
+        let mut retry = assignment("worker");
+        retry.call.as_mut().unwrap().retry_of = Some(owner.id);
+        {
+            let store = SessionStore::open(dir.path()).unwrap();
+            let mut calls = store.calls.lock().unwrap();
+            calls.register(&owner).unwrap();
+            let mut record = calls.records[&owner.id].clone();
+            record.result = Some(Report::new(Status::Failed, "missing access"));
+            calls.put(record).unwrap();
+            store.save_job(&retry).unwrap();
+            // Stop after retiring the failed attempt but before putting the retry.
+            fs::create_dir(calls.dir.join(format!("{}.tmp", retry.id))).unwrap();
+            assert!(calls.register(&retry).is_err());
+            assert!(calls.retired(owner.id).unwrap());
+            fs::remove_dir(calls.dir.join(format!("{}.tmp", retry.id))).unwrap();
+        }
+        let store = SessionStore::open(dir.path()).unwrap();
+        let saved = store.pending_jobs().unwrap().pop().unwrap();
+        assert!(saved.call.as_ref().unwrap().requires_own_turn());
+        let mut calls = store.calls.lock().unwrap();
+        calls.register(&saved).unwrap();
+        assert!(calls.retired(owner.id).unwrap());
+        assert_eq!(calls.issue_owner(&saved.message), Some(retry.id));
+    }
+
+    #[tokio::test]
+    async fn recovery_reserves_the_first_saved_request_before_scheduling() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = assignment("shylock-bot");
+        let mut later = assignment("shylock-reviewer");
+        later.created_at = owner.created_at + chrono::Duration::seconds(1);
+        // Simulate interruption after saving the jobs but before registration.
+        let store = SessionStore::open(dir.path()).unwrap();
+        store.save_job(&later).unwrap();
+        store.save_job(&owner).unwrap();
+        drop(store);
+
+        let d = dispatcher_for(explicit_config(dir.path()), dir.path());
+        let calls = d.inner.sessions.calls.lock().unwrap();
+        assert_eq!(calls.issue_owner(&owner.message), Some(owner.id));
+        assert!(!calls.owns_issue(&later.message, later.call.as_deref()));
+    }
+
+    #[test]
+    fn follow_up_cannot_inherit_or_reserve_the_issue_after_owner_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut calls = Calls::open(dir.path().to_path_buf()).unwrap();
+        let owner = assignment("worker");
+        let follow_up = assignment("worker");
+        calls.register(&owner).unwrap();
+        calls.register(&follow_up).unwrap();
+        assert!(calls.owns_issue(&owner.message, owner.call.as_deref()));
+        calls.archive(owner.id).unwrap();
+        drop(calls);
+
+        let mut calls = Calls::open(dir.path().to_path_buf()).unwrap();
+        assert!(!calls.owns_issue(&follow_up.message, follow_up.call.as_deref()));
+        let next = assignment("worker");
+        calls.register(&next).unwrap();
+        assert!(calls.owns_issue(&next.message, next.call.as_deref()));
+        assert!(!calls.owns_issue(&follow_up.message, follow_up.call.as_deref()));
     }
 
     #[tokio::test]
@@ -1267,6 +1645,10 @@ mod tests {
                         result: Some(report),
                         wait: None,
                         merges: vec![],
+                        reviews: HashSet::new(),
+                        mismatches: HashSet::new(),
+                        reply_confirmed: false,
+                        issue_closed: false,
                         wake: Some(wake.clone()),
                     })
                     .unwrap();
@@ -1388,7 +1770,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(calls.records[&other.id].pending_reply());
+        assert!(calls.records[&other.id].pending_finalization());
         assert_eq!(
             calls.records[&parent.id].result.as_ref().unwrap().status,
             Status::Waiting

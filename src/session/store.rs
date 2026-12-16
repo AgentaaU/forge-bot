@@ -162,6 +162,9 @@ pub struct SessionStore {
     dir: PathBuf,
     sessions: Mutex<HashMap<String, Session>>,
     live_output: Mutex<HashMap<Uuid, LiveOutput>>,
+    // A Completing job remains on disk. Recovery rechecks it and rebuilds
+    // this one-shot index, so an issue event never needs to scan the backlog.
+    work_waits: Mutex<HashMap<(String, u64), Uuid>>,
     user_settings: Mutex<BTreeMap<String, StoredUserSettings>>,
     repository_settings: Mutex<BTreeMap<String, UserAgentSettings>>,
     conversation_selections: Mutex<Selections>,
@@ -245,6 +248,7 @@ impl SessionStore {
             dir,
             sessions: Mutex::new(sessions),
             live_output: Mutex::new(HashMap::new()),
+            work_waits: Mutex::default(),
             user_settings: Mutex::new(user_settings),
             repository_settings: Mutex::new(repository_settings),
             conversation_selections: Mutex::new(conversation_selections),
@@ -992,28 +996,17 @@ impl SessionStore {
     /// being confirmed. Read the live cursor first, then its atomic rename.
     pub(crate) fn navigation_job(&self, id: Uuid) -> Result<Option<Job>> {
         let path = self.dir.join("jobs").join(format!("{id}.json"));
-        for path in [
-            &path,
-            &path.with_extension("waiting"),
-            &path.with_extension("done"),
-        ] {
+        for path in [&path, &path.with_extension("waiting")] {
             match std::fs::read(path) {
-                Ok(bytes) if bytes.is_empty() => return Ok(None), // rejected bounds
-                Ok(bytes) => {
-                    let job: Job = serde_json::from_slice(&bytes)?;
-                    // Archived parent-only handoffs still accept legacy updates.
-                    if path.extension().is_some_and(|e| e == "done")
-                        && job.navigator.as_ref().is_some_and(|nav| nav.has_work())
-                    {
-                        return Ok(None);
-                    }
-                    return Ok(Some(job));
-                }
+                Ok(bytes) => return Ok(Some(serde_json::from_slice(&bytes)?)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(None)
+        // Archived parent-only handoffs still accept legacy updates.
+        Ok(self
+            .archived_navigation(id)?
+            .filter(|job| !job.navigator.as_ref().is_some_and(|nav| nav.has_work())))
     }
 
     /// The dispatch checkpoint doubles as the durable waiting record.
@@ -1032,6 +1025,20 @@ impl SessionStore {
         }
     }
 
+    pub(crate) fn watch_work(&self, repo: &str, number: u64, id: Uuid) {
+        self.work_waits
+            .lock()
+            .unwrap()
+            .insert((repo.to_lowercase(), number), id);
+    }
+
+    pub(crate) fn take_work_wait(&self, repo: &str, number: u64) -> Option<Uuid> {
+        self.work_waits
+            .lock()
+            .unwrap()
+            .remove(&(repo.to_lowercase(), number))
+    }
+
     /// Callback jobs have distinct delivery IDs. Keep the latest one even
     /// after its job is archived, so an interrupted older write cannot win
     /// on restart. The work issue queue serializes updates to this pointer.
@@ -1047,23 +1054,27 @@ impl SessionStore {
         }
     }
 
+    pub(crate) fn archived_navigation(&self, id: Uuid) -> Result<Option<Job>> {
+        let path = self.dir.join("jobs").join(format!("{id}.done"));
+        match std::fs::read(path) {
+            Ok(bytes) if bytes.is_empty() => Ok(None), // rejected bounds
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// An archived pending update leaves the original sequence in waiting.
     /// An active callback or uncertain publication is still being processed.
     pub(crate) fn awaiting_navigation_evidence(&self, sequence: Uuid) -> Result<bool> {
         let Some((id, _)) = self.current_reconciliation(sequence)? else {
             return Ok(false);
         };
-        let path = self.dir.join("jobs").join(format!("{id}.done"));
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        let job: Job = serde_json::from_slice(&bytes)?;
-        Ok(job
-            .navigator
-            .as_ref()
-            .is_some_and(|nav| nav.pending_update(&job.mention.message, sequence)))
+        Ok(self.archived_navigation(id)?.is_some_and(|job| {
+            job.navigator
+                .as_ref()
+                .is_some_and(|nav| nav.pending_update(&job.mention.message, sequence))
+        }))
     }
 
     pub(crate) fn begin_reconciliation(

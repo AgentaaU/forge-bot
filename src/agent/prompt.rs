@@ -456,9 +456,9 @@ mod tests {
                 )
             );
             assert!(text.contains("delegate it and recheck the integrated result"));
-            assert!(text.contains(
-                "final summary on the parent with links and validation results without mentions"
-            ));
+            assert!(
+                text.contains("final summary with links and validation results without mentions")
+            );
 
             for reviewer in [None, Some("reviewer")] {
                 worker.reviewer = reviewer.map(str::to_owned);
@@ -523,6 +523,7 @@ mod tests {
             build_follow_up_prompt(&request, &context),
         ] {
             assert!(prompt.contains("Return the result to Navigator through the queue"));
+            assert!(prompt.contains("Your role owns the work issue"));
             assert!(!prompt.contains("@nav"));
         }
     }

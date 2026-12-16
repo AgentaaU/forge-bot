@@ -50,8 +50,13 @@ End the turn with a JSON object such as
 Use `waiting` only while a child you dispatched is working. Use `findings`
 for changes requested, `approved` for a verified review, `blocked` or `failed`
 for problems and `complete` for verified completion. Approval includes the PR
-number in `pr` and full reviewed commit SHA in `head`. If merge is required,
-the resumed worker returns `wait_merge` with those same fields. Approval,
+number in `pr` and full reviewed commit SHA in `head`. A delegated PR
+review that returns `complete` stays open as a blocker. The reviewer can
+resolve it by returning findings or approval on the original call.
+The queue records the approved PR and head on the implementing call even
+if the worker tries to finish early. The resumed worker returns `wait_merge`
+with those same fields. Findings require fixes
+and a fresh review. A different merged head blocks completion. Approval,
 auto-merge enablement and closing without merge leave the requirement
 outstanding. Forge-bot checks the PR immediately, on PR events, on poll
 passes and after restart.
@@ -75,8 +80,37 @@ consecutive turns return the same status. Replaying a turn does not send
 another notice. The queue confirms each notice and the later final
 reply separately, even with `reply.result` off. If a POST response is lost,
 the queue checks the posting account and the marker for that specific
-reply before retrying, including after restart. Only confirmation of the
-final reply archives the call.
+reply before retrying, including after restart. The queue saves confirmation
+of the reply and finishes pending issue closure before archiving the call.
+
+### Issue ownership
+
+Each account needs permission to read and close its assigned Forgejo issues.
+Only `complete` after acceptance closes an issue. This includes direct requests
+to a lone default agent, work without review or a PR, and explicit returns.
+The queue reserves the issue for the first accepted request before sending
+its acknowledgement. Another account can answer a status request first
+without gaining permission to close the issue.
+A separate child belongs to the worker. On a shared planner and worker issue
+the planner processes the result and verifies the plan before closure. The
+orchestrator owns its parent through integrated acceptance. Follow-ups and
+subtasks that return to the same issue through another issue or PR can
+report their own results. Only the original owner can close the issue.
+Use ordinary links for parents and shared issues awaiting acceptance.
+
+To retry a failed or blocked standalone request, mention the same agent
+again on the issue. The new request takes ownership once the previous
+attempt has no caller, children, outstanding replies, reviews, merges or
+pending writes. For Navigator, a fresh goal can replace a halted research
+sequence. Use `resume` for a pending handoff. The queue remembers the
+failed delivery across restarts so replaying its comment cannot retry it.
+
+The queue checks the original repository, issue number, type and state using
+the owning account. A PR is never an issue target. Automatic closure counts
+once verified. If a close fails or its response is lost, the queue waits for
+confirmation before returning success to the caller.
+Restore issue permissions and enable session recovery to resume unfinished
+steps after restart. Confirmed replies, dispatches and reviews stay recorded.
 
 Missing or invalid output, failure and cancellation surface a blocker
 even with `reply.result` off. At a human root, invalid output marks the run
@@ -181,7 +215,8 @@ the combined result against the original acceptance checks on the parent.
 If a check fails, it creates or reuses a focused follow-up issue, delegates
 the fix and checks the combined result again when ready. When all checks
 pass, it returns a summary with links and validation results. The queue
-posts the final summary without mentions on the original human request.
+confirms the final summary without mentions on the original human request
+and closes the parent issue.
 
 After dispatching every ready child, record what remains and what would
 unblock it on the parent checklist. End the turn as soon as only external
@@ -261,9 +296,16 @@ waiting. Once Navigator posts a pending update, the assigned reporter can
 send fresh evidence in a new comment on the work issue using either
 `resume` or the original call ID with `return`. Replaying a comment or
 reporting to a finished sequence has no effect.
-After delivery Navigator verifies every research issue across all rounds,
-closes its own verified work issue and posts one mention-free final result
-on the original parent. The parent stays open under the caller’s control.
+The assigned role owns the work issue. Navigator requires its successful
+return and verified closure of that marked issue in either order. A human
+resume can supply evidence but cannot replace the assigned role’s result.
+If closure needs a retry, the queue delivers the role’s result after
+confirmation, even if a human requested a check during the delay.
+Enable Forgejo issue webhooks for prompt wake-up on closure. A signed event
+triggers a fresh check against Forgejo. Navigator verifies delivery and each
+round’s marked reports and closed research issues, confirms a single final
+summary on the original goal and closes that issue. A recovered final
+marker still leaves closure to finish.
 Waiting survives restart without polling or scheduling another round. A request without the
 leading `resume` command starts new research.
 
@@ -274,14 +316,15 @@ runs), even after an early `enough`. Cancellation, failure, an invalid report
 or uncertain issue creation can halt the sequence.
 
 Give the Navigator account permission to list, read and create issues, close
-its own issues, and read and post comments on issues and PRs. Each research
-issue closes after its report is confirmed. The final research issue
-closes before the handoff. With `scope: none`, Navigator confirms closure
-of all reports and publishes the final summary without creating work.
+research and original goal issues, and read and post comments on issues and
+PRs. Each research issue closes after its report is confirmed. The final
+research issue closes before the handoff. With `scope: none`, Navigator
+verifies all published reports and closed research issues, posts the final
+summary and closes the goal issue without creating work.
 
 When a run fails, returns invalid output or is cancelled, Navigator records
-the halt on the parent and the known child, then closes that child without
-dispatching work. Cleanup checks the repository, issue number, author and
+the halt on the parent and the known child. Unfinished issues stay open.
+Cleanup checks the repository, issue number, author and
 sequence, round and step marker. It skips ambiguous creations, the original
 issue or PR and past sequences. If a close fails, follow the parent link to
 check the child and permissions. On restart with session recovery enabled,

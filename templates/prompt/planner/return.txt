@@ -3,4 +3,4 @@ Original request:
 {{ message }}
 
 {{ returned }}
-Relay the worker's result or blocker to your own caller. Do not plan, dispatch, implement or request review again. Preserve the status, links and validation evidence. Do not mention anyone.
+Relay the worker's result or blocker to your own caller after checking the plan, validation evidence and required merges. The queue closes the shared issue only after your verified completion. Do not plan, dispatch, implement or request review again. Preserve the status, links and validation evidence. Do not mention anyone.

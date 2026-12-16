@@ -358,6 +358,21 @@ mentions and confirms delivery before archiving the call. This applies to
 all tracked root calls regardless of `reply.result`.
 Direct requests to the default agent bypass the planner.
 
+Give each agent account permission to read and close its assigned Forgejo
+issues. This includes a lone default agent and work without a PR or reviewer.
+The queue closes the original issue only on verified `complete`, after all
+child replies, required merges, acceptance checks and any final human reply.
+A worker owns a separate child issue. The planner owns a shared implementation
+issue and the orchestrator owns the parent through integrated acceptance.
+Status requests and nested calls back to an active issue leave closure
+to the original owner. After a standalone request fails or research
+halts, mention the same agent again to [retry on that issue](WORKFLOW.md#issue-ownership).
+An outstanding handoff, review, merge or final write keeps its owner.
+Use ordinary links to issues awaiting acceptance. Forge-bot recognizes an
+already closed issue and never closes a PR through the issue API. If closure
+fails, restore access. The saved result waits for confirmation before returning
+upstream, and retries survive restart with session recovery enabled.
+
 Mention `@forge-orchestrator` on a parent issue or PR to coordinate a larger
 job. Give this account permission to create issues and comment on them.
 For native Forgejo dependency links, also grant the account
@@ -389,8 +404,8 @@ on recovery. It resumes the worker when the reviewed head merges.
 Use a Forgejo issue or PR as the goal record and mention
 `@forge-navigator --min_round=2 assess onboarding for first-time users`.
 Give this account read access to the repository, checks and public research
-sources. It needs permission to list, read and create issues, close its own
-issues, and read and post comments on issues and PRs.
+sources. It needs permission to list, read and create issues, close research
+issues and the original goal issue, and read and post comments on issues and PRs.
 Each round uses four fresh issues in order for project
 status, user feedback on comparable products, expert research and a safe
 product exercise. On resumable backends, the four steps share one conversation
@@ -415,9 +430,13 @@ command immediately after the mention and link that handoff. For example,
 `@forge-navigator resume <sequence-id> [handoff](URL) merged and checked`.
 An authorized user can do the same after an unreported merge. This resumes
 one goal across restarts. A blocker, partial delivery or missing evidence
-leaves the goal waiting for a later report. After verifying delivery,
-required merges, checks and closure of every research issue, Navigator
-closes the work issue and posts one mention-free final result on the parent.
+leaves the goal waiting for a later report. The assigned role owns the work issue.
+Navigator waits for its successful return and verified closure in either
+order. Enable Forgejo issue webhooks so a close wakes a saved report even
+with polling disabled. Recovery rechecks pending closure. Navigator verifies
+delivery, merges, checks and all rounds’ reports, confirms one mention-free
+final result and closes the original goal issue. Research-only goals follow
+the same rule after all reports are verified.
 A new request without the reserved `resume` prefix starts fresh research.
 
 Only leading options count. Combine round bounds with `--agent`, `--model`,
@@ -434,8 +453,8 @@ confirmed, recovery checks Navigator’s own comments before retrying.
 
 Navigator closes each research issue after publishing its report. The final
 research issue closes before the work issue opens. A failed, invalid or cancelled run
-gets a halt note on its verified child before closure. The original goal stays under the caller’s
-control. If closure cannot be confirmed, check the child linked in the
+gets a halt note on its verified child. Unfinished issues stay open, including
+after restart. If closure cannot be confirmed, check the child linked in the
 parent diagnostic and restore issue access. With session recovery enabled,
 restart forge-bot to retry the pending close or resume from an already
 closed child. Check the parent and existing children before starting a new
@@ -449,8 +468,9 @@ it skips this instruction.
 
 For an agent-requested review, the reviewer posts findings without mentions.
 The [call protocol](WORKFLOW.md#returning-to-the-caller) resumes the worker
-for fixes and re-review on an updated head. Approval also resumes the worker,
-which finishes its assignment without calling the reviewer back.
+for fixes and re-review on an updated head. A generic `complete` leaves a
+delegated PR review blocked. Approval resumes the worker, which verifies
+that the reviewed head merged before finishing its assignment.
 For automatic events the reviewer prompt targets the **PR author**.
 On success the reviewer is asked to rebase and squash to one commit, verify
 the final diff and checks, enable fast-forward-only auto-merge, then
