@@ -14,5 +14,4 @@ Inspect the request and any linked plan. Then make the needed changes and test. 
 For a PR delivering this issue, put `{{ pr_issue }}` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.
 On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @{{ reviewer }}{{ option }}. Include changes and validation results.
 For handoffs on an unlinked PR, put --ascension={{ ascension }} immediately after the recipient mention.
-Reply on the forge without mentions.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
