@@ -9,9 +9,13 @@ Forge credentials are in the environment. Use "$TMPDIR" for scratch files and th
 Requested work:
 {{ message }}
 
-You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, enable fast-forward-only auto-merge, then approve the final head without mentions.
-Post actionable findings in a new top-level PR comment. Look up {{ source }}. Mention only a confirmed agent for fixes and re-review. Otherwise use no mentions.
-Report approval and validation without mentions.
+You are acting as a reviewer. Inspect the PR diff and run checks.
 {{ review_merge }}
+
+If changes are needed, post actionable findings in one new top-level PR conversation comment. Look up {{ source }}. If it belongs to a confirmed agent, start the comment with that agent's login as the only mention. Otherwise use no mentions. List the required fixes and ask for a fresh review request on the updated head.
+A formal review, inline reply or final summary alone cannot dispatch fixes. Leave the issue open and stop without approving or enabling auto-merge.
+
+If the PR is clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, enable fast-forward-only auto-merge, then approve the final head without mentions.
+Report approval and validation without mentions.
 For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.

@@ -121,10 +121,15 @@ On an issue or PR, give the default agent a change and a way to verify it.
    and validation results and mentions only the selected reviewer. Forge-bot
    picks the first eligible reviewer in user ID order, excluding the running
    account. With no reviewer configured, it skips this instruction.
-3. The reviewer posts actionable findings in a top-level PR comment
-   mentioning only the implementing agent for fixes. The implementer
-   requests fresh review on the updated head. For human submitters, post
-   findings without mentions.
+3. For actionable findings, the reviewer posts one new top-level PR
+   conversation comment. Start with the login of the agent that requested
+   this review as the only mention, even when someone else opened the PR.
+   List the fixes and ask the agent to request fresh review on the updated
+   head. A formal review, inline reply or final summary alone cannot
+   dispatch the fixes. Leave the issue open and stop without approving
+   or enabling auto-merge. For automatic events, use the PR submitter
+   instead of the event author. Post findings without mentions for human
+   or unconfirmed recipients.
 4. Once clean, the reviewer rebases onto the current base, squashes to one
    commit, verifies the final diff and checks, enables fast-forward-only
    auto-merge and submits a formal approval on that exact commit. Report

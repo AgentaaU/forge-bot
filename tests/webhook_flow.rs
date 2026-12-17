@@ -1357,6 +1357,50 @@ async fn restart_rebuilds_ready_wave_and_accepts_parent_after_no_pr_delivery() {
 }
 
 #[tokio::test]
+async fn reviewer_fix_comment_dispatches_once_to_the_worker_who_requested_review() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    db.0.lock().unwrap()["pr"]["user"]["login"] = json!("different-author");
+    let h = workflow_harness(dir.path(), &base, true);
+    let review = review_event(82, 7, "shylock-bot", "@review-bot review a");
+    assert_eq!(accepted(&h.app, "issue_comment", &review).await, 1);
+    assert_idle(&h).await;
+    let reviewer = h
+        .sessions
+        .get("user:review-bot:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    let prompt = reviewer.runs[0].prompt.as_deref().unwrap();
+    assert!(prompt.contains("one new top-level PR conversation comment"));
+    assert!(prompt.contains("fresh review request on the updated head"));
+    assert!(!prompt.contains("@different-author"));
+    let (recipient, _) = prompt
+        .split_once("Start the comment with ")
+        .unwrap()
+        .1
+        .split_once(" as the only mention.")
+        .unwrap();
+    assert_eq!(recipient, "@shylock-bot");
+
+    let findings = "Fix the failing test and request fresh review on the updated head.";
+    let fix = review_event(83, 7, "review-bot", &format!("{recipient} {findings}"));
+    for expected in [1, 0] {
+        assert_eq!(accepted(&h.app, "issue_comment", &fix).await, expected);
+        assert_idle(&h).await;
+    }
+    let worker = h
+        .sessions
+        .get("user:default:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    assert_eq!(worker.runs.len(), 1);
+    let prompt = worker.runs[0].prompt.as_deref().unwrap();
+    assert!(prompt.contains(findings));
+    assert!(prompt.contains("request review of the current head"));
+    assert!(prompt.contains("mentioning only @review-bot"));
+    assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "open");
+    server.abort();
+}
+
+#[tokio::test]
 async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementation() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1405,6 +1449,9 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
             "formal Forgejo review",
         ),
     ] {
+        if id == 84 {
+            db.0.lock().unwrap()["pr"]["head"]["sha"] = json!("b".repeat(40));
+        }
         let event = review_event(id, n, author, body);
         assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
         assert_idle(&h).await;
@@ -1415,7 +1462,12 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
             .max_by_key(|r| r.started_at)
             .unwrap();
         let prompt = run.prompt.as_deref().unwrap();
+        assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "open");
         assert!(prompt.contains(expected));
+        if id == 84 {
+            assert!(prompt.contains("review b"));
+            assert!(prompt.contains("Start the comment with @shylock-bot as the only mention."));
+        }
         if id == 81 {
             assert!(prompt.contains("Implementation issue: #1"));
             assert!(!prompt.contains("Closes #1"));
@@ -1433,7 +1485,6 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
     ] {
         {
             let mut s = db.0.lock().unwrap();
-            s["pr"]["head"]["sha"] = json!("b".repeat(40));
             s["pr"]["merge_commit_sha"] = json!("b".repeat(40));
             s["pr"]["merged"] = json!(merged);
             s["pr"]["state"] = json!(state);

@@ -307,7 +307,10 @@ mod tests {
                         text.contains("On PR submission"),
                         !is_reviewer && !follow_up && reviewer.is_some()
                     );
-                    assert_eq!(text.contains("Post actionable findings"), is_reviewer);
+                    assert_eq!(
+                        text.contains("If changes are needed, post actionable findings"),
+                        is_reviewer
+                    );
                     assert_eq!(text.contains("Follow-up at"), follow_up);
                 }
             }
@@ -608,8 +611,10 @@ mod tests {
         assert!(prompt.contains("top-level PR conversation comments for agent handoffs"));
         context.is_reviewer = true;
         let prompt = build_prompt(&request, &context);
-        assert!(prompt.contains("Mention only @alice"));
-        assert!(prompt.contains("actionable findings in a new top-level PR comment"));
+        assert!(prompt.contains("Start the comment with @alice"));
+        assert!(
+            prompt.contains("actionable findings in one new top-level PR conversation comment")
+        );
         assert!(prompt.contains("squash to one commit"));
         assert!(prompt.contains(
             "Only if both pass, enable fast-forward-only auto-merge, then approve the final head"
@@ -653,7 +658,7 @@ mod tests {
                 build_prompt(&request, &context),
                 build_follow_up_prompt(&request, &context),
             ] {
-                assert!(prompt.contains("Post actionable findings"));
+                assert!(prompt.contains("If changes are needed, post actionable findings"));
                 assert!(!prompt.contains("@alice"));
                 assert!(prompt.contains("mentioning only @admin"));
             }
@@ -661,19 +666,52 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_prompt_addresses_caller_instead_of_pr_author_or_human() {
+    fn reviewer_sends_fixes_to_the_current_caller_on_each_turn() {
         let (request, mut context) = sample();
         context.is_reviewer = true;
-        context.requester = "caller-bot".into();
         context.humans = vec!["alice".into()];
         context.pull_request_author = Some("submitter-bot".into());
-        let prompt = build_prompt(&request, &context);
-        assert!(prompt.contains("Mention only @caller-bot"));
-        assert!(!prompt.contains("Reply to the caller"));
-        assert!(prompt.contains("Report approval and validation without mentions"));
-        assert!(prompt.contains("mentioning only @alice"));
-        assert!(!prompt.contains("Look up the PR submitter"));
-        assert!(!prompt.contains("Mention only @submitter-bot"));
+        context.requester = "caller-bot".into();
+        let initial = build_prompt(&request, &context);
+        context.requester = "next-bot".into();
+        let follow_up = build_follow_up_prompt(&request, &context);
+        assert!(!follow_up.contains("@caller-bot"));
+        for (text, caller) in [(initial, "caller-bot"), (follow_up, "next-bot")] {
+            assert!(
+                text.contains(
+                    "post actionable findings in one new top-level PR conversation comment"
+                )
+            );
+            assert!(text.contains(&format!(
+                "Start the comment with @{caller} as the only mention."
+            )));
+            assert!(!text.contains("@submitter-bot"));
+            assert!(text.contains(
+                "List the required fixes and ask for a fresh review request on the updated head"
+            ));
+            assert!(text.contains(
+                "A formal review, inline reply or final summary alone cannot dispatch fixes"
+            ));
+            assert!(text.contains(
+                "Leave the issue open and stop without approving or enabling auto-merge"
+            ));
+            assert!(text.contains("If the PR is clean, rebase"));
+            assert!(text.contains("Report approval and validation without mentions"));
+            assert!(text.contains("mentioning only @alice"));
+        }
+    }
+
+    #[test]
+    fn unknown_forgejo_commenter_does_not_trigger_a_fix_mention() {
+        let (request, mut context) = sample();
+        context.is_reviewer = true;
+        context.requester_role = None;
+        context.pull_request_author = Some("submitter-bot".into());
+        for follow_up in [false, true] {
+            let text = prompt(&request, &context, follow_up);
+            assert!(text.contains("top-level PR conversation comment without mentions"));
+            assert!(!text.contains('@'));
+        }
     }
 
     #[test]
@@ -689,7 +727,7 @@ mod tests {
                     build_follow_up_prompt(&request, &context),
                 ] {
                     assert!(prompt.contains("Report approval and validation without mentions"));
-                    assert!(prompt.contains("Post actionable findings"));
+                    assert!(prompt.contains("If changes are needed, post actionable findings"));
                     assert!(!prompt.contains("Reply to the caller"));
                     assert!(!prompt.contains("Reply to the author"));
                 }
@@ -699,7 +737,7 @@ mod tests {
                 } else if requester.is_empty() {
                     assert!(follow_up.contains("invoking comment author's login"));
                 } else {
-                    assert!(follow_up.contains("Mention only @caller-bot"));
+                    assert!(follow_up.contains("Start the comment with @caller-bot"));
                 }
             }
         }
@@ -782,7 +820,7 @@ mod tests {
                 build_prompt(&request, &context),
                 build_follow_up_prompt(&request, &context),
             ] {
-                assert!(prompt.contains("Mention only @submitter-bot"));
+                assert!(prompt.contains("Start the comment with @submitter-bot"));
                 assert!(!prompt.contains("@forgejo-event"));
             }
         }
