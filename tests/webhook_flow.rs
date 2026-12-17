@@ -857,12 +857,39 @@ impl Workflow {
                 )
                 .route(
                     "/pulls/{n}/reviews",
-                    get(|State(db): State<Self>, Path(n): Path<u64>| async move {
-                        let s = db.0.lock().unwrap();
+                    get(|State(db): State<Self>, Path(n): Path<u64>, Query(params): Params| async move {
+                        let mut s = db.0.lock().unwrap();
                         assert_eq!(s["pr"]["number"], n);
-                        Json(s["reviews"].clone())
+                        if !s["after_reviews"].is_null() {
+                            s["pr"] = s["after_reviews"].take();
+                        }
+                        let reviews = s["reviews"].as_array().unwrap();
+                        let page = params["page"].parse::<usize>().unwrap();
+                        if s["fail_page"] == page {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                        let rows = reviews.iter().skip(page - 1).take(1).collect::<Vec<_>>();
+                        Ok(([("x-total-count",reviews.len().to_string())], Json(json!(rows))))
                     }),
                 )
+                .route("/pulls/7/reviews/{id}/comments", get(|| async { Json(json!([])) }))
+                .route("/branches/{branch}", get(|State(db): State<Self>, Path(branch): Path<String>| async move {
+                    let s = db.0.lock().unwrap();
+                    assert_eq!(branch, "release/next");
+                    Json(s["rules"].clone())
+                }))
+                .route("/pulls/7/merge", post(|State(db): State<Self>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                    let mut s = db.0.lock().unwrap();
+                    s["posts"].as_array_mut().unwrap().push(json!([headers["authorization"].to_str().unwrap(),body]));
+                    if s["conflict"] == true {
+                        return (StatusCode::CONFLICT,"Wrong commit ID");
+                    }
+                    if s["scheduled"] == true {
+                        return (StatusCode::CONFLICT,"pull request is already scheduled to auto merge when checks succeed");
+                    }
+                    s["scheduled"] = json!(true);
+                    (StatusCode::CREATED,"")
+                }))
                 .with_state(db.clone());
         let app = Router::new().nest("/api/v1/repos/shylock/forge-bot", router);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -977,6 +1004,171 @@ fn reviewed_task(s: &mut Value, number: u64) {
     s["pr"]["merge_commit_sha"] = json!("a".repeat(40));
     s["reviews"] = json!([{"id":3,"user":{"login":"review-bot"},"state":"APPROVED",
         "commit_id":"a".repeat(40),"dismissed":false,"stale":false}]);
+}
+
+fn pending_review(s: &mut Value, required: u64) {
+    reviewed_task(s, 1);
+    s["deps"]["1"] = json!([]);
+    s["pr"]["state"] = json!("open");
+    s["pr"]["merged"] = json!(false);
+    s["pr"]["draft"] = json!(false);
+    s["pr"]["base"]["ref"] = json!("release/next");
+    s["pr"]["base"]["sha"] = json!("b".repeat(40));
+    s["reviews"][0]["official"] = json!(true);
+    s["rules"] = json!({"name":"release/next","user_can_merge":true,"required_approvals":required});
+    s["posts"] = json!([]);
+}
+
+fn approval_event(id: u64, login: &str, content: &str) -> String {
+    json!({"repository":{"full_name":"shylock/forge-bot"},
+        "pull_request":{"number":7,"html_url":"http://forge.local:3000/shylock/forge-bot/pulls/7"},
+        "sender":{"login":login},
+        "review":{"id":id,"type":"pull_request_review_approved","content":content}})
+    .to_string()
+}
+
+const APPROVAL: &str = "pull_request_approved";
+
+#[tokio::test]
+async fn approval_threshold_schedules_as_reviewer_and_only_merge_closes_issue() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    pending_review(&mut db.0.lock().unwrap(), 2);
+    let h = harness_with(dir.path(), |config| {
+        // Exercise production per-user HTTP clients without launching agents.
+        let passwd = config.executor.passwd_file.clone();
+        config.executor = Default::default();
+        config.executor.passwd_file = passwd;
+        config.forges.forgejo.as_mut().unwrap().base_url = base;
+        config.policy.allow_all = false;
+        config.policy.allowed_repos = vec!["shylock/forge-bot".into()];
+        config.users.get_mut("default").unwrap().token = Some("worker-token".into());
+        add_planner(config, "review-bot");
+        let reviewer = config.users.get_mut("review-bot").unwrap();
+        reviewer.role = UserRole::Reviewer;
+        reviewer.token = Some("reviewer-token".into());
+    });
+    let first = approval_event(3, "review-bot", "");
+    assert_eq!(accepted(&h.app, APPROVAL, &first).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["posts"], json!([]));
+        let mut second = s["reviews"][0].clone();
+        second["id"] = json!(4);
+        second["user"]["login"] = json!("shylock");
+        s["reviews"].as_array_mut().unwrap().push(second);
+    }
+    let second = approval_event(4, "shylock", "");
+    let mut forged = signed_request(APPROVAL, &second);
+    forged
+        .headers_mut()
+        .insert("x-forgejo-signature", "bad".parse().unwrap());
+    assert_eq!(
+        h.app.clone().oneshot(forged).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(db.0.lock().unwrap()["posts"], json!([]));
+    for _ in 0..2 {
+        assert_eq!(accepted(&h.app, APPROVAL, &second).await, 0);
+    }
+    {
+        let mut s = db.0.lock().unwrap();
+        let request = json!(["token reviewer-token",{"Do":"fast-forward-only",
+            "merge_when_checks_succeed":true,"head_commit_id":"a".repeat(40)}]);
+        // Redelivery encounters Forgejo's existing schedule while CI is pending.
+        assert_eq!(s["posts"], json!([request, request]));
+        assert_eq!(s["closed"], json!([]));
+        s["pr"]["merged"] = json!(true);
+        s["pr"]["state"] = json!("closed");
+    }
+    accepted(&h.app, APPROVAL, &second).await;
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["posts"].as_array().unwrap().len(), 2);
+    assert_eq!(s["closed"], json!(["1"]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn approval_requires_live_target_and_complete_reads_and_preserves_mentions() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = workflow_harness(dir.path(), &base, true);
+    let event = approval_event(3, "review-bot", "");
+    let mut state = db.0.lock().unwrap().clone();
+    pending_review(&mut state, 1);
+    for case in [
+        "draft",
+        "closed",
+        "head",
+        "base",
+        "retarget",
+        "rules",
+        "permission",
+        "page",
+        "incomplete",
+        "conflict",
+    ] {
+        {
+            let mut s = db.0.lock().unwrap();
+            *s = state.clone();
+            s["after_reviews"] = s["pr"].clone();
+            match case {
+                "draft" => s["pr"]["draft"] = json!(true),
+                "closed" => s["pr"]["state"] = json!("closed"),
+                "head" => s["after_reviews"]["head"]["sha"] = json!("c".repeat(40)),
+                "base" => s["after_reviews"]["base"]["sha"] = json!("c".repeat(40)),
+                "retarget" => s["after_reviews"]["base"]["ref"] = json!("main"),
+                "rules" => s["rules"]["required_approvals"] = Value::Null,
+                "permission" => s["rules"]["user_can_merge"] = json!(false),
+                "incomplete" => s["reviews"][0]["official"] = Value::Null,
+                "page" => {
+                    s["reviews"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"id":4,"state":"COMMENT"}));
+                    s["fail_page"] = json!(2);
+                }
+                "conflict" => s["conflict"] = json!(true),
+                _ => unreachable!(),
+            }
+        }
+        let response = h
+            .app
+            .clone()
+            .oneshot(signed_request(APPROVAL, &event))
+            .await
+            .unwrap();
+        let failed = matches!(
+            case,
+            "rules" | "permission" | "page" | "incomplete" | "conflict"
+        );
+        assert_eq!(
+            response.status(),
+            if failed {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::ACCEPTED
+            },
+            "{case}"
+        );
+        let s = db.0.lock().unwrap();
+        assert_eq!(
+            s["posts"].as_array().unwrap().len(),
+            usize::from(case == "conflict"),
+            "{case}"
+        );
+        assert_eq!(s["closed"], json!([]));
+    }
+    state["rules"]["required_approvals"] = json!(0);
+    *db.0.lock().unwrap() = state;
+    let denied = event.replace("shylock/forge-bot", "other/private");
+    assert_eq!(accepted(&h.app, APPROVAL, &denied).await, 0);
+    assert_eq!(db.0.lock().unwrap()["posts"], json!([]));
+    let mention = approval_event(5, "shylock", "@shylock-bot --agent=custom check again");
+    assert_eq!(accepted(&h.app, APPROVAL, &mention).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(db.0.lock().unwrap()["scheduled"], true);
+    server.abort();
 }
 
 #[tokio::test]

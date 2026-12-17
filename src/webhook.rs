@@ -1502,6 +1502,7 @@ async fn receive(
         }
     };
 
+    let mut merge_failed = false;
     if forge == "forgejo"
         && matches!(
             event.as_str(),
@@ -1519,6 +1520,14 @@ async fn receive(
         } else if event != "issues"
             && let Some(number) = payload["pull_request"]["number"].as_u64()
         {
+            // Empty reviews still count. A failed merge check must not swallow
+            // review mentions or prevent reconciliation of an actual merge.
+            if event == "pull_request_approved"
+                && let Err(error) = state.dispatcher.pull_approved(repo, number).await
+            {
+                tracing::warn!(%error, repo, number, "could not schedule approved merge");
+                merge_failed = true;
+            }
             state.dispatcher.pull_changed(repo, number).await;
         }
     }
@@ -1621,6 +1630,12 @@ async fn receive(
         }
     }
 
+    if merge_failed {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error":"could not schedule approved merge", "accepted":accepted})),
+        );
+    }
     tracing::info!(
         messages = extracted,
         accepted,

@@ -209,6 +209,22 @@ A submitted review is delivered under one of the three
 `pull_request_rejected`. Subscribe to all three so a mention in any review is
 delivered; forge-bot handles each name.
 
+In repositories allowed by the issue workflow policy, a signed
+`pull_request_approved` delivery triggers a merge check even for an empty
+review. Forge-bot reads the live PR, the base branch's `required_approvals`
+and all review pages using the configured reviewer's token. Each login's
+latest formal decision counts once. Only official, current, undismissed
+approvals of the exact head qualify. The configured reviewer must be among
+them, even if the branch requires zero approvals. A current official request
+for changes blocks scheduling.
+
+When the threshold is met, forge-bot rechecks the head and base, then
+requests fast-forward-only auto-merge with checks enabled. The reviewer
+account needs permission to merge. A failed lookup or merge request is
+logged and returns HTTP 502. After fixing the cause, redeliver the approval
+to recheck live state. Forgejo keeps any existing schedule. Only a verified
+merge can close the [linked issue](../WORKFLOW.md#implementation-and-review).
+
 Forgejo's review payload does not inline individual review comments. If it also
 omits the review ID, the bot looks up the submitted review by author, verdict,
 body and PR update time before fetching that review's comments. This requires

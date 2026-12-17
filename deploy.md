@@ -106,6 +106,13 @@ add `127.0.0.1` to `[webhook] ALLOWED_HOST_LIST` in `app.ini`, or keep the
 poller enabled instead. A collaborator token cannot create hooks — use the
 poller in that case.
 
+For automatic merge scheduling, keep the helper's
+`pull_request_review_approved` subscription and the `pull_request` event
+for merge reconciliation. Polling alone does not schedule merges. The
+configured reviewer's token needs read access to PRs, reviews and branches,
+permission to merge into the base branch and permission to close linked
+issues. Enable fast-forward-only merges in the repository settings.
+
 ## 4. Start
 
 forge-bot runs as a root-controlled system service and executes every agent as

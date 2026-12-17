@@ -107,6 +107,15 @@ pub trait ForgeApi: Send + Sync {
     async fn conversation(&self, _message: &ForgeMessage) -> Result<Vec<(String, String)>> {
         Ok(vec![])
     }
+    /// Re-evaluate live approvals and request a protected fast-forward if eligible.
+    async fn schedule_approved_merge(
+        &self,
+        _message: &ForgeMessage,
+        _pr: u64,
+        _reviewer: &str,
+    ) -> Result<()> {
+        Err(BotError::ForgeApi("merge scheduling unavailable".into()))
+    }
     /// Implementation issue and PR author for a verified reviewed merge.
     async fn approved_merge(
         &self,
@@ -615,6 +624,14 @@ impl ForgeApi for HttpForgeApi {
     }
     async fn conversation(&self, message: &ForgeMessage) -> Result<Vec<(String, String)>> {
         self.issue_comments(message).await
+    }
+    async fn schedule_approved_merge(
+        &self,
+        message: &ForgeMessage,
+        pr: u64,
+        reviewer: &str,
+    ) -> Result<()> {
+        self.schedule_merge(message, pr, reviewer).await
     }
     async fn approved_merge(
         &self,

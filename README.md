@@ -421,8 +421,12 @@ in user ID order, excluding the running account. With no reviewer configured,
 it skips this instruction.
 
 The reviewer sends findings to the implementing agent for fixes and
-fresh review. Once clean, it rebases, squashes, retests, enables fast-forward
-auto-merge and approves the tested head. Follow the [implementation link
+fresh review. Once clean, it rebases, squashes, retests and formally approves
+the tested head. On a signed Forgejo approval webhook, forge-bot uses the
+reviewer's token to request fast-forward-only auto-merge once the configured
+reviewer and enough distinct reviewers have approved that head to meet the
+base branch requirement. Forgejo enforces the required checks.
+Follow the [implementation link
 format](WORKFLOW.md#implementation-and-review) so the queue can verify
 both links and close the assigned issue as the reviewer after that exact
 head merges. Use ordinary links for coordination parents.
@@ -574,7 +578,9 @@ loopback caveat, and verification).
 
 Quick repository hook: **Settings → Webhooks → Add webhook → Forgejo**, target
 `http://<host>:8080/webhooks/forgejo`, secret = `FORGEJO_WEBHOOK_SECRET`, event
-**Issue comments**.
+**Issue comments**. For reviewed merges, also subscribe to
+`pull_request_review_approved` and `pull_request` and grant the reviewer
+account permission to merge into the target branches.
 
 The endpoint also accepts GitHub (`/webhooks/github`) and GitLab
 (`/webhooks/gitlab`) webhooks, selected by URL path.

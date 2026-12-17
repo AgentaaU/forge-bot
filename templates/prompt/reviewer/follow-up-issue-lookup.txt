@@ -3,7 +3,7 @@ Follow-up at {{ location }}:
 {{ message }}
 
 If no PR is identified, post your assessment on the original issue without mentions and skip all PR steps.
-Continue reviewing the current head. Recheck the final diff and tests before enabling fast-forward-only auto-merge and approving.
+Continue reviewing the current head. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
 Post actionable findings in a new top-level PR comment. Look up {{ source }}. Mention only a confirmed agent for fixes and re-review. Otherwise use no mentions.
 Report approval and validation without mentions.
 {{ review_merge }}

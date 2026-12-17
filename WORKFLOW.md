@@ -126,9 +126,13 @@ On an issue or PR, give the default agent a change and a way to verify it.
    requests fresh review on the updated head. For human submitters, post
    findings without mentions.
 4. Once clean, the reviewer rebases onto the current base, squashes to one
-   commit, verifies the final diff and checks, enables fast-forward-only
-   auto-merge and submits a formal approval on that exact commit. Report
-   approval and checks without mentions.
+   commit, verifies the final diff and checks and submits a formal approval
+   on that exact commit. Report approval and checks without mentions.
+5. Each signed Forgejo approval triggers a fresh check of the PR, base branch
+   and formal reviews. The configured reviewer must approve the current head,
+   even when the branch requires zero approvals. Once the branch threshold is
+   met, forge-bot uses the reviewer's token to request fast-forward-only
+   auto-merge for that SHA. Forgejo enforces checks and branch protections.
 
 For reviewed work, put `Implementation issue: #11` on its own line in PR #13's
 description. The assigned default agent posts `Implementation PR: #13`

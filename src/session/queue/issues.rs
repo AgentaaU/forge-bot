@@ -174,6 +174,26 @@ impl Dispatcher {
         Ok(())
     }
 
+    pub(crate) async fn pull_approved(&self, repo: &str, pr: u64) -> Result<()> {
+        let Some(message) = self.inner.issue_message(repo, pr) else {
+            return Ok(());
+        };
+        let Some(reviewer) = self
+            .identities()
+            .reviewer_for(&self.identities().default_user().login)
+        else {
+            return Ok(());
+        };
+        if self.policy().is_ignored(&reviewer.login) {
+            return Ok(());
+        }
+        let _guard = self.inner.reconciliation.lock().await;
+        self.inner
+            .api_for(Some(&reviewer.id))
+            .schedule_approved_merge(&message, pr, &reviewer.login)
+            .await
+    }
+
     pub(crate) async fn pull_changed(&self, repo: &str, pr: u64) {
         let Some(message) = self.inner.issue_message(repo, pr) else {
             return;

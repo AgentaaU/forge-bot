@@ -1,1 +1,1 @@
-Submit a formal {{ forge_name }} review on the exact tested head. Leave the issue open on findings, approval or auto-merge. Forge-bot uses your account to close only the linked implementation issue after that head merges.
+Submit a formal {{ forge_name }} review on the exact tested head. Leave the issue open on findings or approval. Forge-bot uses your account to close only the linked implementation issue after that head merges.

@@ -611,9 +611,7 @@ mod tests {
         assert!(prompt.contains("Mention only @alice"));
         assert!(prompt.contains("actionable findings in a new top-level PR comment"));
         assert!(prompt.contains("squash to one commit"));
-        assert!(prompt.contains(
-            "Only if both pass, enable fast-forward-only auto-merge, then approve the final head"
-        ));
+        assert!(prompt.contains("Only if both pass, formally approve the final head"));
         assert!(!prompt.contains("mentioning only @review-bot"));
     }
 
@@ -674,6 +672,31 @@ mod tests {
         assert!(prompt.contains("mentioning only @alice"));
         assert!(!prompt.contains("Look up the PR submitter"));
         assert!(!prompt.contains("Mention only @submitter-bot"));
+    }
+
+    #[test]
+    fn reviewer_variants_end_with_formal_approval() {
+        let (request, mut context) = sample();
+        context.forge = Some(ForgeKind::Forgejo);
+        context.is_reviewer = true;
+        for is_pr in [true, false] {
+            context.is_pull_request = is_pr;
+            for (caller, role) in [
+                ("human", None),
+                ("bot", Some(UserRole::Default)),
+                ("", None),
+            ] {
+                context.requester = caller.into();
+                context.requester_role = role;
+                for resumed in [false, true] {
+                    let text = prompt(&request, &context, resumed);
+                    assert!(text.contains("squash to one commit"));
+                    assert!(text.contains("Recheck the final diff and tests. Only if both pass, formally approve the final head"));
+                    assert!(text.contains("formal Forgejo review on the exact tested head"));
+                    assert!(!text.contains("auto-merge"));
+                }
+            }
+        }
     }
 
     #[test]

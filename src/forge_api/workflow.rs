@@ -101,7 +101,7 @@ impl HttpForgeApi {
             }) else {
                 return Ok(items);
             };
-            if next <= page || count == 0 || (timeline && next != page + 1) {
+            if count == 0 || next != page + 1 {
                 return Err(BotError::ForgeApi("invalid Forgejo pagination".into()));
             }
             page = next;
@@ -218,6 +218,69 @@ impl HttpForgeApi {
         self.assign(child, callee).await
     }
 
+    pub(super) async fn schedule_merge(
+        &self,
+        message: &ForgeMessage,
+        pr: u64,
+        reviewer: &str,
+    ) -> Result<()> {
+        let repo = &message.repository;
+        let pull = self.pull_details(repo, pr).await?;
+        let Some(target) = merge_target(&pull, repo, pr)? else {
+            return Ok(());
+        };
+        let branch: String =
+            url::form_urlencoded::byte_serialize(target.branch.as_bytes()).collect();
+        let rules: BranchRules = self
+            .repo_request(message, Method::GET, &format!("branches/{branch}"))?
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if rules.name != target.branch {
+            return Err(BotError::ForgeApi("incorrect base branch".into()));
+        }
+        let reviews = self.pages(message, &format!("pulls/{pr}/reviews")).await?;
+        if !approvals_met(&reviews, reviewer, target.head, rules.required_approvals)? {
+            return Ok(());
+        }
+        if !rules.user_can_merge {
+            return Err(BotError::ForgePermissionDenied(
+                "reviewer cannot merge into base branch".into(),
+            ));
+        }
+
+        // The merge endpoint guards the head, but has no corresponding base
+        // parameter. Recheck both after reading the rules and all reviews.
+        let current = self.pull_details(repo, pr).await?;
+        if merge_target(&current, repo, pr)? != Some(target) {
+            return Ok(());
+        }
+        let response = self
+            .repo_request(message, Method::POST, &format!("pulls/{pr}/merge"))?
+            .json(&json!({
+                "Do": "fast-forward-only",
+                "merge_when_checks_succeed": true,
+                "head_commit_id": target.head,
+            }))
+            .send()
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        // Forgejo owns the pending schedule. A redelivery can encounter it
+        // again, but other conflicts (including a different SHA) must surface.
+        let body = response.text().await?;
+        if status == reqwest::StatusCode::CONFLICT
+            && body.contains("already scheduled to auto merge")
+        {
+            return Ok(());
+        }
+        Err(forge_error(status, &body))
+    }
+
     pub(super) async fn reviewed_merge(
         &self,
         message: &ForgeMessage,
@@ -272,6 +335,97 @@ impl HttpForgeApi {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct BranchRules {
+    name: String,
+    required_approvals: u64,
+    user_can_merge: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct MergeTarget<'a> {
+    head: &'a str,
+    branch: &'a str,
+    base: &'a str,
+}
+
+fn merge_target<'a>(pull: &'a Value, repo: &str, pr: u64) -> Result<Option<MergeTarget<'a>>> {
+    if pull["merged"] == true || pull["state"] == "closed" || pull["draft"] == true {
+        return Ok(None);
+    }
+    let invalid = || BotError::ForgeApi("invalid pull request details".into());
+    if pull["number"] != pr
+        || pull["state"] != "open"
+        || pull["merged"] != false
+        || pull["draft"] != false
+        || !pull["base"]["repo"]["full_name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+    {
+        return Err(invalid());
+    }
+    let sha = |side: &str| {
+        pull[side]["sha"]
+            .as_str()
+            .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(invalid)
+    };
+    Ok(Some(MergeTarget {
+        head: sha("head")?,
+        branch: pull["base"]["ref"]
+            .as_str()
+            .filter(|name| !matches!(*name, "" | "." | ".."))
+            .ok_or_else(invalid)?,
+        base: sha("base")?,
+    }))
+}
+
+fn approvals_met(reviews: &[Value], reviewer: &str, head: &str, required: u64) -> Result<bool> {
+    // Pick the latest decision *before* testing validity. A dismissed or
+    // stale decision must never resurrect an earlier approval.
+    let mut latest = std::collections::HashMap::new();
+    for review in reviews {
+        let invalid = || BotError::ForgeApi("invalid formal review".into());
+        let state = review["state"].as_str().ok_or_else(invalid)?;
+        if !matches!(state, "APPROVED" | "REQUEST_CHANGES") {
+            continue;
+        }
+        let login = review["user"]["login"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?;
+        let id = review["id"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let entry = latest
+            .entry(login.to_ascii_lowercase())
+            .or_insert((id, review));
+        if id > entry.0 {
+            *entry = (id, review);
+        }
+    }
+
+    let mut approvals = 0;
+    let mut configured = false;
+    for (_, review) in latest.values() {
+        let invalid = || BotError::ForgeApi("incomplete review status".into());
+        if !review["official"].as_bool().ok_or_else(invalid)?
+            || review["dismissed"].as_bool().ok_or_else(invalid)?
+            || review["stale"].as_bool().ok_or_else(invalid)?
+            || review["commit_id"].as_str().ok_or_else(invalid)? != head
+        {
+            continue;
+        }
+        if review["state"] == "REQUEST_CHANGES" {
+            return Ok(false);
+        }
+        configured |= authored_by(review, reviewer);
+        approvals += 1;
+    }
+    Ok(configured && approvals >= required)
+}
+
 fn merge_is_current(pull: &Value, timeline: &[Value]) -> bool {
     let timestamp = |value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok();
     let merged = timestamp(&pull["merged_at"]);
@@ -287,6 +441,52 @@ fn merge_is_current(pull: &Value, timeline: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vote(id: u64, login: &str) -> Value {
+        json!({"id":id, "user":{"login":login}, "state":"APPROVED", "official":true,
+               "dismissed":false, "stale":false, "commit_id":"head"})
+    }
+
+    #[test]
+    fn approval_count_requires_the_reviewer_even_at_zero() {
+        let meets =
+            |reviews: &[Value], count| approvals_met(reviews, "bot", "head", count).unwrap();
+        assert!(!meets(&[], 0));
+        assert!(!meets(&[vote(1, "other")], 0));
+        assert!(meets(&[vote(1, "bot")], 0));
+        assert!(meets(&[vote(1, "bot")], 1));
+        assert!(!meets(&[vote(1, "bot"), vote(2, "BOT")], 2));
+        assert!(meets(&[vote(2, "bot"), vote(1, "other")], 2));
+    }
+
+    #[test]
+    fn only_latest_formal_decisions_on_the_tested_head_count() {
+        for (field, value) in [
+            ("official", json!(false)),
+            ("dismissed", json!(true)),
+            ("stale", json!(true)),
+            ("commit_id", json!("previous")),
+            ("state", json!("REQUEST_CHANGES")),
+        ] {
+            let mut latest = vote(3, "Bot");
+            latest[field] = value;
+            let reviews = [latest, vote(1, "bot"), vote(2, "other")];
+            assert!(
+                !approvals_met(&reviews, "bot", "head", 1).unwrap(),
+                "{field}"
+            );
+            assert!(
+                !approvals_met(&reviews, "other", "head", 2).unwrap(),
+                "{field}"
+            );
+        }
+        let mut reviews = [vote(1, "other"), vote(2, "bot")];
+        reviews[0]["state"] = json!("REQUEST_CHANGES");
+        assert!(!approvals_met(&reviews, "bot", "head", 1).unwrap());
+        reviews[0]["state"] = json!("COMMENT");
+        assert!(approvals_met(&reviews, "bot", "head", 1).unwrap());
+        assert!(approvals_met(&[vote(0, "bot")], "bot", "head", 1).is_err());
+    }
 
     #[test]
     fn only_a_merge_strictly_after_every_reopen_counts() {
