@@ -533,9 +533,12 @@ pub fn render_details(
         thread.repository,
         thread.number.unwrap_or_default()
     );
-    let mut runs = String::new();
+    let mut runs = Vec::new();
+    let mut follow_up_count = 0;
     if let Some(session) = session {
-        for (index, run) in session.runs.iter().enumerate().rev() {
+        let initial_job = session.initial_job_id();
+        // Number inputs in delivery order before displaying the newest run first.
+        for (index, run) in session.runs.iter().enumerate() {
             let result = match run.success {
                 Some(true) => "Succeeded",
                 Some(false) => "Failed",
@@ -545,19 +548,24 @@ pub fn render_details(
                 .message
                 .as_deref()
                 .unwrap_or("Unavailable for this run.");
-            let prompt = run.prompt.as_deref().unwrap_or("Unavailable for this run.");
-            let follow_ups: String = run
-                .follow_up_prompts
-                .iter()
-                .enumerate()
-                .map(|(index, text)| {
-                    format!(
-                        include_str!("../../web/details-follow-up.html"),
-                        number = index + 1,
-                        prompt = escape_html(text)
-                    )
-                })
-                .collect();
+            let mut follow_up = |text: &str| {
+                follow_up_count += 1;
+                format!(
+                    include_str!("../../web/details-follow-up.html"),
+                    number = follow_up_count,
+                    prompt = escape_html(text)
+                )
+            };
+            let mut prompts = match run.prompt.as_deref() {
+                Some(text) if Some(run.job_id) != initial_job => follow_up(text),
+                prompt => format!(
+                    include_str!("../../web/details-final-prompt.html"),
+                    prompt = escape_html(prompt.unwrap_or("Unavailable for this run."))
+                ),
+            };
+            for text in &run.follow_up_prompts {
+                prompts.push_str(&follow_up(text));
+            }
             let summary = run.summary.as_deref().unwrap_or("No result yet.");
             let finished = run
                 .finished_at
@@ -575,7 +583,7 @@ pub fn render_details(
             } else {
                 String::new()
             };
-            runs.push_str(&format!(
+            runs.push(format!(
                 include_str!("../../web/details-run.html"),
                 result = result,
                 number = index + 1,
@@ -584,15 +592,14 @@ pub fn render_details(
                 finished = escape_html(&finished),
                 cache = escape_html(&cache_text(run.cache)),
                 message = escape_html(message),
-                prompt = escape_html(prompt),
-                follow_ups = follow_ups,
+                prompts = prompts,
                 summary = escape_html(summary),
                 live = live,
             ));
         }
     }
     if runs.is_empty() {
-        runs.push_str(include_str!("../../web/details-empty.html"));
+        runs.push(include_str!("../../web/details-empty.html").to_owned());
     }
     let refresh = if thread.state == ThreadState::Running {
         include_str!("../../web/details-refresh.html")
@@ -602,7 +609,8 @@ pub fn render_details(
     format!(
         include_str!("../../web/details.html"),
         refresh = refresh,
-        runs = runs,
+        runs = runs.into_iter().rev().collect::<String>(),
+        follow_up_count = follow_up_count,
         title = escape_html(&title),
         location = escape_html(&thread.location),
         state = thread.state.label(),
@@ -1035,6 +1043,47 @@ mod tests {
         assert!(html.contains("&lt;img src=x&gt;"));
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<img"));
+    }
+
+    #[test]
+    fn details_number_follow_ups_across_new_runs_and_live_inputs() {
+        let mut first = finished(false);
+        first.prompt = Some("start".into());
+        first.follow_up_prompts = vec!["steer".into()];
+        let mut retry = finished(true);
+        retry.job_id = first.job_id;
+        retry.prompt = Some("replay".into());
+        let mut next = finished(true);
+        next.prompt = Some("continue <here>".into());
+        next.follow_up_prompts = vec!["one".into(), "two".into()];
+        let mut active = running();
+        active.prompt = Some("last".into());
+        active.follow_up_prompts = vec!["live".into()];
+        let stored = session(
+            "forgejo:owner/repo:issue:1",
+            vec![finished(false), first, retry, next, active],
+        );
+        let threads = snapshot(vec![stored.clone()], vec![]);
+        let html = render_details(&threads[0], Some(&stored), None);
+        let prompts: Vec<_> = html
+            .split("<h3>Follow-up prompt ")
+            .skip(1)
+            .map(|part| part.split_once("</pre>").unwrap().0)
+            .collect();
+        assert_eq!(
+            prompts,
+            [
+                "5</h3>\n<pre>last",
+                "6</h3>\n<pre>live",
+                "2</h3>\n<pre>continue &lt;here&gt;",
+                "3</h3>\n<pre>one",
+                "4</h3>\n<pre>two",
+                "1</h3>\n<pre>steer",
+            ]
+        );
+        assert!(html.contains("Follow-ups <strong>6</strong>"));
+        assert!(html.contains("Final prompt</h3>\n<pre>start</pre>"));
+        assert!(html.contains("Final prompt</h3>\n<pre>replay</pre>"));
     }
 
     #[test]

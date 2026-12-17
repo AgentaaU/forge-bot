@@ -76,11 +76,15 @@ pub struct Session {
 impl Session {
     /// Only the first job to reach dispatch gets the initial prompt, including
     /// when that job is replayed. Earlier setup failures have no saved prompt.
-    pub(super) fn is_follow_up(&self, job_id: Uuid) -> bool {
+    pub(super) fn initial_job_id(&self) -> Option<Uuid> {
         self.runs
             .iter()
             .find(|run| run.prompt.is_some())
-            .is_some_and(|first| first.job_id != job_id)
+            .map(|first| first.job_id)
+    }
+
+    pub(super) fn is_follow_up(&self, job_id: Uuid) -> bool {
+        self.initial_job_id().is_some_and(|first| first != job_id)
     }
 
     /// Whether the newest run is still in flight.

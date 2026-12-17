@@ -836,10 +836,11 @@ filters the rows and the counts above them to that thread. Scripts can use
 `GET /status.json?q=<url>`.
 
 The **View** link opens `/status/details?key=...` to show each run's request,
-agent, timestamps, final prompt and result summary. The final prompt shows
-the input dispatched to the agent, including the follow-up prompt when a
-later request starts its own run. Follow-ups merged into that run appear
-separately in delivery order. The same text is available in
+agent, timestamps, prompts and result summary. The page counts and numbers
+follow-up prompts across the session in delivery order, whether they start
+a new run or join a running agent. Runs appear newest first. The first
+dispatched job and its replays keep the **Final prompt** heading.
+The same text is available in
 `/status/details.json?key=...` as `prompt` and, when present, `follow_up_prompts`
 on each run. Missing requests or prompts in older runs show “Unavailable for
 this run.” The adapter’s result summary may be shorter than the full transcript.

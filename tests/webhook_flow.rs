@@ -3777,19 +3777,10 @@ async fn status_json_lists_a_finished_thread() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(dir.path());
 
-    let response = harness
-        .app
-        .clone()
-        .oneshot(signed_request("issue_comment", PAYLOAD))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-
-    for _ in 0..200 {
-        if harness.sessions.pending_jobs().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    for id in [77, 78, 79] {
+        let payload = PAYLOAD.replace("77", &id.to_string());
+        assert_eq!(accepted(&harness.app, "issue_comment", &payload).await, 1);
+        wait_for_jobs(&harness.sessions).await;
     }
 
     let response = harness
@@ -3837,6 +3828,15 @@ async fn status_json_lists_a_finished_thread() {
     let details = body_text(response).await;
     assert!(details.contains("<h3>Request</h3>"), "{details}");
     assert!(details.contains("<h3>Result</h3>"), "{details}");
+    let session = harness.sessions.get(key).unwrap();
+    assert_eq!(session.runs.len(), 3);
+    assert_eq!(details.matches("<h3>Follow-up prompt ").count(), 2);
+    for (number, run) in session.runs.iter().enumerate().skip(1) {
+        let prompt = forge_bot::session::status::escape_html(run.prompt.as_deref().unwrap());
+        assert!(details.contains(&format!(
+            "<h3>Follow-up prompt {number}</h3>\n<pre>{prompt}</pre>"
+        )));
+    }
 }
 
 #[tokio::test]
