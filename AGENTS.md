@@ -18,6 +18,16 @@ or capacity fallbacks.
 
 Models reported by agents may be stored and displayed in forge-bot status.
 
+## Agent prompts
+
+Keep one complete template per role and reply route. Add an inline
+counterpart only for initial prompts that can receive an anchored PR
+comment. It must differ only by the thread instruction. Reuse ordinary
+templates for optional settings and keep follow-ups free of inline guidance.
+Do not assemble prompts from fragments or use conditional directives.
+Use simple substitution only for data and short values. Preserve surrounding
+text and whitespace and never reinterpret substituted values.
+
 ## Agent worktrees
 
 Create each task's Git worktree directly under the home directory of the

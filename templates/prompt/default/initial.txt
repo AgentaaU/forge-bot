@@ -15,5 +15,4 @@ For a PR delivering this issue, put `{{ pr_issue }}` in the PR description as pl
 On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @{{ reviewer }}{{ option }}. Include changes and validation results.
 For handoffs on an unlinked PR, put --ascension={{ ascension }} immediately after the recipient mention.
 Reply on the forge without mentions.
-For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
