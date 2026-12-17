@@ -4,7 +4,8 @@ Location: {{ location }}
 Repository: {{ repository }}
 Title: {{ title }}
 Your working directory: {{ working_directory }}
-Forge credentials are in the environment. Use "$TMPDIR" for scratch files and the checkout for persistent work.
+Use {{ forge_cli }} to access {{ forge }}.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 {{ message }}

@@ -225,6 +225,14 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
             .into(),
             "event" => if automatic { "event" } else { "comment" }.into(),
             "forge" => context.forge?.to_string(),
+            "forge_cli" => match context.forge? {
+                ForgeKind::Forgejo => "fj",
+                ForgeKind::Gitea => "tea",
+                ForgeKind::GitHub => "gh",
+                ForgeKind::GitLab => "glab",
+                ForgeKind::Unknown => return None,
+            }
+            .into(),
             "repository" => (!context.repository.is_empty()).then(|| context.repository.clone())?,
             "title" => context.title.clone()?,
             "working_directory" => working_directory.display().to_string(),
@@ -311,6 +319,27 @@ mod tests {
                     assert_eq!(text.contains("Follow-up at"), follow_up);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn initial_prompts_recommend_the_cli_for_the_context_forge() {
+        let (request, mut context) = sample();
+        for (forge, instruction) in [
+            (ForgeKind::Forgejo, "Use fj to access forgejo."),
+            (ForgeKind::Gitea, "Use tea to access gitea."),
+            (ForgeKind::GitHub, "Use gh to access github."),
+            (ForgeKind::GitLab, "Use glab to access gitlab."),
+        ] {
+            context.forge = Some(forge);
+            assert!(build_prompt(&request, &context).contains(instruction));
+            assert!(!build_follow_up_prompt(&request, &context).contains(instruction));
+        }
+        for forge in [None, Some(ForgeKind::Unknown)] {
+            context.forge = forge;
+            let text = build_prompt(&request, &context);
+            assert!(!text.contains(" to access "));
+            assert!(text.contains(r#"Use "$TMPDIR" for scratch files"#));
         }
     }
 
@@ -445,6 +474,7 @@ mod tests {
             UserRole::Reviewer,
         ] {
             let (first, next) = role_prompts(role);
+            assert!(first.contains("Use fj to access forgejo."));
             for text in [first, next] {
                 for old in [
                     "Call ID",
