@@ -2,8 +2,4 @@ A follow-up {{ event }} arrived. Apply it to the current task.
 Follow-up at {{ location }}:
 {{ message }}
 
-Update the existing parent checklist and resolve blockers. For a child report follow its parent link.
-List prerequisites by issue number and use native dependencies where available. Verify prerequisites and required merges, then assign each ready issue to {{ target }} and dispatch it once in a new top-level comment there linking the parent and mentioning only @{{ target }}{{ option }}.
-Record what unblocks remaining tasks. Do not review individual results, rerun child checks or poll. After all dependencies finish, verify the integrated result against the original acceptance checks. Delegate gaps through new or existing linked issues and recheck before accepting the parent.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
-After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on the parent thread.
+Update the existing parent checklist and resolve blockers.

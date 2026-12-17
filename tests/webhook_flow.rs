@@ -2993,17 +2993,14 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert!(!default.contains("acting as a reviewer"));
     assert!(reviewer.contains("You are acting as a reviewer"));
     assert!(!reviewer.contains("Reply to the caller"));
-    assert_eq!(planner.matches("mentioning only @{default}").count(), 2);
+    assert_eq!(planner.matches("mentioning only @{default}").count(), 1);
+    assert!(planner.contains("Update the existing plan"));
     assert!(!planner.contains("Reply to the caller"));
     assert!(!planner.contains("@{reviewer}"));
     for instruction in [
         "linked child issues",
         "acceptance checks and progress checklist",
         "Update the existing parent checklist",
-    ] {
-        assert_eq!(orchestrator.matches(instruction).count(), 1);
-    }
-    for instruction in [
         "use native dependencies",
         "mentioning only @{default}",
         "Verify prerequisites and required merges",
@@ -3012,7 +3009,7 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
         "verify the integrated result",
         "original acceptance checks",
     ] {
-        assert_eq!(orchestrator.matches(instruction).count(), 2);
+        assert_eq!(orchestrator.matches(instruction).count(), 1);
     }
     assert!(!orchestrator.contains("forge-bot load"));
     assert!(!orchestrator.contains("host_load"));
@@ -3020,7 +3017,7 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert!(!orchestrator.contains("@{reviewer}"));
     for role in [default, reviewer, planner, orchestrator] {
         assert!(role.contains("Requested work:\n{message}"));
-        assert!(role.contains("mentioning only @{human}"));
+        assert_eq!(role.matches("mentioning only @{human}").count(), 1);
         assert!(role.contains("A follow-up comment arrived"));
     }
     assert_eq!(navigator.matches("acting as a Navigator").count(), 2);

@@ -253,7 +253,7 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     prompt(request, context, false)
 }
 
-/// A same-thread follow-up only needs the new instruction and where it came from.
+/// Live follow-ups reuse the initial workflow and keep role-specific updates and routing.
 pub(crate) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     prompt(request, context, true)
 }
@@ -350,7 +350,7 @@ mod tests {
         let next = build_follow_up_prompt(&request, &context);
         assert!(next.contains("Keep {title}, {{location}} and {caller}\n"));
         assert!(!next.contains("@{human}"));
-        assert!(next.contains("mentioning only @admin"));
+        assert!(prompt.contains("mentioning only @admin"));
     }
 
     #[test]
@@ -380,11 +380,11 @@ mod tests {
             assert!(!follow_up.contains("Use the available tools"));
             assert_eq!(initial.contains("acting as a planner"), planner);
             assert_eq!(initial.contains("acting as an orchestrator"), !planner);
+            assert!(initial.contains("@worker"));
             for text in [initial, follow_up] {
                 if planner {
                     assert!(!text.contains("Navigator"));
                 }
-                assert!(text.contains("@worker"));
                 assert_eq!(text.matches("{%").count(), 1); // Only the supplied message.
             }
         }
@@ -401,24 +401,22 @@ mod tests {
             Some(UserRole::Orchestrator),
         ] {
             context.requester_role = role;
-            for follow_up in [false, true] {
-                for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
-                    context.forge = Some(forge);
-                    for reviewed in [false, true] {
-                        context.reviewer = reviewed.then(|| "review-bot".into());
-                        context.is_pull_request = false;
-                        let text = prompt(&request, &context, follow_up);
-                        let reviewer_closes = reviewed && forge == ForgeKind::Forgejo;
-                        assert_eq!(text.contains("Closes #467"), !reviewer_closes, "{text}");
-                        assert_eq!(
-                            text.contains("Implementation issue: #467"),
-                            reviewer_closes,
-                            "{text}"
-                        );
-                        assert!(text.contains("PR description"));
-                        context.is_pull_request = true;
-                        assert!(!prompt(&request, &context, follow_up).contains("#467"));
-                    }
+            for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
+                context.forge = Some(forge);
+                for reviewed in [false, true] {
+                    context.reviewer = reviewed.then(|| "review-bot".into());
+                    context.is_pull_request = false;
+                    let text = build_prompt(&request, &context);
+                    let reviewer_closes = reviewed && forge == ForgeKind::Forgejo;
+                    assert_eq!(text.contains("Closes #467"), !reviewer_closes, "{text}");
+                    assert_eq!(
+                        text.contains("Implementation issue: #467"),
+                        reviewer_closes,
+                        "{text}"
+                    );
+                    assert!(text.contains("PR description"));
+                    context.is_pull_request = true;
+                    assert!(!build_prompt(&request, &context).contains("#467"));
                 }
             }
         }
@@ -439,25 +437,25 @@ mod tests {
             context.forge = Some(forge);
             for follow_up in [false, true] {
                 let text = prompt(&request, &context, follow_up);
-                assert_eq!(text.contains(&instruction), forge == ForgeKind::Forgejo);
-                assert_eq!(
-                    text.contains("Submit a formal "),
-                    forge == ForgeKind::Forgejo
-                );
+                let include_merge = forge == ForgeKind::Forgejo && !follow_up;
+                assert_eq!(text.contains(&instruction), include_merge);
+                assert_eq!(text.contains("Submit a formal "), include_merge);
             }
         }
     }
 
     #[test]
-    fn forgejo_roles_use_visible_issue_state_on_every_turn() {
-        for role in [
-            UserRole::Planner,
-            UserRole::Orchestrator,
-            UserRole::Default,
-            UserRole::Reviewer,
+    fn forgejo_roles_use_visible_issue_state() {
+        for (role, instruction) in [
+            (UserRole::Planner, "assign"),
+            (UserRole::Orchestrator, "parent depends on"),
+            (UserRole::Default, "Implementation issue: #"),
+            (UserRole::Reviewer, "after that head merges"),
         ] {
             let (first, next) = role_prompts(role);
             assert!(first.contains("Use fj to access forgejo."));
+            assert!(first.contains(instruction), "{first}");
+            assert!(!next.contains(instruction), "{next}");
             for text in [first, next] {
                 for old in [
                     "Call ID",
@@ -468,15 +466,6 @@ mod tests {
                 ] {
                     assert!(!text.contains(old), "{text}");
                 }
-                assert!(
-                    text.contains(match role {
-                        UserRole::Planner => "assign",
-                        UserRole::Orchestrator => "parent depends on",
-                        UserRole::Reviewer => "after that head merges",
-                        _ => "Implementation issue: #",
-                    }),
-                    "{text}"
-                );
             }
         }
         let (request, mut context) = sample();
@@ -520,16 +509,11 @@ mod tests {
         let (request, mut context) = sample();
         context.ascension = -2;
         context.orchestrator_target = Some("worker".into());
-        for prompt in [
-            build_prompt(&request, &context),
-            build_follow_up_prompt(&request, &context),
-        ] {
-            assert!(prompt.contains("@worker --ascension=-2"));
-        }
+        assert!(build_prompt(&request, &context).contains("@worker --ascension=-2"));
         context.orchestrator_target = None;
         assert!(build_prompt(&request, &context).contains("put --ascension=-2 immediately after"));
         context.reviewer = Some("reviewer".into());
-        assert!(build_follow_up_prompt(&request, &context).contains("@reviewer --ascension=-2"));
+        assert!(build_prompt(&request, &context).contains("@reviewer --ascension=-2"));
     }
 
     fn sample() -> (AgentRequest, AgentContext) {
@@ -638,12 +622,10 @@ mod tests {
         let prompt = build_prompt(&request, &context);
         assert!(prompt.contains("mentioning only @review-bot"));
         assert!(!prompt.contains("request a review from the caller"));
-        for prompt in [prompt, build_follow_up_prompt(&request, &context)] {
-            assert!(!prompt.contains("Reply to the caller"));
-            assert!(prompt.contains("Only if a check or action requires a human"));
-            assert!(!prompt.contains("@alice"));
-            assert!(prompt.contains("mentioning only @admin"));
-        }
+        assert!(!prompt.contains("Reply to the caller"));
+        assert!(prompt.contains("Only if a check or action requires a human"));
+        assert!(!prompt.contains("@alice"));
+        assert!(prompt.contains("mentioning only @admin"));
 
         context.humans.clear();
         assert!(!build_prompt(&request, &context).contains("requires a human"));
@@ -660,13 +642,11 @@ mod tests {
                 context.requester.clear();
                 context.pull_request_author = Some("alice".into());
             }
-            for prompt in [
-                build_prompt(&request, &context),
-                build_follow_up_prompt(&request, &context),
-            ] {
-                assert!(prompt.contains("Post actionable findings"));
-                assert!(!prompt.contains("@alice"));
-                assert!(prompt.contains("mentioning only @admin"));
+            for follow_up in [false, true] {
+                let text = prompt(&request, &context, follow_up);
+                assert!(text.contains("Post actionable findings"));
+                assert!(!text.contains("@alice"));
+                assert_eq!(text.contains("mentioning only @admin"), !follow_up);
             }
         }
     }
@@ -688,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_variants_end_with_formal_approval() {
+    fn reviewer_follow_ups_keep_findings_routing_without_repeating_approval() {
         let (request, mut context) = sample();
         context.forge = Some(ForgeKind::Forgejo);
         context.is_reviewer = true;
@@ -707,7 +687,27 @@ mod tests {
                     assert_eq!(text.contains("Recheck the final diff and tests"), !resumed);
                     assert_eq!(text.contains("formally approve the final head"), !resumed);
                     assert!(text.contains("Post actionable findings"));
-                    assert!(text.contains("formal Forgejo review on the exact tested head"));
+                    assert_eq!(
+                        text.contains("formal Forgejo review on the exact tested head"),
+                        !resumed
+                    );
+                    assert_eq!(
+                        text.contains("Report approval and validation without mentions"),
+                        !resumed
+                    );
+                    assert_eq!(text.contains("If no PR is identified"), !is_pr);
+                    if resumed {
+                        let routing = match caller {
+                            "human" => "without mentions.",
+                            "bot" => "Mention only @bot",
+                            _ => "Look up the invoking comment author's login",
+                        };
+                        let last = text.lines().last().unwrap();
+                        assert!(
+                            last.starts_with("Post actionable findings") && last.contains(routing),
+                            "{text}"
+                        );
+                    }
                     assert!(!text.contains("auto-merge"));
                 }
             }
@@ -715,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_approval_avoids_mentions_for_initial_and_follow_up_prompts() {
+    fn reviewer_routes_findings_by_event_and_requester() {
         for automatic in [false, true] {
             for requester in ["caller-bot", ""] {
                 let (request, mut context) = sample();
@@ -726,7 +726,6 @@ mod tests {
                     build_prompt(&request, &context),
                     build_follow_up_prompt(&request, &context),
                 ] {
-                    assert!(prompt.contains("Report approval and validation without mentions"));
                     assert!(prompt.contains("Post actionable findings"));
                     assert!(!prompt.contains("Reply to the caller"));
                     assert!(!prompt.contains("Reply to the author"));
@@ -753,8 +752,10 @@ mod tests {
                 context.requester.clear();
                 context.requester_role = None;
                 let expected = prompt(&request, &context, follow_up);
-                assert!(expected.contains("without mentions"));
-                assert!(expected.contains("mentioning only @admin"));
+                if !follow_up {
+                    assert!(expected.contains("without mentions"));
+                    assert!(expected.contains("mentioning only @admin"));
+                }
                 for (caller, role) in [
                     ("human", None),
                     ("unknown", None),
@@ -784,15 +785,13 @@ mod tests {
                 context.requester = crate::auto_trigger::AUTO_TRIGGER_AUTHOR.into();
                 context.pull_request_author = None;
             }
-            for prompt in [
-                build_prompt(&request, &context),
-                build_follow_up_prompt(&request, &context),
-            ] {
-                assert!(prompt.contains("a confirmed agent"));
-                assert!(prompt.contains("Otherwise use no mentions"));
-                assert!(prompt.contains("mentioning only @admin"));
-                assert!(!prompt.contains("@forgejo-event"));
-                assert!(!prompt.contains("mention only the PR submitter"));
+            for follow_up in [false, true] {
+                let text = prompt(&request, &context, follow_up);
+                assert!(text.contains("a confirmed agent"));
+                assert!(text.contains("Otherwise use no mentions"));
+                assert_eq!(text.contains("mentioning only @admin"), !follow_up);
+                assert!(!text.contains("@forgejo-event"));
+                assert!(!text.contains("mention only the PR submitter"));
             }
         }
     }
@@ -843,20 +842,63 @@ mod tests {
     }
 
     #[test]
-    fn follow_up_prompt_carries_only_the_new_instruction() {
-        let request = AgentRequest {
-            location: "https://forge.example/o/r/issues/4#issuecomment-11"
-                .parse()
-                .unwrap(),
-            message: "  also run the linter ".into(),
-        };
-        let prompt = build_follow_up_prompt(&request, &AgentContext::default());
-        assert!(prompt.contains("follow-up comment arrived"));
-        assert!(prompt.contains("https://forge.example/o/r/issues/4#issuecomment-11"));
-        assert!(prompt.contains("also run the linter"));
-        assert!(prompt.contains("Reply on the forge without mentions"));
-        // It must not repeat the full initial prompt.
-        assert!(!prompt.contains("Requested work:"));
+    fn coordination_follow_ups_only_add_the_update_for_the_current_role() {
+        let (request, mut context) = sample();
+        context.humans = vec!["admin".into()];
+        context.ascension = -2;
+        for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
+            context.forge = Some(forge);
+            for automatic in [false, true] {
+                context.automatic_event = automatic;
+                let worker = build_follow_up_prompt(&request, &context);
+                context.planner_target = Some("worker".into());
+                assert_eq!(
+                    build_follow_up_prompt(&request, &context),
+                    format!(
+                        "{worker}\nUpdate the existing plan and checks as needed. Delegate only outstanding, undispatched work.\n"
+                    )
+                );
+                context.planner_target = None;
+                context.orchestrator_target = Some("worker".into());
+                assert_eq!(
+                    build_follow_up_prompt(&request, &context),
+                    format!(
+                        "{worker}\nUpdate the existing parent checklist and resolve blockers.\n"
+                    )
+                );
+                context.orchestrator_target = None;
+            }
+        }
+    }
+
+    #[test]
+    fn worker_follow_ups_end_with_the_new_instruction() {
+        for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
+            let (mut request, mut context) = sample();
+            context.forge = Some(forge);
+            context.humans = vec!["admin".into()];
+            context.ascension = -2;
+            context.issue_number = Some(4);
+            context.reply_target = ReplyTarget::Conversation;
+            for reviewer in [None, Some("review-bot")] {
+                context.reviewer = reviewer.map(str::to_owned);
+                for (automatic, event, path) in [
+                    (false, "comment", "issues/4#issuecomment-11"),
+                    (true, "event", "pulls/4"),
+                ] {
+                    context.automatic_event = automatic;
+                    context.is_pull_request = automatic;
+                    request.location = format!("https://forge.example/o/r/{path}").parse().unwrap();
+                    assert_eq!(
+                        build_follow_up_prompt(&request, &context),
+                        format!(
+                            "A follow-up {event} arrived. Apply it to the current task.\n\
+                             Follow-up at https://forge.example/o/r/{path}:\nfix this\n"
+                        )
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -3,6 +3,3 @@ Follow-up at {{ location }}:
 {{ message }}
 
 Post actionable findings in a new top-level PR comment. Look up {{ source }}. Mention only a confirmed agent for fixes and re-review. Otherwise use no mentions.
-Report approval and validation without mentions.
-{{ review_merge }}
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.

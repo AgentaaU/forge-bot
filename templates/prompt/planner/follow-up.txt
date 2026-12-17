@@ -2,6 +2,4 @@ A follow-up {{ event }} arrived. Apply it to the current task.
 Follow-up at {{ location }}:
 {{ message }}
 
-Update the existing plan and checks as needed. Delegate only outstanding, undispatched work in a separate top-level comment here linking the plan and mentioning only @{{ target }}{{ option }}. Verify delivery before acceptance.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
-After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this issue or PR.
+Update the existing plan and checks as needed. Delegate only outstanding, undispatched work.
