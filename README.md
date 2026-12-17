@@ -250,7 +250,7 @@ most important options:
 | `[forgejo]` | `base_url`, `webhook_secret`, `token`, `bot_username`. |
 | `[policy]` | `allow_all`, `allowed_users`, `allowed_repos`. |
 | `[workspace]` | Whether to prepare a checkout, where to keep it, and how long to keep idle checkouts under `root` (`retention_secs`, default seven days). |
-| `[reply]` | `ack` defaults to true. The acknowledgement and fallback notices share a status comment. Forgejo agents post their own results. On other forges, `result = true` adds a completion summary (default false). Failures always post a brief notice. Provider diagnostics stay in server logs and run history. |
+| `[reply]` | `ack` defaults to true. The acknowledgement and fallback notices share a status comment. Forgejo agents post their own results. On other forges, `result = true` adds a completion summary (default false). Failures always post a brief notice with the final attempt’s cause when recognized. Raw diagnostics stay in server logs and run history. |
 | `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Capacity/quota detection: `fallback`, `cooldown_secs` (default 5 h), extra `markers` (`[quota]` is an alias). |
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
@@ -1063,8 +1063,13 @@ times without a timezone use the bot host's local timezone. Otherwise,
 Explicit model/server overload uses `overload_cooldown_secs` (default 60 seconds),
 so temporary model contention does not disable the adapter for five hours.
 When a capacity-limited run ends without a fallback, the failure reply says
-whether it hit a capacity limit or the model/provider was overloaded. Raw
-provider errors stay in the server logs and run history.
+whether it hit a capacity limit or the model/provider was overloaded.
+
+For other failed runs, the bot reports recognized causes such as a disconnected
+response stream, a timeout, or an unsupported effort level. If retrying could
+duplicate work, the reply asks you to check what the agent already did.
+For an unfamiliar error, use the job ID in the reply to find the full error
+in the server logs. Raw provider errors stay in the logs and run history.
 
 The example config sets `agent_sequence = ["codex", "agy", "pi-rpc", "claude"]`
 at the top level. Use registered adapter names; `agy` is Antigravity

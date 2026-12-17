@@ -1743,6 +1743,7 @@ impl Inner {
                     &job,
                     &job.agent,
                     &AgentOutcome::failure(error.to_string(), Default::default()),
+                    Some("The configured bot account could not be resolved."),
                     None,
                 )
                 .await;
@@ -1872,6 +1873,11 @@ impl Inner {
                     &job,
                     &job.agent,
                     &permission_aware_failure(&job, &error),
+                    Some(if error.is_permission_denied() {
+                        "The forge denied access to the repository."
+                    } else {
+                        "The bot could not prepare the workspace."
+                    }),
                     None,
                 )
                 .await;
@@ -1895,6 +1901,7 @@ impl Inner {
                 &job,
                 &job.agent,
                 &AgentOutcome::failure(error.to_string(), Default::default()),
+                Some("The selected agent is not configured."),
                 None,
             )
             .await;
@@ -2310,10 +2317,16 @@ impl Inner {
             self.finish_no_agent(&key, &job, &failures, Some((&used_agent, outcome)))
                 .await;
         } else {
+            // Classify only the final attempt, before combining private diagnostics.
+            let cause = if !outcome.success && previous_reason.is_none() {
+                failure_cause(&outcome.summary)
+            } else {
+                None
+            };
             if !outcome.success && failures.len() > 1 {
                 outcome.summary = truncate(&failures.join("\n\n"), 5500);
             }
-            self.finish(&key, &job, &used_agent, &outcome, previous_reason)
+            self.finish(&key, &job, &used_agent, &outcome, cause, previous_reason)
                 .await;
         }
     }
@@ -2443,6 +2456,7 @@ impl Inner {
         job: &Job,
         agent: &str,
         outcome: &AgentOutcome,
+        cause: Option<&'static str>,
         reason: Option<UnavailableReason>,
     ) {
         if !self.claim_outcome(job) {
@@ -2496,14 +2510,21 @@ impl Inner {
             truncate(&outcome.summary, 6000)
         } else {
             let cause = match reason {
-                Some(UnavailableReason::CapacityLimit) => "The agent reached a capacity limit. ",
+                Some(UnavailableReason::CapacityLimit) => "The agent reached a capacity limit.",
                 Some(UnavailableReason::ProviderOverloaded) => {
-                    "The selected model is at capacity or its provider is overloaded. "
+                    "The selected model is at capacity or its provider is overloaded."
                 }
-                _ => "",
+                Some(UnavailableReason::StartFailed) => "The agent process could not start.",
+                _ => cause.unwrap_or("The agent did not complete the request."),
+            };
+            let advice = if outcome.replay_unsafe {
+                "Check the agent’s work before retrying. Some actions may have completed."
+            } else {
+                "Please try again later."
             };
             format!(
-                "{cause}Please try again later. Failure details are recorded in the server logs and run history."
+                "{cause} {advice} See run history or search the server logs for job `{}`.",
+                job.id
             )
         };
         let body = if summary.trim().is_empty() {
@@ -2672,6 +2693,67 @@ impl Inner {
             }
         }
     }
+}
+
+/// Only publish known causes. A summary can contain provider payloads, command
+/// output, credentials, or even the original prompt.
+fn failure_cause(summary: &str) -> Option<&'static str> {
+    let lower = summary.to_ascii_lowercase();
+    let has = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
+    Some(
+        if has(&["stream disconnected", "responsestreamdisconnected"]) {
+            "The response stream disconnected before the turn completed."
+        } else if has(&[
+            "responsestreamconnectionfailed",
+            "network error",
+            "connection refused",
+            "connection reset",
+        ]) {
+            "The network connection failed."
+        } else if has(&["timed out", "timeout"]) {
+            "The agent timed out."
+        } else if has(&[
+            "contextwindowexceeded",
+            "context_length_exceeded",
+            "context window exceeded",
+        ]) {
+            "The request exceeded the model’s context window."
+        } else if has(&["modelnotfound", "model_not_found", "model not found"]) {
+            "The requested model was not found."
+        } else if has(&["unauthorized", "authentication failed", "invalid_api_key"]) {
+            "Authentication failed."
+        } else if has(&["permission denied", "permission deny", "forbidden"]) {
+            "Access was denied."
+        } else if lower.contains("does not support the explicitly requested effort") {
+            "The agent does not support the requested effort level."
+        } else if lower.contains("unexecuted tool call") {
+            "The agent returned an unexecuted tool call."
+        } else if has(&["invalid argument", "wrong argument", "unknown option"]) {
+            "The agent received an invalid argument."
+        } else if has(&[
+            "exited before",
+            "process is gone",
+            "no longer accepting input",
+        ]) {
+            "The agent process exited before completing the request."
+        } else if lower.contains("persistent protocol is unavailable") {
+            "The agent could not initialize its session."
+        } else if lower.contains("turn/start rejected") {
+            "The agent rejected the turn before it started."
+        } else if has(&["refused the request", "rejected prompt"]) {
+            "The request was rejected."
+        } else if has(&["retrylimitexceeded", "retry limit exceeded"]) {
+            "The agent exhausted its retries."
+        } else if has(&["internal server error", "servererror", "bad gateway"]) {
+            "The provider reported a server error."
+        } else if lower.starts_with("codex turn interrupted") {
+            "The turn was interrupted."
+        } else if lower.starts_with("codex turn failed") {
+            "Codex reported an error while processing the turn."
+        } else {
+            return None;
+        },
+    )
 }
 
 /// Acknowledgement posted when a mention must wait for the run already in
@@ -5699,13 +5781,22 @@ mod tests {
             }
         }
         for (failure, reason) in [
-            ("modelNotFound: astra", None),
-            ("rate limit exceeded (429)", Some("capacity limit")),
+            ("modelNotFound: astra", "model was not found"),
+            ("rate limit exceeded (429)", "capacity limit"),
             (
                 "Selected model is at capacity. Please try a different model.",
-                Some("provider is overloaded"),
+                "provider is overloaded",
             ),
-            ("startup", None),
+            ("startup", "process could not start"),
+            ("agent timed out after 10s", "agent timed out"),
+            (
+                "codex turn failed: contextWindowExceeded\n@someone private-text",
+                "context window",
+            ),
+            (
+                "unrecognized error: @someone private-text",
+                "did not complete the request",
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut config = explicit_config(dir.path());
@@ -5739,6 +5830,7 @@ mod tests {
             let mut message = message("o/r");
             message.body = "@shylock-bot --agent=codex --model=astra go".into();
             let (mention, agent) = dispatcher.route(&message).unwrap().unwrap();
+            let key = SessionStore::key(&message, Some("shylock-bot"));
             dispatcher.submit(message, mention, &agent).await.unwrap();
             wait_for_drain(&sessions).await;
             assert_eq!(*primary.seen.lock().unwrap(), vec![Some("astra".into())]);
@@ -5748,14 +5840,18 @@ mod tests {
                 .iter()
                 .find(|body| body.contains("Agent **codex** ❌ failed"))
                 .unwrap_or_else(|| panic!("missing terminal reply: {comments:?}"));
-            if let Some(reason) = reason {
-                assert!(reply.to_ascii_lowercase().contains(reason), "{reply}");
-            } else {
-                assert!(reply.contains("Please try again later."), "{reply}");
-                assert!(!reply.contains("capacity limit"), "{reply}");
-                assert!(!reply.contains("provider is overloaded"), "{reply}");
-            }
+            assert!(reply.to_ascii_lowercase().contains(reason), "{reply}");
             assert!(!reply.contains(failure), "{reply}");
+            assert!(
+                !reply.contains("@someone") && !reply.contains("private-text"),
+                "{reply}"
+            );
+            let session = sessions.get(&key).unwrap();
+            let run = &session.runs[0];
+            assert!(reply.contains(&run.job_id.to_string()), "{reply}");
+            if failure != "startup" {
+                assert_eq!(run.summary.as_deref(), Some(failure));
+            }
         }
     }
 
@@ -6515,6 +6611,22 @@ mod tests {
                     "turn start failed"
                 }));
                 assert_eq!(run.model.as_deref(), Some("codex-default"));
+                if !capacity {
+                    let comments = api.comments();
+                    let reply = &comments
+                        .iter()
+                        .find(|(_, text)| text.contains("Agent **codex** ❌ failed"))
+                        .unwrap_or_else(|| panic!("missing terminal reply: {comments:?}"))
+                        .1;
+                    if tool {
+                        assert!(reply.contains("response stream disconnected"), "{reply}");
+                        assert!(reply.contains("Check the agent’s work"), "{reply}");
+                        assert!(!reply.contains("error decoding response body"), "{reply}");
+                    } else {
+                        assert!(reply.contains("rejected the turn"), "{reply}");
+                        assert!(!reply.contains("turn start failed"), "{reply}");
+                    }
+                }
             }
         }
     }
@@ -6673,6 +6785,7 @@ mod tests {
                 };
                 assert_eq!(location, &message.location);
                 assert!(comment.contains("Agent **pi-rpc** ❌ failed"), "{comment}");
+                assert!(comment.contains("unexecuted tool call"), "{comment}");
                 assert!(!comment.contains("echo forge-reply"), "{comment}");
             } else {
                 assert_eq!(run.summary.as_deref(), Some(final_text.as_str()));
@@ -6728,6 +6841,7 @@ mod tests {
             comments.iter().any(|c| {
                 c.contains("broken-agent")
                     && c.contains("❌ failed")
+                    && c.contains("invalid argument")
                     && c.contains("server logs")
                     && !c.contains("wrong argument")
             }),
@@ -7237,7 +7351,7 @@ mod tests {
                     .iter()
                     .find(|body| body.contains("Agent **broken-agent** ❌ failed"))
                     .unwrap_or_else(|| panic!("missing terminal reply: {comments:?}"));
-                assert!(reply.contains("Please try again later."), "{reply}");
+                assert!(reply.contains("invalid argument"), "{reply}");
                 assert!(!reply.contains("capacity limit"), "{reply}");
             }
             assert!(
