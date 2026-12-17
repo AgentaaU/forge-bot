@@ -18,6 +18,16 @@ or capacity fallbacks.
 
 Models reported by agents may be stored and displayed in forge-bot status.
 
+## Agent worktrees
+
+Create each task's Git worktree directly under the home directory of the
+agent's configured `host_user`. Never place an agent's worktree in `/tmp`.
+Keep persistent work in the prepared worktree and use `$TMPDIR` for scratch
+files. Tests may use an isolated temporary directory as a simulated agent home.
+
+Show the prepared worktree path as the working directory in agent prompts.
+Fall back to the agent's home directory only when the workspace path is empty.
+
 ## Issue and pull request workflow
 
 Manage the workflow entirely through the forge's issues and native issue
