@@ -1828,9 +1828,15 @@ impl Inner {
             .await;
         }
 
-        if let Err(error) = self.sessions.begin(&job) {
-            tracing::warn!(%error, "failed to persist session start");
-        }
+        let follow_up = match self.sessions.begin(&job) {
+            Ok(session) => session.is_follow_up(job.id),
+            Err(error) => {
+                tracing::warn!(%error, "failed to persist session start");
+                self.sessions
+                    .get(&key)
+                    .is_some_and(|session| session.is_follow_up(job.id))
+            }
+        };
 
         // The addressed user's own token, with the default user inheriting the
         // global token. A non-default user never falls back to the global
@@ -1929,6 +1935,7 @@ impl Inner {
                 None
             };
         let mut context = AgentContext {
+            follow_up,
             dependency_update: job.message.event == issues::UPDATE,
             explicit_model: false,
             explicit_effort: false,
@@ -2086,6 +2093,14 @@ impl Inner {
                 tracing::warn!(agent = %name, "agent does not support the configured effort; using its default");
             }
 
+            // A start failure has no provider response to inspect.
+            let fallback_cooldown = Duration::from_secs(self.config.capacity.cooldown_secs.max(1));
+
+            // Honor newer pressure readings during checkout or status edits.
+            if !self.pressure.recently_clear() {
+                self.pressure.wait().await;
+            }
+
             if let Err(error) = self.sessions.set_running_agent(
                 &key,
                 job.id,
@@ -2093,14 +2108,6 @@ impl Inner {
                 build_prompt(&request, &context),
             ) {
                 tracing::warn!(%error, "failed to persist running agent");
-            }
-
-            // A start failure has no provider response to inspect.
-            let fallback_cooldown = Duration::from_secs(self.config.capacity.cooldown_secs.max(1));
-
-            // Honor newer pressure readings during checkout or status edits.
-            if !self.pressure.recently_clear() {
-                self.pressure.wait().await;
             }
 
             // Publish the running agent so a same-thread follow-up can be
@@ -8735,6 +8742,116 @@ echo finished
     }
 
     #[tokio::test]
+    async fn linked_pr_runs_send_and_record_follow_ups_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("codex.jsonl");
+        let mut config = explicit_config(dir.path());
+        config.policy.allow_all = true;
+        config.policy.auto_allowed_repos = vec!["o/r".into()];
+        config.policy.auto_allowed_pr_authors = vec!["trusted".into()];
+        config.capacity.fallback = false;
+        config.agents.overrides.insert(
+            "codex".into(),
+            crate::config::AgentConfig {
+                command: Some(
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/fixtures/fake_codex_app_server.py"
+                    )
+                    .into(),
+                ),
+                env: [("FAKE_CODEX_LOG".into(), log.display().to_string())].into(),
+                ..Default::default()
+            },
+        );
+        let mention = |text: &str| Mention {
+            agent: Some("codex".into()),
+            message: text.into(),
+            model: None,
+            effort: None,
+            ascension: None,
+        };
+        let dispatcher = dispatcher_for(config.clone(), dir.path());
+        let mut issue = message_at("o/r", 3);
+        issue.body = "@shylock-bot implement".into();
+        dispatcher
+            .submit(issue, mention("implement"), "codex")
+            .await
+            .unwrap();
+        wait_for_drain(&dispatcher.inner.sessions).await;
+        drop(dispatcher);
+
+        let dispatcher = dispatcher_for(config, dir.path());
+        let mut pr = message_at("o/r", 4);
+        pr.is_pull_request = true;
+        pr.linked_issue = Some(crate::forge::IssueRef {
+            repository: None,
+            number: 3,
+        });
+        pr.location = Url::parse("http://forge.local/o/r/pulls/4#issuecomment-9").unwrap();
+        pr.author = "shylock-reviewer".into();
+        pr.body = "@shylock-bot fix the test".into();
+        dispatcher
+            .submit(pr.clone(), mention("fix the test"), "codex")
+            .await
+            .unwrap();
+        wait_for_drain(&dispatcher.inner.sessions).await;
+
+        pr.location.set_fragment(None);
+        pr.author = AUTO_TRIGGER_AUTHOR.into();
+        pr.event = "action_run_failure".into();
+        pr.body.clear();
+        pr.comment_id = None;
+        dispatcher
+            .submit_auto(
+                pr,
+                mention("repair CI"),
+                "codex",
+                "trusted",
+                "failure".into(),
+            )
+            .await
+            .unwrap();
+        wait_for_drain(&dispatcher.inner.sessions).await;
+
+        let inputs: Vec<_> = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|request| request["method"] == "turn/start")
+            .map(|request| {
+                request["params"]["input"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let stored = SessionStore::open(dir.path()).unwrap().list();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].runs.len(), 3);
+        assert_eq!(inputs.len(), 3);
+        for (run, input) in stored[0].runs.iter().zip(&inputs) {
+            assert_eq!(run.success, Some(true));
+            assert_eq!(run.prompt.as_ref(), Some(input));
+            assert!(run.follow_up_prompts.is_empty());
+        }
+        assert!(inputs[0].starts_with("Agent invoked from a forge comment."));
+        assert!(inputs[0].contains("Requested work:\nimplement"));
+        assert!(inputs[1].starts_with("A follow-up comment arrived."));
+        assert!(
+            inputs[1].contains(
+                "Follow-up at http://forge.local/o/r/pulls/4#issuecomment-9:\nfix the test"
+            )
+        );
+        assert!(inputs[2].starts_with("A follow-up event arrived."));
+        assert!(inputs[2].contains("Follow-up at http://forge.local/o/r/pulls/4:\nrepair CI"));
+        for input in &inputs[1..] {
+            assert!(!input.contains("Agent invoked"));
+            assert!(!input.contains("Requested work:"));
+        }
+    }
+
+    #[tokio::test]
     async fn linked_issue_pr_jobs_share_queue_and_status_with_spare_workers() {
         for cross_repo in [false, true] {
             for pr_first in [false, true] {
@@ -8798,9 +8915,25 @@ echo finished
                 let threads = dispatcher.threads().unwrap();
                 assert_eq!(threads.len(), 1);
                 assert_eq!(threads[0].runs, 2);
-                let reopened = SessionStore::open(dir.path()).unwrap();
-                assert_eq!(reopened.list().len(), 1);
-                assert_eq!(reopened.list()[0].runs.len(), 2);
+                let stored = SessionStore::open(dir.path()).unwrap().list();
+                assert_eq!(stored.len(), 1);
+                let runs = &stored[0].runs;
+                assert_eq!(runs.len(), 2);
+                assert!(
+                    runs[0]
+                        .prompt
+                        .as_ref()
+                        .unwrap()
+                        .contains("Requested work:\nTOKEN_A")
+                );
+                assert!(
+                    runs[1]
+                        .prompt
+                        .as_ref()
+                        .unwrap()
+                        .contains(&format!("Follow-up at {}:\nTOKEN_B", second.location))
+                );
+                assert!(runs[0].follow_up_prompts.is_empty());
             }
         }
     }

@@ -118,6 +118,8 @@ pub struct NavigatorContext {
 /// while this is convenience metadata.
 #[derive(Debug, Clone, Default)]
 pub struct AgentContext {
+    /// A different job already dispatched the first prompt in this user's session.
+    pub follow_up: bool,
     /// Resume acceptance on the original parent after dependency changes.
     pub dependency_update: bool,
     pub workspace: PathBuf,
@@ -509,6 +511,7 @@ mod tests {
             message: "do it".into(),
         };
         let ctx = AgentContext {
+            follow_up: false,
             dependency_update: false,
             explicit_model: false,
             explicit_effort: false,

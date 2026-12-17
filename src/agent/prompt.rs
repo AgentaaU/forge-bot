@@ -250,7 +250,7 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
 }
 
 pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
-    prompt(request, context, false)
+    prompt(request, context, context.follow_up)
 }
 
 /// Live follow-ups reuse the initial workflow and keep role-specific updates and routing.

@@ -122,8 +122,11 @@ Implemented:
   versions is merged when a linked PR event (or recovered pending job) supplies
   the issue link; idle historical rows without a new event remain until then
   or until retention evicts them.
-- [x] Same-thread follow-ups: a second mention while a run is in flight is
-  can join it when the agent and requested settings are compatible.
+- [x] Same-thread follow-ups: each agent user gets the initial prompt on the
+  first request dispatched in a thread. Later comments and automatic events
+  use the role's follow-up prompt, even when they start a new run or arrive
+  on a linked PR. A mention can join a run in progress when the agent and
+  requested settings are compatible.
   Pi RPC uses `steer` and Codex app-server uses `turn/steer`. Antigravity CLI
   1.5+ accepts a second `session/prompt` through `agy acp`. Claude Code
   uses bidirectional `stream-json` and confirms each input by UUID with
@@ -833,9 +836,10 @@ filters the rows and the counts above them to that thread. Scripts can use
 `GET /status.json?q=<url>`.
 
 The **View** link opens `/status/details?key=...` to show each run's request,
-agent, timestamps, final prompt and result summary. The final prompt includes
-the role instructions and thread context rendered at dispatch. Merged follow-up
-prompts appear separately in order. The same text is available in
+agent, timestamps, final prompt and result summary. The final prompt shows
+the input dispatched to the agent, including the follow-up prompt when a
+later request starts its own run. Follow-ups merged into that run appear
+separately in delivery order. The same text is available in
 `/status/details.json?key=...` as `prompt` and, when present, `follow_up_prompts`
 on each run. Missing requests or prompts in older runs show “Unavailable for
 this run.” The adapter’s result summary may be shorter than the full transcript.

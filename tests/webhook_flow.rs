@@ -1588,15 +1588,9 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
             7,
             "review-bot",
             "@shylock-bot fix the failing test",
-            "request review of the current head",
+            "fix the failing test",
         ),
-        (
-            84,
-            7,
-            "shylock-bot",
-            "@review-bot review b",
-            "formal Forgejo review",
-        ),
+        (84, 7, "shylock-bot", "@review-bot review b", "review b"),
     ] {
         let event = review_event(id, n, author, body);
         assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
@@ -1608,10 +1602,22 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
             .max_by_key(|r| r.started_at)
             .unwrap();
         let prompt = run.prompt.as_deref().unwrap();
-        assert!(prompt.contains(expected));
-        if id == 81 {
-            assert!(prompt.contains("Implementation issue: #1"));
-            assert!(!prompt.contains("Closes #1"));
+        assert!(prompt.contains(expected), "comment {id}: {prompt}");
+        // The planner, worker and reviewer each start their own session.
+        // Both the change request and the re-review continue existing ones.
+        assert_eq!(
+            prompt.starts_with("A follow-up comment arrived."),
+            id == 83 || id == 84
+        );
+        match id {
+            81 => {
+                assert!(prompt.contains("request review of the current head"));
+                assert!(prompt.contains("Implementation issue: #1"));
+                assert!(!prompt.contains("Closes #1"));
+            }
+            82 => assert!(prompt.contains("formal Forgejo review")),
+            84 => assert!(prompt.contains("Mention only @shylock-bot and ask for fixes")),
+            _ => {}
         }
         assert_eq!(run.success, Some(true));
         assert_eq!(run.summary.as_deref(), Some("Verified the current task."));
@@ -2054,10 +2060,12 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             )
         );
         if user == "default" {
-            assert!(prompt.contains("@review-bot --ascension=+1"));
             if id == 82 {
+                assert!(prompt.starts_with("A follow-up comment arrived."));
+                assert!(prompt.contains(&format!("Follow-up at {url}#issuecomment-{id}:\nretry")));
                 continue;
             }
+            assert!(prompt.contains("@review-bot --ascension=+1"));
             assert!(prompt.contains(&format!("{url}#issuecomment-{id}")));
             assert!(prompt.contains("mentioning only @review-bot"));
             assert!(prompt.contains("ensure the task issue is assigned to you"));

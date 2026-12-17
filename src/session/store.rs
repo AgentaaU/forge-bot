@@ -74,6 +74,15 @@ pub struct Session {
 }
 
 impl Session {
+    /// Only the first job to reach dispatch gets the initial prompt, including
+    /// when that job is replayed. Earlier setup failures have no saved prompt.
+    pub(super) fn is_follow_up(&self, job_id: Uuid) -> bool {
+        self.runs
+            .iter()
+            .find(|run| run.prompt.is_some())
+            .is_some_and(|first| first.job_id != job_id)
+    }
+
     /// Whether the newest run is still in flight.
     ///
     /// A session runs at most one job at a time, so only the last record can be
@@ -1752,6 +1761,42 @@ mod tests {
         assert_ne!(legacy, user);
         // A different user is a different namespace again.
         assert_ne!(user, SessionStore::key(&message, Some("other")));
+    }
+
+    #[test]
+    fn first_dispatched_job_keeps_the_initial_prompt_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let worker_job = || Job {
+            user_id: Some("worker".into()),
+            ..job()
+        };
+        let setup_failure = worker_job();
+        store.begin(&setup_failure).unwrap();
+
+        let first = worker_job();
+        let key = first.session_key();
+        assert!(!store.begin(&first).unwrap().is_follow_up(first.id));
+        store
+            .set_running_agent(&key, first.id, "codex", "initial".into())
+            .unwrap();
+        drop(store);
+
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert!(!store.begin(&first).unwrap().is_follow_up(first.id));
+        let next = worker_job();
+        assert!(store.begin(&next).unwrap().is_follow_up(next.id));
+        store
+            .set_running_agent(&key, next.id, "codex", "follow-up".into())
+            .unwrap();
+        assert!(store.begin(&next).unwrap().is_follow_up(next.id));
+
+        let mut reviewer = worker_job();
+        reviewer.user_id = Some("reviewer".into());
+        assert!(!store.begin(&reviewer).unwrap().is_follow_up(reviewer.id));
+        let mut unrelated = worker_job();
+        unrelated.message.number = Some(3);
+        assert!(!store.begin(&unrelated).unwrap().is_follow_up(unrelated.id));
     }
 
     #[test]
