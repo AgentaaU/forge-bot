@@ -690,8 +690,10 @@ mod tests {
                 context.requester_role = role;
                 for resumed in [false, true] {
                     let text = prompt(&request, &context, resumed);
-                    assert!(text.contains("squash to one commit"));
-                    assert!(text.contains("Recheck the final diff and tests. Only if both pass, formally approve the final head"));
+                    assert_eq!(text.contains("squash to one commit"), !resumed);
+                    assert_eq!(text.contains("Recheck the final diff and tests"), !resumed);
+                    assert_eq!(text.contains("formally approve the final head"), !resumed);
+                    assert!(text.contains("Post actionable findings"));
                     assert!(text.contains("formal Forgejo review on the exact tested head"));
                     assert!(!text.contains("auto-merge"));
                 }
