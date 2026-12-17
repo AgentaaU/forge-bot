@@ -192,11 +192,12 @@ async fn cleanup_unregisters_only_the_expired_managed_worktree() {
 async fn agent_users_on_one_host_have_separate_backing_repositories() {
     let temp = tempfile::tempdir().unwrap();
     let message = remote(temp.path()).await;
+    let home = temp.path().join("home");
     let account = crate::executor::HostAccount {
         name: "agent".into(),
         uid: 1000,
         gid: 1000,
-        home: temp.path().join("home"),
+        home: home.clone(),
     };
     let executor = Executor::with_accounts_for_tests([(account.name.clone(), account)].into());
     let mut manager = WorkspaceManager::new(&WorkspaceConfig::default(), Arc::new(executor));
@@ -209,7 +210,8 @@ async fn agent_users_on_one_host_have_separate_backing_repositories() {
         .prepare(&message, &[], Some("agent"), Some("bob"))
         .await
         .unwrap();
-    assert_eq!(a.parent(), b.parent());
+    assert_eq!(a.parent(), Some(home.as_path()));
+    assert_eq!(b.parent(), Some(home.as_path()));
     assert_ne!(common(&a).await, common(&b).await);
 }
 

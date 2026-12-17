@@ -174,6 +174,7 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
     let working_directory = context
         .host_user
         .as_deref()
+        .filter(|_| context.workspace.as_os_str().is_empty())
         .and_then(|user| context.executor.account(user))
         .map(|account| account.home.as_path())
         .unwrap_or(context.workspace.as_path());
@@ -380,7 +381,7 @@ mod tests {
         let header = concat!(
             "Agent invoked by an automatic forge event.\n",
             "Forge: forgejo\nLocation: https://forge.example/o/r/pulls/4#issuecomment-9\n",
-            "Repository: o/r\nTitle: A < B & C\nYour working directory: /srv/worker\n",
+            "Repository: o/r\nTitle: A < B & C\nYour working directory: /srv/worker/ws\n",
         );
         assert!(build_prompt(&request, &context).starts_with(header));
         for planner in [true, false] {
@@ -561,7 +562,7 @@ mod tests {
                 forge: Some(ForgeKind::Forgejo),
                 repository: "o/r".into(),
                 title: Some("A title".into()),
-                workspace: "/tmp/ws".into(),
+                workspace: "/srv/worker/ws".into(),
                 host_user: Some("worker".into()),
                 executor: std::sync::Arc::new(crate::executor::Executor::with_accounts_for_tests(
                     std::collections::BTreeMap::from([(
@@ -872,13 +873,20 @@ mod tests {
     }
 
     #[test]
+    fn prompt_falls_back_to_host_home_when_workspace_is_empty() {
+        let (request, mut context) = sample();
+        context.workspace.clear();
+        assert!(build_prompt(&request, &context).contains("Your working directory: /srv/worker\n"));
+    }
+
+    #[test]
     fn prompt_includes_request_context_and_reply_guidance() {
         let (request, context) = sample();
         let text = build_prompt(&request, &context);
         for detail in [
             "invoked from a forge comment",
             "Forge: forgejo\nLocation: https://forge.example/o/r/pulls/4#issuecomment-9",
-            "Repository: o/r\nTitle: A title\nYour working directory: /srv/worker",
+            "Repository: o/r\nTitle: A title\nYour working directory: /srv/worker/ws",
             "Use \"$TMPDIR\"",
             "Requested work:\nfix this",
             "without mentions",
