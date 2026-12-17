@@ -83,19 +83,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             (false, _, None) => direct!("reviewer", "-pr-lookup"),
         };
     }
-    let caller = context.requester.trim();
-    match context.requester_role {
-        Some(UserRole::Planner) => direct!("default", "-planner"),
-        Some(UserRole::Navigator) => direct!("default", "-navigator"),
-        Some(UserRole::Orchestrator) => direct!("default", "-orchestrator"),
-        _ if !context.automatic_event && !caller.is_empty() && !is_human(context, caller) => {
-            direct!("default", "-caller")
-        }
-        _ if follow_up && !context.automatic_event && caller.is_empty() => {
-            template!("default/follow-up-unknown")
-        }
-        _ => direct!("default", "-direct"),
-    }
+    direct!("default", "")
 }
 
 /// Render initial and follow-up prompts with synthetic inputs only, even on a live server.
@@ -201,9 +189,6 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
                     .filter(|&n| context.is_issue() && n > 0)?;
                 format!("Implementation issue: #{n}")
             }
-            "plan" => (context.requester_role == Some(UserRole::Planner))
-                .then_some(template!("issue-workflow/plan").trim_end())?
-                .into(),
             "no_review" => context
                 .reviewer
                 .is_none()
@@ -247,10 +232,7 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
             "option" if context.ascension != 0 => format!(" --ascension={:+}", context.ascension),
             "option" => String::new(),
             "reviewer" => context.reviewer.clone()?,
-            "login" if context.is_reviewer => review_author(context)?.into(),
-            "login" => context.requester.trim().into(),
-            "review_caller" => (!follow_up && context.is_issue() && context.reviewer.is_none())
-                .then(|| context.requester.trim().into())?,
+            "login" => review_author(context)?.into(),
             "source" => if automatic {
                 "the PR submitter's login"
             } else {
@@ -762,16 +744,32 @@ mod tests {
     }
 
     #[test]
-    fn missing_follow_up_caller_requires_a_confirmed_agent_for_mentions() {
+    fn default_prompts_are_independent_of_the_caller() {
         let (request, mut context) = sample();
-        context.forge = Some(ForgeKind::GitHub);
-        context.humans = vec!["admin".into(), "alice".into()];
-        context.requester.clear();
-        let prompt = build_follow_up_prompt(&request, &context);
-        assert!(prompt.contains("a confirmed agent"));
-        assert!(prompt.contains("Otherwise reply without mentions"));
-        assert!(!prompt.contains("Reply to the caller"));
-        assert!(prompt.contains("mentioning only @admin"));
+        context.humans = vec!["admin".into(), "human".into()];
+        for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
+            context.forge = Some(forge);
+            for follow_up in [false, true] {
+                context.requester.clear();
+                context.requester_role = None;
+                let expected = prompt(&request, &context, follow_up);
+                assert!(expected.contains("without mentions"));
+                assert!(expected.contains("mentioning only @admin"));
+                for (caller, role) in [
+                    ("human", None),
+                    ("unknown", None),
+                    ("worker", Some(UserRole::Default)),
+                    ("planner", Some(UserRole::Planner)),
+                    ("navigator", Some(UserRole::Navigator)),
+                    ("orchestrator", Some(UserRole::Orchestrator)),
+                    ("reviewer", Some(UserRole::Reviewer)),
+                ] {
+                    context.requester = caller.into();
+                    context.requester_role = role;
+                    assert_eq!(prompt(&request, &context, follow_up), expected, "{caller}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -845,17 +843,6 @@ mod tests {
     }
 
     #[test]
-    fn real_follow_up_names_its_own_caller() {
-        let (request, mut context) = sample();
-        context.forge = Some(ForgeKind::GitHub);
-        context.requester = "other-bot".into();
-        let prompt = build_follow_up_prompt(&request, &context);
-        assert!(prompt.contains("Reply to the caller (@other-bot)"));
-        assert!(!prompt.contains("Look up the follow-up"));
-        assert!(!prompt.contains("@alice"));
-    }
-
-    #[test]
     fn follow_up_prompt_carries_only_the_new_instruction() {
         let request = AgentRequest {
             location: "https://forge.example/o/r/issues/4#issuecomment-11"
@@ -867,7 +854,7 @@ mod tests {
         assert!(prompt.contains("follow-up comment arrived"));
         assert!(prompt.contains("https://forge.example/o/r/issues/4#issuecomment-11"));
         assert!(prompt.contains("also run the linter"));
-        assert!(prompt.contains("Look up the follow-up comment's author"));
+        assert!(prompt.contains("Reply on the forge without mentions"));
         // It must not repeat the full initial prompt.
         assert!(!prompt.contains("Requested work:"));
     }
@@ -914,13 +901,13 @@ mod tests {
         assert!(prompt.contains("Repository: o/r"));
         assert!(prompt.contains("fix this"));
         assert!(!prompt.contains("request a review from the caller"));
-        assert!(!prompt.contains("Reply on the forge without mentions"));
-        assert!(prompt.contains("Reply to the caller (@alice)"));
+        assert!(prompt.contains("Reply on the forge without mentions"));
+        assert!(!prompt.contains("@alice"));
         assert!(!prompt.contains("same review thread"));
     }
 
     #[test]
-    fn issue_mention_requests_review_from_caller() {
+    fn issue_without_a_reviewer_skips_review_requests() {
         let request = AgentRequest {
             location: "https://forge.example/o/r/issues/4#issuecomment-9"
                 .parse()
@@ -935,7 +922,7 @@ mod tests {
         };
 
         let prompt = build_prompt(&request, &context);
-        assert!(prompt.contains("request a review from the caller (@alice)"));
-        assert!(prompt.contains("Reply to the caller (@alice)"));
+        assert!(!prompt.contains("review"));
+        assert!(!prompt.contains("@alice"));
     }
 }

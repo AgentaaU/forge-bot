@@ -1729,8 +1729,9 @@ mod tests {
         let prompt = build_prompt(&request, &context);
         assert!(prompt.contains("fix the bug"));
         assert!(prompt.contains("o/r"));
-        assert!(prompt.contains("request a review from the caller (@alice)"));
-        assert!(prompt.contains("Reply to the caller (@alice)"));
+        assert!(prompt.contains("Closes #1"));
+        assert!(prompt.contains("Reply on the forge without mentions"));
+        assert!(!prompt.contains("@alice"));
     }
 
     #[test]

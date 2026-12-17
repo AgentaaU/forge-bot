@@ -647,7 +647,7 @@ async fn github_issue_reviews_and_coordination_keep_direct_forge_replies() {
 }
 
 #[tokio::test]
-async fn github_comment_with_forgejo_planner_login_keeps_caller_guidance() {
+async fn github_comment_with_forgejo_planner_login_uses_default_guidance() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness_with(dir.path(), |config| {
         add_planner(config, "plan-bot");
@@ -669,7 +669,8 @@ async fn github_comment_with_forgejo_planner_login_keeps_caller_guidance() {
         .unwrap();
     let prompt = session.runs[0].summary.as_ref().unwrap();
     assert!(!prompt.contains("Read the planner's linked plan"));
-    assert!(prompt.contains("Reply to the caller (@plan-bot)"));
+    assert!(prompt.contains("Reply on the forge without mentions"));
+    assert!(!prompt.contains("@plan-bot"));
     assert!(prompt.contains("Explain the failing test. Do not make changes."));
 }
 
@@ -1573,7 +1574,7 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
             1,
             "plan-bot",
             "@shylock-bot implement plan #1",
-            "Read the planner's linked plan",
+            "implement plan #1",
         ),
         (
             82,
@@ -1850,7 +1851,9 @@ async fn planner_hands_off_to_effective_default_login() {
             ))
             .unwrap();
         let prompt = session.runs[0].summary.as_ref().unwrap();
-        assert!(prompt.contains("Read the planner's linked plan and implement it"));
+        assert!(prompt.contains("implement this plan"));
+        assert!(prompt.contains("Inspect the request and any linked plan"));
+        assert!(!prompt.contains("planner"));
         assert!(prompt.contains("mentioning only @review-bot"));
         assert!(!prompt.contains("@plan-bot"));
     }

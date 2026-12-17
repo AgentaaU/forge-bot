@@ -10,8 +10,7 @@ Use "$TMPDIR" for scratch files and the checkout for persistent work.
 Requested work:
 {{ message }}
 
-{{ plan }}
-Inspect the request, make the needed changes and test. Commit, push and open or update a PR as appropriate.
+Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
 For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
 For a PR delivering your assigned issue, put `{{ reviewed_issue }}` on its own line in the PR description without closing keywords. Post "Implementation PR: #P" on its own line with the checks on that issue before requesting review.
 For a PR delivering your assigned issue, put `{{ pr_issue }}` in the PR description. Qualify cross-repository references with owner/repo.
