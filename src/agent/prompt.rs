@@ -3,6 +3,7 @@
 
 use crate::config::UserRole;
 use crate::forge::ReplyTarget;
+use crate::location::ForgeKind;
 
 use super::{AgentContext, AgentRequest};
 
@@ -34,7 +35,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         return template!("navigator");
     }
     if context.dependency_update && context.planner_target.is_some() {
-        return template!("forgejo/resume-planner");
+        return template!("issue-workflow/resume-planner");
     }
     if context.dependency_update && context.orchestrator_target.is_none() {
         return template!("navigator-resume");
@@ -48,15 +49,15 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             }
         };
     }
-    if context.forge == Some(crate::location::ForgeKind::Forgejo) {
+    if context.uses_issue_workflow() {
         if context.orchestrator_target.is_some() {
-            return direct!("forgejo", "-orchestrator");
+            return direct!("issue-workflow", "-orchestrator");
         }
         if context.planner_target.is_some() {
-            return direct!("forgejo", "-planner");
+            return direct!("issue-workflow", "-planner");
         }
         if !context.is_reviewer {
-            return direct!("forgejo", "-worker");
+            return direct!("issue-workflow", "-worker");
         }
     }
     if context.orchestrator_target.is_some() {
@@ -67,7 +68,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     }
     if context.is_reviewer {
         let author = review_author(context);
-        let direct_reply = (context.forge == Some(crate::location::ForgeKind::Forgejo)
+        let direct_reply = (context.uses_issue_workflow()
             && context.requester_role.is_none()
             && !context.automatic_event
             && author.is_some())
@@ -111,7 +112,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         message: "{message}".into(),
     };
     let context = AgentContext {
-        forge: Some(crate::location::ForgeKind::Forgejo),
+        forge: request.location.host_str().map(ForgeKind::from_host),
         repository: "{repository}".into(),
         title: Some("{title}".into()),
         workspace: "{working_directory}".into(),
@@ -158,6 +159,16 @@ fn render(template: &str, value: impl Fn(&str) -> Option<String>) -> String {
     output
 }
 
+fn review_merge(forge: ForgeKind) -> String {
+    render(
+        template!("issue-workflow/review-merge").trim_end(),
+        |name| match name {
+            "forge_name" => Some(forge.display_name().into()),
+            _ => panic!("unknown prompt field {name}"),
+        },
+    )
+}
+
 fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> String {
     let template = select_template(context, follow_up);
     let working_directory = context
@@ -177,9 +188,7 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
                 let n = context
                     .issue_number
                     .filter(|&n| context.is_issue() && n > 0)?;
-                if context.forge == Some(crate::location::ForgeKind::Forgejo)
-                    && context.reviewer.is_some()
-                {
+                if context.uses_issue_workflow() && context.reviewer.is_some() {
                     return None;
                 }
                 format!("Closes #{n}")
@@ -192,16 +201,15 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
                 format!("Implementation issue: #{n}")
             }
             "plan" => (context.requester_role == Some(UserRole::Planner))
-                .then_some(template!("forgejo/plan").trim_end())?
+                .then_some(template!("issue-workflow/plan").trim_end())?
                 .into(),
             "no_review" => context
                 .reviewer
                 .is_none()
-                .then_some(template!("forgejo/no-review").trim_end())?
+                .then_some(template!("issue-workflow/no-review").trim_end())?
                 .into(),
-            "review_merge" => (context.forge == Some(crate::location::ForgeKind::Forgejo))
-                .then_some(template!("forgejo/review-merge").trim_end())?
-                .into(),
+            "review_merge" if context.uses_issue_workflow() => review_merge(context.forge?),
+            "review_merge" => return None,
             "location" => request.location.to_string(),
             "message" if context.navigator.is_some() => request.message.clone(),
             "message" => request.message.trim().into(),
@@ -263,7 +271,6 @@ pub(crate) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
 mod tests {
     use super::*;
     use crate::forge::ReviewCommentTarget;
-    use crate::location::ForgeKind;
 
     #[test]
     fn every_reply_route_uses_only_plain_fields_for_its_role() {
@@ -401,6 +408,30 @@ mod tests {
                         assert!(!prompt(&request, &context, follow_up).contains("#467"));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn review_merge_substitutes_the_forge_name_only_for_the_issue_workflow() {
+        let (request, mut context) = sample();
+        context.is_reviewer = true;
+        for (forge, name) in [
+            (ForgeKind::Forgejo, "Forgejo"),
+            (ForgeKind::Gitea, "Gitea"),
+            (ForgeKind::GitHub, "GitHub"),
+            (ForgeKind::GitLab, "GitLab"),
+        ] {
+            let instruction = review_merge(forge);
+            assert!(instruction.starts_with(&format!("Submit a formal {name} review")));
+            context.forge = Some(forge);
+            for follow_up in [false, true] {
+                let text = prompt(&request, &context, follow_up);
+                assert_eq!(text.contains(&instruction), forge == ForgeKind::Forgejo);
+                assert_eq!(
+                    text.contains("Submit a formal "),
+                    forge == ForgeKind::Forgejo
+                );
             }
         }
     }

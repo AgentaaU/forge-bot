@@ -154,7 +154,7 @@ The assignee verifies the merge and closes the issue if still open.
 Work without a PR ends with the assignee's checks, result and verified
 issue closure. Use ordinary links for parents and partial work.
 
-See the [worker](templates/prompt/forgejo/initial-worker.txt) and
+See the [worker](templates/prompt/issue-workflow/initial-worker.txt) and
 [reviewer](templates/prompt/reviewer/initial-pr-agent.txt) prompts.
 
 ## Planner · prepare one task for implementation
