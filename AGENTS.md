@@ -18,9 +18,9 @@ or capacity fallbacks.
 
 Models reported by agents may be stored and displayed in forge-bot status.
 
-## Forgejo issue workflow
+## Issue and pull request workflow
 
-Manage the workflow entirely through Forgejo issues and their native
+Manage the workflow entirely through the forge's issues and native issue
 dependencies. Keep no additional implicit workflow state. Record requests,
 plans, results and blockers on the relevant issues. Use one issue per
 distinct task. The parent depends on every child and each child depends
