@@ -669,7 +669,7 @@ async fn github_comment_with_forgejo_planner_login_uses_default_guidance() {
         .unwrap();
     let prompt = session.runs[0].summary.as_ref().unwrap();
     assert!(!prompt.contains("Read the planner's linked plan"));
-    assert!(prompt.contains("Reply on the forge without mentions"));
+    assert!(prompt.contains("Inspect the request and any linked plan"));
     assert!(!prompt.contains("@plan-bot"));
     assert!(prompt.contains("Explain the failing test. Do not make changes."));
 }

@@ -864,7 +864,7 @@ mod tests {
         let prompt = build_prompt(&request, &context);
         assert!(prompt.contains("Mention only @caller-bot"));
         assert!(!prompt.contains("Reply to the caller"));
-        assert!(prompt.contains("Report approval and validation without mentions"));
+        assert!(prompt.contains("formally approve the final head without mentions"));
         assert!(prompt.contains("mentioning only @alice"));
         assert!(!prompt.contains("Look up the PR submitter"));
         assert!(!prompt.contains("Mention only @submitter-bot"));
@@ -889,27 +889,23 @@ mod tests {
                     assert_eq!(text.contains("squash to one commit"), !resumed);
                     assert_eq!(text.contains("Recheck the final diff and tests"), !resumed);
                     assert_eq!(text.contains("formally approve the final head"), !resumed);
-                    assert!(text.contains("Post actionable findings"));
                     assert_eq!(
                         text.contains("formal Forgejo review on the exact tested head"),
                         !resumed
                     );
-                    assert_eq!(
-                        text.contains("Report approval and validation without mentions"),
-                        !resumed
-                    );
                     assert_eq!(text.contains("If no PR is identified"), !is_pr);
+                    let routing = match caller {
+                        "human" => "without mentions.",
+                        "bot" => "Mention only @bot",
+                        _ => "Look up the invoking comment author's login",
+                    };
+                    let findings = text
+                        .lines()
+                        .find(|line| line.starts_with("Post actionable findings"))
+                        .expect("findings instructions");
+                    assert!(findings.contains(routing), "{text}");
                     if resumed {
-                        let routing = match caller {
-                            "human" => "without mentions.",
-                            "bot" => "Mention only @bot",
-                            _ => "Look up the invoking comment author's login",
-                        };
-                        let last = text.lines().last().unwrap();
-                        assert!(
-                            last.starts_with("Post actionable findings") && last.contains(routing),
-                            "{text}"
-                        );
+                        assert_eq!(text.lines().last(), Some(findings));
                     }
                     assert!(!text.contains("auto-merge"));
                 }
@@ -955,9 +951,9 @@ mod tests {
                 context.requester.clear();
                 context.requester_role = None;
                 let expected = prompt(&request, &context, follow_up);
-                if !follow_up {
-                    assert!(expected.contains("without mentions"));
-                    assert!(expected.contains("mentioning only @admin"));
+                assert_eq!(expected.contains("mentioning only @admin"), !follow_up);
+                if !follow_up && forge == ForgeKind::Forgejo {
+                    assert!(expected.contains("Post results or blockers once without mentions"));
                 }
                 for (caller, role) in [
                     ("human", None),
@@ -1170,8 +1166,8 @@ mod tests {
         assert!(prompt.contains("Repository: o/r"));
         assert!(prompt.contains("fix this"));
         assert!(!prompt.contains("request a review from the caller"));
-        assert!(prompt.contains("Reply on the forge without mentions"));
-        assert!(!prompt.contains("@alice"));
+        assert!(!prompt.contains("request review of the current head"));
+        assert!(!prompt.contains('@'));
         assert!(!prompt.contains("same review thread"));
     }
 

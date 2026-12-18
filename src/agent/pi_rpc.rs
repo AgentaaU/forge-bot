@@ -1730,7 +1730,7 @@ mod tests {
         assert!(prompt.contains("fix the bug"));
         assert!(prompt.contains("o/r"));
         assert!(prompt.contains("Closes #1"));
-        assert!(prompt.contains("Reply on the forge without mentions"));
+        assert!(prompt.contains("Location: https://forge.example.com/o/r/issues/1"));
         assert!(!prompt.contains("@alice"));
     }
 
