@@ -15,8 +15,7 @@ Requested work:
 fix this
 
 You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
-Post actionable findings in a new top-level PR comment. Look up the PR submitter's login. Mention only a confirmed agent for fixes and re-review. Otherwise use no mentions.
-Submit a formal Forgejo review on the exact tested head. Leave the issue open on findings or approval. Forge-bot uses your account to close only the linked implementation issue after that head merges.
+Post actionable findings in a new top-level PR comment. Look up the PR submitter's login. Mention only a confirmed agent for fixes and re-review, otherwise no mentions.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
 
 --- Follow-up ---
