@@ -1,0 +1,18 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{first}\\n--- Later review ---\\n{later}\")"
+---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+fix this
+
+Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
+Post actionable findings in a new top-level PR comment. Look up the invoking comment author's login at the linked comment. Mention only a confirmed agent for fixes and re-review. Otherwise use no mentions.
+Submit a formal Forgejo review on the exact tested head. Leave the issue open on findings or approval. Forge-bot uses your account to close only the linked implementation issue after that head merges.
+
+--- Later review ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+fix this
+
+Post actionable findings in a new top-level PR comment. Look up the invoking comment author's login at the linked comment. Mention only a confirmed agent for fixes and re-review. Otherwise use no mentions.

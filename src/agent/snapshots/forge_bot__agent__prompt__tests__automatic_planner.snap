@@ -1,0 +1,26 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+---
+Agent invoked by an automatic forge event.
+Forge: forgejo
+Location: https://forge.example/o/r/pulls/4
+Repository: o/r
+Title: A < B & C
+Your working directory: /srv/worker/ws
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+{{ context.title }} <test> & {% endif %}
+
+You are acting as a planner. Inspect this PR and the request, then post an actionable plan with validation steps on this PR without mentions. In a separate top-level PR comment, link the plan and delegate changes and checks, mentioning only @worker. Leave implementation to the worker.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
+After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this PR.
+
+--- Follow-up ---
+A follow-up event arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/pulls/4:
+{{ context.title }} <test> & {% endif %}
+
+Update the existing plan and checks as needed. Delegate only outstanding, undispatched work.

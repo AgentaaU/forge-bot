@@ -1203,6 +1203,13 @@ The test suite covers URL parsing, mention extraction, HMAC verification,
 payload normalization for all three forges, policy decisions, session
 persistence, the dispatcher, and an end-to-end signed webhook flow.
 
+Prompt tests compare rendered text with [Insta](https://insta.rs/) snapshots
+in `src/agent/snapshots/`, `src/session/snapshots/` and `tests/snapshots/`.
+Run `cargo test --locked --lib agent::prompt` for the renderer. After an
+intentional prompt change, run `cargo insta test --review` with
+[`cargo-insta`](https://insta.rs/docs/cli/) to review changes across the
+full suite. Commit the accepted `.snap` files with the change.
+
 CI runs a single `test` job: it checks `cargo fmt` and `cargo clippy` first,
 then runs the whole suite once through `cargo-llvm-cov` (so the tests are
 validated and covered in a single pass) and posts the result as a comment on the

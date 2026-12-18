@@ -1,0 +1,26 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+---
+Agent invoked from a forge comment.
+Forge: forgejo
+Location: https://forge.example/o/r/pulls/4#issuecomment-9
+Repository: o/r
+Title: A title
+Your working directory: /srv/worker/ws
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+fix this
+
+You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this PR without mentions. Identify prerequisites and group the ready changes. Delegate implementation and checks in a new top-level PR comment linking the plan and mentioning only @worker --ascension=-2. Check for existing dispatches to avoid duplicates.
+For inline discussion reply in the same review thread (review id 7, file `src/lib.rs`, line 42). Use top-level PR conversation comments for agent handoffs.
+After dispatching all ready work, end the turn to release the worker. When resumed, verify the integrated result against the acceptance checks and post results or blockers without mentions on this PR.
+
+--- Follow-up ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+fix this
+
+Update the existing PR checklist and resolve blockers.

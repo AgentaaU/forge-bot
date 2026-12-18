@@ -1,0 +1,18 @@
+---
+source: src/agent/prompt.rs
+expression: ordinary
+---
+Agent invoked from a forge comment.
+Forge: forgejo
+Location: https://forge.example/o/r/pulls/4#issuecomment-9
+Repository: o/r
+Title: A title
+Your working directory: /srv/worker/ws
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+fix this
+
+Inspect this PR, the request and any linked plan. Make the needed changes and test. Commit and push updates to this PR. Preserve existing issue links and keep detailed validation on the PR.
+Post results or blockers once without mentions on this Forgejo PR.

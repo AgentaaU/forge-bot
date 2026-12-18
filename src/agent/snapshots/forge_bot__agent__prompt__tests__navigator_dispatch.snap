@@ -1,0 +1,8 @@
+---
+source: src/agent/prompt.rs
+expression: prompt
+---
+Check the work handoff on https://forge.example/o/r/issues/4.
+Dependency #5 closed.
+
+Recheck the original goal, work assignment and handoff comments. Report missing assignments or other blockers without mentions and leave the parent open. Do not repeat research or dispatch.

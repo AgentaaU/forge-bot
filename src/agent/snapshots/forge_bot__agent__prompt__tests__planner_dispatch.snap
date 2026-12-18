@@ -1,0 +1,8 @@
+---
+source: src/agent/prompt.rs
+expression: prompt
+---
+Resume the plan on https://forge.example/o/r/issues/4.
+Dependency #5 closed.
+
+Recheck the original request, current links, prerequisites and required merges. Keep pending or unverified work blocked. Check existing dispatch comments before assigning work. Assign each newly ready issue to worker and dispatch once there in a top-level comment linking the plan and mentioning only @worker --ascension=+2. Report blockers without mentions. End the turn after dispatch.

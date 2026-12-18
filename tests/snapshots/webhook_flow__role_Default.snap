@@ -1,0 +1,28 @@
+---
+source: tests/webhook_flow.rs
+expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+---
+Agent invoked from a forge comment.
+Forge: forgejo
+Location: https://forge.example/owner/repo/issues/1#issuecomment-2
+Repository: {repository}
+Title: {title}
+Your working directory: {working_directory}
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+{message}
+
+Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
+For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
+For a PR delivering your assigned issue, put `Implementation issue: #1` on its own line in the PR description without closing keywords. Post "Implementation PR: #P" on its own line with the checks on that issue before requesting review.
+On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @{reviewer}. Include changes and validation results.
+Leave reviewed work open for {reviewer} to close after the approved head merges. End the turn after dispatch.
+Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{human}. Continue unblocked work.
+
+--- Follow-up ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/owner/repo/issues/1#issuecomment-2:
+{message}

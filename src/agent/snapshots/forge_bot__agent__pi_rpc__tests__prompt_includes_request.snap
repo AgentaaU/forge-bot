@@ -1,0 +1,15 @@
+---
+source: src/agent/pi_rpc.rs
+expression: "build_prompt(&request, &context)"
+---
+Agent invoked from a forge comment.
+Location: https://forge.example.com/o/r/issues/1
+Repository: o/r
+Your working directory: /srv/worker/ws
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+fix the bug
+
+Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
+For a PR delivering this issue, put `Closes #1` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.

@@ -1,0 +1,25 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+---
+Agent invoked from a forge comment.
+Forge: github
+Location: https://forge.example/o/r/issues/467#issuecomment-9
+Repository: o/r
+Title: A title
+Your working directory: /srv/worker/ws
+Use gh to access github.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+fix this
+
+Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
+For a PR delivering this issue, put `Closes #467` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.
+For handoffs on an unlinked PR, put --ascension=-2 immediately after the recipient mention.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
+
+--- Follow-up ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/issues/467#issuecomment-9:
+fix this

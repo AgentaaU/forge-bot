@@ -4175,16 +4175,13 @@ mod tests {
             .unwrap();
         assert_eq!(stored.runs.len(), 1);
         let run = &stored.runs[0];
-        assert!(
-            run.prompt
-                .as_deref()
-                .unwrap()
-                .contains("Requested work:\nfirst")
-        );
         assert_eq!(run.follow_up_prompts.len(), 1);
-        assert!(
-            run.follow_up_prompts[0]
-                .contains("Follow-up at http://forge.local/o/r/issues/1:\nsecond")
+        let prompts = [run.prompt.as_deref().unwrap(), &run.follow_up_prompts[0]];
+        insta::assert_snapshot!(
+            "startup_follow_up",
+            prompts
+                .join("\n")
+                .replace(dir.path().to_str().unwrap(), "[root]")
         );
         assert_eq!(dispatcher.inner.waiting_jobs.load(Ordering::SeqCst), 0);
     }
@@ -6736,12 +6733,10 @@ mod tests {
         assert_eq!(session.runs[0].success, Some(terminal == "settlement"));
         if expected == 2 {
             assert!(session.runs[0].follow_up_prompts.is_empty());
-            assert!(
-                session.runs[1]
-                    .prompt
-                    .as_deref()
-                    .unwrap()
-                    .contains(&follow_up)
+            let prompt = session.runs[1].prompt.as_deref().unwrap();
+            insta::assert_snapshot!(
+                format!("retried_steer_{terminal}"),
+                prompt.replace(dir.path().to_str().unwrap(), "[root]")
             );
             assert_eq!(session.runs[1].success, Some(true));
         }
@@ -8859,20 +8854,12 @@ echo finished
             assert_eq!(run.prompt.as_ref(), Some(input));
             assert!(run.follow_up_prompts.is_empty());
         }
-        assert!(inputs[0].starts_with("Agent invoked from a forge comment."));
-        assert!(inputs[0].contains("Requested work:\nimplement"));
-        assert!(inputs[1].starts_with("A follow-up comment arrived."));
-        assert!(
-            inputs[1].contains(
-                "Follow-up at http://forge.local/o/r/pulls/4#issuecomment-9:\nfix the test"
-            )
+        insta::assert_snapshot!(
+            "linked_pr_after_restart",
+            inputs
+                .join("\n")
+                .replace(dir.path().to_str().unwrap(), "[root]")
         );
-        assert!(inputs[2].starts_with("A follow-up event arrived."));
-        assert!(inputs[2].contains("Follow-up at http://forge.local/o/r/pulls/4:\nrepair CI"));
-        for input in &inputs[1..] {
-            assert!(!input.contains("Agent invoked"));
-            assert!(!input.contains("Requested work:"));
-        }
     }
 
     #[tokio::test]
@@ -8943,19 +8930,20 @@ echo finished
                 assert_eq!(stored.len(), 1);
                 let runs = &stored[0].runs;
                 assert_eq!(runs.len(), 2);
-                assert!(
-                    runs[0]
-                        .prompt
-                        .as_ref()
-                        .unwrap()
-                        .contains("Requested work:\nTOKEN_A")
-                );
-                assert!(
-                    runs[1]
-                        .prompt
-                        .as_ref()
-                        .unwrap()
-                        .contains(&format!("Follow-up at {}:\nTOKEN_B", second.location))
+                let prompts = runs
+                    .iter()
+                    .map(|run| run.prompt.as_deref().unwrap())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let repo = if cross_repo {
+                    "cross_repo"
+                } else {
+                    "same_repo"
+                };
+                let first = if pr_first { "pr" } else { "issue" };
+                insta::assert_snapshot!(
+                    format!("linked_{repo}_{first}_first"),
+                    prompts.replace(dir.path().to_str().unwrap(), "[root]")
                 );
                 assert!(runs[0].follow_up_prompts.is_empty());
             }
@@ -9006,21 +8994,11 @@ echo finished
             assert_eq!(sessions[0].runs.len(), 1);
             let run = &sessions[0].runs[0];
             assert_eq!(run.follow_up_prompts.len(), 2);
-            let live = &run.follow_up_prompts[0];
-            assert_eq!(live.contains("Mention only @shylock-bot"), !pr_first);
-            let later = &run.follow_up_prompts[1];
-            assert!(later.contains("Mention only @shylock-bot"));
-            assert_eq!(live.contains("assessment on the original issue"), pr_first);
-            for instruction in [
-                "Inspect the PR diff and run checks",
-                "squash to one commit",
-                "Recheck the final diff and tests",
-                "formal Forgejo review on the exact tested head",
-                "after that head merges",
-            ] {
-                assert_eq!(live.contains(instruction), !pr_first, "{live}");
-                assert!(!later.contains(instruction), "{later}");
-            }
+            let first = if pr_first { "pr" } else { "issue" };
+            insta::assert_snapshot!(
+                format!("live_review_{first}_first"),
+                run.follow_up_prompts.join("\n")
+            );
         }
     }
 

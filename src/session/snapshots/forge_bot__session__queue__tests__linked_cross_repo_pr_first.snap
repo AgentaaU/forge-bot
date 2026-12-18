@@ -1,0 +1,21 @@
+---
+source: src/session/queue.rs
+expression: "prompts.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Agent invoked from a forge comment.
+Forge: forgejo
+Location: http://forge.local/other/repo/pulls/4#issuecomment-9
+Repository: other/repo
+Your working directory: [root]/home/agent/forgejo__a811ea4cf87cd4d875445fc35c0faa82cdf9ba890e9621379fb0c8a9d6a38aa4-4
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+TOKEN_A
+
+Inspect this PR, the request and any linked plan. Make the needed changes and test. Commit and push updates to this PR. Preserve existing issue links and keep detailed validation on the PR.
+Post results or blockers once without mentions on this Forgejo PR.
+
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at http://forge.local/o/r/issues/3:
+TOKEN_B

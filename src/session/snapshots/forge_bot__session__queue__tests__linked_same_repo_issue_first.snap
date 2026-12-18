@@ -1,0 +1,24 @@
+---
+source: src/session/queue.rs
+expression: "prompts.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Agent invoked from a forge comment.
+Forge: forgejo
+Location: http://forge.local/o/r/issues/3
+Repository: o/r
+Your working directory: [root]/home/agent/forgejo__964584196b5c2751f5deecfe6eb010bf6313f91bb9750ffb52830a9973f811e8-3
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+TOKEN_A
+
+Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
+For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
+For a PR delivering your assigned issue, put `Closes #3` in the PR description. Qualify cross-repository references with owner/repo.
+Verify any required PR actually merged, then close the implementation issue if still open.
+Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
+
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at http://forge.local/o/r/pulls/4#issuecomment-9:
+TOKEN_B

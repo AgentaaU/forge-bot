@@ -1723,15 +1723,11 @@ mod tests {
         let context = AgentContext {
             repository: "o/r".into(),
             requester: "alice".into(),
+            workspace: "/srv/worker/ws".into(),
             issue_number: Some(1),
             ..Default::default()
         };
-        let prompt = build_prompt(&request, &context);
-        assert!(prompt.contains("fix the bug"));
-        assert!(prompt.contains("o/r"));
-        assert!(prompt.contains("Closes #1"));
-        assert!(prompt.contains("Location: https://forge.example.com/o/r/issues/1"));
-        assert!(!prompt.contains("@alice"));
+        insta::assert_snapshot!(build_prompt(&request, &context));
     }
 
     #[test]

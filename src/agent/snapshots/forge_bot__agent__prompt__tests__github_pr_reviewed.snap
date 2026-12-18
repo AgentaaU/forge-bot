@@ -1,0 +1,24 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+---
+Agent invoked from a forge comment.
+Forge: github
+Location: https://forge.example/o/r/pulls/467#issuecomment-9
+Repository: o/r
+Title: A title
+Your working directory: /srv/worker/ws
+Use gh to access github.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+fix this
+
+Inspect this PR, the request and any linked plan. Make the needed changes and test. Commit and push updates to this PR. Preserve existing issue links and keep detailed validation on the PR.
+On every PR update, request review of the current head in a new top-level PR conversation comment mentioning only @review-bot --ascension=-2. Include changes and validation results. End the turn after dispatch.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
+
+--- Follow-up ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/pulls/467#issuecomment-9:
+fix this

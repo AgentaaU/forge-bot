@@ -1,0 +1,8 @@
+---
+source: tests/webhook_flow.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Resume the parent checklist on http://forge.local:3000/shylock/forge-bot/issues/1.
+Closed dependencies [2]. Ready and unassigned [3]. Still pending [4, 5].
+
+Recheck the original request, current links, prerequisites and required merges. Keep pending or unverified work blocked. Check existing dispatch comments before assigning work. Assign each newly ready issue to shylock-bot and dispatch once there in a top-level comment linking the parent and mentioning only @shylock-bot. Report blockers without mentions. End the turn after dispatch.

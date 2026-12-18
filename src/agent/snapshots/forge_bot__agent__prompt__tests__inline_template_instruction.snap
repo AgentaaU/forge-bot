@@ -1,0 +1,5 @@
+---
+source: src/agent/prompt.rs
+expression: "added_line(ordinary, inline)"
+---
+For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.

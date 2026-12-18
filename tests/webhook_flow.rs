@@ -49,7 +49,11 @@ struct Harness {
     agents: Arc<AgentRegistry>,
 }
 
-#[allow(clippy::field_reassign_with_default)]
+// Keep the account and workspace visible while removing the random test root.
+fn snapshot_prompt(name: &str, dir: &tempfile::TempDir, prompt: &str) {
+    insta::assert_snapshot!(name, prompt.replace(dir.path().to_str().unwrap(), "[root]"));
+}
+
 fn harness(dir: &std::path::Path) -> Harness {
     harness_with(dir, |_| {})
 }
@@ -547,12 +551,10 @@ async fn accepts_signed_mention_and_runs_agent() {
     let session = harness.sessions.get(key).expect("session should exist");
     assert_eq!(session.runs.len(), 1);
     assert_eq!(session.runs[0].success, Some(true));
-    assert!(
-        session.runs[0]
-            .summary
-            .as_deref()
-            .unwrap()
-            .contains("please do the thing")
+    snapshot_prompt(
+        "signed_mention",
+        &dir,
+        session.runs[0].summary.as_deref().unwrap(),
     );
 }
 
@@ -610,31 +612,15 @@ async fn github_issue_reviews_and_coordination_keep_direct_forge_replies() {
             config.users.get_mut(login).unwrap().role = role;
         }
     });
-    for (id, login, task, destination) in [
+    for (id, login, task) in [
         (
             77,
             "review-bot",
             "Review this proposal about pulls/7 and {{ login }}.",
-            "post your assessment on the original issue",
         ),
-        (
-            80,
-            "review-bot",
-            "Reassess the proposal",
-            "Update your assessment on the original issue",
-        ),
-        (
-            78,
-            "plan-bot",
-            "Plan the change",
-            "without mentions on this issue",
-        ),
-        (
-            79,
-            "lead-bot",
-            "Coordinate the work",
-            "without mentions on the parent thread",
-        ),
+        (80, "review-bot", "Reassess the proposal"),
+        (78, "plan-bot", "Plan the change"),
+        (79, "lead-bot", "Coordinate the work"),
     ] {
         let mut event = work_event(1);
         event["issue"]["html_url"] = json!("https://github.com/shylock/forge-bot/issues/1");
@@ -646,28 +632,9 @@ async fn github_issue_reviews_and_coordination_keep_direct_forge_replies() {
             .unwrap();
         let run = session.runs.last().unwrap();
         let prompt = run.prompt.as_deref().unwrap();
-        assert!(prompt.contains(destination), "{prompt}");
-        assert!(prompt.contains(task));
-        assert_eq!(prompt.contains("release the worker"), login != "review-bot");
-        assert!(!prompt.contains("forge-bot:parent:"));
-        assert!(!prompt.contains("JSON"));
-        assert!(!prompt.contains("issue or PR"));
-        if login == "review-bot" {
-            assert_eq!(run.summary.as_deref(), Some(prompt.trim_end()));
-            assert!(prompt.contains("assessment on the original issue without mentions"));
-            for excluded in [
-                "PR",
-                "Look up",
-                "rebase",
-                "approve",
-                "fixes",
-                "diff",
-                "merge",
-                "actionable findings",
-            ] {
-                assert!(!prompt.contains(excluded), "{prompt}");
-            }
-        }
+        assert_eq!(run.summary.as_deref(), Some(prompt.trim_end()));
+        let name = if id == 80 { "review_follow_up" } else { login };
+        snapshot_prompt(&format!("github_{name}"), &dir, prompt);
     }
 }
 
@@ -693,12 +660,7 @@ async fn github_comment_with_forgejo_planner_login_uses_default_guidance() {
         .get("user:default:github:shylock/forge-bot:issue:1")
         .unwrap();
     let prompt = session.runs[0].summary.as_ref().unwrap();
-    assert!(!prompt.contains("Read the planner's linked plan"));
-    assert!(prompt.contains("Inspect the request and any linked plan"));
-    assert!(prompt.contains("Closes #1"));
-    assert!(!prompt.contains("request review"));
-    assert!(!prompt.contains("@plan-bot"));
-    assert!(prompt.contains("Explain the failing test. Do not make changes."));
+    snapshot_prompt("github_default", &dir, prompt);
 }
 
 #[tokio::test]
@@ -708,7 +670,7 @@ async fn automatic_conflict_with_planner_named_forgejo_event_keeps_event_guidanc
     let harness = harness_with(dir.path(), |config| {
         add_planner(config, "forgejo-event");
         let forgejo = config.forges.forgejo.as_mut().unwrap();
-        forgejo.base_url = url;
+        forgejo.base_url = url.clone();
         forgejo.token = Some("test".into());
     });
     let pr = json!({"action":"opened", "repository":{"full_name":"shylock/forge-bot"},
@@ -722,10 +684,7 @@ async fn automatic_conflict_with_planner_named_forgejo_event_keeps_event_guidanc
         .get("user:default:forgejo:shylock/forge-bot:pr:7")
         .unwrap();
     let prompt = session.runs[0].summary.as_ref().unwrap();
-    assert!(!prompt.contains("Read the planner's linked plan"));
-    assert!(prompt.contains("invoked by an automatic forge event"));
-    assert!(prompt.contains("Resolve the merge conflict"));
-    assert!(!prompt.contains("Reply to the caller"));
+    snapshot_prompt("automatic_conflict", &dir, &prompt.replace(&url, "[forge]"));
 }
 
 // Forgejo is the durable record in these tests. The server survives replacing
@@ -1252,21 +1211,12 @@ async fn workflow_recovered_update_requires_current_authorization_and_graph() {
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].runs.len(), 1);
             let prompt = sessions[0].runs[0].prompt.as_ref().unwrap();
-            assert!(prompt.contains("Closed dependencies [2, 3]"));
-            assert!(prompt.contains("close this parent only after acceptance"));
-            assert!(!prompt.contains("dispatch"));
-            assert!(!prompt.contains("Ready and unassigned"));
-            assert!(!prompt.contains("@shylock-bot"));
+            snapshot_prompt("recovered_acceptance", &dir, prompt);
         } else if change == "changed" {
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].runs.len(), 1);
-            assert!(
-                sessions[0].runs[0]
-                    .prompt
-                    .as_ref()
-                    .unwrap()
-                    .contains("Ready and unassigned [4]")
-            );
+            let prompt = sessions[0].runs[0].prompt.as_deref().unwrap();
+            snapshot_prompt("recovered_dependencies", &dir, prompt);
         } else {
             assert!(sessions.is_empty(), "{change}");
         }
@@ -1421,11 +1371,7 @@ async fn workflow_unverified_branch_holds_only_its_dependents_and_acceptance() {
     let sessions = h.sessions.list();
     assert_eq!(sessions.len(), 1);
     let prompt = sessions[0].runs[0].prompt.as_ref().unwrap();
-    assert!(prompt.contains("Ready and unassigned [3]"), "{prompt}");
-    assert!(prompt.contains("Still pending [4, 5]"), "{prompt}");
-    assert!(prompt.contains("Keep pending or unverified work blocked"));
-    assert!(prompt.contains("mentioning only @shylock-bot"));
-    assert!(!prompt.contains("close this parent"));
+    snapshot_prompt("pending_dependencies", &dir, prompt);
     {
         let mut s = db.0.lock().unwrap();
         s["issues"]["3"]["state"] = json!("closed");
@@ -1460,13 +1406,9 @@ async fn workflow_new_gap_after_acceptance_dispatches_once_on_restart() {
     let sessions = h.sessions.list();
     assert_eq!(sessions[0].runs.len(), 2);
     let accept = sessions[0].runs[0].prompt.as_deref().unwrap();
-    assert!(accept.contains("Resume acceptance"));
-    assert!(!accept.contains("dispatch"));
+    snapshot_prompt("before_gap", &dir, accept);
     let dispatch = sessions[0].runs[1].prompt.as_deref().unwrap();
-    assert!(dispatch.contains("Check existing dispatch comments"));
-    assert!(dispatch.contains("mentioning only @shylock-bot"));
-    assert!(!dispatch.contains("integrated result"));
-    assert!(!dispatch.contains("close this parent"));
+    snapshot_prompt("after_gap", &dir, dispatch);
     assert_eq!(
         db.0.lock().unwrap()["comments"]["3"]
             .as_array()
@@ -1611,36 +1553,24 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
             json!([{"user":{"login":"shylock-bot"},"body":"Implementation PR: #7\nTests passed."}]);
     }
     let h = workflow_harness(dir.path(), &base, true);
-    for (id, n, author, body, expected) in [
-        (
-            80,
-            1,
-            "shylock",
-            "@plan-bot plan it",
-            "assign this implementation issue",
-        ),
+    for (id, n, author, body, stage) in [
+        (80, 1, "shylock", "@plan-bot plan it", "plan"),
         (
             81,
             1,
             "plan-bot",
             "@shylock-bot implement plan #1",
-            "implement plan #1",
+            "implement",
         ),
-        (
-            82,
-            7,
-            "shylock-bot",
-            "@review-bot review a",
-            "fresh review request",
-        ),
+        (82, 7, "shylock-bot", "@review-bot review a", "review"),
         (
             83,
             7,
             "review-bot",
             "@shylock-bot fix the failing test",
-            "fix the failing test",
+            "fix",
         ),
-        (84, 7, "shylock-bot", "@review-bot review b", "review b"),
+        (84, 7, "shylock-bot", "@review-bot review b", "re_review"),
     ] {
         let event = review_event(id, n, author, body);
         assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
@@ -1652,23 +1582,7 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
             .max_by_key(|r| r.started_at)
             .unwrap();
         let prompt = run.prompt.as_deref().unwrap();
-        assert!(prompt.contains(expected), "comment {id}: {prompt}");
-        // The planner, worker and reviewer each start their own session.
-        // Both the change request and the re-review continue existing ones.
-        assert_eq!(
-            prompt.starts_with("A follow-up comment arrived."),
-            id == 83 || id == 84
-        );
-        match id {
-            81 => {
-                assert!(prompt.contains("request review of the current head"));
-                assert!(prompt.contains("Implementation issue: #1"));
-                assert!(!prompt.contains("Closes #1"));
-            }
-            82 => assert!(prompt.contains("formal Forgejo review")),
-            84 => assert!(prompt.contains("Mention only @shylock-bot and ask for fixes")),
-            _ => {}
-        }
+        snapshot_prompt(&format!("workflow_{stage}"), &dir, prompt);
         assert_eq!(run.success, Some(true));
         assert_eq!(run.summary.as_deref(), Some("Verified the current task."));
     }
@@ -1847,8 +1761,7 @@ async fn navigator_acceptance_requires_authorized_parent_and_verified_closed_wor
     );
     assert_eq!(sessions[0].runs.len(), 1);
     let prompt = sessions[0].runs[0].prompt.as_ref().unwrap();
-    assert!(prompt.contains("Resume acceptance") && !prompt.contains("Return only JSON"));
-    assert!(!prompt.contains("dispatch"));
+    snapshot_prompt("navigator_acceptance", &dir, prompt);
     assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "open");
     server.abort();
 }
@@ -1939,18 +1852,7 @@ async fn late_pr_link_introduces_review_once_in_the_resumed_issue_thread() {
         );
         let text = params["input"][0]["text"].as_str().unwrap();
         assert_eq!(runs[i].prompt.as_deref(), Some(text));
-        assert_eq!(text.contains("assessment on the original issue"), i == 0);
-        assert_eq!(text.contains("Mention only @shylock-bot"), i != 0);
-        assert_eq!(text.starts_with("A follow-up comment"), i >= 2);
-        for instruction in [
-            "Inspect the PR diff and run checks",
-            "squash to one commit",
-            "Recheck the final diff and tests",
-            "formal Forgejo review on the exact tested head",
-            "after that head merges",
-        ] {
-            assert_eq!(text.contains(instruction), matches!(i, 1 | 2), "{text}");
-        }
+        snapshot_prompt(&format!("late_pr_link_{i}"), &dir, text);
     }
 }
 
@@ -1976,26 +1878,7 @@ async fn first_linked_pr_after_issue_assessment_introduces_review_once() {
         let run = session.runs.last().unwrap();
         let text = run.summary.as_deref().unwrap();
         assert_eq!(text, run.prompt.as_deref().unwrap().trim_end());
-        assert!(text.contains(request));
-        assert_eq!(text.starts_with("A follow-up comment"), id != 101);
-        assert_eq!(
-            text.contains("assessment on the original issue"),
-            number == 1
-        );
-        assert_eq!(
-            text.contains("Mention only @shylock-bot and ask for fixes"),
-            number == 7
-        );
-        for instruction in [
-            "Inspect the PR diff and run checks",
-            "rebase onto the current base and squash to one commit",
-            "Recheck the final diff and tests",
-            "formally approve the final head without mentions",
-            "formal Forgejo review on the exact tested head",
-            "after that head merges",
-        ] {
-            assert_eq!(text.contains(instruction), id == 103, "{text}");
-        }
+        snapshot_prompt(&format!("first_linked_pr_{id}"), &dir, text);
     }
 }
 
@@ -2021,10 +1904,7 @@ async fn planner_hands_off_to_effective_default_login() {
         .get("user:plan-bot:forgejo:shylock/forge-bot:issue:1")
         .unwrap();
     let prompt = session.runs[0].summary.as_ref().unwrap();
-    assert!(prompt.contains("post an actionable implementation plan"));
-    assert!(prompt.contains("mentioning only @shylock-bot"));
-    assert!(!prompt.contains("@review-bot"));
-    assert!(!prompt.contains("commit/push"));
+    snapshot_prompt("planner", &dir, prompt);
 
     for (id, thread, path) in [(78, "issue", "issues"), (79, "pr", "pulls")] {
         let url = format!("http://forge.local:3000/shylock/forge-bot/{path}/1");
@@ -2044,21 +1924,7 @@ async fn planner_hands_off_to_effective_default_login() {
             ))
             .unwrap();
         let prompt = session.runs[0].summary.as_ref().unwrap();
-        assert!(prompt.contains("implement this plan"));
-        assert!(prompt.contains("any linked plan"));
-        assert_eq!(prompt.contains("push updates to this PR"), thread == "pr");
-        assert_eq!(prompt.contains("assigned to you"), thread == "issue");
-        assert_eq!(
-            prompt.contains("Implementation issue: #1"),
-            thread == "issue"
-        );
-        assert_eq!(
-            prompt.contains("close only the verified task issue"),
-            thread == "issue"
-        );
-        assert!(!prompt.contains("planner"));
-        assert!(prompt.contains("mentioning only @review-bot"));
-        assert!(!prompt.contains("@plan-bot"));
+        snapshot_prompt(&format!("planner_handoff_{thread}"), &dir, prompt);
     }
 }
 
@@ -2248,51 +2114,13 @@ async fn orchestrator_dispatch_and_progress_reports_use_distinct_threads() {
             ))
             .unwrap();
         let prompt = session.runs.last().unwrap().summary.as_ref().unwrap();
-        assert!(
-            prompt.contains(
-                body.split_once(' ')
-                    .unwrap()
-                    .1
-                    .trim_start_matches("--ascension=+1 ")
-            )
-        );
-        if user == "default" {
-            if id == 82 {
-                assert!(prompt.starts_with("A follow-up comment arrived."));
-                assert!(prompt.contains(&format!("Follow-up at {url}#issuecomment-{id}:\nretry")));
-                continue;
-            }
-            assert!(prompt.contains("@review-bot --ascension=+1"));
-            assert!(prompt.contains(&format!("{url}#issuecomment-{id}")));
-            assert!(prompt.contains("mentioning only @review-bot"));
-            assert!(prompt.contains("ensure the task issue is assigned to you"));
-            assert!(prompt.contains("Keep detailed validation on the PR"));
-            assert!(prompt.contains("Post results or blockers once without mentions"));
-            assert!(!prompt.contains("@lead-bot"));
-            assert!(!prompt.contains("request a review from the caller"));
-        } else {
-            assert!(prompt.contains("acting as an orchestrator"));
-            assert!(prompt.contains("Verify prerequisites and required merges"));
-            assert!(prompt.contains("assign each ready issue to shylock-bot and dispatch it once"));
-            assert!(prompt.contains("Do not review individual results"));
-            assert!(
-                prompt.contains(
-                    "verify the integrated result against the original acceptance checks"
-                )
-            );
-            assert!(prompt.contains("@shylock-bot --ascension=+1"));
-            assert!(prompt.contains("mentioning only @shylock-bot"));
-            assert!(!prompt.contains("@review-bot"));
-            assert!(!prompt.contains("commit/push"));
-            if id == 79 {
-                assert!(prompt.contains("parent depends on each child"));
-                assert!(prompt.contains("progress checklist on this parent"));
-                let parent = harness
-                    .sessions
-                    .get("user:lead-bot:forgejo:shylock/forge-bot:issue:1")
-                    .unwrap();
-                assert_eq!(parent.runs.len(), 1);
-            }
+        snapshot_prompt(&format!("orchestration_{user}_{id}"), &dir, prompt);
+        if id == 79 {
+            let parent = harness
+                .sessions
+                .get("user:lead-bot:forgejo:shylock/forge-bot:issue:1")
+                .unwrap();
+            assert_eq!(parent.runs.len(), 1);
         }
     }
 }
@@ -2630,23 +2458,22 @@ async fn explicit_users_route_by_login() {
         .sessions
         .get("user:shylock-bot:forgejo:shylock/forge-bot:issue:1")
         .unwrap();
-    assert!(
-        submitter.runs[0]
-            .summary
-            .as_ref()
-            .unwrap()
-            .contains("mentioning only @shylock-reviewer")
+    snapshot_prompt(
+        "explicit_submitter",
+        &dir,
+        submitter.runs[0].summary.as_deref().unwrap(),
     );
     let reviewer = harness
         .sessions
         .get("user:shylock-reviewer:forgejo:shylock/forge-bot:issue:1")
         .unwrap();
     assert_eq!(reviewer.runs.len(), 2);
-    for run in &reviewer.runs {
-        let prompt = run.summary.as_deref().unwrap();
-        assert!(prompt.contains("assessment on the original issue without mentions"));
-        assert!(!prompt.contains("approve the final head"));
-        assert!(!prompt.contains("@shylock-bot"));
+    for (i, run) in reviewer.runs.iter().enumerate() {
+        snapshot_prompt(
+            &format!("explicit_reviewer_{i}"),
+            &dir,
+            run.summary.as_deref().unwrap(),
+        );
     }
 }
 
@@ -2908,12 +2735,10 @@ async fn handles_pull_request_review_events() {
         .expect("review session should exist");
     assert_eq!(session.runs.len(), 1);
     assert_eq!(session.runs[0].success, Some(true));
-    assert!(
-        session.runs[0]
-            .summary
-            .as_deref()
-            .unwrap()
-            .contains("review this please")
+    snapshot_prompt(
+        "review_event",
+        &dir,
+        session.runs[0].summary.as_deref().unwrap(),
     );
 }
 
@@ -2957,10 +2782,12 @@ async fn full_inline_comment_collection_is_fetched_once_and_dispatched() {
         .get("user:default:forgejo:shylock/forge-bot:issue:5")
         .unwrap();
     assert_eq!(session.runs.len(), 2);
-    for expected in ["review this please", "check the last line"] {
-        assert!(
-            session.runs.iter().any(|run| run.success == Some(true)
-                && run.summary.as_deref().unwrap().contains(expected))
+    for (i, run) in session.runs.iter().enumerate() {
+        assert_eq!(run.success, Some(true));
+        snapshot_prompt(
+            &format!("inline_collection_{i}"),
+            &dir,
+            run.summary.as_deref().unwrap(),
         );
     }
     server.abort();
@@ -2995,12 +2822,10 @@ async fn handles_rejected_review_bodies() {
         .expect("rejected-review session should exist");
     assert_eq!(session.runs.len(), 1);
     assert_eq!(session.runs[0].success, Some(true));
-    assert!(
-        session.runs[0]
-            .summary
-            .as_deref()
-            .unwrap()
-            .contains("fix the review finding")
+    snapshot_prompt(
+        "rejected_review",
+        &dir,
+        session.runs[0].summary.as_deref().unwrap(),
     );
 }
 
@@ -3047,12 +2872,10 @@ async fn rejected_review_peer_handoff_works_with_polling_disabled() {
         .unwrap();
     assert_eq!(session.runs.len(), 1);
     assert_eq!(session.runs[0].success, Some(true));
-    assert!(
-        session.runs[0]
-            .summary
-            .as_deref()
-            .unwrap()
-            .contains("fix the review finding")
+    snapshot_prompt(
+        "rejected_review_peer",
+        &dir,
+        session.runs[0].summary.as_deref().unwrap(),
     );
     assert_eq!(
         accepted(&harness.app, "pull_request_rejected", &payload).await,
@@ -3193,45 +3016,6 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     let (planner, rest) = rest.split_once("<h2>Orchestrator</h2>").unwrap();
     let (orchestrator, rest) = rest.split_once("<h2>Navigator</h2>").unwrap();
     let (navigator, human) = rest.split_once("<h2>Human</h2>").unwrap();
-    assert!(default.contains("Implementation issue: #1"));
-    assert!(default.contains("mentioning only @{reviewer}"));
-    assert!(!default.contains("acting as a reviewer"));
-    assert!(reviewer.contains("You are acting as a reviewer"));
-    assert!(reviewer.contains("formal Forgejo review on the exact tested head"));
-    assert!(!reviewer.contains("assessment on the original issue"));
-    assert!(!reviewer.contains("If no PR"));
-    assert!(!reviewer.contains("Reply to the caller"));
-    assert_eq!(planner.matches("mentioning only @{default}").count(), 1);
-    assert!(planner.contains("Update the existing plan"));
-    assert!(!planner.contains("Reply to the caller"));
-    assert!(!planner.contains("@{reviewer}"));
-    for instruction in [
-        "linked child issues",
-        "acceptance checks and progress checklist",
-        "Update the existing parent checklist",
-        "use native dependencies",
-        "mentioning only @{default}",
-        "Verify prerequisites and required merges",
-        "assign each ready issue to {default} and dispatch it once",
-        "Do not review individual results",
-        "verify the integrated result",
-        "original acceptance checks",
-    ] {
-        assert_eq!(orchestrator.matches(instruction).count(), 1);
-    }
-    assert!(!orchestrator.contains("forge-bot load"));
-    assert!(!orchestrator.contains("host_load"));
-    assert!(!orchestrator.contains("Reply to the caller"));
-    assert!(!orchestrator.contains("@{reviewer}"));
-    for role in [default, reviewer, planner, orchestrator] {
-        assert!(role.contains("Requested work:\n{message}"));
-        assert_eq!(role.matches("mentioning only @{human}").count(), 1);
-        assert!(role.contains("A follow-up comment arrived"));
-    }
-    assert_eq!(navigator.matches("acting as a Navigator").count(), 2);
-    assert!(!navigator.contains('@'));
-    assert_eq!(navigator.matches("Compare project status").count(), 2);
-    assert!(!navigator.contains("Call a fresh agent"));
     assert!(human.contains("no prompt template"));
     assert!(!human.contains("<pre>"));
 
@@ -3253,15 +3037,20 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     ]) {
         assert_eq!(role["name"], name);
         assert!(section.contains(role["description"].as_str().unwrap()));
+        if name != "Human" {
+            assert_eq!(section.matches("<pre>").count(), 2);
+            let initial = role["prompt"].as_str().unwrap();
+            let follow_up = role["follow_up"].as_str().unwrap();
+            insta::assert_snapshot!(
+                format!("role_{name}"),
+                format!("{initial}\n--- Follow-up ---\n{follow_up}")
+            );
+        }
         for key in ["prompt", "follow_up"] {
             if name == "Human" {
                 assert!(role.get(key).is_none());
             } else {
                 let prompt = role[key].as_str().unwrap();
-                if name == "Navigator" {
-                    assert!(!prompt.contains("\"scope\""));
-                    assert!(!prompt.contains("\"decision\""));
-                }
                 assert!(section.contains(&format!(
                     "<pre>{}</pre>",
                     forge_bot::session::status::escape_html(prompt)
@@ -3935,10 +3724,9 @@ async fn details_show_output_while_the_agent_is_running() {
     );
     let html = body_text(response).await;
     let input = std::fs::read_to_string(dir.path().join("input")).unwrap();
-    assert!(input.contains("Title: initial plan"));
-    assert!(input.contains("Requested work:\nplease do the thing"));
+    snapshot_prompt("live_details", &dir, &input);
     assert!(html.contains("<h3>Final prompt</h3>"));
-    assert!(html.contains("Title: initial plan"));
+    assert!(html.contains(&forge_bot::session::status::escape_html(&input)));
     assert!(html.contains("<h3>Live output</h3>"), "{html}");
     assert!(html.contains("live tick"), "{html}");
 
@@ -6355,8 +6143,7 @@ async fn signed_inline_agent_handoff_on_older_review_without_polling_is_deduplic
     assert_eq!(session.runs.len(), 1);
     assert_eq!(session.runs[0].success, Some(true));
     let prompt = session.runs[0].summary.as_deref().unwrap();
-    assert!(prompt.contains("review id 1140, file `src/lib.rs`, line 42"));
-    assert!(prompt.contains("top-level PR conversation comment"));
+    snapshot_prompt("inline_handoff", &dir, prompt);
     server.abort();
 }
 
@@ -6732,35 +6519,13 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             let step = format!("{}, step {}", i / 4 + 1, i % 4 + 1);
             assert!(title.contains(&step));
             let prompt = std::fs::read_to_string(dir.path().join(n.to_string())).unwrap();
-            assert!(prompt.contains(&step));
-            assert!(prompt.contains(&format!(
-                "Current issue: http://forge.local:3000/shylock/forge-bot/issues/{n}\n"
-            )));
-            assert!(!prompt.contains(key));
-            assert!(prompt.contains("improve setup"));
-            for (index, task) in [
-                "Compare project status",
-                "Research public user feedback",
-                "Research relevant expert",
-                "Call a fresh agent",
-            ]
-            .iter()
-            .enumerate()
-            {
-                assert_eq!(prompt.contains(task), i % 4 == index, "{prompt}");
-            }
-            for field in [
-                "\"decision\"",
-                "\"scope\"",
-                "why no implementation handoff is planned",
-            ] {
-                assert_eq!(prompt.contains(field), i % 4 == 3, "{prompt}");
-            }
-            assert!(prompt.contains("initial plan"));
-            assert!(!prompt.contains("request a review"));
-            if i > 0 {
-                assert!(prompt.contains(&format!("try {}", n - 1)));
-            }
+            // The second round includes the first round's decision.
+            let name = if i < 4 {
+                format!("navigator_{n}")
+            } else {
+                format!("navigator_{mode}_{n}")
+            };
+            insta::assert_snapshot!(name, prompt.replace(" \n", "␠\n"));
             let session = h
                 .sessions
                 .get(&format!("user:nav:forgejo:shylock/forge-bot:issue:{n}"))
@@ -6925,8 +6690,7 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         deliver_navigator_handoff_twice(&h, work_event(105), body).await;
 
         let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
-        assert!(prompt.contains("/issues/1#issuecomment-77"));
-        assert!(prompt.contains("prioritized list"));
+        snapshot_prompt(&format!("navigator_fixes_{mode}"), &dir, &prompt);
         assert!(!body.contains("Fix NPC spacing"));
         assert_eq!(
             std::fs::read_to_string(dir.path().join("sequence"))
@@ -6994,8 +6758,7 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         assert!(worker.contains(" --model recipient "), "{worker}");
         assert!(worker.contains(&format!("user:{id}:forgejo:")));
         let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
-        assert!(!prompt.contains("@nav"));
-        assert!(!prompt.contains("Call ID"));
+        snapshot_prompt(&format!("navigator_handoff_{mode}"), &dir, &prompt);
         assert_eq!(api.issues().len(), 5);
     }
 }

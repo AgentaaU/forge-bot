@@ -1,0 +1,18 @@
+---
+source: tests/webhook_flow.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Agent invoked from a forge comment.
+Forge: github
+Location: https://github.com/shylock/forge-bot/issues/1#issuecomment-78
+Repository: shylock/forge-bot
+Title: initial plan
+Your working directory: [root]/home/planner/github__8e5e7252190929d1a90da183602a93eff760151771b318928eb626cc642fe821-1
+Use gh to access github.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+Plan the change
+
+You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps here without mentions. In a separate top-level comment here, link the plan and delegate implementation and checks, mentioning only @shylock-bot. Leave code and PRs to the worker. You own the shared issue until you verify the result.
+After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this issue.

@@ -1,6 +1,7 @@
 /target
 /coverage.json
 **/*.rs.bk
+*.snap.new
 __pycache__/
 *.pyc
 forge-bot.toml

@@ -1,0 +1,7 @@
+---
+source: src/session/queue.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at http://forge.local/o/r/pulls/1:
+reject this steer after retry_start

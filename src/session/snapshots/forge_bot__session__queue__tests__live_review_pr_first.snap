@@ -1,0 +1,15 @@
+---
+source: src/session/queue.rs
+expression: "run.follow_up_prompts.join(\"\\n\")"
+---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at http://forge.local/o/r/issues/3:
+assess
+
+Update your assessment on the original issue without mentions.
+
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at http://forge.local/o/r/pulls/4:
+assess
+
+Post actionable findings in a new top-level PR comment. Mention only @shylock-bot and ask for fixes and a fresh review request.

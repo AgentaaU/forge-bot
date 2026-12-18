@@ -1,0 +1,18 @@
+---
+source: tests/webhook_flow.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Agent invoked from a forge comment.
+Forge: forgejo
+Location: http://forge.local:3000/shylock/forge-bot/pulls/17
+Repository: shylock/forge-bot
+Title: feat: something else
+Your working directory: [root]/home/agent/forgejo__1aedefa137389b5b1141a25fc9156612e38205ee47cc6101800f7114ac7c43ec-6
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+fix the review finding
+
+Inspect this PR, the request and any linked plan. Make the needed changes and test. Commit and push updates to this PR. Preserve existing issue links and keep detailed validation on the PR.
+Post results or blockers once without mentions on this Forgejo PR.

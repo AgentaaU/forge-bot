@@ -1,0 +1,8 @@
+---
+source: src/agent/prompt.rs
+expression: prompt
+---
+Resume acceptance on https://forge.example/o/r/issues/4.
+Dependency #5 closed.
+
+Recheck the original request, current dependencies and required merges. Verify the integrated result against the original acceptance checks and update the parent checklist. Post checks without mentions and close this parent only after acceptance. Report gaps or failed closure here and leave the issue open.

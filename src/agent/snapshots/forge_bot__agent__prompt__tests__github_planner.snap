@@ -1,0 +1,26 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+---
+Agent invoked from a forge comment.
+Forge: github
+Location: https://github.com/o/r/issues/4#issuecomment-9
+Repository: o/r
+Title: A < B & C
+Your working directory: /srv/worker/ws
+Use gh to access github.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+{{ context.title }} <test> & {% endif %}
+
+You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps here without mentions. In a separate top-level comment here, link the plan and delegate implementation and checks, mentioning only @worker --ascension=-2. Leave code and PRs to the worker. You own the shared issue until you verify the result.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
+After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this issue.
+
+--- Follow-up ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://github.com/o/r/issues/4#issuecomment-9:
+{{ context.title }} <test> & {% endif %}
+
+Update the existing plan and checks as needed. Delegate only outstanding, undispatched work.

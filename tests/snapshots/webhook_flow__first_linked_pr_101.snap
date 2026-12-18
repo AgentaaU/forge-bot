@@ -1,0 +1,17 @@
+---
+source: tests/webhook_flow.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Agent invoked from a forge comment.
+Forge: forgejo
+Location: http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-101
+Repository: shylock/forge-bot
+Title: initial plan
+Your working directory: [root]/home/reviewer/forgejo__1aedefa137389b5b1141a25fc9156612e38205ee47cc6101800f7114ac7c43ec-1
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+assess this proposal
+
+You are acting as a reviewer. Assess the request and supporting evidence, then post your assessment on the original issue without mentions.

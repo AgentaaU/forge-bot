@@ -1,0 +1,17 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{first}\\n--- Later review ---\\n{later}\")"
+---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+fix this
+
+Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
+Post actionable findings in a new top-level PR comment. Mention only @bot and ask for fixes and a fresh review request.
+
+--- Later review ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+fix this
+
+Post actionable findings in a new top-level PR comment. Mention only @bot and ask for fixes and a fresh review request.

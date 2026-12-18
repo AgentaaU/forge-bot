@@ -1,0 +1,21 @@
+---
+source: tests/webhook_flow.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Agent invoked from a forge comment.
+Forge: forgejo
+Location: http://forge.local:3000/shylock/forge-bot/issues/4#issuecomment-81
+Repository: shylock/forge-bot
+Your working directory: [root]/home/agent/forgejo__3cce8efd0944da011517e2f3ff0506a3bfc4adcb8ef25af1f34aedb6bd0a0d0b-4
+Use fj to access forgejo.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+later wave
+
+Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
+For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
+For a PR delivering your assigned issue, put `Implementation issue: #4` on its own line in the PR description without closing keywords. Post "Implementation PR: #P" on its own line with the checks on that issue before requesting review.
+On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @review-bot --ascension=+1. Include changes and validation results.
+Leave reviewed work open for review-bot to close after the approved head merges. End the turn after dispatch.
+Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.

@@ -1,0 +1,21 @@
+---
+source: tests/webhook_flow.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Agent invoked from a forge comment.
+Forge: github
+Location: https://github.com/shylock/forge-bot/issues/1#issuecomment-79
+Repository: shylock/forge-bot
+Title: initial plan
+Your working directory: [root]/home/planner/github__845d22aa7e4363d990f9ed963621d4d7383081c506875c9a10cb4acc989549ae-1
+Use gh to access github.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+Coordinate the work
+
+You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this parent. For a child report, find the dispatch and follow its parent link. Keep plans, issues and updates free of mentions. Delegate all implementation and PRs.
+Create or reuse linked child issues with scope and validation steps.
+List prerequisites by issue number and use native dependencies where available. Verify prerequisites and required merges, then assign each ready issue to shylock-bot and dispatch it once in a new top-level comment there linking the parent and mentioning only @shylock-bot.
+Record what unblocks remaining tasks. Do not review individual results, rerun child checks or poll. After all dependencies finish, verify the integrated result against the original acceptance checks. Delegate gaps through new or existing linked issues and recheck before accepting the parent.
+After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on the parent thread.

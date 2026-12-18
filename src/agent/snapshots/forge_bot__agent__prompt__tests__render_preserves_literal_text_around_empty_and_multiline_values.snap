@@ -1,0 +1,11 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{output}<end>\")"
+---
+[Note] Check this.
+[human] Contact admin.
+before  after
+
+{{ empty }}
+second line
+<end>

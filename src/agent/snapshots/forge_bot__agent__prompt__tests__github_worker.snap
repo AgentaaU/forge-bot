@@ -1,0 +1,25 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+---
+Agent invoked from a forge comment.
+Forge: github
+Location: https://github.com/o/r/issues/4#issuecomment-9
+Repository: o/r
+Title: A < B & C
+Your working directory: /srv/worker/ws
+Use gh to access github.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+{{ context.title }} <test> & {% endif %}
+
+Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
+For a PR delivering this issue, put `Closes #4` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.
+On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @review-bot --ascension=-2. Include changes and validation results.
+Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
+
+--- Follow-up ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://github.com/o/r/issues/4#issuecomment-9:
+{{ context.title }} <test> & {% endif %}

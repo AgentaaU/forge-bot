@@ -1,0 +1,17 @@
+---
+source: tests/webhook_flow.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+Agent invoked from a forge comment.
+Forge: github
+Location: https://github.com/shylock/forge-bot/issues/1#issuecomment-77
+Repository: shylock/forge-bot
+Your working directory: [root]/home/agent/github__1aedefa137389b5b1141a25fc9156612e38205ee47cc6101800f7114ac7c43ec-1
+Use gh to access github.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+Explain the failing test. Do not make changes.
+
+Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
+For a PR delivering this issue, put `Closes #1` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.
