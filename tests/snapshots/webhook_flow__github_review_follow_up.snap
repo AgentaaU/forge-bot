@@ -5,5 +5,3 @@ expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 A follow-up comment arrived. Apply it to the current task.
 Follow-up at https://github.com/shylock/forge-bot/issues/1#issuecomment-80:
 Reassess the proposal
-
-Update your assessment on the original issue without mentions.

@@ -1671,9 +1671,11 @@ impl Inner {
             context.pull_request_author = None;
         }
         context.is_pull_request = job.message.is_pull_request;
-        context.first_pr_review = context.is_reviewer
-            && context.is_pull_request
-            && self.sessions.is_first_pr_review(&key, job.id);
+        if context.is_reviewer {
+            let first = self.sessions.is_first_pr_review(&key, job.id);
+            context.first_pr_review = context.is_pull_request && first;
+            context.issue_after_pr_review = context.is_issue() && !first;
+        }
         context.issue_number = job.message.number;
         context.linked_issue.clone_from(&job.message.linked_issue);
         context.automatic_event = is_auto_trigger(&job.message);
@@ -1933,22 +1935,23 @@ impl Inner {
             location: job.message.location.clone(),
             message: job.mention.message_or_default().to_owned(),
         };
-        let pull_request_author =
-            if user.role == crate::config::UserRole::Reviewer && job.message.is_pull_request {
-                match self
-                    .api_for(user_id.as_deref())
-                    .pull_request_author(&job.message)
-                    .await
-                {
-                    Ok(author) => author,
-                    Err(error) => {
-                        tracing::warn!(%error, "could not resolve PR author for reviewer");
-                        None
-                    }
+        let reviewer = user.role == UserRole::Reviewer;
+        let pull_request_author = if reviewer && job.message.is_pull_request {
+            match self
+                .api_for(user_id.as_deref())
+                .pull_request_author(&job.message)
+                .await
+            {
+                Ok(author) => author,
+                Err(error) => {
+                    tracing::warn!(%error, "could not resolve PR author for reviewer");
+                    None
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
+        let first_pr_review = reviewer && self.sessions.is_first_pr_review(&key, job.id);
         let mut context = AgentContext {
             follow_up,
             dependency_action,
@@ -1979,10 +1982,9 @@ impl Inner {
                 .identities
                 .reviewer_for(&user.login)
                 .map(|reviewer| reviewer.login.clone()),
-            is_reviewer: user.role == UserRole::Reviewer,
-            first_pr_review: user.role == UserRole::Reviewer
-                && job.message.is_pull_request
-                && self.sessions.is_first_pr_review(&key, job.id),
+            is_reviewer: reviewer,
+            first_pr_review: job.message.is_pull_request && first_pr_review,
+            issue_after_pr_review: reviewer && !job.message.is_pull_request && !first_pr_review,
             planner_target: (user.role == crate::config::UserRole::Planner)
                 .then(|| self.identities.default_user().login.clone()),
             navigator: job.navigator.as_deref().map(Navigation::context),
@@ -3965,6 +3967,7 @@ mod tests {
         runs: std::sync::atomic::AtomicUsize,
         release: tokio::sync::Notify,
         steers: std::sync::Mutex<Vec<String>>,
+        prompts: std::sync::Mutex<Vec<String>>,
         release_after: usize,
         recipients: std::sync::Mutex<Vec<(bool, String)>>,
         contexts: std::sync::Mutex<Vec<(String, String)>>,
@@ -3978,6 +3981,7 @@ mod tests {
                 runs: std::sync::atomic::AtomicUsize::new(0),
                 release: tokio::sync::Notify::new(),
                 steers: std::sync::Mutex::new(Vec::new()),
+                prompts: std::sync::Mutex::new(Vec::new()),
                 release_after: 1,
                 recipients: std::sync::Mutex::new(Vec::new()),
                 contexts: std::sync::Mutex::new(Vec::new()),
@@ -4035,6 +4039,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((context.automatic_event, context.requester.clone()));
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(build_follow_up_prompt(request, context));
             let mut steers = self.steers.lock().unwrap();
             steers.push(request.message.clone());
             if steers.len() >= self.release_after {
@@ -8958,7 +8966,7 @@ echo finished
             config.policy.allow_all = true;
             let config = Arc::new(config);
             let steering = Arc::new(SteeringAgent {
-                release_after: 2,
+                release_after: 4,
                 ..SteeringAgent::new()
             });
             let mut registry = crate::agent::fixtures::registry(&config);
@@ -8972,11 +8980,17 @@ echo finished
                 Policy::new(&config.policy),
             )
             .unwrap();
-            for is_pr in [pr_first, !pr_first, true] {
+            for (is_pr, author) in [
+                (pr_first, "alice"),
+                (false, "alice"),
+                (true, "shylock-bot"),
+                (true, "alice"),
+                (false, "alice"),
+            ] {
                 let mut msg = message_at("o/r", if is_pr { 4 } else { 3 });
                 msg.body = "@shylock-reviewer --agent=steering assess".into();
+                msg.author = author.into();
                 if is_pr {
-                    msg.author = "shylock-bot".into();
                     msg.is_pull_request = true;
                     msg.location = "http://forge.local/o/r/pulls/4".parse().unwrap();
                     msg.linked_issue = Some(crate::forge::IssueRef {
@@ -8993,7 +9007,8 @@ echo finished
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].runs.len(), 1);
             let run = &sessions[0].runs[0];
-            assert_eq!(run.follow_up_prompts.len(), 2);
+            assert_eq!(run.follow_up_prompts.len(), 4);
+            assert_eq!(run.follow_up_prompts, *steering.prompts.lock().unwrap());
             let first = if pr_first { "pr" } else { "issue" };
             insta::assert_snapshot!(
                 format!("live_review_{first}_first"),

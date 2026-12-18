@@ -2,38 +2,38 @@
 
 [forge-bot selects one complete prompt](../../src/agent/prompt.rs) for each
 call. Use lowercase, hyphen-separated names with a `.txt` extension. The
-directory identifies the role, except for Navigator files at the top level.
-The filename identifies the scenario. Reuse the same file for optional
-settings.
+directory identifies the role, except for the shared follow-up and Navigator
+files at the top level. The filename identifies the scenario. Reuse the same
+file for optional settings.
 
-## Issues
+## Ordinary follow-ups
+
+Use [`follow-up.txt`](follow-up.txt) for comments and automatic events in
+both live and resumed conversations. Workers, planners and orchestrators
+share it across issues and PRs. Reviewers use it for issue assessments
+until the conversation includes a PR review. See [reviewer routes](#reviewer-routes)
+for the exceptions.
+
+Navigator steps and dependency actions take precedence over ordinary follow-ups.
+Both `planner/` and `orchestrator/` use `resume-issue.txt` to dispatch newly
+ready work and `accept-issue.txt` to verify the integrated result.
+
+## Initial prompts
 
 All forges use the same issue and PR templates. The forge name and CLI
 in the prompt header come from the call context.
 
-| Role | Initial issue | Follow-up |
-| --- | --- | --- |
-| `default/`, `planner/` and `orchestrator/` | `initial-issue.txt` | `follow-up.txt` |
-| `reviewer/` | `initial-issue.txt` | `follow-up-issue.txt` |
-
-Dependency actions take precedence over ordinary follow-ups.
-Both `planner/` and `orchestrator/` use `resume-issue.txt` to dispatch newly
-ready work and `accept-issue.txt` to verify the integrated result.
-
-## Pull requests
-
-| Role | Initial | Initial anchored review comment | Follow-up |
+| Role | Issue | PR | Anchored PR comment |
 | --- | --- | --- | --- |
-| `default/` and `planner/` | `initial-pr.txt` | `inline-pr.txt` | `follow-up.txt` |
-| `orchestrator/` | `initial-pr.txt` | `inline-pr.txt` | `follow-up-pr.txt` |
-| `reviewer/` | `initial-pr-<route>.txt` | `inline-pr-<route>.txt` | `first-pr-follow-up-<route>.txt` or `follow-up-pr-<route>.txt` |
+| `default/`, `planner/` and `orchestrator/` | `initial-issue.txt` | `initial-pr.txt` | `inline-pr.txt` |
+| `reviewer/` | `initial-issue.txt` | `initial-pr-<route>.txt` | `inline-pr-<route>.txt` |
 
 Add an `inline-pr` counterpart only for an initial PR prompt that can receive
 an anchored comment. It differs from `initial-pr` only by the instruction to
 reply in the same review thread. Automatic events use the ordinary initial
 file when starting a conversation. Follow-ups never include thread guidance.
 
-### Reviewer PR routes
+## Reviewer routes
 
 Replace `<route>` in every reviewer PR filename with the route for actionable
 findings. The reviewer always posts findings in a new top-level PR comment,
@@ -48,7 +48,10 @@ even for `inline-pr-direct.txt`.
 Use `first-pr-follow-up-<route>.txt` when the first PR review arrives in an
 existing conversation, for example after an issue assessment. It includes
 the full review instructions. Later reviews use `follow-up-pr-<route>.txt`
-and omit those instructions.
+to select the findings recipient again from the current caller or automatic
+event's PR author. Issue follow-ups after a PR review use
+`reviewer/follow-up-issue.txt` to direct the assessment back to the issue
+without mentions.
 
 ## Navigator
 

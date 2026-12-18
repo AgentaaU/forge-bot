@@ -141,6 +141,8 @@ pub struct AgentContext {
     pub is_reviewer: bool,
     /// This request introduces PR review into the reviewer's conversation.
     pub first_pr_review: bool,
+    /// An issue assessment shares a conversation with an earlier PR review.
+    pub issue_after_pr_review: bool,
     /// Effective default login, present only for a planner run.
     pub planner_target: Option<String>,
     /// Effective default login for dispatching orchestrated tasks.
@@ -527,6 +529,7 @@ mod tests {
             reviewer: None,
             is_reviewer: false,
             first_pr_review: false,
+            issue_after_pr_review: false,
             planner_target: None,
             orchestrator_target: None,
             navigator: None,

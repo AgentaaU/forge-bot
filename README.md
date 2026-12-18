@@ -124,9 +124,13 @@ Implemented:
   or until retention evicts them.
 - [x] Same-thread follow-ups: each agent user gets the initial prompt on the
   first request dispatched in a thread. Later comments and automatic events
-  use the role's follow-up prompt, even when they start a new run or arrive
-  on a linked PR. A mention can join a run in progress when the agent and
-  requested settings are compatible.
+  share a [short follow-up prompt](templates/prompt/follow-up.txt), even
+  when they start a new run or arrive on a linked PR. Reviewers get full
+  review instructions on the first PR and fresh reply instructions for
+  each PR review or subsequent issue assessment. Navigator steps and
+  dependency actions keep their own [templates](templates/prompt/README.md).
+  A mention can join a run in progress when the agent and requested settings
+  are compatible.
   Pi RPC uses `steer` and Codex app-server uses `turn/steer`. Antigravity CLI
   1.5+ accepts a second `session/prompt` through `agy acp`. Claude Code
   uses bidirectional `stream-json` and confirms each input by UUID with

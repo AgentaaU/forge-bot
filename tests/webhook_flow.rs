@@ -1949,6 +1949,8 @@ async fn first_linked_pr_after_issue_assessment_introduces_review_once() {
         (102, 1, "shylock", "revisit the proposal"),
         (103, 7, "shylock-bot", "review this head"),
         (104, 7, "shylock-bot", "review the updated head"),
+        (105, 1, "shylock", "update the assessment"),
+        (106, 7, "shylock", "review my changes"),
     ] {
         // Reopen the shared conversation between deliveries.
         let h = two_user_routing_harness(dir.path());

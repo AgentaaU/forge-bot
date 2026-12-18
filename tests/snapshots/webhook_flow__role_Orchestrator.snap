@@ -14,7 +14,7 @@ Use "$TMPDIR" for scratch files and the checkout for persistent work.
 Requested work:
 {message}
 
-You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this parent. Create or reuse linked child issues with scope and validation steps.
+You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this parent. Update the checklist and resolve blockers as work progresses. Create or reuse linked child issues with scope and validation steps.
 Keep this parent assigned to you and use native dependencies. The parent depends on each child and each child depends on its prerequisites. Verify prerequisites and required merges, then assign each ready issue to {default} and dispatch it once in a new top-level comment there linking the parent and mentioning only @{default}.
 End the turn after dispatch. Report failed links, assignments or closures without mentions and leave work open. Do not review individual results or poll. After all dependencies finish, verify the integrated result against the original acceptance checks. Delegate gaps. Post checks and close this parent only after acceptance.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{human}. Continue unblocked work.
@@ -23,5 +23,3 @@ Only if a check or action requires a human, explain what you need and why in a c
 A follow-up comment arrived. Apply it to the current task.
 Follow-up at https://forge.example/owner/repo/issues/1#issuecomment-2:
 {message}
-
-Update the existing parent checklist and resolve blockers.

@@ -74,14 +74,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             }
         };
     }
-    if context.is_reviewer {
-        if context.is_issue() {
-            return if follow_up {
-                template!("reviewer/follow-up-issue")
-            } else {
-                template!("reviewer/initial-issue")
-            };
-        }
+    if context.is_reviewer && context.is_pull_request {
         macro_rules! review {
             ($route:literal) => {
                 if !follow_up {
@@ -104,26 +97,31 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             (_, None) => review!("-lookup"),
         };
     }
+    if follow_up {
+        return if context.issue_after_pr_review {
+            template!("reviewer/follow-up-issue")
+        } else {
+            template!("follow-up")
+        };
+    }
+    if context.is_reviewer {
+        return template!("reviewer/initial-issue");
+    }
     if context.orchestrator_target.is_some() {
-        return match (follow_up, context.is_pull_request) {
-            (true, true) => template!("orchestrator/follow-up-pr"),
-            (true, false) => template!("orchestrator/follow-up"),
-            (false, true) => pr!("orchestrator", ""),
-            (false, false) => template!("orchestrator/initial-issue"),
+        return if context.is_pull_request {
+            pr!("orchestrator", "")
+        } else {
+            template!("orchestrator/initial-issue")
         };
     }
     if context.planner_target.is_some() {
-        return if follow_up {
-            template!("planner/follow-up")
-        } else if context.is_pull_request {
+        return if context.is_pull_request {
             pr!("planner", "")
         } else {
             template!("planner/initial-issue")
         };
     }
-    if follow_up {
-        template!("default/follow-up")
-    } else if context.is_pull_request {
+    if context.is_pull_request {
         pr!("default", "")
     } else {
         template!("default/initial-issue")
@@ -296,7 +294,7 @@ pub fn build_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     prompt(request, context, context.follow_up)
 }
 
-/// Live follow-ups reuse the initial workflow and keep role-specific updates and routing.
+/// Live follow-ups use the same template selection as resumed conversations.
 pub(crate) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentContext) -> String {
     prompt(request, context, true)
 }
