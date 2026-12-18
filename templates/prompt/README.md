@@ -1,42 +1,64 @@
 # Prompt templates
 
-## Issue workflow
+[forge-bot selects one complete prompt](../../src/agent/prompt.rs) for each
+call. Use lowercase, hyphen-separated names with a `.txt` extension. The
+directory identifies the role, except for Navigator files at the top level.
+The filename identifies the scenario. Reuse the same file for optional
+settings.
 
-For Forgejo issues, `default/` uses `initial-issue-reviewed.txt` when a
-reviewer is configured and `initial-issue-unreviewed.txt` otherwise.
-The planner and orchestrator each use `initial-issue.txt` to start,
-`resume-issue.txt` to dispatch newly ready work and `accept-issue.txt`
-to verify the integrated result. On other forges, these three roles
-start issue conversations with `initial.txt`.
+## Issues
 
-## Reviewer PR suffixes
+| Role | Initial Forgejo issue | Initial issue on other forges | Follow-up on any forge |
+| --- | --- | --- | --- |
+| `default/` | `initial-issue-reviewed.txt` with a configured reviewer, otherwise `initial-issue-unreviewed.txt` | `initial.txt` | `follow-up.txt` |
+| `planner/` | `initial-issue.txt` | `initial.txt` | `follow-up.txt` |
+| `orchestrator/` | `initial-issue.txt` | `initial.txt` | `follow-up.txt` |
+| `reviewer/` | `initial-issue.txt` | `initial-issue.txt` | `follow-up-issue.txt` |
 
-The reviewer posts actionable findings in a new top-level PR comment.
-The filename suffix determines whom to mention in that comment.
+Forgejo dependency actions take precedence over ordinary follow-ups.
+Both `planner/` and `orchestrator/` use `resume-issue.txt` to dispatch newly
+ready work and `accept-issue.txt` to verify the integrated result.
 
-| Suffix | Who to mention |
+## Pull requests
+
+| Role | Initial | Initial anchored review comment | Follow-up |
+| --- | --- | --- | --- |
+| `default/` and `planner/` | `initial-pr.txt` | `inline-pr.txt` | `follow-up.txt` |
+| `orchestrator/` | `initial-pr.txt` | `inline-pr.txt` | `follow-up-pr.txt` |
+| `reviewer/` | `initial-pr-<route>.txt` | `inline-pr-<route>.txt` | `first-pr-follow-up-<route>.txt` or `follow-up-pr-<route>.txt` |
+
+Add an `inline-pr` counterpart only for an initial PR prompt that can receive
+an anchored comment. It differs from `initial-pr` only by the instruction to
+reply in the same review thread. Automatic events use the ordinary initial
+file when starting a conversation. Follow-ups never include thread guidance.
+
+### Reviewer PR routes
+
+Replace `<route>` in every reviewer PR filename with the route for actionable
+findings. The reviewer always posts findings in a new top-level PR comment,
+even for `inline-pr-direct.txt`.
+
+| Route | Who to mention |
 | --- | --- |
-| `-direct` | Mention no one. |
-| `-agent` | Mention only the known agent and ask for fixes and a fresh review request. |
-| `-lookup` | Look up the author. If confirmed as an agent, mention only that agent for fixes and re-review. Otherwise, mention no one. |
+| `direct` | Mention no one. |
+| `agent` | Mention only the known agent and ask for fixes and a fresh review request. |
+| `lookup` | Look up the comment author or, for an automatic event, the PR submitter. If confirmed as an agent, mention only that agent for fixes and re-review. Otherwise, mention no one. |
 
-The same suffixes apply to `initial-pr`, `inline-pr`, `first-pr-follow-up`,
-and `follow-up-pr`. For example, `inline-pr-direct.txt` handles an inline
-request, but the reviewer still posts findings in a new top-level comment
-without mentions.
-
-## Reviewer PR follow-ups
-
-Use `first-pr-follow-up` when a follow-up introduces the first PR review
-in an existing conversation. For example, the reviewer may have already
-assessed a linked issue. This template includes the full PR review
-instructions. Later reviews in the same conversation use `follow-up-pr`
+Use `first-pr-follow-up-<route>.txt` when the first PR review arrives in an
+existing conversation, for example after an issue assessment. It includes
+the full review instructions. Later reviews use `follow-up-pr-<route>.txt`
 and omit those instructions.
 
-For example, `first-pr-follow-up-lookup.txt` gives the reviewer the full
-review instructions and asks them to look up a missing login. For a comment,
-look up the comment author's login. For an automatic event, look up the PR
-submitter's login.
+## Navigator
 
-See [the template selection logic](../../src/agent/prompt.rs) for how
-forge-bot chooses the template and suffix.
+Navigator files use the `navigator-` prefix in this directory. The number
+in `navigator-step-<n>.txt` identifies the step within each research round.
+
+| File | When to use it |
+| --- | --- |
+| `navigator-step-1.txt` | Compare project status with the goal. |
+| `navigator-step-2.txt` | Research public user feedback on comparable products. |
+| `navigator-step-3.txt` | Research expert or academic work. |
+| `navigator-step-4.txt` | Test as a user and decide whether the evidence suffices. |
+| `navigator-blocked.txt` | Check the work handoff for blockers without dispatching again. |
+| `navigator-resume.txt` | Resume acceptance of the integrated result. |
