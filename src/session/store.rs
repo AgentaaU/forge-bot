@@ -29,6 +29,9 @@ pub struct RunRecord {
     /// Additional inputs merged into this run, in delivery order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follow_up_prompts: Vec<String>,
+    /// Job that supplied the PR workflow in this run, including a live follow-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_review_job: Option<Uuid>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     pub success: Option<bool>,
@@ -345,7 +348,12 @@ impl SessionStore {
             old.runs
                 .iter()
                 .filter(|run| ids.insert(run.job_id))
-                .cloned(),
+                // Import history, but the PR's separate agent conversation
+                // cannot supply review instructions to the issue thread.
+                .map(|run| RunRecord {
+                    pr_review_job: None,
+                    ..run.clone()
+                }),
         );
         merged
             .runs
@@ -616,6 +624,7 @@ impl SessionStore {
             message: Some(job.mention.message.clone()),
             prompt: None,
             follow_up_prompts: Vec::new(),
+            pr_review_job: None,
             started_at: now,
             finished_at: None,
             success: None,
@@ -634,6 +643,17 @@ impl SessionStore {
         Ok(session.clone())
     }
 
+    /// A linked issue may have used the initial prompt for assessment alone.
+    /// As with the initial prompt, replay the guidance for the same job.
+    pub(super) fn is_first_pr_review(&self, key: &str, job_id: Uuid) -> bool {
+        self.sessions
+            .lock()
+            .expect("session mutex poisoned")
+            .get(key)
+            .and_then(|session| session.runs.iter().find_map(|run| run.pr_review_job))
+            .is_none_or(|first| first == job_id)
+    }
+
     /// Snapshot the adapter and its rendered input together, including on fallback.
     pub fn set_running_agent(
         &self,
@@ -641,6 +661,7 @@ impl SessionStore {
         job_id: Uuid,
         agent: &str,
         prompt: String,
+        first_pr_review: bool,
     ) -> Result<()> {
         let mut sessions = self.sessions.lock().expect("session mutex poisoned");
         let Some(session) = sessions.get_mut(key) else {
@@ -655,6 +676,9 @@ impl SessionStore {
             return Ok(());
         };
         run.prompt = Some(prompt);
+        if first_pr_review {
+            run.pr_review_job = Some(job_id);
+        }
         run.agent = agent.to_owned();
         session.agent = agent.to_owned();
         session.updated_at = Utc::now();
@@ -662,7 +686,13 @@ impl SessionStore {
     }
 
     /// The run may have finished while the adapter acknowledged the follow-up.
-    pub(super) fn record_follow_up(&self, key: &str, job_id: Uuid, prompt: String) -> Result<()> {
+    pub(super) fn record_follow_up(
+        &self,
+        key: &str,
+        job_id: Uuid,
+        prompt: String,
+        pr_review_job: Option<Uuid>,
+    ) -> Result<()> {
         let mut sessions = self.sessions.lock().expect("session mutex poisoned");
         let Some(session) = sessions.get_mut(key) else {
             return Ok(());
@@ -674,6 +704,9 @@ impl SessionStore {
             .find(|run| run.job_id == job_id)
         {
             run.follow_up_prompts.push(prompt);
+            if let Some(id) = pr_review_job {
+                run.pr_review_job = Some(id);
+            }
             self.persist_locked(session)?;
         }
         Ok(())
@@ -1721,7 +1754,25 @@ mod tests {
         pr.message.number = Some(4);
         pr.message.location = Url::parse("http://forge.local/a/b/pulls/4#issuecomment-9").unwrap();
         store.begin(&issue).unwrap();
+        let issue_review = Uuid::new_v4();
+        store
+            .record_follow_up(
+                &issue.session_key(),
+                issue.id,
+                "linked review".into(),
+                Some(issue_review),
+            )
+            .unwrap();
         store.begin(&pr).unwrap();
+        store
+            .set_running_agent(
+                &pr.session_key(),
+                pr.id,
+                "codex",
+                "unlinked review".into(),
+                true,
+            )
+            .unwrap();
         // Reopening closes both old runs, as on upgrade from separate keys.
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
@@ -1742,7 +1793,12 @@ mod tests {
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
         assert_eq!(store.list().len(), 1);
-        assert_eq!(store.get(&issue.session_key()).unwrap().runs.len(), 2);
+        let runs = store.get(&issue.session_key()).unwrap().runs;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].pr_review_job, Some(issue_review));
+        assert_eq!(runs[1].pr_review_job, None);
+        assert_eq!(runs[1].prompt, old.runs[0].prompt);
+        assert!(!store.is_first_pr_review(&issue.session_key(), pr.id));
         assert_eq!(
             store.pending_jobs().unwrap()[0].message.location,
             pr.message.location
@@ -1768,6 +1824,31 @@ mod tests {
     }
 
     #[test]
+    fn first_live_pr_review_keeps_its_own_job_id_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let issue = job();
+        let key = issue.session_key();
+        let review = Uuid::new_v4();
+        let store = SessionStore::open(dir.path()).unwrap();
+        store.begin(&issue).unwrap();
+        store
+            .set_running_agent(&key, issue.id, "codex", "Assess the PR diff".into(), false)
+            .unwrap();
+        assert!(store.is_first_pr_review(&key, review));
+        store
+            .record_follow_up(&key, issue.id, "first review".into(), Some(review))
+            .unwrap();
+        store
+            .record_follow_up(&key, issue.id, "more feedback".into(), None)
+            .unwrap();
+        drop(store);
+
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert!(store.is_first_pr_review(&key, review));
+        assert!(!store.is_first_pr_review(&key, Uuid::new_v4()));
+    }
+
+    #[test]
     fn first_dispatched_job_keeps_the_initial_prompt_on_replay() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
@@ -1782,7 +1863,7 @@ mod tests {
         let key = first.session_key();
         assert!(!store.begin(&first).unwrap().is_follow_up(first.id));
         store
-            .set_running_agent(&key, first.id, "codex", "initial".into())
+            .set_running_agent(&key, first.id, "codex", "initial".into(), false)
             .unwrap();
         drop(store);
 
@@ -1791,7 +1872,7 @@ mod tests {
         let next = worker_job();
         assert!(store.begin(&next).unwrap().is_follow_up(next.id));
         store
-            .set_running_agent(&key, next.id, "codex", "follow-up".into())
+            .set_running_agent(&key, next.id, "codex", "follow-up".into(), false)
             .unwrap();
         assert!(store.begin(&next).unwrap().is_follow_up(next.id));
 
@@ -1848,6 +1929,7 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("prompt");
         let legacy = serde_json::from_value::<RunRecord>(legacy).unwrap();
         assert_eq!(legacy.prompt, None);
+        assert_eq!(legacy.pr_review_job, None);
         assert!(legacy.follow_up_prompts.is_empty());
         assert_eq!(legacy.effort, None);
         assert_eq!(legacy.context_usage, None);

@@ -113,6 +113,13 @@ pub struct NavigatorContext {
     pub decisions: String,
 }
 
+/// Action selected from the freshly verified parent dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyAction {
+    Dispatch,
+    Accept,
+}
+
 /// Additional, non-authoritative context handed to an adapter. It is kept
 /// separate from [`AgentRequest`] because the request is the stable contract,
 /// while this is convenience metadata.
@@ -120,8 +127,7 @@ pub struct NavigatorContext {
 pub struct AgentContext {
     /// A different job already dispatched the first prompt in this user's session.
     pub follow_up: bool,
-    /// Resume acceptance on the original parent after dependency changes.
-    pub dependency_update: bool,
+    pub dependency_action: Option<DependencyAction>,
     pub workspace: PathBuf,
     pub forge: Option<ForgeKind>,
     pub repository: String,
@@ -133,6 +139,8 @@ pub struct AgentContext {
     pub reviewer: Option<String>,
     /// Whether this run belongs to an account with the reviewer role.
     pub is_reviewer: bool,
+    /// This request introduces PR review into the reviewer's conversation.
+    pub first_pr_review: bool,
     /// Effective default login, present only for a planner run.
     pub planner_target: Option<String>,
     /// Effective default login for dispatching orchestrated tasks.
@@ -512,7 +520,7 @@ mod tests {
         };
         let ctx = AgentContext {
             follow_up: false,
-            dependency_update: false,
+            dependency_action: None,
             explicit_model: false,
             explicit_effort: false,
             ascension: 0,
@@ -523,6 +531,7 @@ mod tests {
             automatic_event: false,
             reviewer: None,
             is_reviewer: false,
+            first_pr_review: false,
             planner_target: None,
             orchestrator_target: None,
             navigator: None,

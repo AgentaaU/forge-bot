@@ -1,0 +1,4 @@
+Resume acceptance on {{ location }}.
+{{ message }}
+
+Recheck the original request, current dependencies and required merges. Verify the integrated result against the plan. Post checks without mentions and close this parent only after acceptance. Report gaps or failed closure here and leave the issue open.

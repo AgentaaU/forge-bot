@@ -4,7 +4,7 @@ use crate::config::UserRole;
 use crate::forge::{ReplyTarget, ReviewCommentTarget};
 use crate::location::ForgeKind;
 
-use super::{AgentContext, AgentRequest};
+use super::{AgentContext, AgentRequest, DependencyAction};
 
 macro_rules! template {
     ($path:expr) => {
@@ -40,51 +40,59 @@ fn forge_cli(forge: Option<ForgeKind>) -> Option<&'static str> {
 
 // Choose one complete file. The macros expand only file paths at compile time.
 fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
-    if context.navigator.is_some() {
-        return template!("navigator");
-    }
-    if context.dependency_update && context.planner_target.is_some() {
-        return template!("issue-workflow/resume-planner");
-    }
-    if context.dependency_update && context.orchestrator_target.is_none() {
-        return template!("navigator-resume");
-    }
-    macro_rules! direct {
-        ($role:literal, $suffix:literal) => {
-            if follow_up {
-                template!(concat!($role, "/follow-up", $suffix))
-            } else {
-                template!(concat!($role, "/initial", $suffix))
-            }
+    if let Some(nav) = &context.navigator {
+        return match nav.step {
+            1 => template!("navigator-step-1"),
+            2 => template!("navigator-step-2"),
+            3 => template!("navigator-step-3"),
+            4 => template!("navigator-step-4"),
+            _ => unreachable!("invalid Navigator step"),
         };
     }
-    macro_rules! pr_capable {
-        ($role:literal, $suffix:literal) => {
-            if !follow_up && inline_target(context).is_some() {
-                template!(concat!($role, "/inline", $suffix))
-            } else {
-                direct!($role, $suffix)
-            }
+    if let Some(action) = context.dependency_action {
+        use DependencyAction::{Accept, Dispatch};
+        return match (
+            action,
+            &context.planner_target,
+            &context.orchestrator_target,
+        ) {
+            (Dispatch, Some(_), _) => template!("issue-workflow/resume-planner"),
+            (Accept, Some(_), _) => template!("issue-workflow/accept-planner"),
+            (Dispatch, _, Some(_)) => template!("issue-workflow/resume-orchestrator"),
+            (Accept, _, Some(_)) => template!("issue-workflow/accept-orchestrator"),
+            // Navigator's work handoff belongs to the research sequence.
+            (Dispatch, None, None) => template!("navigator-blocked"),
+            (Accept, None, None) => template!("navigator-resume"),
         };
     }
-    if context.uses_issue_workflow() {
-        if context.orchestrator_target.is_some() {
-            return pr_capable!("issue-workflow", "-orchestrator");
-        }
-        if context.planner_target.is_some() {
-            return pr_capable!("issue-workflow", "-planner");
-        }
-        if !context.is_reviewer {
-            return pr_capable!("issue-workflow", "-worker");
-        }
-    }
-    if context.orchestrator_target.is_some() {
-        return pr_capable!("orchestrator", "");
-    }
-    if context.planner_target.is_some() {
-        return pr_capable!("planner", "");
+    macro_rules! pr {
+        ($role:literal, $suffix:literal) => {
+            if inline_target(context).is_some() {
+                template!(concat!($role, "/inline-pr", $suffix))
+            } else {
+                template!(concat!($role, "/initial-pr", $suffix))
+            }
+        };
     }
     if context.is_reviewer {
+        if context.is_issue() {
+            return if follow_up {
+                template!("reviewer/follow-up-issue")
+            } else {
+                template!("reviewer/initial-issue")
+            };
+        }
+        macro_rules! review {
+            ($route:literal) => {
+                if !follow_up {
+                    pr!("reviewer", $route)
+                } else if context.first_pr_review {
+                    template!(concat!("reviewer/first-pr-follow-up", $route))
+                } else {
+                    template!(concat!("reviewer/follow-up-pr", $route))
+                }
+            };
+        }
         let author = review_author(context);
         let direct_reply = (context.uses_issue_workflow()
             && context.requester_role.is_none()
@@ -92,16 +100,43 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             && author.is_some())
             || context.requester_role == Some(UserRole::Navigator)
             || author.is_some_and(|login| is_human(context, login));
-        return match (context.is_issue(), direct_reply, author) {
-            (true, true, _) => direct!("reviewer", "-issue-direct"),
-            (false, true, _) => pr_capable!("reviewer", "-pr-direct"),
-            (true, _, Some(_)) => direct!("reviewer", "-issue-agent"),
-            (false, _, Some(_)) => pr_capable!("reviewer", "-pr-agent"),
-            (true, _, None) => direct!("reviewer", "-issue-lookup"),
-            (false, _, None) => pr_capable!("reviewer", "-pr-lookup"),
+        return match (direct_reply, author) {
+            (true, _) => review!("-direct"),
+            (_, Some(_)) => review!("-agent"),
+            (_, None) => review!("-lookup"),
         };
     }
-    pr_capable!("default", "")
+    if context.orchestrator_target.is_some() {
+        return match (follow_up, context.is_pull_request) {
+            (true, true) => template!("orchestrator/follow-up-pr"),
+            (true, false) => template!("orchestrator/follow-up"),
+            (false, true) => pr!("orchestrator", ""),
+            _ if context.uses_issue_workflow() => template!("issue-workflow/initial-orchestrator"),
+            _ => template!("orchestrator/initial"),
+        };
+    }
+    if context.planner_target.is_some() {
+        return if follow_up {
+            template!("planner/follow-up")
+        } else if context.is_pull_request {
+            pr!("planner", "")
+        } else if context.uses_issue_workflow() {
+            template!("issue-workflow/initial-planner")
+        } else {
+            template!("planner/initial")
+        };
+    }
+    if follow_up {
+        template!("default/follow-up")
+    } else if context.is_pull_request {
+        pr!("default", "")
+    } else if !context.uses_issue_workflow() {
+        template!("default/initial")
+    } else if context.reviewer.is_some() {
+        template!("issue-workflow/initial-worker")
+    } else {
+        template!("issue-workflow/initial-worker-unreviewed")
+    }
 }
 
 /// Render initial and follow-up prompts with synthetic inputs only, even on a live server.
@@ -184,10 +219,11 @@ fn context_lines(template: &str, context: &AgentContext) -> String {
         ("{{ title }}", context.title.is_some()),
         ("{{ human }}", !context.humans.is_empty()),
         ("{{ reviewer }}", reviewer),
-        ("{{ no_review }}", !reviewer),
-        ("{{ ascension }}", !reviewer && context.ascension != 0),
-        ("{{ reviewed_issue }}", issue && workflow && reviewer),
-        ("{{ pr_issue }}", issue && !(workflow && reviewer)),
+        (
+            "{{ ascension }}",
+            !reviewer && context.ascension != 0 && context.linked_issue.is_none(),
+        ),
+        ("{{ issue_number }}", issue),
         ("{{ forge_name }}", workflow),
     ];
     template
@@ -234,15 +270,10 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
             .into(),
         "forge_cli" => forge_cli(context.forge).expect("CLI instruction").into(),
         "working_directory" => working_directory.display().to_string(),
-        "pr_issue" => format!(
-            "Closes #{}",
-            context.issue_number.expect("implementation issue")
-        ),
-        "reviewed_issue" => format!(
-            "Implementation issue: #{}",
-            context.issue_number.expect("implementation issue")
-        ),
-        "no_review" => "Without a reviewer".into(),
+        "issue_number" => context
+            .issue_number
+            .expect("implementation issue")
+            .to_string(),
         "reviewer" => context.reviewer.clone().expect("reviewer instruction"),
         "ascension" => format!("{:+}", context.ascension),
         "option" if context.ascension != 0 => format!(" --ascension={:+}", context.ascension),
@@ -314,23 +345,17 @@ mod tests {
     fn inline_templates_add_only_the_thread_instruction() {
         let instruction = "For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.\n";
         for (ordinary, inline) in [
-            (template!("default/initial"), template!("default/inline")),
-            (template!("planner/initial"), template!("planner/inline")),
             (
-                template!("orchestrator/initial"),
-                template!("orchestrator/inline"),
+                template!("default/initial-pr"),
+                template!("default/inline-pr"),
             ),
             (
-                template!("issue-workflow/initial-worker"),
-                template!("issue-workflow/inline-worker"),
+                template!("planner/initial-pr"),
+                template!("planner/inline-pr"),
             ),
             (
-                template!("issue-workflow/initial-planner"),
-                template!("issue-workflow/inline-planner"),
-            ),
-            (
-                template!("issue-workflow/initial-orchestrator"),
-                template!("issue-workflow/inline-orchestrator"),
+                template!("orchestrator/initial-pr"),
+                template!("orchestrator/inline-pr"),
             ),
             (
                 template!("reviewer/initial-pr-direct"),
@@ -502,7 +527,10 @@ mod tests {
                         text.contains("On PR submission"),
                         !is_reviewer && !follow_up && reviewer.is_some()
                     );
-                    assert_eq!(text.contains("Post actionable findings"), is_reviewer);
+                    assert_eq!(
+                        text.contains("Post actionable findings"),
+                        is_reviewer && is_pr
+                    );
                     assert_eq!(text.contains("Follow-up at"), follow_up);
                 }
             }
@@ -619,8 +647,59 @@ mod tests {
                         "{text}"
                     );
                     assert!(text.contains("PR description"));
+                    assert_eq!(
+                        text.contains("request review of the current head"),
+                        reviewed
+                    );
+                    assert_eq!(
+                        text.contains("Verify any required PR actually merged"),
+                        forge == ForgeKind::Forgejo && !reviewed
+                    );
+                    assert_eq!(text.contains("Leave reviewed work open"), reviewer_closes);
+                    assert!(!text.contains("Without a reviewer"));
                     context.is_pull_request = true;
                     assert!(!build_prompt(&request, &context).contains("#467"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr_work_and_coordination_stay_on_the_pr() {
+        let (request, mut context) = sample();
+        context.issue_number = Some(17);
+        context.ascension = -1;
+        for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
+            context.forge = Some(forge);
+            for role in [UserRole::Default, UserRole::Planner, UserRole::Orchestrator] {
+                context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
+                context.orchestrator_target =
+                    (role == UserRole::Orchestrator).then(|| "worker".into());
+                for reviewed in [true, false] {
+                    context.reviewer = reviewed.then(|| "review-bot".into());
+                    let initial = build_prompt(&request, &context);
+                    assert!(initial.contains("this PR"));
+                    assert_eq!(
+                        initial.contains("@worker --ascension=-1"),
+                        role != UserRole::Default
+                    );
+                    let review = role == UserRole::Default && reviewed;
+                    assert_eq!(initial.contains("@review-bot --ascension=-1"), review);
+                    assert_eq!(initial.contains("request review"), review);
+                    for text in [initial, build_follow_up_prompt(&request, &context)] {
+                        for excluded in [
+                            "assign",
+                            "close",
+                            "parent",
+                            "Closes #",
+                            "Implementation issue:",
+                            "issue or PR",
+                            "open or update a PR",
+                            "PR submission",
+                        ] {
+                            assert!(!text.contains(excluded), "{text}");
+                        }
+                    }
                 }
             }
         }
@@ -671,9 +750,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dependency_resumes_only_request_the_refreshed_action() {
         let (request, mut context) = sample();
-        context.dependency_update = true;
-        assert!(build_prompt(&request, &context).contains("integrated result"));
+        context.is_pull_request = false;
+        context.ascension = 2;
+        for role in [
+            UserRole::Planner,
+            UserRole::Orchestrator,
+            UserRole::Navigator,
+        ] {
+            context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
+            context.orchestrator_target = (role == UserRole::Orchestrator).then(|| "worker".into());
+            for follow_up in [false, true] {
+                context.dependency_action = Some(DependencyAction::Accept);
+                let accept = prompt(&request, &context, follow_up);
+                assert!(accept.contains("integrated result"));
+                assert!(accept.contains("close this parent only after acceptance"));
+                for excluded in ["dispatch", "@worker", "assign", "Return only JSON"] {
+                    assert!(!accept.contains(excluded), "{accept}");
+                }
+                context.dependency_action = Some(DependencyAction::Dispatch);
+                let dispatch = prompt(&request, &context, follow_up);
+                for excluded in ["integrated result", "close this parent", "Return only JSON"] {
+                    assert!(!dispatch.contains(excluded), "{dispatch}");
+                }
+                if role == UserRole::Navigator {
+                    assert!(dispatch.contains("leave the parent open"));
+                    assert!(!dispatch.contains("@worker"));
+                } else {
+                    assert!(dispatch.contains("Check existing dispatch comments"));
+                    assert!(dispatch.contains("mentioning only @worker --ascension=+2"));
+                    assert!(dispatch.contains("End the turn after dispatch"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -687,24 +800,33 @@ mod tests {
             step: 4,
             decisions: "{message}".into(),
         });
-        let prompt = build_prompt(&request, &context);
-        assert_eq!(prompt, build_follow_up_prompt(&request, &context));
-        assert!(prompt.contains(
-            "Requested work:\n  {decisions}  \n\nLatest decisions: {message}\nRound 3, step 4 of 4."
-        ));
-        assert!(prompt.contains("Only on step 4 add \"decision\""));
-    }
-
-    #[test]
-    fn navigator_assigns_user_testing_to_agents_including_in_handoffs() {
-        let (initial, follow_up) = role_prompts(UserRole::Navigator);
-        for prompt in [initial, follow_up] {
-            assert!(prompt.contains("4. Call a fresh agent to act as a user"));
-            assert!(prompt.contains("act as the user yourself"));
-            assert!(prompt.contains("simulated user feedback"));
-            assert!(prompt.contains("Use agents for further testing"));
-            assert!(prompt.contains("unless the requester explicitly requires humans"));
+        let tasks = [
+            "Compare project status",
+            "Research public user feedback",
+            "Research relevant expert",
+            "Call a fresh agent to act as a user",
+        ];
+        for step in 1..=4 {
+            context.navigator.as_mut().unwrap().step = step;
+            let text = build_prompt(&request, &context);
+            assert_eq!(text, build_follow_up_prompt(&request, &context));
+            assert!(text.contains(&format!(
+                "Requested work:\n  {{decisions}}  \n\nLatest decisions: {{message}}\nRound 3, step {step} of 4."
+            )));
+            for (index, task) in tasks.iter().enumerate() {
+                assert_eq!(text.contains(task), index + 1 == usize::from(step));
+            }
+            for field in ["findings", "evidence", "limitations", "next_action"] {
+                assert!(text.contains(&format!("\"{field}\"")));
+            }
+            for field in ["\"decision\"", "\"scope\"", "simulated user feedback"] {
+                assert_eq!(text.contains(field), step == 4);
+            }
         }
+        let testing = build_prompt(&request, &context);
+        assert!(testing.contains("act as the user yourself"));
+        assert!(testing.contains("Use agents for further testing"));
+        assert!(testing.contains("unless the requester explicitly requires humans"));
     }
 
     #[test]
@@ -715,6 +837,11 @@ mod tests {
         assert!(build_prompt(&request, &context).contains("@worker --ascension=-2"));
         context.orchestrator_target = None;
         assert!(build_prompt(&request, &context).contains("put --ascension=-2 immediately after"));
+        context.linked_issue = Some(crate::forge::IssueRef {
+            repository: None,
+            number: 3,
+        });
+        assert!(!build_prompt(&request, &context).contains("--ascension"));
         context.reviewer = Some("reviewer".into());
         assert!(build_prompt(&request, &context).contains("@reviewer --ascension=-2"));
     }
@@ -773,27 +900,51 @@ mod tests {
     }
 
     #[test]
-    fn issue_review_requires_a_pull_request_for_the_pr_workflow() {
-        let request = AgentRequest {
-            location: "https://forge.example/o/r/issues/4#issuecomment-9"
-                .parse()
-                .unwrap(),
-            message: "Review the proposed plan".into(),
-        };
-        let mut context = AgentContext {
-            is_reviewer: true,
-            is_pull_request: false,
-            requester: "alice".into(),
-            ..Default::default()
-        };
-
-        context.forge = Some(ForgeKind::Forgejo);
-        for follow_up in [false, true] {
-            let text = prompt(&request, &context, follow_up);
-            assert!(text.contains("Review the proposed plan"));
-            assert!(text.contains("If no PR is identified"));
-            assert!(text.contains("skip all PR steps"));
-            assert!(text.contains("post your assessment on the original issue"));
+    fn issue_review_ignores_pr_links_and_findings_recipients() {
+        let (mut request, mut context) = sample();
+        // Even a PR URL, anchor and apparent template fields are just input.
+        request.message =
+            "Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}".into();
+        context.is_reviewer = true;
+        context.is_pull_request = false;
+        context.humans = vec!["human".into()];
+        for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
+            context.forge = Some(forge);
+            for (caller, role) in [
+                ("bot", Some(UserRole::Default)),
+                ("human", None),
+                ("", None),
+            ] {
+                context.requester = caller.into();
+                context.requester_role = role;
+                for automatic in [true, false] {
+                    context.automatic_event = automatic;
+                    context.follow_up = false;
+                    let initial = build_prompt(&request, &context);
+                    let live = build_follow_up_prompt(&request, &context);
+                    context.follow_up = true;
+                    assert_eq!(live, build_prompt(&request, &context));
+                    for text in [initial, live] {
+                        assert!(text.contains(&request.message));
+                        assert!(text.contains("assessment on the original issue without mentions"));
+                        for excluded in [
+                            "PR",
+                            "Look up",
+                            "diff",
+                            "rebase",
+                            "squash",
+                            "approv",
+                            "merge",
+                            "fixes",
+                            "findings",
+                            "review thread",
+                            "@bot",
+                        ] {
+                            assert!(!text.contains(excluded), "{text}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -802,7 +953,7 @@ mod tests {
         let (request, mut context) = sample();
         context.reviewer = Some("review-bot".into());
         let prompt = build_prompt(&request, &context);
-        assert!(prompt.contains("On PR submission and every update"));
+        assert!(prompt.contains("On every PR update"));
         assert!(prompt.contains("mentioning only @review-bot"));
         assert!(prompt.contains("new top-level PR conversation comment"));
         assert!(prompt.contains("top-level PR conversation comments for agent handoffs"));
@@ -875,39 +1026,84 @@ mod tests {
         let (request, mut context) = sample();
         context.forge = Some(ForgeKind::Forgejo);
         context.is_reviewer = true;
-        for is_pr in [true, false] {
-            context.is_pull_request = is_pr;
-            for (caller, role) in [
-                ("human", None),
-                ("bot", Some(UserRole::Default)),
-                ("", None),
+        for (caller, role, routing) in [
+            ("human", None, "without mentions."),
+            ("bot", Some(UserRole::Default), "Mention only @bot"),
+            ("", None, "Look up the invoking comment author's login"),
+        ] {
+            context.requester = caller.into();
+            context.requester_role = role;
+            context.follow_up = false;
+            let initial = build_prompt(&request, &context);
+            let live = build_follow_up_prompt(&request, &context);
+            context.follow_up = true;
+            assert_eq!(live, build_prompt(&request, &context));
+            for text in [&initial, &live] {
+                let findings = text
+                    .lines()
+                    .find(|line| line.starts_with("Post actionable findings"))
+                    .unwrap();
+                assert!(findings.contains(routing), "{text}");
+                assert!(!text.contains("assessment on the original issue"));
+                assert!(!text.contains("If no PR"));
+                assert!(!text.contains("auto-merge"));
+            }
+            assert!(
+                live.lines()
+                    .last()
+                    .unwrap()
+                    .starts_with("Post actionable findings")
+            );
+            for instruction in [
+                "squash to one commit",
+                "Recheck the final diff and tests",
+                "formally approve the final head",
+                "formal Forgejo review on the exact tested head",
+                "same review thread",
             ] {
-                context.requester = caller.into();
-                context.requester_role = role;
-                for resumed in [false, true] {
-                    let text = prompt(&request, &context, resumed);
-                    assert_eq!(text.contains("squash to one commit"), !resumed);
-                    assert_eq!(text.contains("Recheck the final diff and tests"), !resumed);
-                    assert_eq!(text.contains("formally approve the final head"), !resumed);
-                    assert_eq!(
-                        text.contains("formal Forgejo review on the exact tested head"),
-                        !resumed
-                    );
-                    assert_eq!(text.contains("If no PR is identified"), !is_pr);
-                    let routing = match caller {
-                        "human" => "without mentions.",
-                        "bot" => "Mention only @bot",
-                        _ => "Look up the invoking comment author's login",
-                    };
-                    let findings = text
-                        .lines()
-                        .find(|line| line.starts_with("Post actionable findings"))
-                        .expect("findings instructions");
-                    assert!(findings.contains(routing), "{text}");
-                    if resumed {
-                        assert_eq!(text.lines().last(), Some(findings));
-                    }
-                    assert!(!text.contains("auto-merge"));
+                assert!(initial.contains(instruction));
+                assert!(!live.contains(instruction));
+            }
+        }
+    }
+
+    #[test]
+    fn first_pr_follow_up_keeps_the_findings_route_without_initial_or_inline_headers() {
+        let (request, mut context) = sample();
+        context.is_reviewer = true;
+        context.follow_up = true;
+        context.humans.push("human".into());
+        for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
+            context.forge = Some(forge);
+            for (automatic, login) in [
+                (false, "human"),
+                (false, "bot"),
+                (false, ""),
+                (true, "bot"),
+                (true, ""),
+            ] {
+                context.automatic_event = automatic;
+                context.requester = login.into();
+                context.pull_request_author = Some(login.into());
+                context.first_pr_review = false;
+                let short = build_prompt(&request, &context);
+                context.first_pr_review = true;
+                let first = build_prompt(&request, &context);
+                assert_eq!(first, build_follow_up_prompt(&request, &context));
+                assert!(first.contains(short.lines().last().unwrap()));
+                assert!(first.starts_with("A follow-up"));
+                assert!(first.contains("formally approve the final head"));
+                assert_eq!(
+                    first.contains("after that head merges"),
+                    forge == ForgeKind::Forgejo
+                );
+                for excluded in [
+                    "same review thread",
+                    "Your working directory",
+                    "assessment on the original issue",
+                    "requires a human",
+                ] {
+                    assert!(!first.contains(excluded), "{first}");
                 }
             }
         }
@@ -952,9 +1148,10 @@ mod tests {
                 context.requester_role = None;
                 let expected = prompt(&request, &context, follow_up);
                 assert_eq!(expected.contains("mentioning only @admin"), !follow_up);
-                if !follow_up && forge == ForgeKind::Forgejo {
-                    assert!(expected.contains("Post results or blockers once without mentions"));
-                }
+                assert_eq!(
+                    expected.contains("Post results or blockers once without mentions"),
+                    !follow_up && forge == ForgeKind::Forgejo
+                );
                 for (caller, role) in [
                     ("human", None),
                     ("unknown", None),
@@ -1061,9 +1258,7 @@ mod tests {
                 context.orchestrator_target = Some("worker".into());
                 assert_eq!(
                     build_follow_up_prompt(&request, &context),
-                    format!(
-                        "{worker}\nUpdate the existing parent checklist and resolve blockers.\n"
-                    )
+                    format!("{worker}\nUpdate the existing PR checklist and resolve blockers.\n")
                 );
                 context.orchestrator_target = None;
             }
@@ -1117,7 +1312,7 @@ mod tests {
             "Repository: o/r\nTitle: A title\nYour working directory: /srv/worker/ws",
             "Use \"$TMPDIR\"",
             "Requested work:\nfix this",
-            "without mentions",
+            "Inspect this PR",
             "same review thread (review id 7, file `src/lib.rs`, line 42)",
             "top-level PR conversation comments for agent handoffs",
         ] {
@@ -1166,6 +1361,7 @@ mod tests {
         assert!(prompt.contains("Repository: o/r"));
         assert!(prompt.contains("fix this"));
         assert!(!prompt.contains("request a review from the caller"));
+        assert!(prompt.contains("push updates to this PR"));
         assert!(!prompt.contains("request review of the current head"));
         assert!(!prompt.contains('@'));
         assert!(!prompt.contains("same review thread"));

@@ -1,6 +1,0 @@
-A follow-up {{ event }} arrived. Apply it to the current task.
-Follow-up at {{ location }}:
-{{ message }}
-
-If no PR is identified, post your assessment on the original issue without mentions and skip all PR steps.
-Post actionable findings on a PR in a new top-level comment without mentions.

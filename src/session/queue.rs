@@ -1633,7 +1633,7 @@ impl Inner {
             job.user_id.as_deref(),
             None,
         );
-        if context.dependency_update
+        if context.dependency_action.is_some()
             || context.repository != job.message.repository
             || context.workspace != workspace
         {
@@ -1665,6 +1665,17 @@ impl Inner {
             location: job.message.location.clone(),
             message: job.mention.message_or_default().to_owned(),
         };
+        // A linked PR and its issue share a session but have different reply routes.
+        // Keep the conversation key intact and never reuse another PR's author.
+        if !job.message.is_pull_request || context.issue_number != job.message.number {
+            context.pull_request_author = None;
+        }
+        context.is_pull_request = job.message.is_pull_request;
+        context.first_pr_review = context.is_reviewer
+            && context.is_pull_request
+            && self.sessions.is_first_pr_review(&key, job.id);
+        context.issue_number = job.message.number;
+        context.linked_issue.clone_from(&job.message.linked_issue);
         context.automatic_event = is_auto_trigger(&job.message);
         context.requester = job.message.author.clone();
         context.requester_role = self.requester_role(&job.message);
@@ -1674,6 +1685,7 @@ impl Inner {
                     &key,
                     job_id,
                     build_follow_up_prompt(&request, &context),
+                    context.first_pr_review.then_some(job.id),
                 ) {
                     tracing::warn!(%error, %job_id, "failed to persist follow-up prompt");
                 }
@@ -1751,9 +1763,9 @@ impl Inner {
             }
         };
 
-        if job.message.event == issues::UPDATE {
+        let dependency_action = if job.message.event == issues::UPDATE {
             let current = self.refresh_update(&mut job).await;
-            if !matches!(current, Ok(true)) {
+            let Ok(Some(action)) = current else {
                 if let Err(error) = current {
                     tracing::warn!(%error, job=%job.id, "cannot refresh dependency update");
                 }
@@ -1767,8 +1779,11 @@ impl Inner {
                     }
                 }
                 return;
-            }
-        }
+            };
+            Some(action)
+        } else {
+            None
+        };
         if job.is_assignment() && job.navigator.is_none() && user.role != UserRole::Reviewer {
             match self.assignment_ready(&job, &user.login).await {
                 Ok(true) => {}
@@ -1936,7 +1951,7 @@ impl Inner {
             };
         let mut context = AgentContext {
             follow_up,
-            dependency_update: job.message.event == issues::UPDATE,
+            dependency_action,
             explicit_model: false,
             explicit_effort: false,
             ascension: job.mention.ascension.unwrap_or_default(),
@@ -1964,7 +1979,10 @@ impl Inner {
                 .identities
                 .reviewer_for(&user.login)
                 .map(|reviewer| reviewer.login.clone()),
-            is_reviewer: user.role == crate::config::UserRole::Reviewer,
+            is_reviewer: user.role == UserRole::Reviewer,
+            first_pr_review: user.role == UserRole::Reviewer
+                && job.message.is_pull_request
+                && self.sessions.is_first_pr_review(&key, job.id),
             planner_target: (user.role == crate::config::UserRole::Planner)
                 .then(|| self.identities.default_user().login.clone()),
             navigator: job.navigator.as_deref().map(Navigation::context),
@@ -2106,6 +2124,7 @@ impl Inner {
                 job.id,
                 name,
                 build_prompt(&request, &context),
+                context.first_pr_review,
             ) {
                 tracing::warn!(%error, "failed to persist running agent");
             }
@@ -3946,6 +3965,7 @@ mod tests {
         runs: std::sync::atomic::AtomicUsize,
         release: tokio::sync::Notify,
         steers: std::sync::Mutex<Vec<String>>,
+        release_after: usize,
         recipients: std::sync::Mutex<Vec<(bool, String)>>,
         contexts: std::sync::Mutex<Vec<(String, String)>>,
         ready: std::sync::atomic::AtomicBool,
@@ -3958,6 +3978,7 @@ mod tests {
                 runs: std::sync::atomic::AtomicUsize::new(0),
                 release: tokio::sync::Notify::new(),
                 steers: std::sync::Mutex::new(Vec::new()),
+                release_after: 1,
                 recipients: std::sync::Mutex::new(Vec::new()),
                 contexts: std::sync::Mutex::new(Vec::new()),
                 ready: std::sync::atomic::AtomicBool::new(true),
@@ -4014,8 +4035,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((context.automatic_event, context.requester.clone()));
-            self.steers.lock().unwrap().push(request.message.clone());
-            self.release.notify_one();
+            let mut steers = self.steers.lock().unwrap();
+            steers.push(request.message.clone());
+            if steers.len() >= self.release_after {
+                self.release.notify_one();
+            }
             Ok(Some(if self.uncertain {
                 crate::agent::SteerReceipt::uncertain()
             } else {
@@ -8934,6 +8958,68 @@ echo finished
                         .contains(&format!("Follow-up at {}:\nTOKEN_B", second.location))
                 );
                 assert!(runs[0].follow_up_prompts.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_reviewer_follows_the_incoming_issue_or_linked_pr() {
+        for pr_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = explicit_config(dir.path());
+            config.policy.allow_all = true;
+            let config = Arc::new(config);
+            let steering = Arc::new(SteeringAgent {
+                release_after: 2,
+                ..SteeringAgent::new()
+            });
+            let mut registry = crate::agent::fixtures::registry(&config);
+            registry.insert_for_test("steering", steering.clone());
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let dispatcher = Dispatcher::new(
+                config.clone(),
+                Arc::new(registry),
+                sessions.clone(),
+                Arc::new(NoopForgeApi),
+                Policy::new(&config.policy),
+            )
+            .unwrap();
+            for is_pr in [pr_first, !pr_first, true] {
+                let mut msg = message_at("o/r", if is_pr { 4 } else { 3 });
+                msg.body = "@shylock-reviewer --agent=steering assess".into();
+                if is_pr {
+                    msg.author = "shylock-bot".into();
+                    msg.is_pull_request = true;
+                    msg.location = "http://forge.local/o/r/pulls/4".parse().unwrap();
+                    msg.linked_issue = Some(crate::forge::IssueRef {
+                        repository: None,
+                        number: 3,
+                    });
+                }
+                let (mention, agent) = dispatcher.route(&msg).unwrap().unwrap();
+                dispatcher.submit(msg, mention, &agent).await.unwrap();
+                wait_for_counter(&steering.runs, 1).await;
+            }
+            wait_for_drain(&sessions).await;
+            let sessions = sessions.list();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].runs.len(), 1);
+            let run = &sessions[0].runs[0];
+            assert_eq!(run.follow_up_prompts.len(), 2);
+            let live = &run.follow_up_prompts[0];
+            assert_eq!(live.contains("Mention only @shylock-bot"), !pr_first);
+            let later = &run.follow_up_prompts[1];
+            assert!(later.contains("Mention only @shylock-bot"));
+            assert_eq!(live.contains("assessment on the original issue"), pr_first);
+            for instruction in [
+                "Inspect the PR diff and run checks",
+                "squash to one commit",
+                "Recheck the final diff and tests",
+                "formal Forgejo review on the exact tested head",
+                "after that head merges",
+            ] {
+                assert_eq!(live.contains(instruction), !pr_first, "{live}");
+                assert!(!later.contains(instruction), "{later}");
             }
         }
     }

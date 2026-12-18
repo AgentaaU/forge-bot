@@ -1,6 +1,7 @@
 //! Reconstruct work from Forgejo. Events only select what to read again.
 //! A dependency snapshot is an ordinary deduplicated queue delivery.
 use super::*;
+use crate::agent::DependencyAction;
 use crate::forge::reference;
 use crate::forge_api::{Issue, Issues};
 use crate::location::ForgeKind;
@@ -345,8 +346,9 @@ fn actionable(
 }
 
 struct ParentUpdate {
+    action: DependencyAction,
     message: ForgeMessage,
-    instruction: String,
+    snapshot: String,
     key: String,
     owner: String,
 }
@@ -461,13 +463,13 @@ impl Inner {
         prerequisites.sort_unstable();
         ready.sort_unstable();
         pending.sort_unstable();
-        let action = if ready.is_empty() {
-            "accept"
+        let (action, label) = if ready.is_empty() {
+            (DependencyAction::Accept, "accept")
         } else {
-            "dispatch"
+            (DependencyAction::Dispatch, "dispatch")
         };
         let key = format!(
-            "dependencies:{}:{}:{}:{action}:{closed:?}:{prerequisites:?}:{ready:?}:{pending:?}",
+            "dependencies:{}:{}:{}:{label}:{closed:?}:{prerequisites:?}:{ready:?}:{pending:?}",
             message.repository.to_lowercase(),
             parent.number,
             owner.id
@@ -475,42 +477,46 @@ impl Inner {
         message.author = AUTO_TRIGGER_AUTHOR.into();
         message.title = parent.title;
         let done: Vec<_> = closed.iter().map(|(n, _)| *n).collect();
-        let instruction = format!(
-            "Recheck the original request and current issue links. Closed dependencies {done:?}. Ready and unassigned {ready:?}. Still pending {pending:?}. Keep pending or unverified work blocked. Check existing dispatch comments before assigning work. Do not dispatch twice."
-        );
-        message.body = format!("{} {instruction}", owner.trigger());
+        let snapshot = match action {
+            DependencyAction::Accept => format!("Closed dependencies {done:?}."),
+            DependencyAction::Dispatch => format!(
+                "Closed dependencies {done:?}. Ready and unassigned {ready:?}. Still pending {pending:?}."
+            ),
+        };
+        message.body = format!("{} {snapshot}", owner.trigger());
         Ok(Some(ParentUpdate {
+            action,
             message,
-            instruction,
+            snapshot,
             key,
             owner: owner.id.clone(),
         }))
     }
 
-    /// Regenerate the instruction after a queue hold or restart. Never
+    /// Regenerate the snapshot after a queue hold or restart. Never
     /// transfer a persisted job's credentials or model to another owner.
-    pub(super) async fn refresh_update(&self, job: &mut Job) -> Result<bool> {
+    pub(super) async fn refresh_update(&self, job: &mut Job) -> Result<Option<DependencyAction>> {
         let Some(message) = job
             .message
             .number
             .and_then(|n| self.issue_message(&job.message.repository, n))
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(update) = self.parent_update(message, None).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         if job.user_id.as_ref() != Some(&update.owner) {
-            return Ok(false);
+            return Ok(None);
         }
         job.message = update.message;
-        job.mention.message = update.instruction;
+        job.mention.message = update.snapshot;
         if job.auto_key.as_ref() != Some(&update.key) {
             // Serialize the replacement with admission. A poll may already
             // have queued this snapshot, in which case its job wins.
             let _accepted = self.accepted.lock().expect("delivery mutex poisoned");
             if self.auto.is_seen(&update.key) {
-                return Ok(false);
+                return Ok(None);
             }
             let old = job.auto_key.replace(update.key.clone());
             self.sessions.save_job(job)?;
@@ -519,7 +525,7 @@ impl Inner {
                 self.auto.forget(&key)?;
             }
         }
-        Ok(true)
+        Ok(Some(update.action))
     }
 
     fn issue_message(&self, repo: &str, number: u64) -> Option<ForgeMessage> {

@@ -1,5 +1,4 @@
 Resume the plan on {{ location }}.
 {{ message }}
 
-Check the plan and visible assignments. Assign each newly ready issue to {{ target }} and dispatch once there in a top-level comment linking the plan and mentioning only @{{ target }}{{ option }}. End the turn after dispatch.
-After all dependencies close, verify the integrated result against the plan. Post checks without mentions and close this parent only after acceptance. Report blockers and leave it open.
+Recheck the original request, current links, prerequisites and required merges. Keep pending or unverified work blocked. Check existing dispatch comments before assigning work. Assign each newly ready issue to {{ target }} and dispatch once there in a top-level comment linking the plan and mentioning only @{{ target }}{{ option }}. Report blockers without mentions. End the turn after dispatch.

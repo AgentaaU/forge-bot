@@ -614,14 +614,20 @@ async fn github_issue_reviews_and_coordination_keep_direct_forge_replies() {
         (
             77,
             "review-bot",
-            "Review this proposal. No PR exists.",
+            "Review this proposal about pulls/7 and {{ login }}.",
             "post your assessment on the original issue",
+        ),
+        (
+            80,
+            "review-bot",
+            "Reassess the proposal",
+            "Update your assessment on the original issue",
         ),
         (
             78,
             "plan-bot",
             "Plan the change",
-            "without mentions on this issue or PR",
+            "without mentions on this issue",
         ),
         (
             79,
@@ -638,11 +644,30 @@ async fn github_issue_reviews_and_coordination_keep_direct_forge_replies() {
             .sessions
             .get(&format!("user:{login}:github:shylock/forge-bot:issue:1"))
             .unwrap();
-        let prompt = session.runs[0].prompt.as_deref().unwrap();
+        let run = session.runs.last().unwrap();
+        let prompt = run.prompt.as_deref().unwrap();
         assert!(prompt.contains(destination), "{prompt}");
+        assert!(prompt.contains(task));
         assert_eq!(prompt.contains("release the worker"), login != "review-bot");
         assert!(!prompt.contains("forge-bot:parent:"));
         assert!(!prompt.contains("JSON"));
+        assert!(!prompt.contains("issue or PR"));
+        if login == "review-bot" {
+            assert_eq!(run.summary.as_deref(), Some(prompt.trim_end()));
+            assert!(prompt.contains("assessment on the original issue without mentions"));
+            for excluded in [
+                "PR",
+                "Look up",
+                "rebase",
+                "approve",
+                "fixes",
+                "diff",
+                "merge",
+                "actionable findings",
+            ] {
+                assert!(!prompt.contains(excluded), "{prompt}");
+            }
+        }
     }
 }
 
@@ -670,6 +695,8 @@ async fn github_comment_with_forgejo_planner_login_uses_default_guidance() {
     let prompt = session.runs[0].summary.as_ref().unwrap();
     assert!(!prompt.contains("Read the planner's linked plan"));
     assert!(prompt.contains("Inspect the request and any linked plan"));
+    assert!(prompt.contains("Closes #1"));
+    assert!(!prompt.contains("request review"));
     assert!(!prompt.contains("@plan-bot"));
     assert!(prompt.contains("Explain the failing test. Do not make changes."));
 }
@@ -944,10 +971,10 @@ case "$prompt" in *'Call ID '*|*'forge-bot:parent:'*|*'Return only JSON'*) exit 
 issue=$ISSUES/$FORGE_BOT_ISSUE_NUMBER
 write() { curl -fsS -o /dev/null -X "$1" -H 'Content-Type: application/json' --data "$3" "$2"; }
 case "$prompt" in
-  *'Ready and unassigned [3]'*)
+  *'Ready and unassigned [3]'*'Assign each newly ready issue to shylock-bot'*)
     write PATCH "$ISSUES/3" '{"assignees":["shylock-bot"]}'
     write POST "$ISSUES/3/comments" '{"user":{"login":"lead-bot"},"body":"@shylock-bot implement task 3, see #1"}';;
-  *'Closed dependencies [2, 3]'*)
+  *'Closed dependencies [2, 3]'*'close this parent only after acceptance'*)
     write POST "$issue/comments" '{"user":{"login":"lead-bot"},"body":"Integrated checks passed."}'
     write PATCH "$issue" '{"state":"closed"}';;
   *'implement task 3'*)
@@ -1179,6 +1206,7 @@ async fn workflow_recovered_update_requires_current_authorization_and_graph() {
         "unauthorized",
         "reopened",
         "closed",
+        "accept",
         "changed",
     ] {
         let (db, base, server) = Workflow::start().await;
@@ -1202,6 +1230,7 @@ async fn workflow_recovered_update_requires_current_authorization_and_graph() {
                 "unauthorized" => s["issues"]["1"]["user"]["login"] = json!("stranger"),
                 "reopened" => s["issues"]["2"]["state"] = json!("open"),
                 "closed" => s["issues"]["1"]["state"] = json!("closed"),
+                "accept" => s["issues"]["3"]["state"] = json!("closed"),
                 _ => {
                     s["issues"]["4"] = s["issues"]["3"].clone();
                     s["issues"]["4"]["number"] = json!(4);
@@ -1219,7 +1248,16 @@ async fn workflow_recovered_update_requires_current_authorization_and_graph() {
         let h = workflow_harness(dir.path(), &base, false);
         closed_event(&h, 2).await;
         let sessions = h.sessions.list();
-        if change == "changed" {
+        if change == "accept" {
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].runs.len(), 1);
+            let prompt = sessions[0].runs[0].prompt.as_ref().unwrap();
+            assert!(prompt.contains("Closed dependencies [2, 3]"));
+            assert!(prompt.contains("close this parent only after acceptance"));
+            assert!(!prompt.contains("dispatch"));
+            assert!(!prompt.contains("Ready and unassigned"));
+            assert!(!prompt.contains("@shylock-bot"));
+        } else if change == "changed" {
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].runs.len(), 1);
             assert!(
@@ -1385,6 +1423,9 @@ async fn workflow_unverified_branch_holds_only_its_dependents_and_acceptance() {
     let prompt = sessions[0].runs[0].prompt.as_ref().unwrap();
     assert!(prompt.contains("Ready and unassigned [3]"), "{prompt}");
     assert!(prompt.contains("Still pending [4, 5]"), "{prompt}");
+    assert!(prompt.contains("Keep pending or unverified work blocked"));
+    assert!(prompt.contains("mentioning only @shylock-bot"));
+    assert!(!prompt.contains("close this parent"));
     {
         let mut s = db.0.lock().unwrap();
         s["issues"]["3"]["state"] = json!("closed");
@@ -1416,7 +1457,16 @@ async fn workflow_new_gap_after_acceptance_dispatches_once_on_restart() {
     for _ in 0..2 {
         closed_event(&h, 2).await;
     }
-    assert_eq!(h.sessions.list()[0].runs.len(), 2);
+    let sessions = h.sessions.list();
+    assert_eq!(sessions[0].runs.len(), 2);
+    let accept = sessions[0].runs[0].prompt.as_deref().unwrap();
+    assert!(accept.contains("Resume acceptance"));
+    assert!(!accept.contains("dispatch"));
+    let dispatch = sessions[0].runs[1].prompt.as_deref().unwrap();
+    assert!(dispatch.contains("Check existing dispatch comments"));
+    assert!(dispatch.contains("mentioning only @shylock-bot"));
+    assert!(!dispatch.contains("integrated result"));
+    assert!(!dispatch.contains("close this parent"));
     assert_eq!(
         db.0.lock().unwrap()["comments"]["3"]
             .as_array()
@@ -1798,6 +1848,7 @@ async fn navigator_acceptance_requires_authorized_parent_and_verified_closed_wor
     assert_eq!(sessions[0].runs.len(), 1);
     let prompt = sessions[0].runs[0].prompt.as_ref().unwrap();
     assert!(prompt.contains("Resume acceptance") && !prompt.contains("Return only JSON"));
+    assert!(!prompt.contains("dispatch"));
     assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "open");
     server.abort();
 }
@@ -1810,6 +1861,142 @@ fn review_event(id: u64, n: u64, author: &str, body: &str) -> String {
         event["issue"]["html_url"] = json!("http://forge.local:3000/shylock/forge-bot/pulls/7");
     }
     thread_comment(event, id, author, body).to_string()
+}
+
+fn fake_codex_agent(dir: &std::path::Path) -> AgentConfig {
+    AgentConfig {
+        command: Some(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/fake_codex_app_server.py"
+            )
+            .into(),
+        ),
+        env: [
+            (
+                "FAKE_CODEX_THREADS".into(),
+                dir.join("threads.json").display().to_string(),
+            ),
+            (
+                "FAKE_CODEX_LOG".into(),
+                dir.join("rpc.log").display().to_string(),
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn late_pr_link_introduces_review_once_in_the_resumed_issue_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path(), |config| {
+        config.users.insert(
+            "reviewer".into(),
+            UserConfig {
+                role: UserRole::Reviewer,
+                host_user: "reviewer".into(),
+                agent: Some("codex".into()),
+                agent_model: None,
+                token: None,
+            },
+        );
+        config
+            .agents
+            .overrides
+            .insert("codex".into(), fake_codex_agent(dir.path()));
+    });
+    for (id, number, author, request) in [
+        (101, 1, "shylock", "assess the proposal"),
+        (102, 7, "shylock-bot", "review before linking"),
+        (103, 7, "shylock-bot", "review after linking"),
+        (104, 7, "shylock-bot", "review again"),
+    ] {
+        let mut event = review_event(id, number, author, &format!("@reviewer {request}"));
+        if id == 102 {
+            event = event.replace("Implementation issue: #1", "");
+        }
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+    }
+
+    let turns: Vec<Value> = std::fs::read_to_string(dir.path().join("rpc.log"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|call| call["method"] == "turn/start")
+        .collect();
+    assert_eq!(turns.len(), 4);
+    let sessions = h.sessions.list();
+    assert_eq!(sessions.len(), 1);
+    let runs = &sessions[0].runs;
+    assert_eq!(runs.len(), 4);
+    for (i, turn) in turns.iter().enumerate() {
+        let params = &turn["params"];
+        assert_eq!(
+            params["threadId"],
+            if i == 1 { "thread-2" } else { "thread-1" }
+        );
+        let text = params["input"][0]["text"].as_str().unwrap();
+        assert_eq!(runs[i].prompt.as_deref(), Some(text));
+        assert_eq!(text.contains("assessment on the original issue"), i == 0);
+        assert_eq!(text.contains("Mention only @shylock-bot"), i != 0);
+        assert_eq!(text.starts_with("A follow-up comment"), i >= 2);
+        for instruction in [
+            "Inspect the PR diff and run checks",
+            "squash to one commit",
+            "Recheck the final diff and tests",
+            "formal Forgejo review on the exact tested head",
+            "after that head merges",
+        ] {
+            assert_eq!(text.contains(instruction), matches!(i, 1 | 2), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_linked_pr_after_issue_assessment_introduces_review_once() {
+    let dir = tempfile::tempdir().unwrap();
+    for (id, number, author, request) in [
+        (101, 1, "shylock", "assess this proposal"),
+        (102, 1, "shylock", "revisit the proposal"),
+        (103, 7, "shylock-bot", "review this head"),
+        (104, 7, "shylock-bot", "review the updated head"),
+    ] {
+        // Reopen the shared conversation between deliveries.
+        let h = two_user_routing_harness(dir.path());
+        let event = review_event(id, number, author, &format!("@shylock-reviewer {request}"));
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+        let session = h
+            .sessions
+            .get("user:shylock-reviewer:forgejo:shylock/forge-bot:issue:1")
+            .unwrap();
+        assert_eq!(session.runs.len(), (id - 100) as usize);
+        let run = session.runs.last().unwrap();
+        let text = run.summary.as_deref().unwrap();
+        assert_eq!(text, run.prompt.as_deref().unwrap().trim_end());
+        assert!(text.contains(request));
+        assert_eq!(text.starts_with("A follow-up comment"), id != 101);
+        assert_eq!(
+            text.contains("assessment on the original issue"),
+            number == 1
+        );
+        assert_eq!(
+            text.contains("Mention only @shylock-bot and ask for fixes"),
+            number == 7
+        );
+        for instruction in [
+            "Inspect the PR diff and run checks",
+            "rebase onto the current base and squash to one commit",
+            "Recheck the final diff and tests",
+            "formally approve the final head without mentions",
+            "formal Forgejo review on the exact tested head",
+            "after that head merges",
+        ] {
+            assert_eq!(text.contains(instruction), id == 103, "{text}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1858,7 +2045,17 @@ async fn planner_hands_off_to_effective_default_login() {
             .unwrap();
         let prompt = session.runs[0].summary.as_ref().unwrap();
         assert!(prompt.contains("implement this plan"));
-        assert!(prompt.contains("Inspect the request and any linked plan"));
+        assert!(prompt.contains("any linked plan"));
+        assert_eq!(prompt.contains("push updates to this PR"), thread == "pr");
+        assert_eq!(prompt.contains("assigned to you"), thread == "issue");
+        assert_eq!(
+            prompt.contains("Implementation issue: #1"),
+            thread == "issue"
+        );
+        assert_eq!(
+            prompt.contains("close only the verified task issue"),
+            thread == "issue"
+        );
         assert!(!prompt.contains("planner"));
         assert!(prompt.contains("mentioning only @review-bot"));
         assert!(!prompt.contains("@plan-bot"));
@@ -2444,13 +2641,13 @@ async fn explicit_users_route_by_login() {
         .sessions
         .get("user:shylock-reviewer:forgejo:shylock/forge-bot:issue:1")
         .unwrap();
-    assert!(
-        reviewer.runs[0]
-            .summary
-            .as_ref()
-            .unwrap()
-            .contains("approve the final head")
-    );
+    assert_eq!(reviewer.runs.len(), 2);
+    for run in &reviewer.runs {
+        let prompt = run.summary.as_deref().unwrap();
+        assert!(prompt.contains("assessment on the original issue without mentions"));
+        assert!(!prompt.contains("approve the final head"));
+        assert!(!prompt.contains("@shylock-bot"));
+    }
 }
 
 /// A harness with two configured agent users so mention routing can be
@@ -3000,6 +3197,9 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     assert!(default.contains("mentioning only @{reviewer}"));
     assert!(!default.contains("acting as a reviewer"));
     assert!(reviewer.contains("You are acting as a reviewer"));
+    assert!(reviewer.contains("formal Forgejo review on the exact tested head"));
+    assert!(!reviewer.contains("assessment on the original issue"));
+    assert!(!reviewer.contains("If no PR"));
     assert!(!reviewer.contains("Reply to the caller"));
     assert_eq!(planner.matches("mentioning only @{default}").count(), 1);
     assert!(planner.contains("Update the existing plan"));
@@ -3030,6 +3230,8 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
     }
     assert_eq!(navigator.matches("acting as a Navigator").count(), 2);
     assert!(!navigator.contains('@'));
+    assert_eq!(navigator.matches("Compare project status").count(), 2);
+    assert!(!navigator.contains("Call a fresh agent"));
     assert!(human.contains("no prompt template"));
     assert!(!human.contains("<pre>"));
 
@@ -3056,6 +3258,10 @@ async fn role_page_shows_comment_prompts_for_each_agent_role() {
                 assert!(role.get(key).is_none());
             } else {
                 let prompt = role[key].as_str().unwrap();
+                if name == "Navigator" {
+                    assert!(!prompt.contains("\"scope\""));
+                    assert!(!prompt.contains("\"decision\""));
+                }
                 assert!(section.contains(&format!(
                     "<pre>{}</pre>",
                     forge_bot::session::status::escape_html(prompt)
@@ -6532,7 +6738,24 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             )));
             assert!(!prompt.contains(key));
             assert!(prompt.contains("improve setup"));
-            assert!(prompt.contains("why no implementation handoff is planned"));
+            for (index, task) in [
+                "Compare project status",
+                "Research public user feedback",
+                "Research relevant expert",
+                "Call a fresh agent",
+            ]
+            .iter()
+            .enumerate()
+            {
+                assert_eq!(prompt.contains(task), i % 4 == index, "{prompt}");
+            }
+            for field in [
+                "\"decision\"",
+                "\"scope\"",
+                "why no implementation handoff is planned",
+            ] {
+                assert_eq!(prompt.contains(field), i % 4 == 3, "{prompt}");
+            }
             assert!(prompt.contains("initial plan"));
             assert!(!prompt.contains("request a review"));
             if i > 0 {
@@ -7122,31 +7345,9 @@ fn navigator_codex_harness(
                     token: Some("navigator-token".into()),
                 },
             );
-            config.agents.overrides.insert(
-                "codex".into(),
-                AgentConfig {
-                    command: Some(
-                        concat!(
-                            env!("CARGO_MANIFEST_DIR"),
-                            "/tests/fixtures/fake_codex_app_server.py"
-                        )
-                        .into(),
-                    ),
-                    env: [
-                        ("FAKE_CODEX_NAVIGATOR".into(), mode.into()),
-                        (
-                            "FAKE_CODEX_THREADS".into(),
-                            dir.join("threads.json").display().to_string(),
-                        ),
-                        (
-                            "FAKE_CODEX_LOG".into(),
-                            dir.join("rpc.log").display().to_string(),
-                        ),
-                    ]
-                    .into(),
-                    ..Default::default()
-                },
-            );
+            let mut agent = fake_codex_agent(dir);
+            agent.env.insert("FAKE_CODEX_NAVIGATOR".into(), mode.into());
+            config.agents.overrides.insert("codex".into(), agent);
         },
         api,
     )

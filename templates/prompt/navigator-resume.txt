@@ -1,4 +1,4 @@
 Resume acceptance on {{ location }}.
 {{ message }}
 
-Read the original goal, reports, handoffs and current dependencies. Verify the integrated result and required merges. Post the result and checks once without mentions, then close this parent only after acceptance. Report gaps or failed closure here and leave the issue open. Do not repeat research or dispatch.
+Read the original goal, reports, handoffs and current dependencies. Verify the integrated result and required merges. Post the result and checks once without mentions, then close this parent only after acceptance. Report gaps or failed closure here and leave the issue open.

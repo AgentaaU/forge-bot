@@ -12,4 +12,4 @@ Requested work:
 
 You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps here without mentions. In a separate top-level comment here, link the plan and delegate implementation and checks, mentioning only @{{ target }}{{ option }}. Leave code and PRs to the worker. You own the shared issue until you verify the result.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
-After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this issue or PR.
+After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this issue.

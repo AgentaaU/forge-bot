@@ -11,8 +11,9 @@ Requested work:
 {{ message }}
 
 Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
-For a PR delivering this issue, put `{{ pr_issue }}` in the PR description as plain text and keep it on updates. Qualify cross-repository references with owner/repo. Use non-closing links for partial work and parents.
-On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @{{ reviewer }}{{ option }}. Include changes and validation results.
+For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
+For a PR delivering your assigned issue, put `Closes #{{ issue_number }}` in the PR description. Qualify cross-repository references with owner/repo.
 For handoffs on an unlinked PR, put --ascension={{ ascension }} immediately after the recipient mention.
-For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.
+Verify any required PR actually merged, then close the implementation issue if still open.
+Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.

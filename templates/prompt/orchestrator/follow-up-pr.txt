@@ -1,3 +1,5 @@
 A follow-up {{ event }} arrived. Apply it to the current task.
 Follow-up at {{ location }}:
 {{ message }}
+
+Update the existing PR checklist and resolve blockers.

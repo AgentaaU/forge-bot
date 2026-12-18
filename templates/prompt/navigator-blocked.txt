@@ -1,0 +1,4 @@
+Check the work handoff on {{ location }}.
+{{ message }}
+
+Recheck the original goal, work assignment and handoff comments. Report missing assignments or other blockers without mentions and leave the parent open. Do not repeat research or dispatch.
