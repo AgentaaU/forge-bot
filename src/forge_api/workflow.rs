@@ -286,6 +286,7 @@ impl HttpForgeApi {
         message: &ForgeMessage,
         pr: u64,
         reviewer: &str,
+        check: MergeCheck,
     ) -> Result<Option<(u64, String)>> {
         let pull = self.pull_details(&message.repository, pr).await?;
         let Some(issue) = pull["body"]
@@ -322,12 +323,22 @@ impl HttpForgeApi {
                 && r["commit_id"] == head
         }) && let Some(author) = pull["user"]["login"].as_str()
         {
-            // Reopening withdraws acceptance of the previous delivery.
-            // Neither a redelivery nor a new link to an old merge is enough.
+            // A reopen retires an old reciprocal link. Never use that merge
+            // to close the issue again. Once the forge confirms a later
+            // closure, the old link no longer holds up dependent work.
             let timeline = self
                 .pages(message, &format!("issues/{issue}/timeline"))
                 .await?;
-            if merge_is_current(&pull, &timeline) {
+            let verified = match delivery_status(&pull, &timeline) {
+                Some(Delivery::Current) => true,
+                Some(Delivery::Superseded) => {
+                    check == MergeCheck::ClosedDependency
+                        && message.number == Some(issue)
+                        && self.read_issue(message).await?.closed
+                }
+                None => false,
+            };
+            if verified {
                 return Ok(Some((issue, author.into())));
             }
         }
@@ -426,16 +437,28 @@ fn approvals_met(reviews: &[Value], reviewer: &str, head: &str, required: u64) -
     Ok(configured && approvals >= required)
 }
 
-fn merge_is_current(pull: &Value, timeline: &[Value]) -> bool {
+#[derive(Debug, PartialEq)]
+enum Delivery {
+    Current,
+    Superseded,
+}
+
+fn delivery_status(pull: &Value, timeline: &[Value]) -> Option<Delivery> {
     let timestamp = |value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok();
-    let merged = timestamp(&pull["merged_at"]);
-    timeline.iter().all(|event| match event["type"].as_str() {
-        Some("reopen" | "reopened") => merged
-            .zip(timestamp(&event["created_at"]))
-            .is_some_and(|(delivery, reopen)| delivery > reopen),
-        Some(_) => true,
-        None => false,
-    })
+    let mut latest = None;
+    for event in timeline {
+        if matches!(event["type"].as_str()?, "reopen" | "reopened") {
+            latest = latest.max(Some(timestamp(&event["created_at"])?));
+        }
+    }
+    let Some(reopen) = latest else {
+        return Some(Delivery::Current);
+    };
+    match timestamp(&pull["merged_at"])?.cmp(&reopen) {
+        std::cmp::Ordering::Greater => Some(Delivery::Current),
+        std::cmp::Ordering::Less => Some(Delivery::Superseded),
+        std::cmp::Ordering::Equal => None,
+    }
 }
 
 #[cfg(test)]
@@ -493,12 +516,20 @@ mod tests {
         let pull = json!({"merged_at":"2026-12-16T12:00:00Z"});
         let earlier = json!({"type":"reopen", "created_at":"2026-12-16T19:59:59+08:00"});
         let same = json!({"type":"reopen", "created_at":"2026-12-16T20:00:00+08:00"});
-        assert!(merge_is_current(
-            &pull,
-            &[earlier.clone(), json!({"type":"comment"})]
-        ));
-        assert!(!merge_is_current(&pull, &[same, earlier.clone()]));
-        assert!(!merge_is_current(&pull, &[json!({"type":"reopen"})]));
-        assert!(!merge_is_current(&json!({}), &[earlier]));
+        let later = json!({"type":"reopened", "created_at":"2026-12-16T20:00:01+08:00"});
+        assert_eq!(
+            delivery_status(&pull, &[earlier.clone(), json!({"type":"comment"})]),
+            Some(Delivery::Current)
+        );
+        assert_eq!(
+            delivery_status(&pull, &[later.clone(), earlier.clone()]),
+            Some(Delivery::Superseded)
+        );
+        assert_eq!(delivery_status(&pull, &[same, earlier.clone()]), None);
+        assert_eq!(
+            delivery_status(&pull, &[later, json!({"type":"reopen"})]),
+            None
+        );
+        assert_eq!(delivery_status(&json!({}), &[earlier]), None);
     }
 }

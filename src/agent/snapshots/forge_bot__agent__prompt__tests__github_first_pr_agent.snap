@@ -8,6 +8,7 @@ fix this
 
 Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
 Post actionable findings in a new top-level PR comment. Mention only @bot and ask for fixes and a fresh review request.
+Leave the issue open for the merge.
 
 --- Later review ---
 A follow-up comment arrived. Apply it to the current task.

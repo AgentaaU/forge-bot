@@ -17,6 +17,14 @@ use crate::location::{ForgeKind, ForgeLocation};
 mod workflow;
 pub use workflow::{Issue, Issues};
 
+/// A legacy delivery may satisfy a closed dependency after a later native
+/// closure, but must never close an issue that has since been reopened.
+#[derive(Clone, Copy, PartialEq)]
+pub enum MergeCheck {
+    CurrentDelivery,
+    ClosedDependency,
+}
+
 /// Minimal forge API used by the gateway.
 #[async_trait]
 pub trait ForgeApi: Send + Sync {
@@ -122,6 +130,7 @@ pub trait ForgeApi: Send + Sync {
         _message: &ForgeMessage,
         _pr: u64,
         _reviewer: &str,
+        _check: MergeCheck,
     ) -> Result<Option<(u64, String)>> {
         Ok(None)
     }
@@ -638,8 +647,9 @@ impl ForgeApi for HttpForgeApi {
         message: &ForgeMessage,
         pr: u64,
         reviewer: &str,
+        check: MergeCheck,
     ) -> Result<Option<(u64, String)>> {
-        self.reviewed_merge(message, pr, reviewer).await
+        self.reviewed_merge(message, pr, reviewer, check).await
     }
     async fn assign_work(
         &self,

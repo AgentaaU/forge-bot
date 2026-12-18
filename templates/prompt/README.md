@@ -8,14 +8,15 @@ settings.
 
 ## Issues
 
-| Role | Initial Forgejo issue | Initial issue on other forges | Follow-up on any forge |
-| --- | --- | --- | --- |
-| `default/` | `initial-issue.txt` | `initial.txt` | `follow-up.txt` |
-| `planner/` | `initial-issue.txt` | `initial.txt` | `follow-up.txt` |
-| `orchestrator/` | `initial-issue.txt` | `initial.txt` | `follow-up.txt` |
-| `reviewer/` | `initial-issue.txt` | `initial-issue.txt` | `follow-up-issue.txt` |
+All forges use the same issue and PR templates. The forge name and CLI
+in the prompt header come from the call context.
 
-Forgejo dependency actions take precedence over ordinary follow-ups.
+| Role | Initial issue | Follow-up |
+| --- | --- | --- |
+| `default/`, `planner/` and `orchestrator/` | `initial-issue.txt` | `follow-up.txt` |
+| `reviewer/` | `initial-issue.txt` | `follow-up-issue.txt` |
+
+Dependency actions take precedence over ordinary follow-ups.
 Both `planner/` and `orchestrator/` use `resume-issue.txt` to dispatch newly
 ready work and `accept-issue.txt` to verify the integrated result.
 

@@ -15,6 +15,6 @@ Requested work:
 fix this
 
 Inspect this PR, the request and any linked plan. Make the needed changes and test. Commit and push updates to this PR. Preserve existing issue links and keep detailed validation on the PR.
-Post results or blockers once without mentions on this Forgejo PR.
+Post results or blockers once without mentions on this PR.
 For handoffs on this PR, put --ascension=-2 immediately after the recipient mention.
 For inline discussion reply in the same review thread (review id 7, file `src/lib.rs`, line 42). Use top-level PR conversation comments for agent handoffs.

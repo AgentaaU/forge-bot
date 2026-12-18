@@ -14,5 +14,6 @@ Use "$TMPDIR" for scratch files and the checkout for persistent work.
 Requested work:
 Plan the change
 
-You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps here without mentions. In a separate top-level comment here, link the plan and delegate implementation and checks, mentioning only @shylock-bot. Leave code and PRs to the worker. You own the shared issue until you verify the result.
-After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this issue.
+You are acting as a planner. Inspect the request and repository, then post an actionable implementation plan with validation steps here without mentions.
+Preserve the request. For one change, assign this implementation issue to shylock-bot. For distinct work, keep the parent assigned to you. Create or reuse child issues. Record native dependencies from parent to children and from children to prerequisites. Assign each ready child to shylock-bot.
+Dispatch each ready assignment once in a separate top-level comment on its issue linking the plan and mentioning only @shylock-bot. End the turn. Leave implementation and PRs to the worker. Report blockers here without mentions and leave the issue open.

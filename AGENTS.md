@@ -47,6 +47,10 @@ Fall back to the agent's home directory only when the workspace path is empty.
 
 ## Issue and pull request workflow
 
+Use the same issue and pull request workflow on every forge. Select prompt
+templates by role, route and scenario. Keep forge-specific differences
+in the CLI and API adapters.
+
 Manage the workflow entirely through the forge's issues and native issue
 dependencies. Keep no additional implicit workflow state. Record requests,
 plans, results and blockers on the relevant issues. Use one issue per

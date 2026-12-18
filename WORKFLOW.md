@@ -29,7 +29,10 @@ conversation comment for each handoff and mention only the intended agent.
 Agents have separate conversations, so link the plan, task or PR the next
 agent needs.
 
-## Forgejo issue workflow
+## Issue and PR workflow
+
+Agents follow the same workflow on every forge. The forge determines
+the CLI and API used to carry out each step.
 
 Use an issue as the durable task record. Keep the original request intact.
 Post plans, checks, results and blockers in ordinary prose without mentions.
@@ -50,12 +53,17 @@ needed and why. The agent posts each result directly, even when
    denied assignment, failed dependency write or unconfirmed closure
    belongs on the issue. Leave it open. After resolving the problem,
    verify the state and dispatch outstanding work or retry closure.
-4. A signed issue close wakes the queue. It reads the issue, dependents,
-   assignments and prerequisites again. It resumes the assigned coordinator
-   on the parent when more work is ready or all dependencies have closed.
-   An authorized request to that coordinator must be visible in the issue
-   or its comments. The coordinator verifies the integrated result before
-   posting acceptance checks and closing the parent.
+4. When a dependency closes, the coordinator dispatches newly ready work.
+   Once all dependencies close, the coordinator verifies the integrated
+   result, posts acceptance checks and closes the parent.
+
+### Forgejo queue integration
+
+A signed issue close wakes the queue. It reads the issue, dependents,
+assignments and prerequisites again. It resumes the assigned coordinator
+on the parent when more work is ready or all dependencies have closed.
+An authorized request to that coordinator must be visible in the issue
+or its comments.
 
 Enable Forgejo issue, PR and comment events. Give the participating accounts
 [issue write access](README.md#forgejo-issue-dependencies). The default
@@ -87,8 +95,11 @@ issues, including assignments, native dependencies, plan links and any
 reviewed PR links. Keep existing `Implementation issue: #N` and
 `Implementation PR: #P` pairs for work already dispatched under the old
 protocol. The queue still verifies those links and the approved merge
-before closing the issue as the reviewer. Check for an existing dispatch
+before closing the issue as the reviewer. A merge before a reopen cannot
+close the issue again. Once the forge confirms a later closure, the old
+delivery no longer blocks dependent work. Check for an existing dispatch
 before posting another.
+
 Old call files and waiting Navigator callbacks no longer advance work.
 Do not replay old return commands. For work missing a visible handoff,
 post a fresh assignment on the correct issue. Keep completed research
@@ -143,10 +154,11 @@ and keep it on updates, with or without a reviewer. Keep
 validation results on the PR. Use ordinary links for parents, partial
 work and issues awaiting acceptance.
 
-Forgejo closes the issue on merge. The [queue](src/session/queue/issues.rs)
-uses the issue's state to release dependent work. Leave it open until the
-PR merges. If the repository does not apply closing references, the issue
-stays open until someone verifies the merge and closes it.
+The forge closes the issue on merge. Leave it open until the PR merges.
+The [Forgejo queue](src/session/queue/issues.rs) uses the issue's state
+to release dependent work. If the repository does not apply closing
+references, the issue stays open until someone verifies the merge and
+closes it.
 
 See the [worker](templates/prompt/default/initial-issue.txt) and
 [reviewer](templates/prompt/reviewer/initial-pr-agent.txt) prompts.

@@ -495,7 +495,7 @@ pub(crate) fn forgejo_issue_ref(body: &str) -> Option<IssueRef> {
         .or_else(|| linked_issue_ref(body))
 }
 
-/// Find the first issue referenced with a closing keyword or `addresses`.
+/// Prefer the first closing reference, falling back to a research link.
 ///
 /// Alongside forge closing keywords, recognize non-closing `Addresses #123`
 /// links so follow-up research PRs can continue their originating issue.
@@ -520,9 +520,8 @@ pub(crate) fn linked_issue_ref(body: &str) -> Option<IssueRef> {
     ];
 
     let lower = body.to_ascii_lowercase();
-    // Track the earliest reference in the text so `Fixes #3, closes #4`
-    // resolves to 3 regardless of the order keywords are checked.
-    let mut best: Option<(usize, IssueRef)> = None;
+    // Among references of the same kind, keep the first in the text.
+    let mut best: Option<((bool, usize), IssueRef)> = None;
     for keyword in KEYWORDS {
         let mut from = 0;
         while let Some(offset) = lower[from..].find(keyword) {
@@ -576,8 +575,9 @@ pub(crate) fn linked_issue_ref(body: &str) -> Option<IssueRef> {
                 },
                 number,
             };
-            if best.as_ref().is_none_or(|(seen, _)| start < *seen) {
-                best = Some((start, reference));
+            let priority = (keyword.starts_with("address"), start);
+            if best.as_ref().is_none_or(|(seen, _)| priority < *seen) {
+                best = Some((priority, reference));
             }
             // The first valid reference for this keyword wins.
             break;
@@ -740,6 +740,13 @@ mod tests {
         }
 
         assert_eq!(linked_issue_ref("Addresses #555."), same(555));
+        for body in [
+            "Addresses #2 in part.\nCloses #1",
+            "Closes #1\nAddresses #2 in part.",
+        ] {
+            assert_eq!(linked_issue_ref(body), same(1));
+            assert_eq!(forgejo_issue_ref(body), same(1));
+        }
         assert_eq!(linked_issue_ref("addressable #555"), None);
         assert_eq!(linked_issue_ref("Fixes #42"), same(42));
         assert_eq!(linked_issue_ref("closes: #7"), same(7));

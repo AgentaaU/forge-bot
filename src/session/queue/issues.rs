@@ -3,7 +3,7 @@
 use super::*;
 use crate::agent::DependencyAction;
 use crate::forge::reference;
-use crate::forge_api::{Issue, Issues};
+use crate::forge_api::{Issue, Issues, MergeCheck};
 use crate::location::ForgeKind;
 
 pub(super) const UPDATE: &str = "issue_dependencies";
@@ -214,7 +214,10 @@ impl Dispatcher {
             return Ok(());
         }
         let api = self.inner.api_for(Some(&reviewer.id));
-        let Some((number, author)) = api.approved_merge(scope, pr, &reviewer.login).await? else {
+        let Some((number, author)) = api
+            .approved_merge(scope, pr, &reviewer.login, MergeCheck::CurrentDelivery)
+            .await?
+        else {
             return Ok(());
         };
         if !worker.login.eq_ignore_ascii_case(&author) {
@@ -282,7 +285,7 @@ impl Dispatcher {
         let notice = ClosureNotice::new(pr, &reviewer.login, &comments);
         if notice.outstanding
             && api
-                .approved_merge(message, pr, &reviewer.login)
+                .approved_merge(message, pr, &reviewer.login, MergeCheck::CurrentDelivery)
                 .await?
                 .is_some_and(|(number, author)| {
                     Some(number) == message.number && worker.login.eq_ignore_ascii_case(&author)
@@ -568,7 +571,7 @@ impl Inner {
         Some(message)
     }
 
-    // A manual or premature close cannot stand in for the required merge.
+    // Outstanding legacy work still requires a verified reviewed merge.
     async fn verified_dependency(&self, repo: &str, child: &Issue) -> Result<bool> {
         let worker = self.identities.default_user();
         let Some(reviewer) = self.identities.reviewer_for(&worker.login) else {
@@ -583,7 +586,7 @@ impl Inner {
             return Ok(true);
         };
         Ok(api
-            .approved_merge(&message, pr, &reviewer.login)
+            .approved_merge(&message, pr, &reviewer.login, MergeCheck::ClosedDependency)
             .await?
             .is_some_and(|(number, author)| {
                 number == child.number && worker.login.eq_ignore_ascii_case(&author)

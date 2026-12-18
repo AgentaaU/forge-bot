@@ -838,6 +838,9 @@ impl Workflow {
                     "/pulls/{n}",
                     get(|State(db): State<Self>, Path(n): Path<u64>| async move {
                         let s = db.0.lock().unwrap();
+                        if s["replacement"]["number"] == n {
+                            return Json(s["replacement"].clone());
+                        }
                         assert_eq!(s["pr"]["number"], n);
                         Json(s["pr"].clone())
                     }),
@@ -1318,6 +1321,46 @@ async fn check_reopened_issue(first_page_len: usize) {
 }
 
 #[tokio::test]
+async fn native_closure_after_reopen_supersedes_the_previous_legacy_delivery() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        reviewed_task(&mut s, 2);
+        s["timeline"]["2"] = json!([[
+            {"type":"close","created_at":"2026-12-16T12:00:01Z"},
+            {"type":"reopen","created_at":"2026-12-16T12:01:00Z"}
+        ]]);
+    }
+    let h = workflow_harness(dir.path(), &base, true);
+    merge_event(&h, 7).await;
+    closed_event(&h, 2).await;
+    assert!(h.sessions.list().is_empty());
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["2"]["state"], "open");
+        s["replacement"] = s["pr"].clone();
+        s["replacement"]["number"] = json!(8);
+        s["replacement"]["body"] = json!("Closes #2");
+        s["replacement"]["merged_at"] = json!("2026-12-16T12:02:00Z");
+        s["issues"]["2"]["state"] = json!("closed");
+        s["issues"]["2"]["closed_at"] = json!("2026-12-16T12:02:01Z");
+    }
+    merge_event(&h, 8).await;
+    closed_event(&h, 2).await;
+    assert_eq!(h.sessions.list().len(), 1);
+    drop(h);
+    let h = workflow_harness(dir.path(), &base, true);
+    merge_event(&h, 7).await;
+    closed_event(&h, 2).await;
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["closed"], json!([]));
+    assert_eq!(s["comments"]["2"].as_array().unwrap().len(), 1);
+    assert_eq!(s["comments"]["3"].as_array().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn workflow_incomplete_timeline_never_authorizes_closure() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1597,7 +1640,8 @@ async fn planner_handoff_and_fresh_review_share_the_issue_via_closing_reference(
         ),
         (84, 7, "shylock-bot", "@review-bot review b", "re_review"),
     ] {
-        let event = review_event(id, n, author, body);
+        let event = review_event(id, n, author, body)
+            .replace("Closes #1", "Addresses #2 in part.\\nCloses #1");
         assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
         assert_idle(&h).await;
         let runs = h.sessions.list();

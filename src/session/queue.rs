@@ -1404,10 +1404,10 @@ impl Drop for DoneGuard {
 }
 
 impl Inner {
-    /// Configured logins identify Forgejo commenters only. Automatic events
-    /// use a synthetic author that can coincide with a real account.
+    /// Match the caller for prompt routing. Authorization is checked separately
+    /// at submission. Automatic events use a synthetic author.
     fn requester_role(&self, message: &ForgeMessage) -> Option<crate::config::UserRole> {
-        if message.forge != crate::location::ForgeKind::Forgejo || is_auto_trigger(message) {
+        if is_auto_trigger(message) {
             return None;
         }
         self.identities

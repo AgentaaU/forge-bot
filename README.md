@@ -361,15 +361,15 @@ ready issues to one agent each, dispatch once on each and end the turn.
 
 Agents post results and checks directly, without mentions. The assignee
 closes verified tasks without a PR. For tasks delivered by a PR, put
-`Closes #N` in the PR description so Forgejo closes the issue on merge.
-Leave blockers visible and issues open until resolved. The queue checks native links and
-assignments on child closure, recovery and poll passes. It resumes the
-coordinator on the parent to dispatch newly ready tasks or verify the
-integrated result. Only close a parent after acceptance.
+`Closes #N` in the PR description so the forge closes the issue on merge.
+Leave blockers visible and issues open until resolved. The Forgejo queue
+checks native links and assignments on child closure, recovery and poll
+passes. It resumes the coordinator on the parent to dispatch newly ready
+tasks or verify the integrated result. Only close a parent after acceptance.
 
 Enable [Forgejo issue dependencies](#forgejo-issue-dependencies) and
 grant the participating accounts issue access. See the [workflow and
-upgrade steps](WORKFLOW.md#forgejo-issue-workflow) for permissions,
+upgrade steps](WORKFLOW.md#issue-and-pr-workflow) for permissions,
 recovery scope and how to migrate pending work.
 
 Use a Forgejo issue or PR as the goal record and mention

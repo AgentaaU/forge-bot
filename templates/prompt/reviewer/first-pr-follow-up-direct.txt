@@ -4,4 +4,4 @@ Follow-up at {{ location }}:
 
 Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
 Post actionable findings on a PR in a new top-level comment without mentions.
-Submit a formal {{ forge_name }} review on the exact tested head. Leave the issue open for the merge.
+Leave the issue open for the merge.

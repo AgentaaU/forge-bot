@@ -14,12 +14,10 @@ Use "$TMPDIR" for scratch files and the checkout for persistent work.
 Requested work:
 {{ context.title }} <test> & {% endif %}
 
-You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this parent. For a child report, find the dispatch and follow its parent link. Keep plans, issues and updates free of mentions. Delegate all implementation and PRs.
-Create or reuse linked child issues with scope and validation steps.
-List prerequisites by issue number and use native dependencies where available. Verify prerequisites and required merges, then assign each ready issue to worker and dispatch it once in a new top-level comment there linking the parent and mentioning only @worker --ascension=-2.
-Record what unblocks remaining tasks. Do not review individual results, rerun child checks or poll. After all dependencies finish, verify the integrated result against the original acceptance checks. Delegate gaps through new or existing linked issues and recheck before accepting the parent.
+You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this parent. Create or reuse linked child issues with scope and validation steps.
+Keep this parent assigned to you and use native dependencies. The parent depends on each child and each child depends on its prerequisites. Verify prerequisites and required merges, then assign each ready issue to worker and dispatch it once in a new top-level comment there linking the parent and mentioning only @worker --ascension=-2.
+End the turn after dispatch. Report failed links, assignments or closures without mentions and leave work open. Do not review individual results or poll. After all dependencies finish, verify the integrated result against the original acceptance checks. Delegate gaps. Post checks and close this parent only after acceptance.
 Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
-After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on the parent thread.
 
 --- Follow-up ---
 A follow-up comment arrived. Apply it to the current task.

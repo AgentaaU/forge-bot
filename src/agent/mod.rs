@@ -247,11 +247,6 @@ impl AgentContext {
         !self.is_pull_request
     }
 
-    /// Whether the queue tracks native issue dependencies and reviewed merges.
-    fn uses_issue_workflow(&self) -> bool {
-        self.forge == Some(ForgeKind::Forgejo)
-    }
-
     /// Variables exported to the agent process.
     pub fn environment(&self, request: &AgentRequest) -> Vec<(String, String)> {
         let mut env = vec![

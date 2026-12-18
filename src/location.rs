@@ -37,17 +37,6 @@ impl ForgeKind {
         }
     }
 
-    /// Platform name for prose. Keep the lowercase identifier for metadata.
-    pub(crate) fn display_name(self) -> &'static str {
-        match self {
-            Self::Forgejo => "Forgejo",
-            Self::Gitea => "Gitea",
-            Self::GitHub => "GitHub",
-            Self::GitLab => "GitLab",
-            Self::Unknown => "forge",
-        }
-    }
-
     /// Best-effort detection from a host name.
     pub fn from_host(host: &str) -> Self {
         let host = host.to_ascii_lowercase();

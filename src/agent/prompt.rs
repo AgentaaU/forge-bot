@@ -94,12 +94,10 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             };
         }
         let author = review_author(context);
-        let direct_reply = (context.uses_issue_workflow()
-            && context.requester_role.is_none()
-            && !context.automatic_event
-            && author.is_some())
-            || context.requester_role == Some(UserRole::Navigator)
-            || author.is_some_and(|login| is_human(context, login));
+        let direct_reply =
+            (context.requester_role.is_none() && !context.automatic_event && author.is_some())
+                || context.requester_role == Some(UserRole::Navigator)
+                || author.is_some_and(|login| is_human(context, login));
         return match (direct_reply, author) {
             (true, _) => review!("-direct"),
             (_, Some(_)) => review!("-agent"),
@@ -111,8 +109,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             (true, true) => template!("orchestrator/follow-up-pr"),
             (true, false) => template!("orchestrator/follow-up"),
             (false, true) => pr!("orchestrator", ""),
-            _ if context.uses_issue_workflow() => template!("orchestrator/initial-issue"),
-            _ => template!("orchestrator/initial"),
+            (false, false) => template!("orchestrator/initial-issue"),
         };
     }
     if context.planner_target.is_some() {
@@ -120,20 +117,16 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             template!("planner/follow-up")
         } else if context.is_pull_request {
             pr!("planner", "")
-        } else if context.uses_issue_workflow() {
-            template!("planner/initial-issue")
         } else {
-            template!("planner/initial")
+            template!("planner/initial-issue")
         };
     }
     if follow_up {
         template!("default/follow-up")
     } else if context.is_pull_request {
         pr!("default", "")
-    } else if context.uses_issue_workflow() {
-        template!("default/initial-issue")
     } else {
-        template!("default/initial")
+        template!("default/initial-issue")
     }
 }
 
@@ -209,7 +202,6 @@ fn inline_target(context: &AgentContext) -> Option<&ReviewCommentTarget> {
 fn context_lines(template: &str, context: &AgentContext) -> String {
     let issue = context.is_issue() && context.issue_number.is_some_and(|n| n > 0);
     let reviewer = context.reviewer.is_some();
-    let workflow = context.uses_issue_workflow();
     let optional = [
         ("{{ forge }}", context.forge.is_some()),
         ("{{ forge_cli }}", forge_cli(context.forge).is_some()),
@@ -222,7 +214,6 @@ fn context_lines(template: &str, context: &AgentContext) -> String {
             !reviewer && context.ascension != 0 && context.linked_issue.is_none(),
         ),
         ("{{ issue_number }}", issue),
-        ("{{ forge_name }}", workflow),
     ];
     template
         .split_inclusive('\n')
@@ -261,11 +252,6 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         }
         .into(),
         "forge" => context.forge.expect("forge header").to_string(),
-        "forge_name" => context
-            .forge
-            .expect("issue workflow forge")
-            .display_name()
-            .into(),
         "forge_cli" => forge_cli(context.forge).expect("CLI instruction").into(),
         "working_directory" => working_directory.display().to_string(),
         "issue_number" => context
@@ -521,6 +507,46 @@ mod tests {
         // Insta normalizes trailing whitespace. Keep the final newline exact.
         assert_eq!(follow_up.strip_suffix('\n'), Some(follow_up.trim_end()));
         insta::assert_snapshot!(name, format!("{initial}\n--- Follow-up ---\n{follow_up}"));
+    }
+
+    #[test]
+    fn workflow_instructions_are_independent_of_forge() {
+        let (request, mut context) = sample();
+        context.issue_number = Some(4);
+        context.reply_target = ReplyTarget::Conversation;
+        context.reviewer = Some("reviewer".into());
+        for role in [
+            UserRole::Default,
+            UserRole::Planner,
+            UserRole::Orchestrator,
+            UserRole::Reviewer,
+        ] {
+            context.is_reviewer = role == UserRole::Reviewer;
+            context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
+            context.orchestrator_target = (role == UserRole::Orchestrator).then(|| "worker".into());
+            for pr in [false, true] {
+                context.is_pull_request = pr;
+                for caller in [None, Some(UserRole::Default)] {
+                    context.requester_role = caller;
+                    context.forge = Some(ForgeKind::Forgejo);
+                    let instructions = |context: &AgentContext| {
+                        let prompt = build_prompt(&request, context);
+                        prompt.split_once("Requested work:\n").unwrap().1.to_owned()
+                    };
+                    let expected = instructions(&context);
+                    for forge in [
+                        Some(ForgeKind::Gitea),
+                        Some(ForgeKind::GitHub),
+                        Some(ForgeKind::GitLab),
+                        Some(ForgeKind::Unknown),
+                        None,
+                    ] {
+                        context.forge = forge;
+                        assert_eq!(instructions(&context), expected, "{role:?} {forge:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

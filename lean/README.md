@@ -1,7 +1,7 @@
 # When does a Forgejo workflow finish?
 
 [Workflow.lean](Workflow.lean) models one request in the
-[issue workflow](../WORKFLOW.md#forgejo-issue-workflow). Run the proof
+[issue workflow](../WORKFLOW.md#issue-and-pr-workflow). Run the proof
 from the repository root with Lean 4.36.0 (or Elan with the pinned
 [toolchain](lean-toolchain)). It uses only the Lean standard library.
 
