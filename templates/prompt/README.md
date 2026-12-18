@@ -1,5 +1,14 @@
 # Prompt templates
 
+## Issue workflow
+
+For Forgejo issues, `default/` uses `initial-issue-reviewed.txt` when a
+reviewer is configured and `initial-issue-unreviewed.txt` otherwise.
+The planner and orchestrator each use `initial-issue.txt` to start,
+`resume-issue.txt` to dispatch newly ready work and `accept-issue.txt`
+to verify the integrated result. On other forges, these three roles
+start issue conversations with `initial.txt`.
+
 ## Reviewer PR suffixes
 
 The reviewer posts actionable findings in a new top-level PR comment.

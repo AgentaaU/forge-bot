@@ -56,10 +56,10 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             &context.planner_target,
             &context.orchestrator_target,
         ) {
-            (Dispatch, Some(_), _) => template!("issue-workflow/resume-planner"),
-            (Accept, Some(_), _) => template!("issue-workflow/accept-planner"),
-            (Dispatch, _, Some(_)) => template!("issue-workflow/resume-orchestrator"),
-            (Accept, _, Some(_)) => template!("issue-workflow/accept-orchestrator"),
+            (Dispatch, Some(_), _) => template!("planner/resume-issue"),
+            (Accept, Some(_), _) => template!("planner/accept-issue"),
+            (Dispatch, _, Some(_)) => template!("orchestrator/resume-issue"),
+            (Accept, _, Some(_)) => template!("orchestrator/accept-issue"),
             // Navigator's work handoff belongs to the research sequence.
             (Dispatch, None, None) => template!("navigator-blocked"),
             (Accept, None, None) => template!("navigator-resume"),
@@ -111,7 +111,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             (true, true) => template!("orchestrator/follow-up-pr"),
             (true, false) => template!("orchestrator/follow-up"),
             (false, true) => pr!("orchestrator", ""),
-            _ if context.uses_issue_workflow() => template!("issue-workflow/initial-orchestrator"),
+            _ if context.uses_issue_workflow() => template!("orchestrator/initial-issue"),
             _ => template!("orchestrator/initial"),
         };
     }
@@ -121,7 +121,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         } else if context.is_pull_request {
             pr!("planner", "")
         } else if context.uses_issue_workflow() {
-            template!("issue-workflow/initial-planner")
+            template!("planner/initial-issue")
         } else {
             template!("planner/initial")
         };
@@ -133,9 +133,9 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     } else if !context.uses_issue_workflow() {
         template!("default/initial")
     } else if context.reviewer.is_some() {
-        template!("issue-workflow/initial-worker")
+        template!("default/initial-issue-reviewed")
     } else {
-        template!("issue-workflow/initial-worker-unreviewed")
+        template!("default/initial-issue-unreviewed")
     }
 }
 
@@ -333,7 +333,7 @@ mod tests {
         context.reviewer = Some("reviewer".into());
         assert_eq!(
             select_template(&context, false),
-            template!("issue-workflow/initial-worker")
+            template!("default/initial-issue-reviewed")
         );
 
         insta::assert_snapshot!("workflow_worker", build_prompt(&request, &context));
