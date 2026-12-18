@@ -130,12 +130,10 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         template!("default/follow-up")
     } else if context.is_pull_request {
         pr!("default", "")
-    } else if !context.uses_issue_workflow() {
-        template!("default/initial")
-    } else if context.reviewer.is_some() {
-        template!("default/initial-issue-reviewed")
+    } else if context.uses_issue_workflow() {
+        template!("default/initial-issue")
     } else {
-        template!("default/initial-issue-unreviewed")
+        template!("default/initial")
     }
 }
 
@@ -330,11 +328,10 @@ mod tests {
         request.location = "https://forge.example/o/r/issues/499#issuecomment-9"
             .parse()
             .unwrap();
+        let worker = template!("default/initial-issue");
+        assert_eq!(select_template(&context, false), worker);
         context.reviewer = Some("reviewer".into());
-        assert_eq!(
-            select_template(&context, false),
-            template!("default/initial-issue-reviewed")
-        );
+        assert_eq!(select_template(&context, false), worker);
 
         insta::assert_snapshot!("workflow_worker", build_prompt(&request, &context));
         context.is_pull_request = true;

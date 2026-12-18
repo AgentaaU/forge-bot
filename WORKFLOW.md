@@ -45,8 +45,8 @@ needed and why. The agent posts each result directly, even when
    existing dispatch. Post a short top-level comment there mentioning
    only the recipient and linking the task or plan. End the turn after
    dispatching ready work. A single worker can now run the children.
-3. The assignee posts evidence and closes the issue after verification.
-   Reviewed implementations follow the merge rule below. A blocker,
+3. The assignee posts evidence and closes verified work without a PR.
+   For PRs, use the closing reference below. A blocker,
    denied assignment, failed dependency write or unconfirmed closure
    belongs on the issue. Leave it open. After resolving the problem,
    verify the state and dispatch outstanding work or retry closure.
@@ -71,7 +71,7 @@ The queue retains recent delivery receipts across restarts for human
 requests and agent handoffs. Before starting a queued dependency update,
 it checks the assignment, original authorization and graph again. A new
 ready task can trigger dispatch even after a previous acceptance check.
-An unverified merge blocks its dependents and final acceptance while
+An open issue blocks its dependents and final acceptance while
 independent tasks can proceed. Conversation choices still follow the
 agent user and its linked issue and PR.
 
@@ -84,7 +84,11 @@ agent exits and which assumptions guarantee eventual closure.
 Drain active jobs on the old instance before upgrading. Back up the session
 directory. Finish pending returns there or record outstanding work on the
 issues, including assignments, native dependencies, plan links and any
-reviewed PR links. Check for an existing dispatch before posting another.
+reviewed PR links. Keep existing `Implementation issue: #N` and
+`Implementation PR: #P` pairs for work already dispatched under the old
+protocol. The queue still verifies those links and the approved merge
+before closing the issue as the reviewer. Check for an existing dispatch
+before posting another.
 Old call files and waiting Navigator callbacks no longer advance work.
 Do not replay old return commands. For work missing a visible handoff,
 post a fresh assignment on the correct issue. Keep completed research
@@ -134,31 +138,17 @@ On an issue or PR, give the default agent a change and a way to verify it.
    met, forge-bot uses the reviewer's token to request fast-forward-only
    auto-merge for that SHA. Forgejo enforces checks and branch protections.
 
-For reviewed work, put `Implementation issue: #11` on its own line in PR #13's
-description. The assigned default agent posts `Implementation PR: #13`
-on its own line with the checks in a comment on #11. These non-closing
-links distinguish implementation from other referenced issues. When
-replacing a PR, post the new link in a fresh comment.
+When a PR delivers issue #11, put `Closes #11` in the PR description
+and keep it on updates, with or without a reviewer. Keep
+validation results on the PR. Use ordinary links for parents, partial
+work and issues awaiting acceptance.
 
-[The queue](src/session/queue/issues.rs) uses the configured reviewer's
-account to check the PR author, both links, assignment, dependencies and
-latest formal decision. Only a current, undismissed approval for the
-fast-forwarded head qualifies. It verifies closure through the issue API.
-Pending approval, auto-merge alone, a different head and a closed unmerged
-PR all leave work open. Reopening invalidates earlier merges, even if
-the links and assignment are unchanged. The next reviewed delivery must
-merge after the reopen. A denied close gets a visible blocker. Restore
-access and retry via a poll or restart. If the issue closed before the
-resolution was posted, issue and PR events can repair the comment.
-Recovery and polling also search closed issues for outstanding blockers.
+Forgejo closes the issue on merge. The [queue](src/session/queue/issues.rs)
+uses the issue's state to release dependent work. Leave it open until the
+PR merges. If the repository does not apply closing references, the issue
+stays open until someone verifies the merge and closes it.
 
-Without a configured reviewer, keep a closing reference such as
-`Closes #11` in the PR description when it delivers the assigned issue.
-The assignee verifies the merge and closes the issue if still open.
-Work without a PR ends with the assignee's checks, result and verified
-issue closure. Use ordinary links for parents and partial work.
-
-See the [worker](templates/prompt/default/initial-issue-reviewed.txt) and
+See the [worker](templates/prompt/default/initial-issue.txt) and
 [reviewer](templates/prompt/reviewer/initial-pr-agent.txt) prompts.
 
 ## Planner · prepare one task for implementation

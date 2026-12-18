@@ -222,8 +222,9 @@ When the threshold is met, forge-bot rechecks the head and base, then
 requests fast-forward-only auto-merge with checks enabled. The reviewer
 account needs permission to merge. A failed lookup or merge request is
 logged and returns HTTP 502. After fixing the cause, redeliver the approval
-to recheck live state. Forgejo keeps any existing schedule. Only a verified
-merge can close the [linked issue](../WORKFLOW.md#implementation-and-review).
+to recheck live state. Forgejo keeps any existing schedule. On merge,
+Forgejo applies the [closing reference](../WORKFLOW.md#implementation-and-review)
+in the PR description. Subscribe to `issues` for dependency wakeups.
 
 Forgejo's review payload does not inline individual review comments. If it also
 omits the review ID, the bot looks up the submitted review by author, verdict,

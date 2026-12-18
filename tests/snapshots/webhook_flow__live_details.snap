@@ -17,5 +17,4 @@ please do the thing
 Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
 For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
 For a PR delivering your assigned issue, put `Closes #1` in the PR description. Qualify cross-repository references with owner/repo.
-Verify any required PR actually merged, then close the implementation issue if still open.
 Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.

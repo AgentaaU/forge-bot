@@ -54,11 +54,10 @@ and `prerequisites_met` in [issues.rs](../src/session/queue/issues.rs).
 
 `Task.verify` ends with successful direct verification and issue closure.
 `Task.implement` requires a fresh review after each revision. The approved,
-merged and closed phases summarize the exact-head and link checks in
-[reviewed_merge](../src/forge_api/workflow.rs) and
-[check_merge](../src/session/queue/issues.rs). A stale review, failed write
-or premature close cannot advance those phases. The proof concerns this
-protocol model. It assumes the Rust code, agents and Forgejo implement the
+merged and closed phases model [merge scheduling](../src/forge_api/workflow.rs),
+the merge in Forgejo and issue closure via the PR's `Closes #N` reference.
+The model assumes the issue stays open until the approved head merges.
+The proof assumes the Rust code, agents and Forgejo implement the
 transitions correctly. The [webhook tests](../tests/webhook_flow.rs)
 exercise the implementation separately.
 

@@ -921,8 +921,7 @@ fn workflow_with_load(dir: &std::path::Path, base: &str, review: bool, held: boo
                 format!("{base}/api/v1/repos/shylock/forge-bot/issues"),
             );
             agent.command = Some("sh".into());
-            // Simulate the agent doing its own forge writes. Only the reviewer
-            // closure is performed by the bot after the formal merge check.
+            // Simulate the agent doing its own forge writes.
             agent.args = Some(vec!["-c".into(), r#"
 set -eu
 prompt=$(cat)
@@ -981,6 +980,7 @@ async fn merge_event(h: &Harness, pr: u64) {
     assert_idle(h).await;
 }
 
+// Work already dispatched with reciprocal links still uses reviewer closure.
 fn reviewed_task(s: &mut Value, number: u64) {
     let key = number.to_string();
     s["issues"][&key]["assignees"] = json!([{"login":"shylock-bot"}]);
@@ -1015,6 +1015,32 @@ fn approval_event(id: u64, login: &str, content: &str) -> String {
 }
 
 const APPROVAL: &str = "pull_request_approved";
+
+#[tokio::test]
+async fn closing_reference_wakes_dependents_on_forgejo_closure_without_a_backlink() {
+    for review in [false, true] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        db.0.lock().unwrap()["pr"]["body"] = json!("Closes #2");
+        let h = workflow_harness(dir.path(), &base, review);
+        merge_event(&h, 7).await;
+        assert!(h.sessions.list().is_empty());
+        {
+            let mut s = db.0.lock().unwrap();
+            s["pr"]["merged"] = json!(true);
+            // Forgejo applies the closing reference on merge.
+            s["issues"]["2"]["state"] = json!("closed");
+        }
+        closed_event(&h, 2).await;
+        merge_event(&h, 7).await;
+        closed_event(&h, 2).await;
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["closed"], json!([]));
+        assert_eq!(s["comments"]["2"], json!([]));
+        assert_eq!(s["comments"]["3"].as_array().unwrap().len(), 1);
+        server.abort();
+    }
+}
 
 #[tokio::test]
 async fn approval_threshold_schedules_as_reviewer_and_only_merge_closes_issue() {
@@ -1542,15 +1568,14 @@ async fn restart_rebuilds_ready_wave_and_accepts_parent_after_no_pr_delivery() {
 }
 
 #[tokio::test]
-async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementation() {
+async fn planner_handoff_and_fresh_review_share_the_issue_via_closing_reference() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
     {
         let mut s = db.0.lock().unwrap();
         s["deps"]["1"] = json!([]);
         s["issues"]["1"]["assignees"] = json!([{"login":"shylock-bot"}]);
-        s["comments"]["1"] =
-            json!([{"user":{"login":"shylock-bot"},"body":"Implementation PR: #7\nTests passed."}]);
+        s["pr"]["body"] = json!("Closes #1");
     }
     let h = workflow_harness(dir.path(), &base, true);
     for (id, n, author, body, stage) in [
@@ -1587,6 +1612,22 @@ async fn planner_findings_fresh_review_and_only_matching_merge_closes_implementa
         assert_eq!(run.summary.as_deref(), Some("Verified the current task."));
     }
     assert_eq!(h.sessions.list().len(), 3);
+    assert_eq!(db.0.lock().unwrap()["comments"]["1"], json!([]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn legacy_reciprocal_links_require_a_matching_merge_and_retry_failed_closure() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["1"] = json!([]);
+        s["issues"]["1"]["assignees"] = json!([{"login":"shylock-bot"}]);
+        s["comments"]["1"] =
+            json!([{"user":{"login":"shylock-bot"},"body":"Implementation PR: #7\nTests passed."}]);
+    }
+    let h = workflow_harness(dir.path(), &base, true);
     let event=json!({"repository":{"full_name":"shylock/forge-bot"},"action":"closed","pull_request":{"number":7}}).to_string();
     for (merged, state, reviewed) in [
         (false, "open", "b"),
@@ -1770,7 +1811,7 @@ fn review_event(id: u64, n: u64, author: &str, body: &str) -> String {
     let mut event = work_event(n);
     if n == 7 {
         event["issue"]["pull_request"] = json!({"url":"x"});
-        event["issue"]["body"] = json!("Implementation issue: #1");
+        event["issue"]["body"] = json!("Closes #1");
         event["issue"]["html_url"] = json!("http://forge.local:3000/shylock/forge-bot/pulls/7");
     }
     thread_comment(event, id, author, body).to_string()
@@ -1827,7 +1868,7 @@ async fn late_pr_link_introduces_review_once_in_the_resumed_issue_thread() {
     ] {
         let mut event = review_event(id, number, author, &format!("@reviewer {request}"));
         if id == 102 {
-            event = event.replace("Implementation issue: #1", "");
+            event = event.replace("Closes #1", "");
         }
         assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
         assert_idle(&h).await;

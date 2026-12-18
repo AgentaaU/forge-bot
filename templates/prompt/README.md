@@ -10,7 +10,7 @@ settings.
 
 | Role | Initial Forgejo issue | Initial issue on other forges | Follow-up on any forge |
 | --- | --- | --- | --- |
-| `default/` | `initial-issue-reviewed.txt` with a configured reviewer, otherwise `initial-issue-unreviewed.txt` | `initial.txt` | `follow-up.txt` |
+| `default/` | `initial-issue.txt` | `initial.txt` | `follow-up.txt` |
 | `planner/` | `initial-issue.txt` | `initial.txt` | `follow-up.txt` |
 | `orchestrator/` | `initial-issue.txt` | `initial.txt` | `follow-up.txt` |
 | `reviewer/` | `initial-issue.txt` | `initial-issue.txt` | `follow-up-issue.txt` |

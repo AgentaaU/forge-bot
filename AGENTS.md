@@ -59,19 +59,16 @@ after dispatch. Use ordinary links to separate coordination parents.
 Never close a PR through the issue API.
 
 - For work without a PR, the assignee closes its issue after verification.
-- For a PR without a configured reviewer, the assignee verifies the merge
-  and closes its issue if still open.
-- For a reviewed PR, including work handed off by a planner, the reviewer
-  account closes the linked implementation issue only after the approved
-  head merges.
+- For a PR delivering the assigned issue, put `Closes #N` in the PR
+  description and preserve it on updates. Leave closure to the forge
+  on merge. Use ordinary links for partial work and coordination parents.
 - The coordinator closes a separate parent only after all dependencies
   close and the integrated result passes acceptance checks.
 
-For a reviewed implementation use the reciprocal links described in
-[the workflow](WORKFLOW.md#implementation-and-review). On PR submission
-and every update, post a new top-level PR conversation comment mentioning
-only @shylock-reviewer. Request review of the current head and include
-the changes and validation results. Address findings on the PR.
+For reviewed work, request review of the current head on PR submission
+and every update. Post a new top-level PR conversation comment mentioning
+only @shylock-reviewer. Include the changes and validation results.
+Address findings on the PR.
 
 Post progress, test results and completion reports without mentions,
 even when a human called you. If required verification or action needs

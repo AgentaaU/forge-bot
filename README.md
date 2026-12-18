@@ -359,10 +359,10 @@ The coordinator keeps that issue assigned to itself and makes it depend
 on the child issues. Each child depends on its prerequisites. Assign
 ready issues to one agent each, dispatch once on each and end the turn.
 
-Agents post results and checks directly, without mentions. After verification
-the assignee closes the task, including work without a PR. For reviewed
-PRs the reviewer's account handles closure after merge. Leave blockers
-visible and issues open until resolved. The queue checks native links and
+Agents post results and checks directly, without mentions. The assignee
+closes verified tasks without a PR. For tasks delivered by a PR, put
+`Closes #N` in the PR description so Forgejo closes the issue on merge.
+Leave blockers visible and issues open until resolved. The queue checks native links and
 assignments on child closure, recovery and poll passes. It resumes the
 coordinator on the parent to dispatch newly ready tasks or verify the
 integrated result. Only close a parent after acceptance.
@@ -429,10 +429,9 @@ the tested head. On a signed Forgejo approval webhook, forge-bot uses the
 reviewer's token to request fast-forward-only auto-merge once the configured
 reviewer and enough distinct reviewers have approved that head to meet the
 base branch requirement. Forgejo enforces the required checks.
-Follow the [implementation link
-format](WORKFLOW.md#implementation-and-review) so the queue can verify
-both links and close the assigned issue as the reviewer after that exact
-head merges. Use ordinary links for coordination parents.
+Keep the [closing reference](WORKFLOW.md#implementation-and-review) in
+the PR description on every update. Use ordinary links for coordination
+parents and partial work.
 
 Configured agents can mention peers within the repository policy even when
 `allowed_users` lists only humans. Forge-bot ignores self-mentions, comments
