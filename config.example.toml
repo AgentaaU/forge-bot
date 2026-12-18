@@ -186,19 +186,18 @@ transport = "web_push"
 # notify_humans = true
 
 [capacity]
-# When an agent fails, retry the job on the next available agent instead of
-# leaving the thread unanswered. An agent whose output looks like a quota,
-# rate-limit or capacity/overload error is additionally marked unavailable for
-# the retry interval reported by the agent, or `cooldown_secs` if the response
-# has no usable interval (`overload_cooldown_secs` for explicit model/server
-# overload). The requested (or default) agent is still tried first
-# while it is cooling down, so a recovered quota is picked up; a successful run
-# clears the mark. A start failure uses the configured cooldown; an ordinary
-# non-capacity run failure does not disable the agent. When no agent is left,
-# the bot replies "No available agent". `[quota]` is accepted as an alias.
-#
+# Set fallback = false to disable automatic fallback to another agent for
+# all users. This includes startup failures, quota limits and other errors.
+# The selected agent can still retry its own requests.
 fallback = true
-# Fallback window for messages without a usable retry interval (five hours).
+
+# Quota, rate-limit and overload errors put the agent on cooldown for the
+# provider's retry interval. Without an interval, the bot uses cooldown_secs
+# for quota and rate limits or overload_cooldown_secs for explicit overload.
+# Startup failures use cooldown_secs. Other failures leave the agent available.
+# Cooldowns remove agents from the automatic fallback list. The requested
+# or default agent is always tried first and a successful run clears its mark.
+# The legacy table name [quota] is also accepted.
 cooldown_secs = 18000
 # Explicit model/server overload without a retry hint is retried after one minute.
 overload_cooldown_secs = 60

@@ -95,6 +95,13 @@ token = "secret"
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("default agent:"));
     assert!(stdout.contains("users:         forge-bot=agent"));
+    assert!(stdout.contains("automatic fallback: enabled"));
+
+    let base = std::fs::read_to_string(&config).unwrap();
+    write(&config, &format!("{base}\n[capacity]\nfallback = false\n"));
+    let output = check(&config);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("automatic fallback: disabled"));
 }
 
 #[test]

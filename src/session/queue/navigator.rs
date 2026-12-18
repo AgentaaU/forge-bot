@@ -648,11 +648,12 @@ impl Inner {
             let reason = if outcome.success {
                 failed.success = false;
                 failed.summary = "Invalid Navigator result or missing decision or scope".into();
-                "Invalid Navigator result or missing decision or scope"
+                failed.summary.clone()
             } else {
-                "Agent failed. Check run history and permissions"
+                cyber_policy_notice(job, outcome)
+                    .unwrap_or_else(|| "Agent failed. Check run history and permissions".into())
             };
-            self.stop_navigation(job, reason).await;
+            self.stop_navigation(job, &reason).await;
             self.persist_outcome(&job.session_key(), job, agent, &failed);
             return;
         };

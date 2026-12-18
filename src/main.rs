@@ -74,6 +74,14 @@ fn print_summary(config: &Config) -> anyhow::Result<()> {
     let agents = AgentRegistry::from_config(config);
     println!("default agent: {}", agents.default_name());
     println!("agents:        {}", agents.names().join(", "));
+    println!(
+        "automatic fallback: {}",
+        if config.capacity.fallback {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
 
     let forges = forge_bot::build_adapters(config);
     let mut names: Vec<_> = forges.keys().cloned().collect();

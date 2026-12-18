@@ -7182,6 +7182,16 @@ fn navigator_codex_harness(
     api: Arc<dyn forge_bot::forge_api::ForgeApi>,
     mode: &str,
 ) -> Harness {
+    let mut agent = fake_codex_agent(dir);
+    agent.env.insert("FAKE_CODEX_NAVIGATOR".into(), mode.into());
+    navigator_with_codex_agent(dir, api, agent)
+}
+
+fn navigator_with_codex_agent(
+    dir: &std::path::Path,
+    api: Arc<dyn forge_bot::forge_api::ForgeApi>,
+    agent: AgentConfig,
+) -> Harness {
     harness_with_api(
         dir,
         |config| {
@@ -7195,12 +7205,58 @@ fn navigator_codex_harness(
                     token: Some("navigator-token".into()),
                 },
             );
-            let mut agent = fake_codex_agent(dir);
-            agent.env.insert("FAKE_CODEX_NAVIGATOR".into(), mode.into());
             config.agents.overrides.insert("codex".into(), agent);
         },
         api,
     )
+}
+
+#[tokio::test]
+async fn navigator_reports_codex_policy_stop_on_parent_and_child() {
+    for tool in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let mut agent = fake_codex_agent(dir.path());
+        agent.env.extend([
+            ("FAKE_CODEX_STATUS".into(), "failed".into()),
+            ("FAKE_CODEX_TOOL_STARTED".into(), u8::from(tool).to_string()),
+            (
+                "FAKE_CODEX_ERROR".into(),
+                json!({
+                    "codexErrorInfo": "cyberPolicy",
+                    "message": "@someone private-text",
+                    "additionalDetails": "private-details",
+                })
+                .to_string(),
+            ),
+        ]);
+        let h = navigator_with_codex_agent(dir.path(), api.clone(), agent);
+        let payload = nav_payload("").replace("--agent=custom", "--agent=codex");
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+        wait_for_jobs(&h.sessions).await;
+        let session = h
+            .sessions
+            .get("user:nav:forgejo:shylock/forge-bot:issue:101")
+            .unwrap();
+        let run = &session.runs[0];
+        assert_eq!(run.success, Some(false));
+        let comments = api.comments();
+        assert_eq!(comments.len(), 2);
+        for ((url, body), number) in comments.iter().zip([1, 101]) {
+            assert!(url.path().ends_with(&format!("/issues/{number}")));
+            assert!(
+                body.contains("halted") && body.contains("cybersecurity policy"),
+                "{body}"
+            );
+            assert!(body.contains(&run.job_id.to_string()), "{body}");
+            assert_eq!(
+                body.contains("Some actions may have completed"),
+                tool,
+                "{body}"
+            );
+            assert!(!body.contains('@') && !body.contains("private-"), "{body}");
+        }
+    }
 }
 
 #[test]

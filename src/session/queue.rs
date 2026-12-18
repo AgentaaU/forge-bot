@@ -2542,6 +2542,8 @@ impl Inner {
         };
         let summary = if outcome.success {
             truncate(&outcome.summary, 6000)
+        } else if let Some(notice) = cyber_policy_notice(job, outcome) {
+            format!("{notice}.")
         } else {
             let cause = match reason {
                 Some(UnavailableReason::CapacityLimit) => "The agent reached a capacity limit.",
@@ -2727,6 +2729,23 @@ impl Inner {
             }
         }
     }
+}
+
+/// Shared by ordinary replies and Navigator halt notices. The caller supplies
+/// the final punctuation so Navigator can append the child issue link.
+fn cyber_policy_notice(job: &Job, outcome: &AgentOutcome) -> Option<String> {
+    if outcome.original_turn != OriginalTurn::CyberPolicy {
+        return None;
+    }
+    let advice = if outcome.replay_unsafe {
+        "Check the agent’s work before retrying. Some actions may have completed."
+    } else {
+        "Review the request before resubmitting it."
+    };
+    Some(format!(
+        "Codex stopped this turn under its cybersecurity policy. {advice} See run history or search the server logs for job `{}`",
+        job.id
+    ))
 }
 
 /// Only publish known causes. A summary can contain provider payloads, command
@@ -6553,16 +6572,30 @@ mod tests {
             }
         }
 
-        for (fallback, tool, capacity) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, true, true),
+        enum Failure {
+            Start,
+            Stream,
+            Capacity,
+            CyberPolicy,
+        }
+        for (failure, fallback, tool) in [
+            (Failure::Start, false, false),
+            (Failure::Start, true, false),
+            (Failure::Stream, true, true),
+            (Failure::Capacity, true, true),
+            (Failure::CyberPolicy, false, false),
+            (Failure::CyberPolicy, true, false),
+            (Failure::CyberPolicy, true, true),
         ] {
+            let capacity = matches!(failure, Failure::Capacity);
             let dir = tempfile::tempdir().unwrap();
             let mut config = test_config(dir.path());
             config.policy.allow_all = true;
-            config.capacity.fallback = fallback;
+            if !fallback {
+                config.capacity = toml::from_str::<Config>("[capacity]\nfallback = false")
+                    .unwrap()
+                    .capacity;
+            }
             if capacity {
                 config.capacity.markers = vec!["stream disconnected".into()];
             }
@@ -6585,14 +6618,20 @@ mod tests {
                     )
                     .into(),
                 ),
-                env: if tool {
-                    [
+                env: match failure {
+                    Failure::Start => [("FAKE_CODEX_FAIL_TURN".into(), "1".into())].into(),
+                    Failure::Stream | Failure::Capacity => [
                         ("FAKE_CODEX_TRANSPORT_FAILURES".into(), "1".into()),
                         ("FAKE_CODEX_TOOL_STARTED".into(), "1".into()),
-                    ]
-                    .into()
-                } else {
-                    [("FAKE_CODEX_FAIL_TURN".into(), "1".into())].into()
+                    ].into(),
+                    Failure::CyberPolicy => [
+                        ("FAKE_CODEX_STATUS".into(), "failed".into()),
+                        ("FAKE_CODEX_TOOL_STARTED".into(), u8::from(tool).to_string()),
+                        ("FAKE_CODEX_ERROR".into(), serde_json::json!({
+                            "codexErrorInfo": "cyberPolicy",
+                            "message": "This content was flagged for possible cybersecurity risk. @someone private-text",
+                        }).to_string()),
+                    ].into(),
                 },
                 ..Default::default()
             };
@@ -6654,10 +6693,10 @@ mod tests {
             } else {
                 assert_eq!(run.agent, "codex");
                 assert_eq!(run.success, Some(false));
-                assert!(run.summary.as_deref().unwrap().contains(if tool {
-                    "stream disconnected"
-                } else {
-                    "turn start failed"
+                assert!(run.summary.as_deref().unwrap().contains(match failure {
+                    Failure::Start => "turn start failed",
+                    Failure::Stream | Failure::Capacity => "stream disconnected",
+                    Failure::CyberPolicy => "cyberPolicy",
                 }));
                 assert_eq!(run.model.as_deref(), Some("codex-default"));
                 if !capacity {
@@ -6667,7 +6706,16 @@ mod tests {
                         .find(|(_, text)| text.contains("Agent **codex** ❌ failed"))
                         .unwrap_or_else(|| panic!("missing terminal reply: {comments:?}"))
                         .1;
-                    if tool {
+                    if matches!(failure, Failure::CyberPolicy) {
+                        assert!(reply.contains("cybersecurity policy"), "{reply}");
+                        assert_eq!(reply.contains("Check the agent’s work"), tool, "{reply}");
+                        assert!(reply.contains(&run.job_id.to_string()), "{reply}");
+                        assert!(!reply.contains("try again later"), "{reply}");
+                        assert!(
+                            !reply.contains("@someone") && !reply.contains("private-text"),
+                            "{reply}"
+                        );
+                    } else if tool {
                         assert!(reply.contains("response stream disconnected"), "{reply}");
                         assert!(reply.contains("Check the agent’s work"), "{reply}");
                         assert!(!reply.contains("error decoding response body"), "{reply}");

@@ -18,7 +18,7 @@ use crate::agent::prompt::{build_follow_up_prompt, build_prompt};
 use crate::agent::session::SessionStore;
 use crate::agent::wire::{self, LiveRegistration, WireProcess};
 use crate::agent::{
-    AgentContext, AgentOutcome, AgentRequest, LiveOutput, SteerReceipt, TokenUsage,
+    AgentContext, AgentOutcome, AgentRequest, LiveOutput, OriginalTurn, SteerReceipt, TokenUsage,
     conversation_key,
 };
 use crate::config::AgentConfig;
@@ -434,6 +434,9 @@ impl CodexAppServerAgent {
                     tokio::time::sleep(delay).await;
                     continue;
                 }
+            }
+            if status == "failed" && turn["error"]["codexErrorInfo"] == "cyberPolicy" {
+                outcome.original_turn = OriginalTurn::CyberPolicy;
             }
             return Ok(outcome);
         }

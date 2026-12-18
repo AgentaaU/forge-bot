@@ -358,6 +358,8 @@ pub enum OriginalTurn {
     Unconfirmed,
     Completed,
     Quota(String),
+    /// Reported for the terminal failure reply only.
+    CyberPolicy,
 }
 
 /// A follow-up failed separately from the original work. Retrying the

@@ -853,9 +853,8 @@ pub const DEFAULT_CAPACITY_COOLDOWN_SECS: u64 = 5 * 60 * 60;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CapacityConfig {
-    /// Retry a job on another available agent when the chosen one is at
-    /// capacity. When false the job simply fails and the agent is still
-    /// skipped for the applicable cooldown.
+    /// Automatically try another available agent after an eligible failure.
+    /// Defaults to true. Disabling fallback keeps cooldown tracking active.
     pub fallback: bool,
     /// Fallback when a capacity response has no usable retry interval, and
     /// the window used when an agent cannot be started. Defaults to five hours.
