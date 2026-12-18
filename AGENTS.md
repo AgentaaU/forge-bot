@@ -20,10 +20,17 @@ Models reported by agents may be stored and displayed in forge-bot status.
 
 ## Agent prompts
 
-Keep one complete template per role and reply route. Add an inline
-counterpart only for initial prompts that can receive an anchored PR
-comment. It must differ only by the thread instruction. Reuse ordinary
-templates for optional settings and keep follow-ups free of inline guidance.
+Resolve every condition forge-bot can evaluate before sending a prompt.
+Keep one complete template per role, reply route and scenario. Select the
+matching template so the agent sees only the instructions that apply.
+For example, when forge-bot has identified the PR to review, omit the
+“If no PR is identified” branch.
+
+Add an inline counterpart only for initial prompts that can receive an
+anchored PR comment. It must differ only by the thread instruction.
+Reuse ordinary templates for optional settings and keep follow-ups free
+of inline guidance.
+
 Do not assemble prompts from fragments or use conditional directives.
 Use simple substitution only for data and short values. Preserve surrounding
 text and whitespace and never reinterpret substituted values.
