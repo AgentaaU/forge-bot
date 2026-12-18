@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use super::Job;
 use super::store::Session;
-use crate::agent::TokenUsage;
+use crate::agent::{ContextUsage, TokenUsage};
 
 /// What a conversation is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -74,6 +74,8 @@ pub struct ThreadStatus {
     pub cache: Option<TokenUsage>,
     /// Share of the model window occupied at the latest reported call.
     pub context_percent: Option<f64>,
+    /// Estimated share of that window used by the latest prompt's fixed text.
+    pub preset_context_percent: Option<f64>,
     /// Follow-up mentions waiting behind the current run.
     pub queued: usize,
     /// Total number of runs recorded for the conversation.
@@ -133,6 +135,7 @@ pub fn snapshot(sessions: Vec<Session>, pending: Vec<Job>) -> Vec<ThreadStatus> 
             effort: None,
             cache: None,
             context_percent: None,
+            preset_context_percent: None,
             queued: waiting.len() + 1,
             runs: 0,
             created_at: first.created_at,
@@ -161,6 +164,7 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
         .iter()
         .rev()
         .find(|run| run.finished_at.is_some());
+    let latest = running.or(last);
     let (number, thread_type) = key_parts(&session.key);
 
     let (state, agent, running_since) = match running {
@@ -194,12 +198,17 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
         thread_type,
         state,
         agent,
-        model: running.or(last).and_then(|run| run.model.clone()),
-        effort: running.or(last).and_then(|run| run.effort.clone()),
-        cache: running.or(last).and_then(|run| run.cache),
-        context_percent: running
-            .or(last)
-            .and_then(|run| run.context_usage?.percent()),
+        model: latest.and_then(|run| run.model.clone()),
+        effort: latest.and_then(|run| run.effort.clone()),
+        cache: latest.and_then(|run| run.cache),
+        context_percent: latest.and_then(|run| run.context_usage?.percent()),
+        preset_context_percent: latest.and_then(|run| {
+            ContextUsage {
+                used: run.preset_tokens?,
+                capacity: run.context_usage?.capacity,
+            }
+            .percent()
+        }),
         queued,
         runs: session.runs.len(),
         created_at: session.created_at,
@@ -500,6 +509,10 @@ fn render_row(thread: &ThreadStatus, now: DateTime<Utc>) -> String {
             .context_percent
             .map(|percent| format!("{percent:.1}%"))
             .unwrap_or_else(|| "—".to_owned()),
+        preset = thread
+            .preset_context_percent
+            .map(|percent| format!("{percent:.4}%"))
+            .unwrap_or_else(|| "—".to_owned()),
         queued = thread.queued,
         runs = thread.runs,
         updated = escape_html(&humanize_age(now, thread.updated_at)),
@@ -721,6 +734,7 @@ mod tests {
             message: Some("fix the issue".into()),
             prompt: None,
             follow_up_prompts: Vec::new(),
+            preset_tokens: None,
             pr_review_job: None,
             started_at: Utc::now() - chrono::Duration::seconds(30),
             finished_at: Some(Utc::now() - chrono::Duration::seconds(10)),
@@ -746,6 +760,7 @@ mod tests {
             message: Some("continue".into()),
             prompt: None,
             follow_up_prompts: Vec::new(),
+            preset_tokens: None,
             pr_review_job: None,
             started_at: Utc::now() - chrono::Duration::seconds(5),
             finished_at: None,
@@ -811,6 +826,10 @@ mod tests {
         ] {
             let json = serde_json::to_value(&threads[0]).unwrap();
             assert_eq!(json.get("context_percent"), Some(&serde_json::Value::Null));
+            assert_eq!(
+                json.get("preset_context_percent"),
+                Some(&serde_json::Value::Null)
+            );
             assert!(render_html(&threads, None).contains("<td>—</td><td>—</td><td>"));
         }
         for pending in [vec![], queued()] {
@@ -822,7 +841,7 @@ mod tests {
             );
             let html = render_html(&threads, None);
             assert!(html.contains("<th>Cache</th><th>Context</th>"));
-            assert!(html.contains("<td>90.0%</td><td>25.1%</td>"));
+            assert!(html.contains("<td>90.0%</td><td>25.1%</td><td>—</td>"));
         }
         let mut active = running();
         active.context_usage = Some(crate::agent::ContextUsage {
@@ -835,6 +854,30 @@ mod tests {
             0.0
         );
         assert!(render_html(&threads, None).contains("<td>—</td><td>0.0%</td>"));
+    }
+
+    #[test]
+    fn preset_uses_the_same_run_as_context_and_keeps_small_percentages_visible() {
+        let key = "forgejo:owner/repo:issue:1";
+        let mut run = finished(true);
+        run.preset_tokens = Some(17);
+        run.context_usage = Some(ContextUsage {
+            used: 32_000,
+            capacity: 128_000,
+        });
+        for pending in [vec![], vec![job(1, false, "codex")]] {
+            let threads = snapshot(vec![session(key, vec![run.clone()])], pending);
+            let json = serde_json::to_value(&threads[0]).unwrap();
+            assert_eq!(json["preset_context_percent"], 0.01328125);
+            let html = render_html(&threads, None);
+            assert!(html.contains(">Preset</th><th>Queued</th>"));
+            assert!(html.contains("<td>25.0%</td><td>0.0133%</td>"));
+        }
+
+        let mut active = running();
+        active.preset_tokens = Some(300);
+        let threads = snapshot(vec![session(key, vec![run, active])], vec![]);
+        assert_eq!(threads[0].preset_context_percent, None);
     }
 
     #[test]
@@ -958,7 +1001,7 @@ mod tests {
         let html = render_html(&legacy, None);
         assert!(html.contains("<th>Worker</th>"));
         assert!(html.contains("<td>—</td>"));
-        assert!(render_html(&[], None).contains("colspan=\"13\""));
+        assert!(render_html(&[], None).contains("colspan=\"14\""));
     }
 
     #[test]
@@ -1147,6 +1190,7 @@ mod tests {
             effort: Some("<script>effort</script>".into()),
             cache: None,
             context_percent: None,
+            preset_context_percent: None,
             queued: 0,
             runs: 0,
             created_at: now,
@@ -1252,7 +1296,7 @@ mod tests {
         let threads = snapshot(vec![], vec![job(12, false, "codex")]);
         let html = render_html(&threads, Some("https://forge/owner/repo/issues/999"));
         assert!(html.contains("No thread matches"), "{html}");
-        assert!(html.contains(r#"colspan="13""#));
+        assert!(html.contains(r#"colspan="14""#));
         assert!(html.contains("<dt>Matches</dt><dd>0 of 1</dd>"), "{html}");
     }
 

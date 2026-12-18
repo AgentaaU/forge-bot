@@ -269,6 +269,7 @@ mod tests {
             message: None,
             prompt: None,
             follow_up_prompts: Vec::new(),
+            preset_tokens: None,
             pr_review_job: None,
             started_at: Utc::now(),
             finished_at: Some(Utc::now()),

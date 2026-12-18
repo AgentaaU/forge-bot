@@ -4,7 +4,7 @@ use crate::config::UserRole;
 use crate::forge::{ReplyTarget, ReviewCommentTarget};
 use crate::location::ForgeKind;
 
-use super::{AgentContext, AgentRequest, DependencyAction};
+use super::{AgentContext, AgentRequest, ContextUsage, DependencyAction};
 
 macro_rules! template {
     ($path:expr) => {
@@ -223,8 +223,50 @@ fn context_lines(template: &str, context: &AgentContext) -> String {
         .collect()
 }
 
+fn prompt_template(context: &AgentContext, follow_up: bool) -> String {
+    context_lines(select_template(context, follow_up), context)
+}
+
+/// Estimate the percentage of a full context window used by one prompt's fixed text.
+///
+/// Set [`AgentContext::follow_up`] for both live and resumed follow-ups. Only
+/// selected lines count, including whitespace but excluding all substitutions.
+/// The estimate assumes four characters per token, rounded up. Supply the
+/// window size in tokens or pass `None` if unknown. Missing or zero capacity
+/// returns `None`.
+///
+/// ```
+/// use forge_bot::agent::{AgentContext, estimate_preset_context_percent};
+///
+/// let mut context = AgentContext::default();
+/// let window = Some(128_000);
+/// let initial = estimate_preset_context_percent(&context, window).unwrap();
+/// context.follow_up = true;
+/// let follow_up = estimate_preset_context_percent(&context, window).unwrap();
+/// assert!(follow_up < initial);
+/// println!("Initial: {initial:.4}%, follow-up: {follow_up:.4}%");
+/// ```
+pub fn estimate_preset_context_percent(
+    context: &AgentContext,
+    window_tokens: Option<u64>,
+) -> Option<f64> {
+    let capacity = window_tokens?;
+    ContextUsage {
+        used: estimate_preset_tokens(context),
+        capacity,
+    }
+    .percent()
+}
+
+// The window size may only become available after dispatch.
+pub(crate) fn estimate_preset_tokens(context: &AgentContext) -> u64 {
+    let template = prompt_template(context, context.follow_up);
+    let preset = render(&template, |_| String::new());
+    preset.chars().count().div_ceil(4) as u64
+}
+
 fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> String {
-    let template = context_lines(select_template(context, follow_up), context);
+    let template = prompt_template(context, follow_up);
     let working_directory = context
         .host_user
         .as_deref()
@@ -302,6 +344,94 @@ pub(crate) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_preset_tokens(context: &AgentContext, tokens: u64) {
+        assert_eq!(
+            estimate_preset_context_percent(context, Some(128_000)),
+            Some(100.0 * tokens as f64 / 128_000.0)
+        );
+    }
+
+    #[test]
+    fn preset_estimate_counts_only_selected_issue_lines() {
+        let mut context = AgentContext::default();
+        assert_preset_tokens(&context, 173);
+        context.ascension = 2;
+        assert_preset_tokens(&context, 195);
+
+        context.forge = Some(ForgeKind::Forgejo);
+        context.repository = "o/r".into();
+        context.title = Some("Title".into());
+        context.issue_number = Some(530);
+        context.humans.push("human".into());
+        context.reviewer = Some("reviewer".into());
+        // A reviewer replaces the standalone ascension line. 1,200 fixed characters.
+        assert_eq!(
+            estimate_preset_context_percent(&context, Some(128_000)),
+            Some(0.234375)
+        );
+        let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
+        context.repository = value.clone();
+        context.title = Some(value.clone());
+        context.workspace = value.clone().into();
+        context.humans = vec![value.clone()];
+        context.reviewer = Some(value);
+        context.issue_number = Some(u64::MAX);
+        assert_preset_tokens(&context, 300);
+    }
+
+    #[test]
+    fn preset_estimate_preserves_small_follow_up_percentages() {
+        let (request, mut context) = sample();
+        let live = build_follow_up_prompt(&request, &context);
+        context.follow_up = true;
+        assert_eq!(build_prompt(&request, &context), live);
+        // The shared follow-up has 68 fixed characters.
+        assert_preset_tokens(&context, 17);
+        let estimate = |window| estimate_preset_context_percent(&context, window);
+        assert_eq!(estimate(None), None);
+        assert_eq!(estimate(Some(0)), None);
+        assert_eq!(estimate(Some(256_000)), Some(0.006640625));
+        assert!(estimate(Some(u64::MAX)).unwrap() > 0.0);
+    }
+
+    #[test]
+    fn preset_estimate_tracks_review_scenario() {
+        let (_, mut context) = sample();
+        context.is_reviewer = true;
+        context.humans.push("human".into());
+        assert_preset_tokens(&context, 204);
+        context.requester = "reviewer🦀 {{ login }}".repeat(1024);
+        assert_preset_tokens(&context, 204);
+        context.reply_target = ReplyTarget::Conversation;
+        assert_preset_tokens(&context, 168);
+        context.follow_up = true;
+        context.first_pr_review = true;
+        assert_preset_tokens(&context, 107);
+        context.first_pr_review = false;
+        assert_preset_tokens(&context, 47);
+    }
+
+    #[test]
+    fn preset_estimate_respects_follow_up_overrides() {
+        let mut context = AgentContext {
+            follow_up: true,
+            planner_target: Some("worker".into()),
+            dependency_action: Some(DependencyAction::Dispatch),
+            ..Default::default()
+        };
+        assert_preset_tokens(&context, 96);
+        context.navigator = Some(crate::agent::NavigatorContext {
+            sequence_id: uuid::Uuid::nil(),
+            parent: "parent".into(),
+            round: 1,
+            step: 1,
+            decisions: String::new(),
+        });
+        assert_preset_tokens(&context, 147);
+        context.navigator.as_mut().unwrap().decisions = "決定 {{ parent }}".repeat(1024);
+        assert_preset_tokens(&context, 147);
+    }
 
     #[test]
     fn workflow_links_show_the_reviewed_worker_and_reviewer_prompts() {

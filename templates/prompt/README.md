@@ -66,3 +66,21 @@ in `navigator-step-<n>.txt` identifies the step within each research round.
 | `navigator-step-4.txt` | Test as a user and decide whether the evidence suffices. |
 | `navigator-blocked.txt` | Check the work handoff for blockers without dispatching again. |
 | `navigator-resume.txt` | Resume acceptance of the integrated result. |
+
+## Estimating preset context
+
+Use [`estimate_preset_context_percent`](../../src/agent/prompt.rs) with the
+prompt's `AgentContext` and a supplied or reported window size in tokens.
+Set `follow_up` to `true` for live and resumed follow-ups. An unknown or zero
+window size yields `None`. The helper never chooses a model.
+
+The estimate counts literal characters, including whitespace, after optional
+lines have been selected. Each field contributes zero characters, regardless
+of its name or value. Divide the count by four and round up to estimate tokens.
+For example, the shared follow-up has 68 fixed characters, about 17 tokens
+or 0.0133% of a 128,000-token window.
+
+Punctuation, non-English text and differences between tokenizers can change
+the actual token count. This percentage covers one prompt's fixed text only.
+It cannot tell you how much conversation history remains after compaction
+or how many tokens were cached.

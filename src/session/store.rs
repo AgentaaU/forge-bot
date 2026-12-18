@@ -29,6 +29,9 @@ pub struct RunRecord {
     /// Additional inputs merged into this run, in delivery order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follow_up_prompts: Vec<String>,
+    /// Estimated fixed tokens in the latest prompt sent, including live follow-ups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_tokens: Option<u64>,
     /// Job that supplied the PR workflow in this run, including a live follow-up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_review_job: Option<Uuid>,
@@ -624,6 +627,7 @@ impl SessionStore {
             message: Some(job.mention.message.clone()),
             prompt: None,
             follow_up_prompts: Vec::new(),
+            preset_tokens: None,
             pr_review_job: None,
             started_at: now,
             finished_at: None,
@@ -661,6 +665,7 @@ impl SessionStore {
         job_id: Uuid,
         agent: &str,
         prompt: String,
+        preset_tokens: u64,
         first_pr_review: bool,
     ) -> Result<()> {
         let mut sessions = self.sessions.lock().expect("session mutex poisoned");
@@ -676,6 +681,7 @@ impl SessionStore {
             return Ok(());
         };
         run.prompt = Some(prompt);
+        run.preset_tokens = Some(preset_tokens);
         if first_pr_review {
             run.pr_review_job = Some(job_id);
         }
@@ -691,6 +697,7 @@ impl SessionStore {
         key: &str,
         job_id: Uuid,
         prompt: String,
+        preset_tokens: u64,
         pr_review_job: Option<Uuid>,
     ) -> Result<()> {
         let mut sessions = self.sessions.lock().expect("session mutex poisoned");
@@ -704,6 +711,7 @@ impl SessionStore {
             .find(|run| run.job_id == job_id)
         {
             run.follow_up_prompts.push(prompt);
+            run.preset_tokens = Some(preset_tokens);
             if let Some(id) = pr_review_job {
                 run.pr_review_job = Some(id);
             }
@@ -1760,6 +1768,7 @@ mod tests {
                 &issue.session_key(),
                 issue.id,
                 "linked review".into(),
+                3,
                 Some(issue_review),
             )
             .unwrap();
@@ -1770,6 +1779,7 @@ mod tests {
                 pr.id,
                 "codex",
                 "unlinked review".into(),
+                4,
                 true,
             )
             .unwrap();
@@ -1832,14 +1842,21 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         store.begin(&issue).unwrap();
         store
-            .set_running_agent(&key, issue.id, "codex", "Assess the PR diff".into(), false)
+            .set_running_agent(
+                &key,
+                issue.id,
+                "codex",
+                "Assess the PR diff".into(),
+                5,
+                false,
+            )
             .unwrap();
         assert!(store.is_first_pr_review(&key, review));
         store
-            .record_follow_up(&key, issue.id, "first review".into(), Some(review))
+            .record_follow_up(&key, issue.id, "first review".into(), 3, Some(review))
             .unwrap();
         store
-            .record_follow_up(&key, issue.id, "more feedback".into(), None)
+            .record_follow_up(&key, issue.id, "more feedback".into(), 4, None)
             .unwrap();
         drop(store);
 
@@ -1863,7 +1880,7 @@ mod tests {
         let key = first.session_key();
         assert!(!store.begin(&first).unwrap().is_follow_up(first.id));
         store
-            .set_running_agent(&key, first.id, "codex", "initial".into(), false)
+            .set_running_agent(&key, first.id, "codex", "initial".into(), 2, false)
             .unwrap();
         drop(store);
 
@@ -1872,7 +1889,7 @@ mod tests {
         let next = worker_job();
         assert!(store.begin(&next).unwrap().is_follow_up(next.id));
         store
-            .set_running_agent(&key, next.id, "codex", "follow-up".into(), false)
+            .set_running_agent(&key, next.id, "codex", "follow-up".into(), 3, false)
             .unwrap();
         assert!(store.begin(&next).unwrap().is_follow_up(next.id));
 
@@ -1929,6 +1946,7 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("prompt");
         let legacy = serde_json::from_value::<RunRecord>(legacy).unwrap();
         assert_eq!(legacy.prompt, None);
+        assert_eq!(legacy.preset_tokens, None);
         assert_eq!(legacy.pr_review_job, None);
         assert!(legacy.follow_up_prompts.is_empty());
         assert_eq!(legacy.effort, None);

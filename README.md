@@ -833,6 +833,14 @@ sizes. The percentage can decrease after compaction. Until both values are
 known and the window size is positive, the page shows **—** and
 `/status.json` returns `null` for the numeric `context_percent` field.
 
+**Preset** estimates the percentage of the same window used by forge-bot’s
+fixed text in the latest prompt. A live follow-up replaces the previous
+estimate. The [estimate](templates/prompt/README.md#estimating-preset-context)
+excludes substituted values and assumes four characters per token. For
+example, a shared follow-up uses about 0.0133% of a 128,000-token window.
+When the window size or saved estimate is unavailable, the page shows **—**
+and `/status.json` returns `null` for `preset_context_percent`.
+
 Paste an issue, pull request or comment URL into the **Status** search box.
 For example, `https://forgejo.example.com/owner/repo/pulls/460#issuecomment-10561`
 filters the rows and the counts above them to that thread. Scripts can use

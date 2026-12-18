@@ -13,7 +13,7 @@ pub mod codex_app_server;
 pub mod pi_rpc;
 mod prompt;
 
-pub use prompt::build_prompt;
+pub use prompt::{build_prompt, estimate_preset_context_percent};
 #[cfg(test)]
 pub(crate) mod fixtures {
     use crate as forge_bot;
@@ -35,7 +35,7 @@ use crate::error::Result;
 use crate::forge::{IssueRef, ReplyTarget};
 use crate::location::ForgeKind;
 
-pub(crate) use prompt::{build_follow_up_prompt, role_prompts};
+pub(crate) use prompt::{build_follow_up_prompt, estimate_preset_tokens, role_prompts};
 pub use registry::{AgentRegistry, UnavailableReason};
 
 /// Reasoning effort levels shared by the supported adapters.

@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::agent::capacity::is_capacity_limited;
 use crate::agent::{
     Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, FollowUpFailure, OriginalTurn,
-    UnavailableReason, build_follow_up_prompt, build_prompt,
+    UnavailableReason, build_follow_up_prompt, build_prompt, estimate_preset_tokens,
 };
 use crate::auto_trigger::{AUTO_TRIGGER_AUTHOR, AutoTrigger};
 use crate::config::{Config, UserRole};
@@ -759,8 +759,36 @@ impl Dispatcher {
     /// A snapshot of every conversation the bot is tracking, newest activity
     /// first within each state. Powers the `/status` page.
     pub fn threads(&self) -> Result<Vec<ThreadStatus>> {
-        let sessions = self.inner.sessions.list();
+        let mut sessions = self.inner.sessions.list();
         let pending = self.inner.sessions.pending_jobs()?;
+        // Overlay live readings on the matching run before computing both window shares.
+        let running = self
+            .inner
+            .running
+            .lock()
+            .expect("running agent mutex poisoned");
+        for session in &mut sessions {
+            if let Some(entry) = running.get(&session.key)
+                && let Some(run) = session.runs.last_mut()
+                && run.job_id == entry.job_id
+                && run.finished_at.is_none()
+            {
+                run.model = entry
+                    .context
+                    .reported_model
+                    .lock()
+                    .expect("model mutex poisoned")
+                    .clone();
+                run.context_usage = entry.context.context_usage();
+                run.effort = entry
+                    .context
+                    .reported_effort
+                    .lock()
+                    .expect("effort mutex poisoned")
+                    .clone();
+            }
+        }
+        drop(running);
         let mut threads = status::snapshot(sessions, pending);
         for thread in &mut threads {
             if let Some(user_id) = thread.worker.as_deref() {
@@ -789,31 +817,6 @@ impl Dispatcher {
                     thread.location =
                         status::public_location(&thread.location, &forgejo.base_url, web);
                 }
-            }
-        }
-        let running = self
-            .inner
-            .running
-            .lock()
-            .expect("running agent mutex poisoned");
-        for thread in &mut threads {
-            if let Some(entry) = running.get(&thread.key) {
-                thread.model = entry
-                    .context
-                    .reported_model
-                    .lock()
-                    .expect("model mutex poisoned")
-                    .clone();
-                thread.context_percent = entry
-                    .context
-                    .context_usage()
-                    .and_then(|usage| usage.percent());
-                thread.effort = entry
-                    .context
-                    .reported_effort
-                    .lock()
-                    .expect("effort mutex poisoned")
-                    .clone();
             }
         }
         Ok(threads)
@@ -1681,12 +1684,14 @@ impl Inner {
         context.automatic_event = is_auto_trigger(&job.message);
         context.requester = job.message.author.clone();
         context.requester_role = self.requester_role(&job.message);
+        context.follow_up = true;
         match agent.follow_up(&request, &context).await {
             Ok(Some(receipt)) => {
                 if let Err(error) = self.sessions.record_follow_up(
                     &key,
                     job_id,
                     build_follow_up_prompt(&request, &context),
+                    estimate_preset_tokens(&context),
                     context.first_pr_review.then_some(job.id),
                 ) {
                     tracing::warn!(%error, %job_id, "failed to persist follow-up prompt");
@@ -2126,6 +2131,7 @@ impl Inner {
                 job.id,
                 name,
                 build_prompt(&request, &context),
+                estimate_preset_tokens(&context),
                 context.first_pr_review,
             ) {
                 tracing::warn!(%error, "failed to persist running agent");
@@ -4022,6 +4028,7 @@ mod tests {
                 context.repository.clone(),
                 context.workspace.to_string_lossy().into_owned(),
             ));
+            context.report_context(Some(32_000), Some(128_000));
             self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.release.notified().await;
             Ok(AgentOutcome::success("done", Duration::ZERO))
@@ -4149,6 +4156,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(steering.steers().is_empty());
         assert_eq!(steering.runs(), 1);
+        let live = dispatcher.threads().unwrap();
+        assert_eq!(live[0].context_percent, Some(25.0));
+        assert_eq!(live[0].preset_context_percent, Some(0.16796875)); // 215 fixed tokens
         steering.ready.store(true, Ordering::SeqCst);
         if fallback {
             // Explicitly selecting the original adapter must not steer its fallback.
@@ -4184,6 +4194,9 @@ mod tests {
         assert_eq!(stored.runs.len(), 1);
         let run = &stored.runs[0];
         assert_eq!(run.follow_up_prompts.len(), 1);
+        assert_eq!(run.preset_tokens, Some(17));
+        let reopened = status::snapshot(vec![stored.clone()], vec![]);
+        assert_eq!(reopened[0].preset_context_percent, Some(0.01328125));
         let prompts = [run.prompt.as_deref().unwrap(), &run.follow_up_prompts[0]];
         insta::assert_snapshot!(
             "startup_follow_up",
