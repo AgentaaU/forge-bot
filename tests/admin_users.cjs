@@ -97,3 +97,43 @@ test('blank Linux username creates only a Forgejo account', async () => {
         await browser.close();
     }
 });
+
+test('Pi login confirms the global change, clears the key and reports partial failures', async () => {
+    const browser = await chromium.launch();
+    try {
+        const page = await browser.newPage();
+        await page.route('**/admin', route => route.fulfill({ contentType: 'text/html', body: adminPage() }));
+        const requests = [];
+        await page.route('**/admin/pi-login', route => {
+            const request = route.request();
+            assert.equal(request.method(), 'POST');
+            assert.equal(request.headers()['content-type'], 'application/json');
+            requests.push(request.postDataJSON());
+            return route.fulfill(requests.length === 1
+                ? { status: 500, json: { updated: ['worker'], failed: ['reviewer'] } }
+                : { json: { updated: ['worker', 'reviewer'], failed: [] } });
+        });
+        await page.goto('http://admin.test/admin');
+        const input = page.getByLabel('OpenAI API key');
+        const submit = page.getByRole('button', { name: 'Log in to Pi for all agents' });
+        assert.equal(await input.getAttribute('type'), 'password');
+        page.once('dialog', dialog => dialog.dismiss());
+        await input.fill('sk-test');
+        await submit.click();
+        assert.equal(await input.inputValue(), '');
+        assert.deepEqual(requests, []);
+        page.on('dialog', dialog => dialog.accept());
+        await input.fill('sk-test');
+        await submit.click();
+        await page.getByText(/Saved for worker\. Failed for reviewer/).waitFor();
+        assert.equal(await input.inputValue(), '');
+        await input.fill('sk-test-2');
+        await submit.click();
+        await page.getByText(/Saved for worker, reviewer/).waitFor();
+        assert.deepEqual(requests, [{ api_key: 'sk-test' }, { api_key: 'sk-test-2' }]);
+        assert.equal(await input.inputValue(), '');
+        assert.ok(!(await page.content()).includes('sk-test'));
+    } finally {
+        await browser.close();
+    }
+});

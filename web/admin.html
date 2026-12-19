@@ -46,6 +46,15 @@
 <button type="button" id="clear-config" hidden>Clear configuration</button>
 </section>
 <section>
+<h2>Pi login</h2>
+<p>Save the same OpenAI API key for every configured agent user across all repositories. Each Linux account can read the key. This replaces only Pi’s OpenAI credential and leaves model choices unchanged.</p>
+<form id="pi-login" method="post" autocomplete="off">
+  <label>OpenAI API key <input type="password" name="api_key" required maxlength="512" autocomplete="off" spellcheck="false"></label>
+  <button>Log in to Pi for all agents</button>
+</form>
+<p id="pi-login-result" role="status"></p>
+</section>
+<section>
 <h2>Agent models and effort</h2>
 <p>Choose a repository or leave the field empty for bot-wide settings. Explicit mention options take precedence.</p>
 <form method="get" action="/admin">
@@ -66,6 +75,45 @@
 </section>
 <p id="result" role="status" aria-live="polite"></p>
 <script>
+const piLogin = document.getElementById('pi-login');
+window.addEventListener('pagehide', () => piLogin.reset());
+piLogin.addEventListener('submit', async event => {{
+    event.preventDefault();
+    const result = document.getElementById('pi-login-result');
+    const button = piLogin.querySelector('button');
+    const api_key = piLogin.elements.api_key.value.trim();
+    piLogin.reset();
+    if (!confirm('Replace the Pi OpenAI credential for all configured agent users?')) {{
+        result.textContent = 'Pi login canceled.';
+        return;
+    }}
+    button.disabled = true;
+    result.textContent = 'Saving Pi credentials…';
+    try {{
+        const response = await fetch('/admin/pi-login', {{
+            method: 'POST', headers: {{'Content-Type': 'application/json'}},
+            body: JSON.stringify({{api_key}})
+        }});
+        if (response.status === 400) {{
+            result.textContent = 'Enter an OpenAI API key starting with sk-.';
+            return;
+        }}
+        if (response.status === 409) {{
+            result.textContent = await response.text();
+            return;
+        }}
+        const {{updated, failed}} = await response.json();
+        const saved = updated.length ? 'Saved for ' + updated.join(', ') + '. ' : '';
+        result.textContent = saved + (failed.length
+            ? 'Failed for ' + failed.join(', ') + '. Check Python 3 and the affected Pi credential files before retrying.'
+            : 'Refresh to reload available models.');
+    }} catch {{
+        result.textContent = 'Could not confirm Pi login. Check agent credentials before retrying.';
+    }} finally {{
+        button.disabled = false;
+    }}
+}});
+
 const createUserForm = document.getElementById('create-user');
 const creationConfig = document.getElementById('creation-config');
 const clearConfig = document.getElementById('clear-config');

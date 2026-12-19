@@ -639,6 +639,27 @@ missing or empty credentials deny admin access (401). Browsers prompt for userna
 Serve the admin page through HTTPS so credentials are encrypted in transit.
 Do not share this token with agent users or reuse a forge/webhook token.
 
+**Pi login** on the web Admin page saves one OpenAI API key for all
+configured agent users, including those currently using another adapter.
+It skips humans and updates each Linux account once. The action applies
+across repositories and leaves agent and model choices unchanged.
+**Every target account can read and use the shared key.** Restrict Admin
+access to trusted operators before using this feature. With `auth = false`,
+anyone who can reach Admin can replace the key.
+
+The gateway runs an embedded helper with `/usr/bin/python3` as each
+`host_user`. It replaces only the `openai` entry in `~/.pi/agent/auth.json`
+and writes the file with mode `0600`. Use Pi’s default agent directory.
+Overrides of `HOME`, `PI_CODING_AGENT_DIR` or `--agent-dir` in `[pi_rpc]`
+disable this action. A successful save confirms local storage. It does
+not contact OpenAI to verify the key.
+
+`POST /admin/pi-login` accepts JSON with a single `api_key` field.
+The response lists user IDs in `updated` and `failed`. If any write fails,
+the endpoint returns HTTP 500 and keeps successful updates. Check the
+affected accounts for a busy, malformed or symlinked credential file
+before retrying. Refresh Admin to reload Pi’s model list.
+
 Both web and Emacs Admin show **Create agent user**. If setup is incomplete,
 select it to see which configuration is required before entering account
 details. Admin displays the new reviewer’s TOML block, including a private

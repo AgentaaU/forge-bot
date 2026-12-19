@@ -5673,6 +5673,24 @@ async fn admin_discovers_and_caches_models_per_user_and_resolved_agent() {
     assert!(h.sessions.user_settings("reviewer").is_empty());
     // None of these read-only requests stores a model override.
     assert!(h.sessions.user_settings("default").is_empty());
+
+    // A new OpenAI key may change Pi's catalog for both users. Keep the
+    // cached Codex catalog and the current adapter selection.
+    let calls = || std::fs::read_to_string(&log).unwrap().lines().count();
+    let before = calls();
+    pi_login(
+        &h,
+        "application/json",
+        json!({"api_key":"sk-test"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(query("reviewer", Some("codex")).await.0, StatusCode::OK);
+    assert_eq!(calls(), before);
+    for user in ["default", "reviewer"] {
+        assert_eq!(query(user, None).await.0, StatusCode::OK);
+    }
+    assert_eq!(calls(), before + 2);
 }
 
 #[tokio::test]
@@ -5737,6 +5755,198 @@ async fn admin_model_discovery_handles_unsupported_and_failed_catalogs() {
     assert!(h.sessions.user_settings("default").is_empty());
 }
 
+async fn pi_login(h: &Harness, content_type: &str, body: Value, expected: StatusCode) -> String {
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/pi-login")
+                .header("authorization", "Bearer test-operator-token")
+                .header("content-type", content_type)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let text = body_text(response).await;
+    assert!(!text.contains("sk-test"));
+    text
+}
+
+#[tokio::test]
+async fn admin_pi_login_updates_only_openai_for_every_agent_account() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path(), |config| {
+        with_human(config);
+        config.users.get_mut("alice").unwrap().host_user = "planner".into();
+        let mut reviewer = config.users["default"].clone();
+        reviewer.role = UserRole::Reviewer;
+        reviewer.host_user = "reviewer".into();
+        reviewer.agent = Some("custom".into());
+        config.users.insert("reviewer".into(), reviewer.clone());
+        config.users.insert("second".into(), reviewer);
+    });
+    let home = dir.path().join("home");
+    for user in ["agent", "reviewer", "planner"] {
+        std::fs::create_dir_all(home.join(user)).unwrap();
+    }
+    let auth = home.join("agent/.pi/agent/auth.json");
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    let other = json!({"type":"oauth","access":"dummy","refresh":"private","expires":123});
+    let env_only = json!({"type":"api_key","env":{"ACCOUNT":"example"}});
+    std::fs::write(
+        &auth,
+        json!({"openai":{"type":"api_key","key":"old"},"openai-codex":other,"another":env_only})
+            .to_string(),
+    )
+    .unwrap();
+    let body = pi_login(
+        &h,
+        "application/json",
+        json!({"api_key":" sk-test_proj-123 "}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"updated":["default","reviewer","second"],"failed":[]})
+    );
+    let credential = json!({"type":"api_key","key":"sk-test_proj-123"});
+    for (path, expected) in [
+        (
+            auth,
+            json!({"openai":credential,"openai-codex":other,"another":env_only}),
+        ),
+        (
+            home.join("reviewer/.pi/agent/auth.json"),
+            json!({"openai":credential}),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(!home.join("planner/.pi").exists());
+    for uri in ["/admin", "/admin/snapshot"] {
+        let response = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", "Bearer test-operator-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let text = body_text(response).await;
+        assert!(!text.contains("sk-test"));
+        if uri == "/admin" {
+            assert!(text.contains("/admin/pi-login"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_pi_login_rejects_invalid_input_and_respects_unsafe_or_busy_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path(), |config| {
+        let mut reviewer = config.users["default"].clone();
+        reviewer.role = UserRole::Reviewer;
+        reviewer.host_user = "reviewer".into();
+        config.users.insert("reviewer".into(), reviewer);
+    });
+    let home = dir.path().join("home/agent");
+    let reviewer = dir.path().join("home/reviewer");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir(&reviewer).unwrap();
+    let key = json!({"api_key":"sk-test"});
+    for body in [
+        json!({"api_key":"  "}),
+        json!({"api_key":"!command"}),
+        json!({"api_key":"sk-test\nother"}),
+        json!({"sk-test":true}),
+        json!({"api_key":"sk-test","user":"reviewer"}),
+    ] {
+        pi_login(&h, "application/json", body, StatusCode::BAD_REQUEST).await;
+    }
+    pi_login(&h, "text/plain", key.clone(), StatusCode::BAD_REQUEST).await;
+    assert!(!home.join(".pi").exists());
+    assert!(!reviewer.join(".pi").exists());
+    let store = home.join(".pi/agent");
+    std::fs::create_dir_all(&store).unwrap();
+    let auth = store.join("auth.json");
+    let partial = || async {
+        let response = pi_login(
+            &h,
+            "application/json",
+            key.clone(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&response).unwrap(),
+            json!({"updated":["reviewer"],"failed":["default"]})
+        );
+    };
+    for invalid in [
+        r#"{"another":null}"#,
+        "broken",
+        r#"{"another":{"type":"unknown"}}"#,
+        r#"{"another":{"type":"api_key","key":null}}"#,
+        r#"{"another":{"type":"api_key","env":{"ACCOUNT":123}}}"#,
+        r#"{"another":{"type":"oauth","refresh":"dummy","expires":123}}"#,
+        r#"{"another":{"type":"oauth","access":"dummy","refresh":"dummy","expires":true}}"#,
+    ] {
+        std::fs::write(&auth, invalid).unwrap();
+        partial().await;
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), invalid);
+        let updated = std::fs::read(reviewer.join(".pi/agent/auth.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&updated).unwrap(),
+            json!({"openai":{"type":"api_key","key":"sk-test"}})
+        );
+    }
+    std::fs::remove_file(&auth).unwrap();
+    let target = dir.path().join("outside");
+    std::fs::write(&target, "{}").unwrap();
+    std::os::unix::fs::symlink(&target, &auth).unwrap();
+    partial().await;
+    assert!(auth.is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    std::fs::remove_file(&auth).unwrap();
+    std::fs::create_dir(store.join("auth.json.lock")).unwrap();
+    partial().await;
+    assert!(!auth.exists());
+    assert!(reviewer.join(".pi/agent/auth.json").exists());
+}
+
+#[tokio::test]
+async fn admin_pi_login_rejects_an_overridden_agent_directory_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home/agent");
+    std::fs::create_dir_all(&home).unwrap();
+    let h = harness_with(dir.path(), |config| {
+        config.pi_rpc.args = vec!["--agent-dir=other".into()];
+    });
+    pi_login(
+        &h,
+        "application/json",
+        json!({"api_key":"sk-test"}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert!(!home.join(".pi").exists());
+}
+
 #[tokio::test]
 async fn admin_rejects_anonymous_invalid_and_disabled_credentials_without_mutation() {
     let dir = tempfile::tempdir().unwrap();
@@ -5764,6 +5974,7 @@ async fn admin_rejects_anonymous_invalid_and_disabled_credentials_without_mutati
             ),
             ("/admin/agent-models", json!({"user":"default"})),
             ("/admin/users", json!({})),
+            ("/admin/pi-login", json!({"api_key":"sk-test"})),
         ] {
             let mut request = Request::builder()
                 .method("POST")

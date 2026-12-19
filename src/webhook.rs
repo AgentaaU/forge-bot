@@ -24,6 +24,7 @@ use crate::session::statistics;
 use crate::session::status;
 use crate::session::{Dispatcher, ThreadState, UserAgentSettings};
 
+mod pi_login;
 mod provision;
 
 type ModelCatalogCache = std::collections::HashMap<
@@ -43,6 +44,7 @@ pub struct AppState {
     /// see, so the page uploads its self-test here for the operator to read.
     diagnostics: Arc<Mutex<Option<serde_json::Value>>>,
     model_catalogs: Arc<Mutex<ModelCatalogCache>>,
+    pi_login: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -59,6 +61,7 @@ impl AppState {
             dispatcher,
             diagnostics: Arc::new(Mutex::new(None)),
             model_catalogs: Arc::new(Mutex::new(ModelCatalogCache::new())),
+            pi_login: Arc::default(),
         }
     }
 }
@@ -77,6 +80,7 @@ pub fn router(state: AppState) -> Router {
             post(clear_repository_settings),
         )
         .route("/admin/users", post(provision::create))
+        .route("/admin/pi-login", post(pi_login::login))
         .route("/admin/agent-models", post(agent_models))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
