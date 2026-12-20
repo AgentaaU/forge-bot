@@ -112,6 +112,10 @@ for merge reconciliation. Polling alone does not schedule merges. The
 configured reviewer's token needs read access to PRs, reviews and branches,
 permission to merge into the base branch and permission to close linked
 issues. Enable fast-forward-only merges in the repository settings.
+For [stale PR mentions](doc/forgejo-webhook.md#automatic-ci-work-and-stale-pr-mentions),
+keep `push` and `issue_comment` enabled and allow the repository and PR
+creators in `auto_allowed_repos` and `auto_allowed_pr_authors`. The reviewer
+needs permission to post PR comments.
 
 ## 4. Start
 

@@ -218,12 +218,16 @@ approvals of the exact head qualify. The configured reviewer must be among
 them, even if the branch requires zero approvals. A current official request
 for changes blocks scheduling.
 
-When the threshold is met, forge-bot rechecks the head and base, then
-requests fast-forward-only auto-merge with checks enabled. The reviewer
-account needs permission to merge. A failed lookup or merge request is
-logged and returns HTTP 502. After fixing the cause, redeliver the approval
-to recheck live state. Forgejo keeps any existing schedule. On merge,
-Forgejo applies the [closing reference](../WORKFLOW.md#implementation-and-review)
+When the threshold is met, forge-bot rechecks the head and base. It schedules
+fast-forward-only auto-merge with checks enabled only when the merge base
+matches the target commit. If the merge base is missing or malformed, the bot
+defers both scheduling and creator notification. Redeliver the approval once
+Forgejo reports the merge base. The reviewer account needs permission to merge.
+
+A failed lookup or merge request is logged and returns HTTP 502. After fixing
+the cause, redeliver the approval to recheck live state. Forgejo keeps any
+existing schedule. On merge, Forgejo applies the
+[closing reference](../WORKFLOW.md#implementation-and-review)
 in the PR description. Subscribe to `issues` for dependency wakeups.
 
 Forgejo's review payload does not inline individual review comments. If it also
@@ -248,41 +252,33 @@ changes the text triggers once while re-deliveries of the same text are
 ignored. Events without a mention or supported automatic trigger are accepted
 (`202` with `accepted: 0`) and ignored.
 
-## Automatic CI and conflict triggers
+## Automatic CI work and stale PR mentions
 
-The webhook's scope determines which repositories send events, and its event
-selection determines which automatic triggers are delivered. Execution also requires
-explicit `[policy].auto_allowed_repos` and `auto_allowed_pr_authors` allow-lists;
-both default to empty (deny). `allow_all` does not enable automatic work, and
-`allowed_repos` restrictions still apply. Only allow PR authors whose code you
-trust with the bot credentials, including authors of fork PRs. Subscribe to
-`action_run_failure` for Forgejo Actions failures, and `pull_request` plus
-`push` for merge conflicts. These triggers run without a mention and require a
-configured Forgejo API token and webhook secret. The normal mention
-authorization policy continues to apply to mentions.
+Signed webhook deliveries require a configured secret and API token.
+Set both `[policy].auto_allowed_repos` and `auto_allowed_pr_authors`.
+Both lists default to empty. The `allowed_repos` restriction still applies
+and `allow_all` alone does not enable automatic work. Only allow PR authors
+whose code you trust with bot credentials, including authors of fork PRs.
 
-`action_run_failure` handles Forgejo Actions runs associated with a current
-open pull request. A run for an older PR head is ignored. `pull_request` events
-and pushes to a PR's base branch check the current PR API `mergeable` value and
-start an agent only when it is `false` and the PR is not a draft. An automatic
-trigger has no mention to select an adapter, so it continues the thread's
-conversation by reusing the adapter that last ran there; a thread with no
-history uses the registry default. Forgejo reports `mergeable = false` both for
-a real conflict and while its asynchronous conflict check is still running, so
-the bot re-checks a candidate for a short, bounded window before acting; a
-branch that merges cleanly settles to `mergeable = true` and is left alone.
-The bot remembers processed run IDs and head/base commit pairs in
-`auto-triggers.json` under the session directory, including across restarts.
+Subscribe to `action_run_failure` to continue the agent conversation for a
+failed Forgejo Actions run on the current PR head. Older runs are ignored.
+The bot remembers processed run IDs in the session directory.
 
-When a candidate still reports `mergeable = false` after that window, the bot
-asks Forgejo to merge the base branch into the head branch before starting an
-agent. A branch that actually merges cleanly is updated (or is already current)
-and no agent is started, so a PR that merely looked conflicting while Forgejo
-was still checking never gets an agent run or a "no conflict" comment. Only a
-`409` from the update, which means a real conflict, starts the agent.
+For approved PRs, keep `pull_request_review_approved`, `pull_request`,
+`push` and `issue_comment` enabled. The registration script includes them
+by default. A push to a target branch or a merged PR prompts a check of
+open PRs targeting that branch. An approval or PR update checks that PR
+even when a description mention also queues a job. Forge-bot compares the
+live merge base with the target commit. A PR can be behind even when
+Forgejo reports a clean merge.
 
-When updating an existing hook, add `action_run_failure` and `push` to its
-events. The registration script includes them in its default event list.
+When an open, non-draft PR is behind and meets the live approval rules
+above, the reviewer posts a top-level comment mentioning only the PR
+creator. The creator rebases, resolves any conflicts, reruns checks and
+requests review of the updated head. Forge-bot leaves the branch untouched.
+The comment records the head and target commits so redelivery and restart
+do not repeat the request. Normal mention routing handles agent creators.
+Polling alone does not detect stale PRs.
 
 ---
 

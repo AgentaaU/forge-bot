@@ -64,13 +64,22 @@ impl Issue {
 
 impl HttpForgeApi {
     async fn pages(&self, message: &ForgeMessage, path: &str) -> Result<Vec<Value>> {
-        let timeline = path.ends_with("/timeline");
+        Self::collect_pages(50, path.ends_with("/timeline"), || {
+            self.repo_request(message, Method::GET, path)
+        })
+        .await
+    }
+
+    pub(crate) async fn collect_pages(
+        limit: u64,
+        timeline: bool,
+        request: impl Fn() -> Result<reqwest::RequestBuilder>,
+    ) -> Result<Vec<Value>> {
         let mut page = 1;
         let mut items = Vec::new();
         loop {
-            let response = self
-                .repo_request(message, Method::GET, path)?
-                .query(&[("page", page), ("limit", 50)])
+            let response = request()?
+                .query(&[("page", page), ("limit", limit)])
                 .send()
                 .await?
                 .error_for_status()?;
@@ -96,7 +105,7 @@ impl HttpForgeApi {
             let Some(next) = next.or_else(|| {
                 ((timeline && count > 0)
                     || total.is_some_and(|n| n > items.len())
-                    || (total.is_none() && count == 50))
+                    || (total.is_none() && count as u64 == limit))
                     .then_some(page + 1)
             }) else {
                 return Ok(items);
@@ -223,12 +232,19 @@ impl HttpForgeApi {
         message: &ForgeMessage,
         pr: u64,
         reviewer: &str,
-    ) -> Result<()> {
+        event: MergeEvent<'_>,
+    ) -> Result<Option<StalePull>> {
         let repo = &message.repository;
         let pull = self.pull_details(repo, pr).await?;
         let Some(target) = merge_target(&pull, repo, pr)? else {
-            return Ok(());
+            return Ok(None);
         };
+        if let MergeEvent::Refresh(branch) = event
+            && (branch.is_some_and(|name| name != target.branch)
+                || target.ancestry(&pull) != Ancestry::Stale)
+        {
+            return Ok(None);
+        }
         let branch: String =
             url::form_urlencoded::byte_serialize(target.branch.as_bytes()).collect();
         let rules: BranchRules = self
@@ -243,7 +259,28 @@ impl HttpForgeApi {
         }
         let reviews = self.pages(message, &format!("pulls/{pr}/reviews")).await?;
         if !approvals_met(&reviews, reviewer, target.head, rules.required_approvals)? {
-            return Ok(());
+            return Ok(None);
+        }
+        // The merge endpoint guards the head, but has no corresponding base
+        // parameter. Recheck both after reading the rules and all reviews.
+        let current = self.pull_details(repo, pr).await?;
+        if merge_target(&current, repo, pr)? != Some(target) {
+            return Ok(None);
+        }
+        let ancestry = target.ancestry(&current);
+        if ancestry == Ancestry::Stale {
+            let author = current["user"]["login"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| BotError::ForgeApi("missing PR creator".into()))?;
+            return Ok(Some(StalePull {
+                author: author.into(),
+                head: target.head.into(),
+                base: target.base.into(),
+            }));
+        }
+        if ancestry != Ancestry::Current || !matches!(event, MergeEvent::Approval) {
+            return Ok(None);
         }
         if !rules.user_can_merge {
             return Err(BotError::ForgePermissionDenied(
@@ -251,12 +288,6 @@ impl HttpForgeApi {
             ));
         }
 
-        // The merge endpoint guards the head, but has no corresponding base
-        // parameter. Recheck both after reading the rules and all reviews.
-        let current = self.pull_details(repo, pr).await?;
-        if merge_target(&current, repo, pr)? != Some(target) {
-            return Ok(());
-        }
         let response = self
             .repo_request(message, Method::POST, &format!("pulls/{pr}/merge"))?
             .json(&json!({
@@ -268,7 +299,7 @@ impl HttpForgeApi {
             .await?;
         let status = response.status();
         if status.is_success() {
-            return Ok(());
+            return Ok(None);
         }
         // Forgejo owns the pending schedule. A redelivery can encounter it
         // again, but other conflicts (including a different SHA) must surface.
@@ -276,7 +307,7 @@ impl HttpForgeApi {
         if status == reqwest::StatusCode::CONFLICT
             && body.contains("already scheduled to auto merge")
         {
-            return Ok(());
+            return Ok(None);
         }
         Err(forge_error(status, &body))
     }
@@ -358,6 +389,31 @@ struct MergeTarget<'a> {
     head: &'a str,
     branch: &'a str,
     base: &'a str,
+}
+
+#[derive(PartialEq)]
+enum Ancestry {
+    Current,
+    Stale,
+    Unknown,
+}
+
+impl MergeTarget<'_> {
+    // A clean merge may still need a rebase. Only a confirmed merge base
+    // can establish whether a fast-forward is possible.
+    fn ancestry(&self, pull: &Value) -> Ancestry {
+        match pull["merge_base"].as_str() {
+            Some(ancestor) if ancestor == self.base => Ancestry::Current,
+            Some(ancestor)
+                if ancestor.len() == self.base.len()
+                    && ancestor.bytes().all(|b| b.is_ascii_hexdigit())
+                    && self.head != self.base =>
+            {
+                Ancestry::Stale
+            }
+            _ => Ancestry::Unknown,
+        }
+    }
 }
 
 fn merge_target<'a>(pull: &'a Value, repo: &str, pr: u64) -> Result<Option<MergeTarget<'a>>> {

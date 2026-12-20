@@ -192,54 +192,12 @@ fn pr_payload(mergeable: bool) -> Value {
     })
 }
 
-async fn mock_pr_api(mergeable: bool) -> (String, tokio::task::JoinHandle<()>) {
-    mock_pr_api_sequence(vec![mergeable]).await
-}
-
-/// Serve the PR detail endpoint with a sequence of `mergeable` values (the
-/// last one repeats) so tests can model Forgejo's asynchronous conflict check:
-/// the first response can still report `false` while the real value settles.
-async fn mock_pr_api_sequence(mergeables: Vec<bool>) -> (String, tokio::task::JoinHandle<()>) {
-    assert!(!mergeables.is_empty(), "need at least one mergeable value");
-    let list = pr_payload(mergeables[0]);
-    let detail_mergeables = mergeables;
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let detail_calls = calls.clone();
+async fn mock_pr_api() -> (String, tokio::task::JoinHandle<()>) {
+    let list = pr_payload(true);
     let app = Router::new()
         .route(
             "/api/v1/repos/shylock/forge-bot/pulls/7",
-            get(move || {
-                let mergeables = detail_mergeables.clone();
-                let calls = detail_calls.clone();
-                async move {
-                    let index = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let mergeable = mergeables[index.min(mergeables.len() - 1)];
-                    Json(pr_payload(mergeable))
-                }
-            }),
-        )
-        .route(
-            "/api/v1/repos/shylock/forge-bot/pulls",
-            get(move || async move { Json(vec![list]) }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (url, task)
-}
-
-/// Like [`mock_pr_api_sequence`], but also answers Forgejo's branch-update
-/// endpoint with `update_status` so tests can model a clean or conflicting
-/// branch independently of the asynchronous `mergeable` flag.
-async fn mock_pr_api_with_update(
-    mergeable: bool,
-    update_status: StatusCode,
-) -> (String, tokio::task::JoinHandle<()>) {
-    let list = pr_payload(mergeable);
-    let app = Router::new()
-        .route(
-            "/api/v1/repos/shylock/forge-bot/pulls/7",
-            get(move || async move { Json(pr_payload(mergeable)) }),
+            get(move || async move { Json(pr_payload(true)) }),
         )
         .route(
             "/api/v1/repos/shylock/forge-bot/pulls",
@@ -250,10 +208,6 @@ async fn mock_pr_api_with_update(
         .route(
             "/api/v1/repos/shylock/forge-bot/pulls/7/reviews",
             get(|| async { Json(Vec::<Value>::new()) }),
-        )
-        .route(
-            "/api/v1/repos/shylock/forge-bot/pulls/7/update",
-            post(move || async move { update_status }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -291,7 +245,7 @@ async fn wait_for_jobs(sessions: &SessionStore) {
 #[tokio::test]
 async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api(true).await;
+    let (url, server) = mock_pr_api().await;
     let payload = json!({
         "action": "failure", "run": {
             "id": 88, "commit_sha": "merge123", "html_url": "https://forge.test/actions/runs/88",
@@ -351,108 +305,10 @@ async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
     server.abort();
 }
 
-#[tokio::test]
-async fn auto_conflict_handles_pr_and_base_push_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api(false).await;
-    let harness = harness_with(dir.path(), |config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url;
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    });
-    let pr = json!({"action":"opened", "repository":{"full_name":"shylock/forge-bot"},
-        "pull_request":{"number":7,"body":""}})
-    .to_string();
-    let push = json!({"ref":"refs/heads/main", "repository":{"full_name":"shylock/forge-bot"}})
-        .to_string();
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 1);
-    assert_eq!(accepted(&harness.app, "push", &push).await, 0);
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 0);
-    server.abort();
-}
-
-#[tokio::test]
-async fn auto_conflict_base_push_detects_conflict() {
-    let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api(false).await;
-    let harness = harness_with(dir.path(), |config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url;
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    });
-    let other = json!({"ref":"refs/heads/other", "repository":{"full_name":"shylock/forge-bot"}})
-        .to_string();
-    let push = json!({"ref":"refs/heads/main", "repository":{"full_name":"shylock/forge-bot"}})
-        .to_string();
-    assert_eq!(accepted(&harness.app, "push", &other).await, 0);
-    assert_eq!(accepted(&harness.app, "push", &push).await, 1);
-    server.abort();
-}
-
-#[tokio::test]
-async fn auto_conflict_ignores_mergeable_pr() {
-    let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api(true).await;
-    let harness = harness_with(dir.path(), |config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url;
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    });
-    let pr = json!({"action":"opened", "repository":{"full_name":"shylock/forge-bot"},
-        "pull_request":{"number":7,"body":""}})
-    .to_string();
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 0);
-    server.abort();
-}
-
-#[tokio::test]
-async fn auto_conflict_ignores_pr_while_forgejo_is_still_checking() {
-    let dir = tempfile::tempdir().unwrap();
-    // Forgejo first reports `mergeable: false` while its conflict check is
-    // queued, then settles to mergeable. The bot must not start an agent just
-    // because the PR is behind the base branch.
-    let (url, server) = mock_pr_api_sequence(vec![false, true]).await;
-    let harness = harness_with(dir.path(), |config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url;
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    });
-    let pr = json!({"action":"synchronized", "repository":{"full_name":"shylock/forge-bot"},
-        "pull_request":{"number":7,"body":""}})
-    .to_string();
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 0);
-    server.abort();
-}
-
-#[tokio::test]
-async fn auto_conflict_update_of_a_clean_branch_skips_the_agent() {
-    let dir = tempfile::tempdir().unwrap();
-    // Forgejo keeps reporting `mergeable: false` (e.g. its check is slow) but
-    // the branch actually merges cleanly, so updating it succeeds. The bot
-    // must not start an agent for a branch that is not conflicting.
-    let (url, server) = mock_pr_api_with_update(false, StatusCode::OK).await;
-    let harness = harness_with(dir.path(), |config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url;
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    });
-    let pr = json!({"action":"synchronized", "repository":{"full_name":"shylock/forge-bot"},
-        "pull_request":{"number":7,"body":""}})
-    .to_string();
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 0);
-    // The pair is remembered so a re-delivery does not re-check it.
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 0);
-    server.abort();
-}
-
-#[tokio::test]
-async fn auto_conflict_update_of_a_conflicting_branch_starts_the_agent() {
-    let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api_with_update(false, StatusCode::CONFLICT).await;
-    let harness = harness_with(dir.path(), |config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url;
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    });
-    let pr = json!({"action":"synchronized", "repository":{"full_name":"shylock/forge-bot"},
-        "pull_request":{"number":7,"body":""}})
-    .to_string();
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 1);
-    server.abort();
+fn ci_event() -> String {
+    json!({"run": {"id": 88, "commit_sha":"head123", "html_url":"https://forge.test/actions/runs/88",
+        "repository":{"full_name":"shylock/forge-bot"},
+        "event_payload": "{\"pull_request\":{\"number\":7}}"}}).to_string()
 }
 
 /// Issue #137: a signed forge event has no mention to choose an adapter, so it
@@ -461,7 +317,7 @@ async fn auto_conflict_update_of_a_conflicting_branch_starts_the_agent() {
 #[tokio::test]
 async fn auto_trigger_reuses_the_threads_previous_agent() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api_with_update(false, StatusCode::CONFLICT).await;
+    let (url, server) = mock_pr_api().await;
     let harness = harness_with(dir.path(), |config| {
         config.agent_sequence = vec!["custom".into(), "other".into()];
         config.agents.overrides.insert(
@@ -507,12 +363,12 @@ async fn auto_trigger_reuses_the_threads_previous_agent() {
         .dispatcher
         .set_user_agent("default", Some("custom".into()));
 
-    // The automatic conflict trigger has no mention but must keep using
+    // The automatic CI trigger has no mention but must keep using
     // `other` for the same thread rather than falling back to `custom`.
-    let pr = json!({"action":"synchronized", "repository":{"full_name":"shylock/forge-bot"},
-        "pull_request":{"number":7,"body":""}})
-    .to_string();
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 1);
+    assert_eq!(
+        accepted(&harness.app, "action_run_failure", &ci_event()).await,
+        1
+    );
     wait_for_jobs(&harness.sessions).await;
     let session = harness.sessions.get(key).unwrap();
     assert_eq!(session.agent, "other");
@@ -664,19 +520,19 @@ async fn github_comment_with_forgejo_planner_login_uses_default_guidance() {
 }
 
 #[tokio::test]
-async fn automatic_conflict_with_planner_named_forgejo_event_keeps_event_guidance() {
+async fn automatic_ci_with_planner_named_forgejo_event_keeps_event_guidance() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api_with_update(false, StatusCode::CONFLICT).await;
+    let (url, server) = mock_pr_api().await;
     let harness = harness_with(dir.path(), |config| {
         add_planner(config, "forgejo-event");
         let forgejo = config.forges.forgejo.as_mut().unwrap();
         forgejo.base_url = url.clone();
         forgejo.token = Some("test".into());
     });
-    let pr = json!({"action":"opened", "repository":{"full_name":"shylock/forge-bot"},
-        "pull_request":{"number":7,"body":""}})
-    .to_string();
-    assert_eq!(accepted(&harness.app, "pull_request", &pr).await, 1);
+    assert_eq!(
+        accepted(&harness.app, "action_run_failure", &ci_event()).await,
+        1
+    );
     wait_for_jobs(&harness.sessions).await;
     server.abort();
     let session = harness
@@ -684,7 +540,7 @@ async fn automatic_conflict_with_planner_named_forgejo_event_keeps_event_guidanc
         .get("user:default:forgejo:shylock/forge-bot:pr:7")
         .unwrap();
     let prompt = session.runs[0].summary.as_ref().unwrap();
-    snapshot_prompt("automatic_conflict", &dir, &prompt.replace(&url, "[forge]"));
+    snapshot_prompt("automatic_ci", &dir, &prompt.replace(&url, "[forge]"));
 }
 
 // Forgejo is the durable record in these tests. The server survives replacing
@@ -790,7 +646,11 @@ impl Workflow {
                     .post(
                         |State(db): State<Self>,
                          Path(n): Path<String>,
+                         headers: axum::http::HeaderMap,
                          Json(mut body): Json<Value>| async move {
+                            if body["body"].as_str().is_some_and(|text| text.contains("<!-- forge-bot:stale:")) {
+                                assert_eq!(headers["authorization"], "token reviewer-token");
+                            }
                             if body["user"].is_null() {
                                 body["user"] = json!({"login":"review-bot"});
                             }
@@ -834,6 +694,25 @@ impl Workflow {
                         )
                     }),
                 )
+                .route("/pulls", get(|State(db): State<Self>, Query(params): Params| async move {
+                    let s = db.0.lock().unwrap();
+                    let mut headers = axum::http::HeaderMap::new();
+                    if let Some(pagination) = s["pagination"].as_str() {
+                        assert_eq!(params["state"], "open");
+                        if pagination != "link" {
+                            headers.insert("x-total-count", "51".parse().unwrap());
+                        }
+                        if params["page"] == "1" {
+                            if pagination != "count" {
+                                headers.insert("link", r#"<?page=2>; rel="next""#.parse().unwrap());
+                            }
+                            let others = (10..60).map(|n| json!({"number":n,"base":{"ref":"other"}})).collect();
+                            return (headers, Json(Value::Array(others)));
+                        }
+                        assert_eq!(params["page"], "2");
+                    }
+                    (headers, Json(json!([s["pr"]])))
+                }))
                 .route(
                     "/pulls/{n}",
                     get(|State(db): State<Self>, Path(n): Path<u64>| async move {
@@ -1004,6 +883,7 @@ fn pending_review(s: &mut Value, required: u64) {
     s["pr"]["draft"] = json!(false);
     s["pr"]["base"]["ref"] = json!("release/next");
     s["pr"]["base"]["sha"] = json!("b".repeat(40));
+    s["pr"]["merge_base"] = s["pr"]["base"]["sha"].clone();
     s["reviews"][0]["official"] = json!(true);
     s["rules"] = json!({"name":"release/next","user_can_merge":true,"required_approvals":required});
     s["posts"] = json!([]);
@@ -1043,6 +923,229 @@ async fn closing_reference_wakes_dependents_on_forgejo_closure_without_a_backlin
         assert_eq!(s["comments"]["3"].as_array().unwrap().len(), 1);
         server.abort();
     }
+}
+
+fn stale_harness(dir: &std::path::Path, base: &str) -> Harness {
+    let configure = |config: &mut Config| {
+        let passwd = config.executor.passwd_file.clone();
+        config.executor = Default::default();
+        config.executor.passwd_file = passwd;
+        config.forges.forgejo.as_mut().unwrap().base_url = base.into();
+        config.users.get_mut("default").unwrap().token = Some("worker-token".into());
+        config.policy.auto_allowed_pr_authors = vec!["shylock-bot".into(), "creator".into()];
+        add_planner(config, "review-bot");
+        let reviewer = config.users.get_mut("review-bot").unwrap();
+        reviewer.role = UserRole::Reviewer;
+        reviewer.token = Some("reviewer-token".into());
+    };
+    // Keep mentioned jobs queued while testing the live per-user HTTP clients.
+    harness_with_sampler(dir, configure, Arc::new(NoopForgeApi), || {
+        forge_bot::load::Readings {
+            memory_available: Some(5.),
+            ..Default::default()
+        }
+    })
+}
+
+fn approved_stale_pull(s: &mut Value) {
+    pending_review(s, 1);
+    s["pr"]["merge_base"] = json!("c".repeat(40));
+    s["comments"]["7"] = json!([]);
+}
+
+fn stale_push() -> String {
+    json!({"ref":"refs/heads/release/next", "repository":{"full_name":"shylock/forge-bot"}})
+        .to_string()
+}
+
+#[tokio::test]
+async fn approved_stale_pull_mentions_only_creator_once_per_head_and_base() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = stale_harness(dir.path(), &base);
+    {
+        let mut s = db.0.lock().unwrap();
+        approved_stale_pull(&mut s);
+        s["pr"]["mergeable"] = json!(true);
+        s["replacement"] = json!({"number":8, "merged":true});
+    }
+    let push = stale_push();
+    let other = push.replace("release/next", "other");
+    assert_eq!(accepted(&h.app, "push", &other).await, 0);
+    assert_eq!(db.0.lock().unwrap()["comments"]["7"], json!([]));
+    let merged = json!({"action":"closed","repository":{"full_name":"shylock/forge-bot"},
+        "pull_request":{"number":8,"merged":true,"base":{"ref":"release/next"}}})
+    .to_string();
+    let results = tokio::join!(
+        accepted(&h.app, "push", &push),
+        accepted(&h.app, "pull_request", &merged)
+    );
+    assert_eq!(results, (0, 0));
+    assert_eq!(
+        db.0.lock().unwrap()["comments"]["7"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let approval = approval_event(3, "review-bot", "");
+    let restart = tempfile::tempdir().unwrap();
+    let h = stale_harness(restart.path(), &base);
+    assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        let comments = s["comments"]["7"].as_array().unwrap();
+        assert_eq!(comments.len(), 1);
+        let body = comments[0]["body"].as_str().unwrap();
+        assert!(body.starts_with("@shylock-bot This approved PR"));
+        assert_eq!(body.matches('@').count(), 1);
+        assert!(body.contains("request fresh review"));
+        s["pr"]["base"]["sha"] = json!("d".repeat(40));
+        s["pr"]["mergeable"] = json!(false);
+    }
+    assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["comments"]["7"].as_array().unwrap().len(), 2);
+        s["pr"]["head"]["sha"] = json!("e".repeat(40));
+        s["reviews"][0]["commit_id"] = json!("e".repeat(40));
+    }
+    assert_eq!(accepted(&h.app, "pull_request", &merged).await, 0);
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["comments"]["7"].as_array().unwrap().len(), 3);
+    assert_eq!(s["posts"], json!([]));
+    assert!(h.sessions.list().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn stale_approval_defers_when_merge_base_becomes_unknown() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = stale_harness(dir.path(), &base);
+    let approval = approval_event(3, "review-bot", "");
+    for unknown in [Value::Null, json!("abc"), json!("z".repeat(40))] {
+        {
+            let mut s = db.0.lock().unwrap();
+            approved_stale_pull(&mut s);
+            s["after_reviews"] = s["pr"].clone();
+            s["after_reviews"]["merge_base"] = unknown;
+        }
+        assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
+        let s = db.0.lock().unwrap();
+        assert!(s["after_reviews"].is_null());
+        assert_eq!(s["posts"], json!([]));
+        assert_eq!(s["comments"]["7"], json!([]));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn stale_push_finds_approved_pull_after_a_capped_page() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = stale_harness(dir.path(), &base);
+    for pagination in ["both", "link", "count"] {
+        {
+            let mut s = db.0.lock().unwrap();
+            approved_stale_pull(&mut s);
+            s["pagination"] = json!(pagination);
+        }
+        assert_eq!(accepted(&h.app, "push", &stale_push()).await, 0);
+        let s = db.0.lock().unwrap();
+        assert_eq!(
+            s["comments"]["7"].as_array().unwrap().len(),
+            1,
+            "{pagination}"
+        );
+        assert_eq!(s["posts"], json!([]));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn stale_description_mention_queues_review_and_notifies_creator_once() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = stale_harness(dir.path(), &base);
+    let edit = {
+        let mut s = db.0.lock().unwrap();
+        approved_stale_pull(&mut s);
+        s["pr"]["body"] = json!("@review-bot please review");
+        s["pr"]["html_url"] = json!(format!("{base}/shylock/forge-bot/pulls/7"));
+        json!({"action":"edited","repository":{"full_name":"shylock/forge-bot"},
+            "sender":{"login":"shylock"}, "pull_request":s["pr"]})
+        .to_string()
+    };
+    for expected in [1, 0] {
+        assert_eq!(accepted(&h.app, "pull_request", &edit).await, expected);
+        assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
+        let s = db.0.lock().unwrap();
+        let comments = s["comments"]["7"].as_array().unwrap();
+        assert_eq!(comments.len(), 1);
+        assert!(
+            comments[0]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("@shylock-bot ")
+        );
+        assert_eq!(s["posts"], json!([]));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn stale_notification_requires_live_approval_and_trusted_creator() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = stale_harness(dir.path(), &base);
+    for case in [
+        "current",
+        "unknown",
+        "unapproved",
+        "dismissed",
+        "wrong_head",
+        "threshold",
+        "untrusted",
+        "draft",
+        "changed",
+        "creator",
+    ] {
+        {
+            let mut s = db.0.lock().unwrap();
+            approved_stale_pull(&mut s);
+            s["pr"]["user"]["login"] = json!("creator");
+            match case {
+                "current" => s["pr"]["merge_base"] = json!("b".repeat(40)),
+                "unknown" => s["pr"]["merge_base"] = Value::Null,
+                "unapproved" => s["reviews"] = json!([]),
+                "dismissed" => s["reviews"][0]["dismissed"] = json!(true),
+                "wrong_head" => s["reviews"][0]["commit_id"] = json!("f".repeat(40)),
+                "threshold" => s["rules"]["required_approvals"] = json!(2),
+                "untrusted" => s["pr"]["user"]["login"] = json!("untrusted"),
+                "draft" => s["pr"]["draft"] = json!(true),
+                "changed" => {
+                    s["after_reviews"] = s["pr"].clone();
+                    s["after_reviews"]["base"]["sha"] = json!("d".repeat(40));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(accepted(&h.app, "push", &stale_push()).await, 0);
+        let s = db.0.lock().unwrap();
+        let comments = s["comments"]["7"].as_array().unwrap();
+        assert_eq!(comments.len(), usize::from(case == "creator"), "{case}");
+        if case == "creator" {
+            assert!(
+                comments[0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("@creator ")
+            );
+        }
+        assert_eq!(s["posts"], json!([]));
+    }
+    server.abort();
 }
 
 #[tokio::test]

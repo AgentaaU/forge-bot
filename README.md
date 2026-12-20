@@ -161,7 +161,7 @@ Implemented:
 - [x] GitHub and GitLab adapters
 - [x] Per-user systemd service (no root)
 - [x] Polling ingester for deployments where the bot cannot create a webhook: discovers every repository visible to the token and refreshes the list, so new repositories are picked up automatically
-- [x] Forgejo Actions failure and pull-request conflict triggers for repositories covered by the signed webhook; an automatic trigger continues the thread's conversation, reusing the adapter that last ran there (or the registry default for a new thread)
+- [x] Signed Forgejo webhooks for Actions failures and creator mentions on approved PRs that fall behind their target branch
 - [x] Agent capacity / quota handling: a failed run that looks like a usage limit, rate limit or provider overload marks the agent unavailable for a cooldown and the job is retried on another available agent (adapters that cannot even start are skipped too). The requested (or default) agent is always tried first, even while it is cooling down, so a recovered quota is picked up without a restart; a successful run clears the mark. The cooldown only removes an agent from the *automatic* fallback list, and the fallback notice names each skipped agent with the reason it was taken out of rotation (for example `capacity limit` or `start failed`); when none is left the bot replies `No available agent` listing those reasons
 - [x] Web status page: `/status` renders every known thread with its state
   (running / queued / idle), the agent involved, the queued follow-ups and the
@@ -586,7 +586,12 @@ Quick repository hook: **Settings → Webhooks → Add webhook → Forgejo**, ta
 `http://<host>:8080/webhooks/forgejo`, secret = `FORGEJO_WEBHOOK_SECRET`, event
 **Issue comments**. For reviewed merges, also subscribe to
 `pull_request_review_approved` and `pull_request` and grant the reviewer
-account permission to merge into the target branches.
+account permission to merge into the target branches. Include `push` to
+detect target branch advances. For repositories and PR creators enabled in
+the automatic work policy, the reviewer mentions the creator once per
+approved head and target commit pair. The creator handles the rebase,
+validation and fresh review request. Forge-bot never updates the PR branch
+as part of this check.
 
 The endpoint also accepts GitHub (`/webhooks/github`) and GitLab
 (`/webhooks/gitlab`) webhooks, selected by URL path.
@@ -1197,10 +1202,10 @@ The mention is matched case-insensitively and only at a word boundary, so
 - Webhook serving requires a nonempty secret for every configured forge. Missing
   or empty secrets reject deliveries. Use `forge-bot poll` for polling without a
   webhook listener.
-- Automatic CI/conflict work is disabled by default, even with `allow_all`.
+- Automatic CI work and stale PR mentions are disabled by default, even with `allow_all`.
   Set both `[policy].auto_allowed_repos` and `auto_allowed_pr_authors` to opt in.
   Repository restrictions in `allowed_repos` still apply; PR authors (including
-  fork PR authors) must be explicitly trusted before branch updates or agent runs.
+  fork PR authors) must be explicitly trusted before automatic mentions or agent runs.
 - Description edits authorize the event sender, and missing edit actors are rejected.
 - Authorization is separate from authentication. With no allow-list and no
   `allow_all`, the bot rejects everything.

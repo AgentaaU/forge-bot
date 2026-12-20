@@ -1527,7 +1527,10 @@ async fn receive(
             // Empty reviews still count. A failed merge check must not swallow
             // review mentions or prevent reconciliation of an actual merge.
             if event == "pull_request_approved"
-                && let Err(error) = state.dispatcher.pull_approved(repo, number).await
+                && let Err(error) = state
+                    .dispatcher
+                    .check_pull(repo, number, crate::forge_api::MergeEvent::Approval)
+                    .await
             {
                 tracing::warn!(%error, repo, number, "could not schedule approved merge");
                 merge_failed = true;
@@ -1546,7 +1549,6 @@ async fn receive(
     }
 
     let mut accepted = 0usize;
-    let mut handled_mention = false;
     let extracted = messages.len();
     tracing::info!(messages = extracted, "webhook messages extracted");
     for message in messages {
@@ -1589,11 +1591,10 @@ async fn receive(
 
         match state.dispatcher.submit(message, mention, &agent_name).await {
             Ok(Some(job_id)) => {
-                handled_mention = true;
                 accepted += 1;
                 tracing::info!(%job_id, agent = %agent_name, "accepted trigger");
             }
-            Ok(None) => handled_mention = true,
+            Ok(None) => {}
             Err(BotError::Unauthorized(reason)) => {
                 tracing::info!(%reason, "ignored unauthorized trigger");
             }
@@ -1610,17 +1611,12 @@ async fn receive(
         }
     }
 
-    // A mentioned PR description already started a job for this delivery.
-    if forge == "forgejo" && !handled_mention {
+    // A description mention and a stale PR notification are independent.
+    if forge == "forgejo" {
         match state
             .dispatcher
             .auto()
-            .handle(
-                &state.config,
-                &state.dispatcher,
-                &adapter.event(&headers),
-                &body,
-            )
+            .handle(&state.config, &state.dispatcher, &event, &body)
             .await
         {
             Ok(count) => accepted += count,

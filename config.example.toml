@@ -117,7 +117,7 @@ bot_username = "forge-bot"
 # passwd_file = "/etc/passwd"
 
 [policy]
-# Automatic CI/conflict work is denied by default, including with allow_all.
+# Automatic CI work and stale PR mentions are disabled by default, including with allow_all.
 # Both lists are required; only trust PR authors whose code may run with bot credentials.
 # allowed_repos restrictions also apply to automatic work.
 auto_allowed_repos = []

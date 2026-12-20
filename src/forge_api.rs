@@ -25,6 +25,20 @@ pub enum MergeCheck {
     ClosedDependency,
 }
 
+/// Only an approval event may request a merge. Refreshes just check
+/// whether the approved head needs work after a target branch change.
+#[derive(Clone, Copy)]
+pub enum MergeEvent<'a> {
+    Approval,
+    Refresh(Option<&'a str>),
+}
+
+pub struct StalePull {
+    pub author: String,
+    pub head: String,
+    pub base: String,
+}
+
 /// Minimal forge API used by the gateway.
 #[async_trait]
 pub trait ForgeApi: Send + Sync {
@@ -115,14 +129,16 @@ pub trait ForgeApi: Send + Sync {
     async fn conversation(&self, _message: &ForgeMessage) -> Result<Vec<(String, String)>> {
         Ok(vec![])
     }
-    /// Re-evaluate live approvals and request a protected fast-forward if eligible.
-    async fn schedule_approved_merge(
+    /// Return an approved stale head for a creator handoff. Only approval
+    /// events may schedule a protected fast-forward for a current head.
+    async fn check_approved_pull(
         &self,
         _message: &ForgeMessage,
         _pr: u64,
         _reviewer: &str,
-    ) -> Result<()> {
-        Err(BotError::ForgeApi("merge scheduling unavailable".into()))
+        _event: MergeEvent<'_>,
+    ) -> Result<Option<StalePull>> {
+        Err(BotError::ForgeApi("approval check unavailable".into()))
     }
     /// Implementation issue and PR author for a verified reviewed merge.
     async fn approved_merge(
@@ -634,13 +650,14 @@ impl ForgeApi for HttpForgeApi {
     async fn conversation(&self, message: &ForgeMessage) -> Result<Vec<(String, String)>> {
         self.issue_comments(message).await
     }
-    async fn schedule_approved_merge(
+    async fn check_approved_pull(
         &self,
         message: &ForgeMessage,
         pr: u64,
         reviewer: &str,
-    ) -> Result<()> {
-        self.schedule_merge(message, pr, reviewer).await
+        event: MergeEvent<'_>,
+    ) -> Result<Option<StalePull>> {
+        self.schedule_merge(message, pr, reviewer, event).await
     }
     async fn approved_merge(
         &self,

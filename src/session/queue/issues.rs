@@ -3,7 +3,7 @@
 use super::*;
 use crate::agent::DependencyAction;
 use crate::forge::reference;
-use crate::forge_api::{Issue, Issues, MergeCheck};
+use crate::forge_api::{Issue, Issues, MergeCheck, MergeEvent};
 use crate::location::ForgeKind;
 
 pub(super) const UPDATE: &str = "issue_dependencies";
@@ -175,7 +175,12 @@ impl Dispatcher {
         Ok(())
     }
 
-    pub(crate) async fn pull_approved(&self, repo: &str, pr: u64) -> Result<()> {
+    pub(crate) async fn check_pull(
+        &self,
+        repo: &str,
+        pr: u64,
+        event: MergeEvent<'_>,
+    ) -> Result<()> {
         let Some(message) = self.inner.issue_message(repo, pr) else {
             return Ok(());
         };
@@ -189,10 +194,30 @@ impl Dispatcher {
             return Ok(());
         }
         let _guard = self.inner.reconciliation.lock().await;
-        self.inner
-            .api_for(Some(&reviewer.id))
-            .schedule_approved_merge(&message, pr, &reviewer.login)
-            .await
+        let api = self.inner.api_for(Some(&reviewer.id));
+        let Some(stale) = api
+            .check_approved_pull(&message, pr, &reviewer.login, event)
+            .await?
+        else {
+            return Ok(());
+        };
+        if !self.auto_authorized(repo, &stale.author)
+            || reviewer.login.eq_ignore_ascii_case(&stale.author)
+        {
+            return Ok(());
+        }
+        let marker = format!("<!-- forge-bot:stale:{}:{} -->", stale.head, stale.base);
+        if api
+            .has_issue_comment(&message, &reviewer.login, &marker)
+            .await?
+        {
+            return Ok(());
+        }
+        let body = format!(
+            "@{} This approved PR is behind its target branch. Please rebase it, resolve any conflicts, rerun the checks and request fresh review of the updated head.\n\n{marker}",
+            stale.author
+        );
+        api.post_issue_comment(&message, &body).await
     }
 
     pub(crate) async fn pull_changed(&self, repo: &str, pr: u64) {
