@@ -168,8 +168,7 @@ Implemented:
   last result, and searches by comment/issue URL;
   `/status.json` serves the same snapshot (and filter) for scripts
 - [x] Human notifications: a `role = "human"` account is a person, not an
-  agent. Agents are told to mention one when they need a privilege request,
-  an account registration or another human action; `/notifications` turns the
+  agent. When an agent mentions a configured human, `/notifications` turns the
   mention into a browser system notification (service-worker based, so it also
   works on Android and iOS over HTTPS). Set `[pet] url` to also show the alert
   as a bubble on the [desktop pet](https://forgejo.shylockhg.me/shylock/pet).
@@ -444,9 +443,7 @@ comment containing only the intended agent handle for each handoff.
 
 A `role = "human"` user is a person, not an agent. It is never routed a run,
 its `host_user` may be omitted, and it is not added to the policy's ignored
-logins, so a human can still trigger an agent. Agents are told to mention the
-first configured human when they need a person to do something they cannot (a
-privilege request, an account registration, a secret, ...). When an agent
+logins, so a human can still trigger an agent. When an agent
 comment mentions a human, the bot records a notification for that human; see
 [Human notifications](#human-notifications).
 
@@ -925,9 +922,9 @@ every thread forever.
 
 Routine progress, checks and results never require a human mention.
 Post results and blockers on their issues without mentions.
-Only when a required check or action needs a person should the agent mention
-the first configured `role = "human"` account and explain what it needs and why.
-The gateway records the mention as a notification without routing another agent run.
+Agents can reply normally to an initial human request without tagging the caller.
+If an agent mentions a configured human, the gateway records a notification
+without routing another agent run.
 
 `GET /notifications` is a small web page that turns those notifications into
 browser system notifications. Pick the human account, grant notification

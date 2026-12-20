@@ -14,4 +14,4 @@ Inspect this PR, the request and any linked plan. Make the needed changes and te
 Post results or blockers once without mentions on this PR.
 On every PR update, request review of the current head in a new top-level PR conversation comment mentioning only @{{ reviewer }}{{ option }}. Include changes and validation results. End the turn after dispatch.
 For handoffs on this PR, put --ascension={{ ascension }} immediately after the recipient mention.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
+Reply normally, but do not tag the human caller ({{ caller }}) with an @mention.

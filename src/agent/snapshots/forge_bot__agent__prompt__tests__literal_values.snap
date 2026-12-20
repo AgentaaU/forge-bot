@@ -17,7 +17,6 @@ Keep {title}, {{location}} and {caller}
 Inspect this PR, the request and any linked plan. Make the needed changes and test. Commit and push updates to this PR. Preserve existing issue links and keep detailed validation on the PR.
 Post results or blockers once without mentions on this PR.
 For inline discussion reply in the same review thread (review id 7, file `src/lib.rs`, line 42). Use top-level PR conversation comments for agent handoffs.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
 
 --- Follow-up ---
 A follow-up comment arrived. Apply it to the current task.

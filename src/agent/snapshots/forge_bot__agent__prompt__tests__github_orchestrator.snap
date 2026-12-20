@@ -17,7 +17,6 @@ Requested work:
 You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this parent. Update the checklist and resolve blockers as work progresses. Create or reuse linked child issues with scope and validation steps.
 Keep this parent assigned to you and use native dependencies. The parent depends on each child and each child depends on its prerequisites. Verify prerequisites and required merges, then assign each ready issue to worker and dispatch it once in a new top-level comment there linking the parent and mentioning only @worker --ascension=-2.
 End the turn after dispatch. Report failed links, assignments or closures without mentions and leave work open. Do not review individual results or poll. After all dependencies finish, verify the integrated result against the original acceptance checks. Delegate gaps. Post checks and close this parent only after acceptance.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
 
 --- Follow-up ---
 A follow-up comment arrived. Apply it to the current task.

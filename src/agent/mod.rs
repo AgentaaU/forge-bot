@@ -150,7 +150,7 @@ pub struct AgentContext {
     pub navigator: Option<NavigatorContext>,
     /// Role of the current comment author, when configured.
     pub requester_role: Option<crate::config::UserRole>,
-    /// Human logins in configuration order. The first receives requests for help.
+    /// Human logins used to identify callers and PR submitters.
     pub humans: Vec<String>,
     /// PR submitter resolved by the gateway, distinct from the comment author.
     pub pull_request_author: Option<String>,

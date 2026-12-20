@@ -15,7 +15,6 @@ Requested work:
 Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}
 
 You are acting as a reviewer. Assess the request and supporting evidence, then post your assessment on the original issue without mentions.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @human. Continue unblocked work.
 
 --- Follow-up ---
 A follow-up comment arrived. Apply it to the current task.

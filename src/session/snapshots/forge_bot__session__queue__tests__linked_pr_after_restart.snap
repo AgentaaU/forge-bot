@@ -18,6 +18,7 @@ For implementation, ensure the task issue is assigned to you. Keep detailed vali
 For a PR delivering your assigned issue, put `Closes #3` in the PR description. Qualify cross-repository references with owner/repo.
 On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @shylock-reviewer. Include changes and validation results. End the turn after dispatch.
 Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
+Reply normally, but do not tag the human caller (alice) with an @mention.
 
 A follow-up comment arrived. Apply it to the current task.
 Follow-up at http://forge.local/o/r/pulls/4#issuecomment-9:

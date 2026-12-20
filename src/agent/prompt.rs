@@ -148,7 +148,6 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         workspace: "{working_directory}".into(),
         requester: "{caller}".into(),
         reviewer: Some("{reviewer}".into()),
-        humans: vec!["{human}".into()],
         planner_target: (role == UserRole::Planner).then(|| "{default}".into()),
         orchestrator_target: (role == UserRole::Orchestrator).then(|| "{default}".into()),
         navigator: (role == UserRole::Navigator).then(|| super::NavigatorContext {
@@ -200,12 +199,17 @@ fn inline_target(context: &AgentContext) -> Option<&ReviewCommentTarget> {
 fn context_lines(template: &str, context: &AgentContext) -> String {
     let issue = context.is_issue() && context.issue_number.is_some_and(|n| n > 0);
     let reviewer = context.reviewer.is_some();
+    let caller = context.requester.trim();
+    let human_call = !context.automatic_event
+        && !caller.is_empty()
+        && (matches!(context.requester_role, None | Some(UserRole::Human))
+            || is_human(context, caller));
     let optional = [
         ("{{ forge }}", context.forge.is_some()),
         ("{{ forge_cli }}", forge_cli(context.forge).is_some()),
         ("{{ repository }}", !context.repository.is_empty()),
         ("{{ title }}", context.title.is_some()),
-        ("{{ human }}", !context.humans.is_empty()),
+        ("{{ caller }}", human_call),
         ("{{ reviewer }}", reviewer),
         (
             "{{ ascension }}",
@@ -305,7 +309,7 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         "review_id" => review().review_id.to_string(),
         "path" => review().path.clone(),
         "line" => review().line.to_string(),
-        "human" => context.humans[0].clone(),
+        "caller" => context.requester.trim().into(),
         "location" => request.location.to_string(),
         "message" if context.navigator.is_some() => request.message.clone(),
         "message" => request.message.trim().into(),
@@ -365,10 +369,10 @@ mod tests {
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,200 fixed characters.
+        // A reviewer replaces the standalone ascension line.
         assert_eq!(
             estimate_preset_context_percent(&context, Some(128_000)),
-            Some(0.234375)
+            Some(0.209375)
         );
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
@@ -377,7 +381,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 300);
+        assert_preset_tokens(&context, 268);
     }
 
     #[test]
@@ -400,11 +404,11 @@ mod tests {
         let (_, mut context) = sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 204);
+        assert_preset_tokens(&context, 171);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 204);
+        assert_preset_tokens(&context, 171);
         context.reply_target = ReplyTarget::Conversation;
-        assert_preset_tokens(&context, 168);
+        assert_preset_tokens(&context, 135);
         context.follow_up = true;
         context.first_pr_review = true;
         assert_preset_tokens(&context, 107);
@@ -519,12 +523,23 @@ mod tests {
     }
 
     #[test]
-    fn human_instruction_is_selected_independently_of_request_text() {
+    fn only_initial_human_calls_avoid_tagging_the_caller() {
         let (mut request, mut context) = sample();
         request.message = "[human] literal\n{{ human }}".into();
         insta::assert_snapshot!("without_human", build_prompt(&request, &context));
         context.humans.push("admin".into());
+        let agent = build_prompt(&request, &context);
+        assert!(!agent.contains("do not tag the human caller"));
+        assert!(!agent.contains("admin"));
+        context.requester_role = None;
         insta::assert_snapshot!("with_human", build_prompt(&request, &context));
+        context.requester_role = Some(UserRole::Human);
+        assert!(build_prompt(&request, &context).contains("do not tag the human caller"));
+        assert!(
+            !build_follow_up_prompt(&request, &context).contains("do not tag the human caller")
+        );
+        context.automatic_event = true;
+        assert!(!build_prompt(&request, &context).contains("do not tag the human caller"));
     }
 
     #[test]
@@ -747,7 +762,8 @@ mod tests {
                     for (caller, role) in [("bot", Some(UserRole::Default)), ("human", None), ("", None)] {
                         context.requester = caller.into();
                         context.requester_role = role;
-                        snapshot_conversation(&format!("{forge}_issue_review_{origin}"), &request, &context);
+                        let route = if !automatic && caller == "human" { "human" } else { origin };
+                        snapshot_conversation(&format!("{forge}_issue_review_{route}"), &request, &context);
                     }
                 }
             }
@@ -876,7 +892,14 @@ mod tests {
                     ] {
                         context.requester = caller.into();
                         context.requester_role = role;
-                        assert_eq!(build_prompt(&request, &context), initial, "{caller}");
+                        let expected = if role.is_none() {
+                            format!(
+                                "{initial}Reply normally, but do not tag the human caller ({caller}) with an @mention.\n"
+                            )
+                        } else {
+                            initial.clone()
+                        };
+                        assert_eq!(build_prompt(&request, &context), expected, "{caller}");
                         assert_eq!(
                             build_follow_up_prompt(&request, &context),
                             follow_up,

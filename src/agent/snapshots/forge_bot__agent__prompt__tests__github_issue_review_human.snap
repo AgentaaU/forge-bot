@@ -1,0 +1,23 @@
+---
+source: src/agent/prompt.rs
+expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+---
+Agent invoked from a forge comment.
+Forge: github
+Location: https://forge.example/o/r/pulls/4#issuecomment-9
+Repository: o/r
+Title: A title
+Your working directory: /srv/worker/ws
+Use gh to access github.
+Use "$TMPDIR" for scratch files and the checkout for persistent work.
+
+Requested work:
+Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}
+
+You are acting as a reviewer. Assess the request and supporting evidence, then post your assessment on the original issue without mentions.
+Reply normally, but do not tag the human caller (human) with an @mention.
+
+--- Follow-up ---
+A follow-up comment arrived. Apply it to the current task.
+Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}

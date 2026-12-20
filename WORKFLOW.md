@@ -36,8 +36,8 @@ the CLI and API used to carry out each step.
 
 Use an issue as the durable task record. Keep the original request intact.
 Post plans, checks, results and blockers in ordinary prose without mentions.
-Mention a human only for a required action or verification. Explain what's
-needed and why. The agent posts each result directly, even when
+Reply normally to the initial human request without tagging the caller.
+The agent posts each result directly, even when
 `reply.result` is enabled. The queue records the run separately.
 
 1. Keep the coordination issue assigned to the caller. Create or reuse one

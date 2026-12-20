@@ -134,9 +134,6 @@ impl Identities {
     }
 
     /// Select one human recipient in configuration order.
-    ///
-    /// An agent is told to mention this login when it needs a person to do
-    /// something it cannot (a privilege request, an account registration, ...).
     pub fn human_for(&self) -> Option<&Arc<UserRuntime>> {
         self.users.iter().find(|user| user.is_human())
     }

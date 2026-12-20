@@ -11,4 +11,4 @@ Requested work:
 {{ message }}
 
 You are acting as a reviewer. Assess the request and supporting evidence, then post your assessment on the original issue without mentions.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
+Reply normally, but do not tag the human caller ({{ caller }}) with an @mention.

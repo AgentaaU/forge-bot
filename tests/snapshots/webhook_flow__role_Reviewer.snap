@@ -16,7 +16,7 @@ Requested work:
 
 You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
 Post actionable findings on a PR in a new top-level comment without mentions.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{human}. Continue unblocked work.
+Reply normally, but do not tag the human caller ({caller}) with an @mention.
 
 --- Follow-up ---
 A follow-up comment arrived. Apply it to the current task.

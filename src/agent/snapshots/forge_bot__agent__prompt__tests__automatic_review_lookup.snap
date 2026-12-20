@@ -16,7 +16,6 @@ fix this
 
 You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
 Post actionable findings in a new top-level PR comment. Look up the PR submitter's login. Mention only a confirmed agent for fixes and re-review, otherwise no mentions.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
 
 --- Follow-up ---
 A follow-up event arrived. Apply it to the current task.
