@@ -11,5 +11,5 @@ Requested work:
 {{ message }}
 
 You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this PR without mentions. Update the checklist and resolve blockers as work progresses. Identify prerequisites and group the ready changes. Delegate implementation and checks in a new top-level PR comment linking the plan and mentioning only @{{ target }}{{ option }}. Check for existing dispatches to avoid duplicates.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @{{ human }}. Continue unblocked work.
+Do not mention @{{ human }} when reporting completion of the initial request. When replying to a follow-up from {{ human }}, mention @{{ human }}.
 After dispatching all ready work, end the turn to release the worker. When resumed, verify the integrated result against the acceptance checks and post results or blockers without mentions on this PR.

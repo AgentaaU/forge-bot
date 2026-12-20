@@ -1,0 +1,5 @@
+A follow-up {{ event }} arrived. Apply it to the current task.
+Follow-up at {{ location }}:
+{{ message }}
+
+Mention @{{ human }} in your reply to this follow-up.

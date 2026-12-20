@@ -15,7 +15,7 @@ Requested work:
 Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}
 
 You are acting as a reviewer. Assess the request and supporting evidence, then post your assessment on the original issue without mentions.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @human. Continue unblocked work.
+Do not mention @human when reporting completion of the initial request. When replying to a follow-up from human, mention @human.
 
 --- Follow-up ---
 A follow-up event arrived. Apply it to the current task.

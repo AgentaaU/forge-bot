@@ -96,10 +96,9 @@ Actions failures and PR conflicts can start an agent without a fresh mention.
 These triggers continue the thread's conversation and reuse the adapter that
 last ran there, or the default for a new thread. Automatic work is disabled by
 default; operators must explicitly allow repositories and PR authors through
-`[policy].auto_allowed_repos` and `auto_allowed_pr_authors`. If an agent needs a
-secret, account registration, or privilege that only a person can provide, it
-is instructed to mention a configured human and explain what it needs while
-continuing any work that is not blocked.
+`[policy].auto_allowed_repos` and `auto_allowed_pr_authors`. Agents report initial
+results without mentions. When replying to a follow-up from the first
+configured human, they mention that person.
 
 ## Who should try it?
 

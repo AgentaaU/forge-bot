@@ -1,0 +1,5 @@
+A follow-up {{ event }} arrived. Apply it to the current task.
+Follow-up at {{ location }}:
+{{ message }}
+
+Post actionable findings on a PR in a new top-level comment mentioning only @{{ human }}.

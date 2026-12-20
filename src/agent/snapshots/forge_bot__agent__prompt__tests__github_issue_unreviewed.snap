@@ -19,7 +19,7 @@ For implementation, ensure the task issue is assigned to you. Keep detailed vali
 For a PR delivering your assigned issue, put `Closes #467` in the PR description. Qualify cross-repository references with owner/repo.
 For handoffs on an unlinked PR, put --ascension=-2 immediately after the recipient mention.
 Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
-Only if a check or action requires a human, explain what you need and why in a comment mentioning only @admin. Continue unblocked work.
+Do not mention @admin when reporting completion of the initial request. When replying to a follow-up from admin, mention @admin.
 
 --- Follow-up ---
 A follow-up comment arrived. Apply it to the current task.

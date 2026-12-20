@@ -74,6 +74,11 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             }
         };
     }
+    let human_reply = follow_up
+        && !context.automatic_event
+        && context.humans.first().is_some_and(|login| {
+            !login.is_empty() && login.eq_ignore_ascii_case(context.requester.trim())
+        });
     if context.is_reviewer && context.is_pull_request {
         macro_rules! review {
             ($route:literal) => {
@@ -92,16 +97,21 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
                 || context.requester_role == Some(UserRole::Navigator)
                 || author.is_some_and(|login| is_human(context, login));
         return match (direct_reply, author) {
+            _ if human_reply && context.first_pr_review => {
+                template!("reviewer/first-pr-follow-up-human")
+            }
+            _ if human_reply => template!("reviewer/follow-up-pr-human"),
             (true, _) => review!("-direct"),
             (_, Some(_)) => review!("-agent"),
             (_, None) => review!("-lookup"),
         };
     }
     if follow_up {
-        return if context.issue_after_pr_review {
-            template!("reviewer/follow-up-issue")
-        } else {
-            template!("follow-up")
+        return match (context.issue_after_pr_review, human_reply) {
+            (true, true) => template!("reviewer/follow-up-issue-human"),
+            (true, false) => template!("reviewer/follow-up-issue"),
+            (false, true) => template!("follow-up-human"),
+            (false, false) => template!("follow-up"),
         };
     }
     if context.is_reviewer {
@@ -365,10 +375,10 @@ mod tests {
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,200 fixed characters.
+        // A reviewer replaces the standalone ascension line. 1,183 fixed characters.
         assert_eq!(
             estimate_preset_context_percent(&context, Some(128_000)),
-            Some(0.234375)
+            Some(0.23125)
         );
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
@@ -377,7 +387,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 300);
+        assert_preset_tokens(&context, 296);
     }
 
     #[test]
@@ -400,11 +410,11 @@ mod tests {
         let (_, mut context) = sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 204);
+        assert_preset_tokens(&context, 200);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 204);
+        assert_preset_tokens(&context, 200);
         context.reply_target = ReplyTarget::Conversation;
-        assert_preset_tokens(&context, 168);
+        assert_preset_tokens(&context, 164);
         context.follow_up = true;
         context.first_pr_review = true;
         assert_preset_tokens(&context, 107);
@@ -744,7 +754,7 @@ mod tests {
             for (origin, automatic) in [("event", true), ("comment", false)] {
                 context.automatic_event = automatic;
                 insta::allow_duplicates! {
-                    for (caller, role) in [("bot", Some(UserRole::Default)), ("human", None), ("", None)] {
+                    for (caller, role) in [("bot", Some(UserRole::Default)), ("other", None), ("", None)] {
                         context.requester = caller.into();
                         context.requester_role = role;
                         snapshot_conversation(&format!("{forge}_issue_review_{origin}"), &request, &context);
@@ -755,11 +765,52 @@ mod tests {
     }
 
     #[test]
+    fn human_replies_on_live_and_resumed_follow_ups() {
+        let (request, mut context) = sample();
+        context.humans = vec!["alice".into(), "bob".into()];
+        for (caller, role, automatic, mention) in [
+            ("Alice", UserRole::Human, false, true),
+            ("bob", UserRole::Human, false, false),
+            ("planner", UserRole::Planner, false, false),
+            ("alice", UserRole::Human, true, false),
+        ] {
+            context.requester = caller.into();
+            context.requester_role = Some(role);
+            context.automatic_event = automatic;
+            context.pull_request_author = Some("alice".into());
+            for (reviewer, pr, first, returning) in [
+                (false, false, false, false),
+                (false, true, false, false),
+                (true, false, false, false),
+                (true, false, false, true),
+                (true, true, true, false),
+                (true, true, false, false),
+            ] {
+                context.is_reviewer = reviewer;
+                context.is_pull_request = pr;
+                context.first_pr_review = first;
+                context.issue_after_pr_review = returning;
+                context.follow_up = false;
+                let live = build_follow_up_prompt(&request, &context);
+                context.follow_up = true;
+                assert_eq!(live, build_prompt(&request, &context));
+                assert_eq!(live.contains("@alice"), mention);
+                if first {
+                    assert!(live.contains("formally approve the final head without mentions"));
+                }
+                if reviewer && pr && role == UserRole::Planner {
+                    assert!(live.contains("@planner"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn first_pr_review_in_an_existing_conversation() {
         let (request, mut context) = sample();
         context.is_reviewer = true;
         context.follow_up = true;
-        context.humans.push("human".into());
+        context.humans = vec!["admin".into(), "human".into()];
         for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
             context.forge = Some(forge);
             for (route, automatic, login) in [

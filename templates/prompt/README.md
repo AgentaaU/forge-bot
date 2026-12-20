@@ -14,6 +14,11 @@ share it across issues and PRs. Reviewers use it for issue assessments
 until the conversation includes a PR review. See [reviewer routes](#reviewer-routes)
 for the exceptions.
 
+For a follow-up comment from the first configured human, use
+`follow-up-human.txt` to mention that person in the reply. For PR reviews
+and assessments returning to an issue, use the corresponding reviewer
+`-human` template. Automatic events never use this route.
+
 Navigator steps and dependency actions take precedence over ordinary follow-ups.
 Both `planner/` and `orchestrator/` use `resume-issue.txt` to dispatch newly
 ready work and `accept-issue.txt` to verify the integrated result.
@@ -42,6 +47,7 @@ even for `inline-pr-direct.txt`.
 | Route | Who to mention |
 | --- | --- |
 | `direct` | Mention no one. |
+| `human` | Mention only the first configured human on follow-ups from that account. |
 | `agent` | Mention only the known agent and ask for fixes and a fresh review request. |
 | `lookup` | Look up the comment author or, for an automatic event, the PR submitter. If confirmed as an agent, mention only that agent for fixes and re-review. Otherwise, mention no one. |
 
@@ -51,7 +57,7 @@ the full review instructions. Later reviews use `follow-up-pr-<route>.txt`
 to select the findings recipient again from the current caller or automatic
 event's PR author. Issue follow-ups after a PR review use
 `reviewer/follow-up-issue.txt` to direct the assessment back to the issue
-without mentions.
+without mentions, except for replies using `reviewer/follow-up-issue-human.txt`.
 
 ## Navigator
 

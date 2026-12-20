@@ -168,8 +168,8 @@ Implemented:
   last result, and searches by comment/issue URL;
   `/status.json` serves the same snapshot (and filter) for scripts
 - [x] Human notifications: a `role = "human"` account is a person, not an
-  agent. Agents are told to mention one when they need a privilege request,
-  an account registration or another human action; `/notifications` turns the
+  agent. Agents omit mentions on initial completion and mention the first
+  configured human when replying to that person's follow-up. `/notifications` turns the
   mention into a browser system notification (service-worker based, so it also
   works on Android and iOS over HTTPS). Set `[pet] url` to also show the alert
   as a bubble on the [desktop pet](https://forgejo.shylockhg.me/shylock/pet).
@@ -363,7 +363,7 @@ The coordinator keeps that issue assigned to itself and makes it depend
 on the child issues. Each child depends on its prerequisites. Assign
 ready issues to one agent each, dispatch once on each and end the turn.
 
-Agents post results and checks directly, without mentions. The assignee
+Agents post initial results and checks directly, without mentions. The assignee
 closes verified tasks without a PR. For tasks delivered by a PR, put
 `Closes #N` in the PR description so the forge closes the issue on merge.
 Leave blockers visible and issues open until resolved. The Forgejo queue
@@ -444,9 +444,9 @@ comment containing only the intended agent handle for each handoff.
 
 A `role = "human"` user is a person, not an agent. It is never routed a run,
 its `host_user` may be omitted, and it is not added to the policy's ignored
-logins, so a human can still trigger an agent. Agents are told to mention the
-first configured human when they need a person to do something they cannot (a
-privilege request, an account registration, a secret, ...). When an agent
+logins, so a human can still trigger an agent. Agents report initial results without mentions.
+They mention the first configured human when replying to that person's
+follow-up. When an agent
 comment mentions a human, the bot records a notification for that human; see
 [Human notifications](#human-notifications).
 
@@ -923,10 +923,9 @@ every thread forever.
 
 ## Human notifications
 
-Routine progress, checks and results never require a human mention.
-Post results and blockers on their issues without mentions.
-Only when a required check or action needs a person should the agent mention
-the first configured `role = "human"` account and explain what it needs and why.
+Post routine progress, checks and initial results without mentions.
+When replying to a follow-up from the first configured `role = "human"`
+account, mention that account in the reply.
 The gateway records the mention as a notification without routing another agent run.
 
 `GET /notifications` is a small web page that turns those notifications into
