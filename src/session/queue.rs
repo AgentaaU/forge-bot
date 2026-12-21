@@ -1778,7 +1778,7 @@ impl Inner {
             }
         };
 
-        let dependency_action = if job.message.event == issues::UPDATE {
+        let dependency_action = if job.message.event == issues::UPDATE && job.navigator.is_none() {
             let current = self.refresh_update(&mut job).await;
             let Ok(Some(action)) = current else {
                 if let Err(error) = current {

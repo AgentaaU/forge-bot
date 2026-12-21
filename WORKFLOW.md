@@ -253,16 +253,54 @@ to fix the link and verify the setup instructions.
 
 The recipient uses its own agent and model settings and inherits the signed
 effort offset. Navigator assigns the work issue and records the goal
-issue's dependency before dispatch. On work closure it resumes on the
-goal for acceptance using the visible reports. It does not need a private
-callback. A PR can receive research and a work link, but cannot serve as
-an issue for dependency-based acceptance. Use an issue for that purpose.
+issue's dependency before dispatch. Use an issue as the goal for automatic
+acceptance and reassessment. A PR can receive research and a work link.
+
+### Reassessing a delivery
+
+When the delegated work closes, forge-bot checks the goal assignment,
+original request, dependencies and Navigator's handoff. Navigator verifies
+the integrated result against that round's work and cites the evidence on
+the goal. A closed dependency or an unrelated commit alone cannot trigger
+another round.
+
+* **Verified changes.** The goal stays open. Navigator automatically runs
+  all four steps on a fresh checkout with the original request, the previous
+  round's findings and the verified changes. This repeats after each delivery
+  without a new mention. Step four's `enough` applies to the version studied.
+* **Satisfied without changes.** Navigator closes the accepted goal. A
+  research-only or satisfied round with `scope: none` can finish directly.
+* **Blocked or uncertain.** The goal stays open. Check the work issue,
+  merge evidence and verification report before continuing.
+
+For example, shortening a game's story route and making early combat optional
+changes what players experience. After verifying those changes, Navigator
+starts round two to assess whether the updated game is more fun. If round two
+finds the goal satisfied, it closes the goal without another handoff.
+
+Forge-bot identifies a delivery by the work issue and its Forgejo closure
+time. Duplicate events and restarts reuse that delivery. Reopening and
+closing the work again with a later closure time triggers fresh verification,
+even after a blocker. An earlier verdict cannot accept the new delivery.
+
+When several Navigator requests share a goal, each handoff keeps its own
+request and verification. The goal stays open until all deliveries and their
+required reassessments are complete. After posting the verdict, forge-bot
+checks ownership and the closed dependencies again before starting a round
+or closing the goal. If a sibling reopens during publication, reassessment
+waits. Once the dependencies are ready again, Navigator uses the original
+request and the evidence on the goal to start the pending round exactly once.
+The verified work itself must still have the same closure time.
+
+Handoffs from before this upgrade keep their existing acceptance workflow.
 
 Place round options before the request. Without a maximum, step four can
 stop with `enough` once `--min_round` is met (default one), or choose
 `continue`. Setting `--max_round=2` schedules exactly two rounds (eight
-runs), even after an early `enough`. Cancellation, failure, an invalid report
-or uncertain issue creation can halt the sequence.
+runs), even after an early `enough`. The maximum also applies after delivery.
+If the limit prevents reassessment, Navigator reports it and leaves the goal
+open. Cancellation, failure, an invalid report or uncertain issue creation
+can halt the sequence.
 
 Give the Navigator account permission to list, read and create issues, close
 research and original goal issues, and read and post comments on issues and

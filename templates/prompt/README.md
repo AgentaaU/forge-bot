@@ -70,7 +70,8 @@ Navigator prompts live in [`navigator/`](navigator/). The number in
 | `step-3.txt` | Research expert or academic work. |
 | `step-4.txt` | Test as a user and decide whether the evidence suffices. |
 | `blocked.txt` | Check the work handoff for blockers without dispatching again. |
-| `resume.txt` | Resume acceptance of the integrated result. |
+| `verify.txt` | Verify a round’s delegated work and report changes, satisfaction or blockers. |
+| `resume.txt` | Resume acceptance for goals without a recorded round handoff. |
 
 ## Estimating preset context
 

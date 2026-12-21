@@ -275,14 +275,13 @@ impl Dispatcher {
     }
 
     async fn resume_parent(&self, message: ForgeMessage, changed: Option<u64>) -> Result<()> {
-        let Some(update) = self.inner.parent_update(message, changed).await? else {
-            return Ok(());
-        };
-        if !self.inner.auto.is_seen(&update.key)
-            && let Some((mention, agent)) = self.route(&update.message)?
-        {
-            self.enqueue(update.message, mention, &agent, None, Some(update.key))
-                .await?;
+        for update in self.inner.parent_updates(message, changed, None).await? {
+            if !self.inner.auto.is_seen(&update.key)
+                && let Some((mention, agent)) = self.route(&update.message)?
+            {
+                self.enqueue(update.message, mention, &agent, None, Some(update.key))
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -536,7 +535,7 @@ fn implementation_pr(comments: &[(String, String)], login: &str) -> Option<u64> 
         .find_map(|(_, body)| reference(body, "Implementation PR: #"))
 }
 
-type Closure = (u64, Option<String>);
+pub(super) type Closure = (u64, Option<String>);
 
 fn actionable(
     closed: &[Closure],
@@ -558,6 +557,7 @@ struct ParentUpdate {
     snapshot: String,
     key: String,
     owner: String,
+    verification: Option<Box<Navigation>>,
 }
 
 impl Inner {
@@ -573,23 +573,24 @@ impl Inner {
             .then_some(blockers))
     }
 
-    async fn parent_update(
+    async fn parent_updates(
         &self,
         mut message: ForgeMessage,
         changed: Option<u64>,
-    ) -> Result<Option<ParentUpdate>> {
+        refresh: Option<&str>,
+    ) -> Result<Vec<ParentUpdate>> {
         let Some(parent) = self
             .api_for(Some(&self.identities.default_user().id))
             .issue(&message)
             .await?
         else {
-            return Ok(None);
+            return Ok(vec![]);
         };
         let [login] = parent.assignees.as_slice() else {
-            return Ok(None);
+            return Ok(vec![]);
         };
         let Some(owner) = self.identities.by_login(login) else {
-            return Ok(None);
+            return Ok(vec![]);
         };
         if parent.closed
             || !matches!(
@@ -598,7 +599,7 @@ impl Inner {
             )
             || self.policy.is_ignored(login)
         {
-            return Ok(None);
+            return Ok(vec![]);
         }
         let api = self.api_for(Some(&owner.id));
         let dependencies = api.issues_for(&message, Issues::Dependencies).await?;
@@ -638,34 +639,11 @@ impl Inner {
             pending.push(child.number);
         }
         if !actionable(&closed, &prerequisites, &ready, &pending, changed) {
-            return Ok(None);
+            return Ok(vec![]);
         }
         // Assignment alone is not authorization. Require a visible request
         // from an allowed participant to this specific coordinator.
         let comments = api.conversation(&message).await?;
-        let authorized = std::iter::once(&(parent.author, parent.body))
-            .chain(comments.iter())
-            .any(|(author, body)| {
-                message.author.clone_from(author);
-                !author.is_empty()
-                    && !author.eq_ignore_ascii_case(login)
-                    && self
-                        .identities
-                        .recipient(body)
-                        .is_ok_and(|r| r.id == owner.id)
-                    && self
-                        .policy
-                        .authorize_with_agent(
-                            &message,
-                            self.identities
-                                .by_login(author)
-                                .is_some_and(|u| u.is_agent()),
-                        )
-                        .is_ok()
-            });
-        if !authorized {
-            return Ok(None);
-        }
         closed.sort_unstable();
         prerequisites.sort_unstable();
         ready.sort_unstable();
@@ -675,29 +653,108 @@ impl Inner {
         } else {
             (DependencyAction::Dispatch, "dispatch")
         };
+        message.title = parent.title;
+        let request = (parent.author, parent.body);
+        let authorized = |message: &mut ForgeMessage, handoff: Option<&navigator::Handoff>| {
+            std::iter::once(&request)
+                .chain(comments.iter())
+                .find(|(author, body)| {
+                    message.author.clone_from(author);
+                    !author.is_empty()
+                        && !author.eq_ignore_ascii_case(login)
+                        && handoff.is_none_or(|h| h.matches_request(body))
+                        && self
+                            .identities
+                            .recipient(body)
+                            .is_ok_and(|r| r.id == owner.id)
+                        && self
+                            .policy
+                            .authorize_with_agent(
+                                message,
+                                self.identities
+                                    .by_login(author)
+                                    .is_some_and(|u| u.is_agent()),
+                            )
+                            .is_ok()
+                })
+        };
+        let done: Vec<_> = closed.iter().map(|(n, _)| *n).collect();
+        let update = |mut message: ForgeMessage, key, snapshot: String, verification| {
+            message.author = AUTO_TRIGGER_AUTHOR.into();
+            message.body = format!("{} {snapshot}", owner.trigger());
+            ParentUpdate {
+                action,
+                message,
+                snapshot,
+                key,
+                owner: owner.id.clone(),
+                verification,
+            }
+        };
+        if owner.role == UserRole::Navigator {
+            let handoffs = navigator::Handoff::all(&comments, login);
+            if !handoffs.is_empty() {
+                let mut updates = Vec::new();
+                if !ready.is_empty() {
+                    return Ok(updates);
+                }
+                for handoff in handoffs {
+                    let work = handoff.work;
+                    let Some(closure) = closed.iter().find(|c| c.0 == work) else {
+                        continue;
+                    };
+                    let key = format!(
+                        "navigator:{}:{}:{}:{closure:?}",
+                        message.repository.to_lowercase(),
+                        parent.number,
+                        owner.id
+                    );
+                    // A queued verification can only run for its own delivery.
+                    // Leave siblings and later closures to their own jobs.
+                    if refresh.is_some_and(|expected| expected != key) {
+                        continue;
+                    }
+                    let Some((_, body)) = authorized(&mut message, Some(&handoff)) else {
+                        continue;
+                    };
+                    message.body.clone_from(body);
+                    let nav = match handoff
+                        .verification(api.as_ref(), login, &message, &comments, closed.clone())
+                        .await
+                    {
+                        Ok(Some(nav)) => nav,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::warn!(%error, work, "cannot verify Navigator handoff");
+                            continue;
+                        }
+                    };
+                    let snapshot = format!("Delegated work #{work}. Closed dependencies {done:?}.");
+                    updates.push(update(message.clone(), key, snapshot, Some(Box::new(nav))));
+                }
+                return Ok(updates);
+            }
+        }
+        // A missing handoff must not downgrade verification to a legacy
+        // acceptance prompt that allows the agent to close the goal itself.
+        if refresh.is_some_and(|key| key.starts_with("navigator:"))
+            || authorized(&mut message, None).is_none()
+        {
+            return Ok(vec![]);
+        }
         let key = format!(
             "dependencies:{}:{}:{}:{label}:{closed:?}:{prerequisites:?}:{ready:?}:{pending:?}",
             message.repository.to_lowercase(),
             parent.number,
             owner.id
         );
-        message.author = AUTO_TRIGGER_AUTHOR.into();
-        message.title = parent.title;
-        let done: Vec<_> = closed.iter().map(|(n, _)| *n).collect();
         let snapshot = match action {
             DependencyAction::Accept => format!("Closed dependencies {done:?}."),
             DependencyAction::Dispatch => format!(
                 "Closed dependencies {done:?}. Ready and unassigned {ready:?}. Still pending {pending:?}."
             ),
         };
-        message.body = format!("{} {snapshot}", owner.trigger());
-        Ok(Some(ParentUpdate {
-            action,
-            message,
-            snapshot,
-            key,
-            owner: owner.id.clone(),
-        }))
+        Ok(vec![update(message, key, snapshot, None)])
     }
 
     /// Regenerate the snapshot after a queue hold or restart. Never
@@ -710,7 +767,11 @@ impl Inner {
         else {
             return Ok(None);
         };
-        let Some(update) = self.parent_update(message, None).await? else {
+        let Some(update) = self
+            .parent_updates(message, None, job.auto_key.as_deref())
+            .await?
+            .pop()
+        else {
             return Ok(None);
         };
         if job.user_id.as_ref() != Some(&update.owner) {
@@ -731,6 +792,9 @@ impl Inner {
             if let Some(key) = old {
                 self.auto.forget(&key)?;
             }
+        }
+        if let Some(nav) = update.verification {
+            nav.attach_verification(job);
         }
         Ok(Some(update.action))
     }
@@ -805,7 +869,11 @@ impl Inner {
             }))
     }
 
-    async fn prerequisites_met(&self, repo: &str, dependencies: &[Issue]) -> Result<bool> {
+    pub(super) async fn prerequisites_met(
+        &self,
+        repo: &str,
+        dependencies: &[Issue],
+    ) -> Result<bool> {
         for dependency in dependencies {
             if !dependency.closed || !self.verified_dependency(repo, dependency).await? {
                 return Ok(false);

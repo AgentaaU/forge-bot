@@ -41,6 +41,9 @@ fn forge_cli(forge: Option<ForgeKind>) -> Option<&'static str> {
 // Choose one complete file. The macros expand only file paths at compile time.
 fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     if let Some(nav) = &context.navigator {
+        if context.dependency_action == Some(DependencyAction::Accept) {
+            return template!("navigator/verify");
+        }
         return match nav.step {
             1 => template!("navigator/step-1"),
             2 => template!("navigator/step-2"),

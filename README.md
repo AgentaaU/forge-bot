@@ -396,15 +396,19 @@ first user ID in the selected role receiving the request. Research-only
 requests and satisfied goals end with the summary.
 
 Navigator records the goal issue's dependency and assigns the work before
-dispatching. Work closure resumes acceptance on the original goal issue.
-A PR can host research and receive a work link. Use an issue for a goal
-requiring automatic resumption and integrated acceptance.
+dispatching. When work closes, Navigator verifies the delivery on the
+original goal issue. Each verified change starts [another four-step
+round](WORKFLOW.md#reassessing-a-delivery) on the updated project with the
+original goal, prior findings and verified changes. A satisfied goal can
+close without further work. Blocked or unverified goals stay open. A PR can
+host research and receive a work link. Use an issue for automatic resumption.
 
 Only leading options count. Combine round bounds with `--agent`, `--model`,
 `--ascension` and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
 and may occur once. The minimum defaults to one and cannot exceed the maximum.
 With `--max_round=2` the scheduler runs exactly two full rounds (eight runs)
-even if the Navigator recommends stopping early. Without a maximum, step
+even if the Navigator recommends stopping early. Navigator reports when the
+maximum prevents reassessment and leaves the goal open. Without a maximum, step
 four must return `enough` after the minimum or explicitly choose `continue`.
 An early `enough` starts another round until the minimum is met. Cancellation,
 failed runs, malformed results and uncertain issue creation halt the sequence.
