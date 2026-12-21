@@ -188,6 +188,17 @@ pub trait ForgeApi: Send + Sync {
     ) -> Result<Option<(u64, String)>> {
         Ok(None)
     }
+    /// Assign only this issue, or verify that the caller already did so.
+    /// Never create links or change the parent during reconciliation.
+    async fn assign_child(
+        &self,
+        _child: &ForgeMessage,
+        _caller: &str,
+        _worker: &str,
+    ) -> Result<()> {
+        Err(BotError::ForgeApi("issue assignment unavailable".into()))
+    }
+
     async fn assign_work(
         &self,
         _parent: &ForgeMessage,
@@ -717,6 +728,10 @@ impl ForgeApi for HttpForgeApi {
     ) -> Result<Option<(u64, String)>> {
         self.reviewed_merge(message, pr, reviewer, check).await
     }
+    async fn assign_child(&self, child: &ForgeMessage, caller: &str, worker: &str) -> Result<()> {
+        self.assign(child, worker, Some(caller)).await
+    }
+
     async fn assign_work(
         &self,
         parent: &ForgeMessage,

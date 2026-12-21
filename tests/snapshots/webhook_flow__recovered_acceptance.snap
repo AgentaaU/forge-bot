@@ -5,4 +5,5 @@ expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 Resume acceptance on http://forge.local:3000/shylock/forge-bot/issues/1.
 Closed dependencies [2, 3].
 
-Recheck the original request, current dependencies and required merges. Verify the integrated result against the original acceptance checks and update the parent checklist. Post checks without mentions and close this parent only after acceptance. Report gaps or failed closure here and leave the issue open.
+Recheck the original request, current dependencies and required merges. Verify the integrated result against the original acceptance checks and update the parent checklist. Post checks without mentions and close this parent only after acceptance. Report failed closure here and leave the issue open.
+Record any gaps as new child issues with scope, checks and native dependencies. Keep this parent open and dependent on each child. Check existing handoffs, assign ready fixes to shylock-bot and dispatch each once in a new top-level comment there linking the parent and mentioning only @shylock-bot. End the turn after dispatch. The queue releases dependent fixes and resumes acceptance when all children are complete.

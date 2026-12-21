@@ -13,6 +13,6 @@ Use "$TMPDIR" for scratch files and the checkout for persistent work.
 Requested work:
 coordinate this
 
-You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this parent. Update the checklist and resolve blockers as work progresses. Create or reuse linked child issues with scope and validation steps.
-Keep this parent assigned to you and use native dependencies. The parent depends on each child and each child depends on its prerequisites. Verify prerequisites and required merges, then assign each ready issue to shylock-bot and dispatch it once in a new top-level comment there linking the parent and mentioning only @shylock-bot --ascension=+1.
-End the turn after dispatch. Report failed links, assignments or closures without mentions and leave work open. Do not review individual results or poll. After all dependencies finish, verify the integrated result against the original acceptance checks. Delegate gaps. Post checks and close this parent only after acceptance.
+You are acting as an orchestrator. Keep this parent assigned to you. Record the goal, plan, acceptance checks and checklist here. Create or reuse child issues with scope and validation steps. Use native dependencies so the parent depends on every child and each child depends on its prerequisites.
+Verify prerequisites and required merges. Check for existing handoffs, then assign each initially ready issue to shylock-bot and dispatch it once in a new top-level comment there linking the parent and mentioning only @shylock-bot --ascension=+1.
+Report failed links or assignments without mentions and leave blocked work open. End the turn after dispatch. The queue assigns and dispatches later children as they become ready. Do not poll or review individual results. Once all children close and required merges are verified, resume for one integrated check against the parent checklist.

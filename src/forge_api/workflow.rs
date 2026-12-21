@@ -203,9 +203,49 @@ impl HttpForgeApi {
             .collect())
     }
 
-    async fn assign(&self, message: &ForgeMessage, login: &str) -> Result<()> {
+    async fn last_assignment_by(
+        &self,
+        child: &ForgeMessage,
+        caller: &str,
+        worker: &str,
+    ) -> Result<bool> {
+        let number = dispatch_number(child)?;
+        let events = self
+            .pages(child, &format!("issues/{number}/timeline"))
+            .await?;
+        for event in events.iter().rev() {
+            match event["type"].as_str() {
+                Some("assignees" | "assignee") => {
+                    return Ok(authored_by(event, caller)
+                        && event["assignee"]["login"]
+                            .as_str()
+                            .is_some_and(|login| worker.eq_ignore_ascii_case(login))
+                        && event["removed_assignee"] == false);
+                }
+                None | Some("reopen" | "reopened") => break,
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn assign(
+        &self,
+        message: &ForgeMessage,
+        login: &str,
+        require_origin: Option<&str>,
+    ) -> Result<()> {
         let issue = self.read_issue(message).await?;
         if !issue.closed && issue.assigned_to(login) {
+            // Only resume an interrupted handoff when the timeline confirms
+            // this coordinator assigned this worker since the last reopen.
+            if let Some(caller) = require_origin
+                && !self.last_assignment_by(message, caller, login).await?
+            {
+                return Err(BotError::ForgeApi(
+                    "cannot establish assignment origin".into(),
+                ));
+            }
             return Ok(());
         }
         if issue.assignees.is_empty() && !issue.closed {
@@ -236,7 +276,7 @@ impl HttpForgeApi {
     ) -> Result<()> {
         let number = child_number(parent, child)?;
         if !parent.is_pull_request {
-            self.assign(parent, caller).await?;
+            self.assign(parent, caller, None).await?;
             let dependencies = self.read_issues(parent, Issues::Dependencies).await?;
             if !dependencies.iter().any(|i| i.number == number) {
                 let (owner, repo) = parent
@@ -259,7 +299,7 @@ impl HttpForgeApi {
                 }
             }
         }
-        self.assign(child, callee).await
+        self.assign(child, callee, None).await
     }
 
     pub(super) async fn try_merge(

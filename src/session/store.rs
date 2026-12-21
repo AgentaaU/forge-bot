@@ -372,6 +372,15 @@ impl SessionStore {
         Ok(())
     }
 
+    pub(super) fn workflow_ascension(&self, message: &ForgeMessage) -> Option<i8> {
+        self.conversation_selections
+            .lock()
+            .expect("selection mutex poisoned")
+            .ascensions
+            .get(&Self::key(message, None))
+            .copied()
+    }
+
     /// Navigator creates fresh conversations without a worker mention.
     pub(super) fn inherit_ascension(&self, job: &Job) -> Result<()> {
         let Some(offset) = job.mention.ascension else {

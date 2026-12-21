@@ -19,8 +19,9 @@ and assessments returning to an issue, use the corresponding reviewer
 `-human` template. Automatic events never use this route.
 
 Navigator steps and dependency actions take precedence over ordinary follow-ups.
-Both `planner/` and `orchestrator/` use `resume-issue.txt` to dispatch newly
-ready work and `accept-issue.txt` to verify the integrated result.
+The planner uses `resume-issue.txt` to dispatch newly ready work. The queue
+handles later orchestrator handoffs directly. Both roles use
+`accept-issue.txt` to verify the integrated result.
 
 ## Initial prompts
 

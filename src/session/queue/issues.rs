@@ -4,8 +4,11 @@ use super::*;
 use crate::agent::DependencyAction;
 use crate::forge::reference;
 use crate::forge_api::{Issue, Issues, MergeCheck, MergeEvent, MergeTarget, PullDecision};
+use crate::identity::UserRuntime;
 use crate::location::ForgeKind;
 use crate::session::status::dependencies::{Graph, Unavailable};
+
+mod handoff;
 
 const MAX_GRAPH_ISSUES: usize = 32;
 // Bound requests independently of node count. A page can contain only
@@ -248,9 +251,11 @@ impl Dispatcher {
             if dependent.closed {
                 continue;
             }
-            if dependent.assignees.is_empty() {
-                // An unassigned task can depend on a prerequisite outside
-                // the parent's own list. Wake its coordinator, not the task.
+            if dependent.assignees.is_empty()
+                || dependent.assigned_to(&self.identities().default_user().login)
+            {
+                // A prerequisite can be outside the parent's own list.
+                // Follow the link even after a partial handoff assigned the worker.
                 if let Some(task) = self
                     .inner
                     .issue_message(&message.repository, dependent.number)
@@ -274,7 +279,11 @@ impl Dispatcher {
         Ok(())
     }
 
-    async fn resume_parent(&self, message: ForgeMessage, changed: Option<u64>) -> Result<()> {
+    pub(super) async fn resume_parent(
+        &self,
+        message: ForgeMessage,
+        changed: Option<u64>,
+    ) -> Result<()> {
         for update in self.inner.parent_updates(message, changed, None).await? {
             if !self.inner.auto.is_seen(&update.key)
                 && let Some((mention, agent)) = self.route(&update.message)?
@@ -658,8 +667,30 @@ impl Inner {
         {
             return Ok(vec![]);
         }
+        // A live turn may be between assigning a gap and posting its
+        // comment. Re-read the whole parent once that turn has settled.
+        // The turn's own queued job refresh must still run immediately.
+        if owner.role == UserRole::Orchestrator && refresh.is_none() {
+            let key = SessionStore::key(&message, Some(&owner.id));
+            let mut active = self.active.lock().expect("active run mutex poisoned");
+            if let Some(run) = active.get_mut(&key) {
+                if let Some(recheck) = run.recheck_parent.take() {
+                    let _ = recheck.send(message);
+                }
+                return Ok(vec![]);
+            }
+        }
         let api = self.api_for(Some(&owner.id));
         let dependencies = api.issues_for(&message, Issues::Dependencies).await?;
+        // Only reconciliation releases children. Refreshing a queued job
+        // (including a pre-upgrade dispatch) must never perform forge writes.
+        if owner.role == UserRole::Orchestrator && dependencies.iter().any(|d| !d.closed) {
+            if refresh.is_none() {
+                self.release_children(&message, owner, &dependencies, changed)
+                    .await;
+            }
+            return Ok(vec![]);
+        }
         let mut closed = Vec::new();
         let mut ready = Vec::new();
         let mut pending = Vec::new();
@@ -716,23 +747,10 @@ impl Inner {
             std::iter::once(&request)
                 .chain(comments.iter())
                 .find(|(author, body)| {
-                    message.author.clone_from(author);
-                    !author.is_empty()
-                        && !author.eq_ignore_ascii_case(login)
-                        && handoff.is_none_or(|h| h.matches_request(body))
+                    handoff.is_none_or(|h| h.matches_request(body))
                         && self
-                            .identities
-                            .recipient(body)
-                            .is_ok_and(|r| r.id == owner.id)
-                        && self
-                            .policy
-                            .authorize_with_agent(
-                                message,
-                                self.identities
-                                    .by_login(author)
-                                    .is_some_and(|u| u.is_agent()),
-                            )
-                            .is_ok()
+                            .authorized_request(message, owner, author, body)
+                            .is_some()
                 })
         };
         let done: Vec<_> = closed.iter().map(|(n, _)| *n).collect();
@@ -805,6 +823,9 @@ impl Inner {
             parent.number,
             owner.id
         );
+        if owner.role == UserRole::Orchestrator && refresh.is_some_and(|expected| expected != key) {
+            return Ok(vec![]);
+        }
         let snapshot = match action {
             DependencyAction::Accept => format!("Closed dependencies {done:?}."),
             DependencyAction::Dispatch => format!(
@@ -825,7 +846,11 @@ impl Inner {
             return Ok(None);
         };
         let Some(update) = self
-            .parent_updates(message, None, job.auto_key.as_deref())
+            .parent_updates(
+                message,
+                None,
+                Some(job.auto_key.as_deref().unwrap_or_default()),
+            )
             .await?
             .pop()
         else {

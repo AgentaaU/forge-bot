@@ -778,6 +778,22 @@ async fn github_comment_with_forgejo_planner_login_uses_default_guidance() {
 struct Workflow(Arc<std::sync::Mutex<Value>>);
 
 impl Workflow {
+    fn handoff_event(&self, n: u64) -> String {
+        let s = self.0.lock().unwrap();
+        let comments = s["comments"][n.to_string()].as_array().unwrap();
+        assert_eq!(comments.len(), 1);
+        let body = comments[0]["body"].as_str().unwrap();
+        let author = comments[0]["user"]["login"].as_str().unwrap();
+        assert_eq!(author, "lead-bot");
+        assert!(body.contains("/issues/1)"));
+        assert_eq!(body.matches('@').count(), 1);
+        assert_eq!(
+            s["issues"][n.to_string()]["assignees"],
+            json!([{"login":"shylock-bot"}])
+        );
+        review_event(100 + n, n, author, body)
+    }
+
     async fn wait_for_comments(&self, issue: &str, count: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while self.0.lock().unwrap()["comments"][issue]
@@ -836,21 +852,29 @@ impl Workflow {
             state["comments"][n] = json!([]);
         }
         let db = Self(Arc::new(std::sync::Mutex::new(state)));
-        let update_issue =
-            |State(db): State<Self>, Path(n): Path<String>, Json(body): Json<Value>| async move {
-                let mut s = db.0.lock().unwrap();
-                if s["fail"] == true {
-                    return Err(StatusCode::FORBIDDEN);
+        let update_issue = |State(db): State<Self>,
+                            Path(n): Path<String>,
+                            headers: axum::http::HeaderMap,
+                            Json(body): Json<Value>| async move {
+            let mut s = db.0.lock().unwrap();
+            if s["fail"] == true {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            if body["state"] == "closed" {
+                assert_eq!(s["issues"][&n]["state"], "open");
+                s["issues"][&n]["state"] = json!("closed");
+                s["closed"].as_array_mut().unwrap().push(json!(n));
+            } else {
+                if s["check_owner"] == true {
+                    assert_eq!(headers["authorization"], "token lead-token");
                 }
-                if body["state"] == "closed" {
-                    assert_eq!(s["issues"][&n]["state"], "open");
-                    s["issues"][&n]["state"] = json!("closed");
-                    s["closed"].as_array_mut().unwrap().push(json!(n));
-                } else {
-                    s["issues"][&n]["assignees"] = json!([{"login":body["assignees"][0]}]);
+                s["issues"][&n]["assignees"] = json!([{"login":body["assignees"][0]}]);
+                if s["unlink_on_assign"] == true {
+                    s["deps"]["1"] = json!([]);
                 }
-                Ok(Json(s["issues"][&n].clone()))
-            };
+            }
+            Ok(Json(s["issues"][&n].clone()))
+        };
         let list_issues = |State(db): State<Self>, Query(params): Params| async move {
             let state = &params["state"];
             let s = db.0.lock().unwrap();
@@ -908,6 +932,7 @@ impl Workflow {
                     })
                     .patch(update_issue),
                 )
+                .route("/issues/comments", get(|| async { Json(json!([])) }))
                 .route("/issues/{n}/timeline", get(timeline))
                 .route(
                     "/issues/{n}/comments",
@@ -931,10 +956,17 @@ impl Workflow {
                                 };
                                 body["user"] = json!({"login":sender});
                             }
+                            let handoff = body["body"].as_str().unwrap().contains("[parent plan]");
+                            if handoff || body["body"].as_str().unwrap().starts_with("Cannot confirm the assignment") {
+                                body["user"] = json!({"login":"lead-bot"});
+                            }
                             if body["user"].is_null() {
                                 body["user"] = json!({"login":"review-bot"});
                             }
                             let mut s = db.0.lock().unwrap();
+                            if s["check_owner"] == true {
+                                assert_eq!(headers["authorization"], "token lead-token");
+                            }
                             if s["navigator"] == true {
                                 body["user"] = json!({"login":"nav"});
                             }
@@ -947,7 +979,11 @@ impl Workflow {
                                 return StatusCode::SERVICE_UNAVAILABLE;
                             }
                             let verdict = body["body"].as_str().unwrap().ends_with(":acceptance -->");
-                            let lost = s["lose_acceptance"] == true && verdict;
+                            let lost = (s["lose_acceptance"] == true && verdict)
+                                || (s["lose_handoff"] == true && handoff);
+                            if lost && handoff {
+                                s["lose_handoff"] = json!(false);
+                            }
                             if verdict {
                                 match s["change_on_acceptance"].as_str() {
                                     Some("reassign") => s["issues"]["1"]["assignees"] = json!([{"login":"human"}]),
@@ -1137,13 +1173,10 @@ case "$prompt" in *'Call ID '*|*'forge-bot:parent:'*|*'Return only JSON'*) exit 
 issue=$ISSUES/$FORGE_BOT_ISSUE_NUMBER
 write() { curl -fsS -o /dev/null -X "$1" -H 'Content-Type: application/json' --data "$3" "$2"; }
 case "$prompt" in
-  *'Ready and unassigned [3]'*'Assign each newly ready issue to shylock-bot'*)
-    write PATCH "$ISSUES/3" '{"assignees":["shylock-bot"]}'
-    write POST "$ISSUES/3/comments" '{"user":{"login":"lead-bot"},"body":"@shylock-bot implement task 3, see #1"}';;
   *'Closed dependencies [2, 3]'*'close this parent only after acceptance'*)
     write POST "$issue/comments" '{"user":{"login":"lead-bot"},"body":"Integrated checks passed."}'
     write PATCH "$issue" '{"state":"closed"}';;
-  *'implement task 3'*)
+  *'implement task 3'*|*'Implement and validate this issue using its scope and checks.'*)
     write POST "$issue/comments" '{"user":{"login":"shylock-bot"},"body":"Verified without a PR. Checks passed."}'
     write PATCH "$issue" '{"state":"closed"}';;
 esac
@@ -1842,6 +1875,385 @@ async fn approval_requires_live_target_and_complete_reads_and_preserves_mentions
     server.abort();
 }
 
+// Exercise close-only recovery. No poll or startup scan can rescue a missed wakeup.
+fn close_only_harness(
+    dir: &std::path::Path,
+    base: &str,
+    configure: impl FnOnce(&mut AgentConfig),
+) -> Harness {
+    harness_with_api(
+        dir,
+        |cfg| {
+            cfg.session.recover = false;
+            add_planner(cfg, "lead-bot");
+            cfg.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
+            configure(cfg.agents.overrides.get_mut("custom").unwrap());
+        },
+        workflow_api(base),
+    )
+}
+
+fn worker_assignment() -> Value {
+    json!([[{"type":"assignees", "user":{"login":"lead-bot"},
+        "assignee":{"login":"shylock-bot"}, "removed_assignee":false}]])
+}
+
+#[tokio::test]
+async fn workflow_replay_waits_for_live_gap_handoff_and_repairs_an_interruption() {
+    for interrupted in [false, true] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut s = db.0.lock().unwrap();
+            s["deps"]["1"] = json!([2]);
+            s["deps"]["3"] = json!([]);
+            s["issues"]["2"]["state"] = json!("closed");
+            s["timeline"]["3"] = worker_assignment();
+        }
+        let h = close_only_harness(dir.path(), &base, |agent| {
+            agent.command = Some("sh".into());
+            agent
+                .env
+                .insert("GATE".into(), dir.path().display().to_string());
+            agent.env.insert(
+                "ISSUES".into(),
+                format!("{base}/api/v1/repos/shylock/forge-bot/issues"),
+            );
+            agent
+                .env
+                .insert("INTERRUPT".into(), interrupted.to_string());
+            agent.args = Some(vec!["-ec".into(), r#"
+prompt=$(cat)
+[ "$FORGE_BOT_ISSUE_NUMBER" = 1 ] || exit 0
+case "$prompt" in *'Closed dependencies [2]'*) ;; *) exit 1;; esac
+write() { curl -fsS -o /dev/null -X "$1" -H 'Content-Type: application/json' --data "$3" "$ISSUES/$2"; }
+write POST 1/dependencies '{"index":3}'
+[ "$(curl -fsS "$ISSUES/3/comments")" = '[]' ]
+write PATCH 3 '{"assignees":["shylock-bot"]}'
+touch "$GATE/assigned"
+while [ ! -f "$GATE/resume" ]; do sleep 0.01; done
+[ "$INTERRUPT" = false ] || exit 1
+write POST 3/comments '{"user":{"login":"lead-bot"},"body":"@shylock-bot fix gap from #1"}'
+"#.into()]);
+        });
+        let event = json!({"action":"closed","issue":{"number":2},"repository":{"full_name":"shylock/forge-bot"}}).to_string();
+        accepted(&h.app, "issues", &event).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.path().join("assigned").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            accepted(&h.app, "issues", &event).await;
+        }
+        let during = db.0.lock().unwrap()["comments"]["3"].clone();
+        std::fs::write(dir.path().join("resume"), "").unwrap();
+        assert_idle(&h).await;
+        assert_eq!(during, json!([]));
+        let comments = db.0.lock().unwrap()["comments"]["3"].clone();
+        assert_eq!(comments.as_array().unwrap().len(), 1);
+        let body = comments[0]["body"].as_str().unwrap();
+        assert_eq!(body.contains("[parent plan]"), interrupted);
+        let work = review_event(101, 3, "lead-bot", body);
+        assert_eq!(accepted(&h.app, "issue_comment", &work).await, 1);
+        assert_idle(&h).await;
+        assert_eq!(
+            h.sessions
+                .get("user:default:forgejo:shylock/forge-bot:issue:3")
+                .unwrap()
+                .runs
+                .len(),
+            1
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn workflow_replay_recovers_assigned_child_of_external_prerequisite() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["1"] = json!([3]);
+        s["issues"]["2"]["state"] = json!("closed");
+        s["deny_comments"] = json!(true);
+    }
+    closed_event(&h, 2).await;
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(
+            s["issues"]["3"]["assignees"],
+            json!([{"login":"shylock-bot"}])
+        );
+        assert_eq!(s["comments"]["3"], json!([]));
+        s["timeline"]["3"] = worker_assignment();
+        s["deny_comments"] = json!(false);
+    }
+    closed_event(&h, 2).await;
+    closed_event(&h, 2).await;
+    db.handoff_event(3);
+    assert!(h.sessions.list().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_rejected_worker_mention_does_not_suppress_handoff() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    let body = "@shylock-bot:codex implement #3";
+    let event = review_event(101, 3, "lead-bot", body);
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        s["comments"]["3"] = json!([{"user":{"login":"lead-bot"}, "body":body}]);
+        s["issues"]["2"]["state"] = json!("closed");
+    }
+    closed_event(&h, 2).await;
+    closed_event(&h, 2).await;
+    let comments = db.0.lock().unwrap()["comments"]["3"].clone();
+    assert_eq!(comments.as_array().unwrap().len(), 2);
+    let work = review_event(102, 3, "lead-bot", comments[1]["body"].as_str().unwrap());
+    assert_eq!(accepted(&h.app, "issue_comment", &work).await, 1);
+    assert_idle(&h).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_rejected_parent_mention_cannot_authorize_acceptance() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    let body = "@lead-bot:codex coordinate";
+    let event = review_event(101, 1, "shylock", body);
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["body"] = json!(body);
+        s["issues"]["2"]["state"] = json!("closed");
+        s["issues"]["3"]["state"] = json!("closed");
+    }
+    closed_event(&h, 2).await;
+    assert!(h.sessions.list().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_planner_still_resumes_to_dispatch_ready_work() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["assignees"] = json!([{"login":"plan-bot"}]);
+        s["issues"]["1"]["body"] = json!("@plan-bot plan it");
+        s["issues"]["2"]["state"] = json!("closed");
+    }
+    let h = workflow_harness(dir.path(), &base, false);
+    closed_event(&h, 2).await;
+    closed_event(&h, 2).await;
+    let session = h
+        .sessions
+        .get("user:plan-bot:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    assert_eq!(session.runs.len(), 1);
+    assert!(
+        session.runs[0]
+            .prompt
+            .as_ref()
+            .unwrap()
+            .contains("Ready and unassigned [3]")
+    );
+    assert_eq!(db.0.lock().unwrap()["comments"]["3"], json!([]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_one_worker_releases_diamond_and_accepts_only_verified_completion() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let parent = "user:lead-bot:forgejo:shylock/forge-bot:issue:1";
+    let start = || {
+        harness_with_api(
+            dir.path(),
+            |cfg| {
+                cfg.reply.ack = true;
+                add_planner(cfg, "lead-bot");
+                cfg.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
+                add_reviewer(cfg);
+            },
+            workflow_api(&base),
+        )
+    };
+    let mut cfg = Config::default();
+    cfg.session.dir = dir.path().to_owned();
+    cfg.poller.repositories = vec!["shylock/forge-bot".into()];
+    cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+        base_url: base.clone(),
+        ..Default::default()
+    });
+    let cfg = Arc::new(cfg);
+    let poll =
+        |h: &Harness| forge_bot::poller::Poller::new(cfg.clone(), h.dispatcher.clone()).unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["body"] = json!("@lead-bot --model=parent --ascension=-2 coordinate");
+        for n in [4, 5] {
+            s["issues"][n.to_string()] = s["issues"]["3"].clone();
+            s["issues"][n.to_string()]["number"] = json!(n);
+            s["comments"][n.to_string()] = json!([]);
+        }
+        s["deps"] = json!({"1":[2,3,4,5],"2":[],"3":[2],"4":[2],"5":[3,4]});
+        s["lose_handoff"] = json!(true);
+    }
+    let h = start();
+    poll(&h).tick().await.unwrap();
+    assert_eq!(db.0.lock().unwrap()["comments"]["3"], json!([]));
+    db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+    closed_event(&h, 2).await;
+    closed_event(&h, 2).await;
+    assert!(h.sessions.list().is_empty());
+    drop(h);
+    let h = start();
+    poll(&h).tick().await.unwrap();
+    let b = db.handoff_event(3);
+    let c = db.handoff_event(4);
+    assert!(!db.0.lock().unwrap()["lose_handoff"].as_bool().unwrap());
+    for (n, event) in [(3, b), (4, c)] {
+        assert!(event.contains("@shylock-bot --ascension=-2 "));
+        assert!(!event.contains("--model"));
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+        assert_eq!(h.sessions.list().len(), n - 2);
+        assert_eq!(db.0.lock().unwrap()["issues"]["5"]["assignees"], json!([]));
+        db.0.lock().unwrap()["issues"][n.to_string()]["state"] = json!("closed");
+        closed_event(&h, n as u64).await;
+    }
+    closed_event(&h, 4).await;
+    poll(&h).tick().await.unwrap();
+    let d = db.handoff_event(5);
+    assert_eq!(accepted(&h.app, "issue_comment", &d).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(h.sessions.list().len(), 3);
+    {
+        let mut s = db.0.lock().unwrap();
+        reviewed_task(&mut s, 5);
+        s["pr"]["merged"] = json!(false);
+        s["issues"]["5"]["state"] = json!("closed");
+    }
+    closed_event(&h, 5).await;
+    assert!(h.sessions.get(parent).is_none());
+    assert_eq!(db.0.lock().unwrap()["comments"]["1"], json!([]));
+    db.0.lock().unwrap()["pr"]["merged"] = json!(true);
+    poll(&h).tick().await.unwrap();
+    assert_idle(&h).await;
+    closed_event(&h, 5).await;
+    assert_eq!(h.sessions.get(parent).unwrap().runs.len(), 1);
+    drop(h);
+    let h = start();
+    closed_event(&h, 5).await;
+    let session = h.sessions.get(parent).unwrap();
+    assert_eq!(session.runs.len(), 1);
+    assert!(
+        session.runs[0]
+            .prompt
+            .as_ref()
+            .unwrap()
+            .contains("Closed dependencies [2, 3, 4, 5]")
+    );
+    // A later closure of the same set is a distinct acceptance.
+    db.0.lock().unwrap()["issues"]["5"]["closed_at"] = json!("2026-12-17T12:00:00Z");
+    closed_event(&h, 5).await;
+    closed_event(&h, 5).await;
+    assert_eq!(h.sessions.get(parent).unwrap().runs.len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_releases_only_authorized_linked_children_and_recovers_assignment() {
+    for case in [
+        "unauthorized",
+        "reassigned",
+        "unlinked",
+        "unlink_after_assignment",
+        "ready",
+        "manual",
+        "interrupted",
+        "ambiguous",
+        "failed",
+    ] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut s = db.0.lock().unwrap();
+            s["issues"]["2"]["state"] = json!("closed");
+            s["check_owner"] = json!(true);
+            match case {
+                "ready" => {}
+                "unlink_after_assignment" => s["unlink_on_assign"] = json!(true),
+                "unauthorized" => s["issues"]["1"]["user"]["login"] = json!("stranger"),
+                "reassigned" => s["issues"]["1"]["assignees"] = json!([{"login":"shylock"}]),
+                "unlinked" => s["deps"]["1"] = json!([]),
+                "manual" => {
+                    s["comments"]["3"] =
+                        json!([{"user":{"login":"lead-bot"},"body":"@shylock-bot see #1"}])
+                }
+                "interrupted" | "ambiguous" => {
+                    s["issues"]["3"]["assignees"] = json!([{"login":"shylock-bot"}]);
+                    let actor = if case == "interrupted" {
+                        "lead-bot"
+                    } else {
+                        "shylock"
+                    };
+                    s["timeline"]["3"] = json!([[{"type":"assignees", "user":{"login":actor},
+                        "assignee":{"login":"shylock-bot"}, "removed_assignee":false}]]);
+                }
+                "failed" => s["fail"] = json!(true),
+                _ => unreachable!(),
+            }
+        }
+        let h = pr_harness(dir.path(), &base, |config| {
+            add_planner(config, "lead-bot");
+            let owner = config.users.get_mut("lead-bot").unwrap();
+            owner.role = UserRole::Orchestrator;
+            owner.token = Some("lead-token".into());
+        });
+        closed_event(&h, 2).await;
+        closed_event(&h, 2).await;
+        assert!(h.sessions.list().is_empty(), "{case}");
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        assert_eq!(
+            s["comments"]["1"].as_array().unwrap().len(),
+            usize::from(matches!(case, "ambiguous" | "failed")),
+            "{case}"
+        );
+        assert!(!s["comments"]["1"].to_string().contains('@'));
+        assert_eq!(
+            s["comments"]["3"].as_array().unwrap().len(),
+            usize::from(matches!(case, "manual" | "interrupted" | "ready")),
+            "{case}"
+        );
+        if matches!(
+            case,
+            "interrupted" | "ambiguous" | "ready" | "unlink_after_assignment"
+        ) {
+            assert_eq!(
+                s["issues"]["3"]["assignees"],
+                json!([{"login":"shylock-bot"}]),
+                "{case}"
+            );
+        } else {
+            assert_eq!(s["issues"]["3"]["assignees"], json!([]), "{case}");
+        }
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn workflow_recovered_update_requires_current_authorization_and_graph() {
     for change in [
@@ -1855,7 +2267,9 @@ async fn workflow_recovered_update_requires_current_authorization_and_graph() {
         let (db, base, server) = Workflow::start().await;
         let old = tempfile::tempdir().unwrap();
         let held = workflow_with_load(old.path(), &base, false, true);
-        db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+        for n in ["2", "3"] {
+            db.0.lock().unwrap()["issues"][n]["state"] = json!("closed");
+        }
         let event = json!({"action":"closed","issue":{"number":2},"repository":{"full_name":"shylock/forge-bot"}});
         accepted(&held.app, "issues", &event.to_string()).await;
         let pending = held.sessions.pending_jobs().unwrap();
@@ -1864,7 +2278,7 @@ async fn workflow_recovered_update_requires_current_authorization_and_graph() {
             pending[0]
                 .mention
                 .message
-                .contains("Ready and unassigned [3]")
+                .contains("Closed dependencies [2, 3]")
         );
         {
             let mut s = db.0.lock().unwrap();
@@ -1873,12 +2287,14 @@ async fn workflow_recovered_update_requires_current_authorization_and_graph() {
                 "unauthorized" => s["issues"]["1"]["user"]["login"] = json!("stranger"),
                 "reopened" => s["issues"]["2"]["state"] = json!("open"),
                 "closed" => s["issues"]["1"]["state"] = json!("closed"),
-                "accept" => s["issues"]["3"]["state"] = json!("closed"),
+                "accept" => {}
                 _ => {
                     s["issues"]["4"] = s["issues"]["3"].clone();
                     s["issues"]["4"]["number"] = json!(4);
                     s["deps"]["4"] = json!([2]);
-                    s["deps"]["1"] = json!([4, 2]);
+                    s["issues"]["4"]["state"] = json!("open");
+                    s["comments"]["4"] = json!([]);
+                    s["deps"]["1"] = json!([4, 2, 3]);
                 }
             }
         }
@@ -1897,16 +2313,20 @@ async fn workflow_recovered_update_requires_current_authorization_and_graph() {
             let prompt = sessions[0].runs[0].prompt.as_ref().unwrap();
             snapshot_prompt("recovered_acceptance", &dir, prompt);
         } else if change == "changed" {
-            assert_eq!(sessions.len(), 1);
-            assert_eq!(sessions[0].runs.len(), 1);
-            let prompt = sessions[0].runs[0].prompt.as_deref().unwrap();
-            snapshot_prompt("recovered_dependencies", &dir, prompt);
+            assert!(sessions.is_empty());
+            assert_eq!(
+                db.0.lock().unwrap()["comments"]["4"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
         } else {
             assert!(sessions.is_empty(), "{change}");
         }
         assert_eq!(db.0.lock().unwrap()["comments"]["3"], json!([]), "{change}");
         if change == "reassigned" {
-            // Dropping an obsolete update must not suppress a later valid dispatch.
+            // Dropping an obsolete update must not suppress a later valid acceptance.
             db.0.lock().unwrap()["issues"]["1"]["assignees"] = json!([{"login":"lead-bot"}]);
             closed_event(&h, 2).await;
             assert_eq!(h.sessions.list()[0].runs.len(), 1);
@@ -2003,7 +2423,8 @@ async fn native_closure_after_reopen_supersedes_the_previous_legacy_delivery() {
     }
     merge_event(&h, 8).await;
     closed_event(&h, 2).await;
-    assert_eq!(h.sessions.list().len(), 1);
+    assert!(h.sessions.list().is_empty());
+    db.handoff_event(3);
     drop(h);
     let h = workflow_harness(dir.path(), &base, true);
     merge_event(&h, 7).await;
@@ -2069,7 +2490,8 @@ async fn workflow_unassigned_closed_prerequisite_still_requires_a_merge() {
     assert!(h.sessions.list().is_empty());
     db.0.lock().unwrap()["pr"]["merged"] = json!(true);
     closed_event(&h, 2).await;
-    assert_eq!(h.sessions.list().len(), 1);
+    assert!(h.sessions.list().is_empty());
+    db.handoff_event(3);
     server.abort();
 }
 
@@ -2084,6 +2506,7 @@ async fn workflow_unverified_branch_holds_only_its_dependents_and_acceptance() {
         s["issues"]["4"]["number"] = json!(4);
         s["issues"]["5"] = s["issues"]["3"].clone();
         s["issues"]["5"]["number"] = json!(5);
+        s["comments"]["5"] = json!([]);
         s["deps"]["1"] = json!([2, 3, 4, 5]);
         s["deps"]["4"] = json!([]);
         s["deps"]["5"] = json!([4]);
@@ -2092,17 +2515,16 @@ async fn workflow_unverified_branch_holds_only_its_dependents_and_acceptance() {
     }
     let h = workflow_harness(dir.path(), &base, true);
     closed_event(&h, 2).await;
-    let sessions = h.sessions.list();
-    assert_eq!(sessions.len(), 1);
-    let prompt = sessions[0].runs[0].prompt.as_ref().unwrap();
-    snapshot_prompt("pending_dependencies", &dir, prompt);
+    assert!(h.sessions.list().is_empty());
     {
         let mut s = db.0.lock().unwrap();
+        assert_eq!(s["comments"]["3"].as_array().unwrap().len(), 1);
+        assert_eq!(s["issues"]["5"]["assignees"], json!([]));
         s["issues"]["3"]["state"] = json!("closed");
         s["deps"]["1"] = json!([2, 3, 4]);
     }
     closed_event(&h, 3).await;
-    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+    assert!(h.sessions.list().is_empty());
     assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "open");
     server.abort();
 }
@@ -2128,11 +2550,21 @@ async fn workflow_new_gap_after_acceptance_dispatches_once_on_restart() {
         closed_event(&h, 2).await;
     }
     let sessions = h.sessions.list();
-    assert_eq!(sessions[0].runs.len(), 2);
+    assert_eq!(sessions[0].runs.len(), 1);
     let accept = sessions[0].runs[0].prompt.as_deref().unwrap();
     snapshot_prompt("before_gap", &dir, accept);
-    let dispatch = sessions[0].runs[1].prompt.as_deref().unwrap();
-    snapshot_prompt("after_gap", &dir, dispatch);
+    db.0.lock().unwrap()["issues"]["3"]["state"] = json!("closed");
+    closed_event(&h, 3).await;
+    closed_event(&h, 3).await;
+    let sessions = h.sessions.list();
+    assert_eq!(sessions[0].runs.len(), 2);
+    assert!(
+        sessions[0].runs[1]
+            .prompt
+            .as_ref()
+            .unwrap()
+            .contains("Closed dependencies [2, 3]")
+    );
     assert_eq!(
         db.0.lock().unwrap()["comments"]["3"]
             .as_array()
@@ -2164,9 +2596,12 @@ async fn workflow_resolution_retries_independently_of_dependent_wakeup() {
         merge_event(&h, 7).await;
         assert_eq!(db.0.lock().unwrap()["closed"], json!(["2"]));
         assert_eq!(
-            h.sessions.list().len(),
+            db.0.lock().unwrap()["comments"]["3"]
+                .as_array()
+                .unwrap()
+                .len(),
             1,
-            "dependent must run despite failed comment"
+            "dependent must be dispatched despite failed comment"
         );
         assert_eq!(
             db.0.lock().unwrap()["comments"]["2"]
@@ -2234,17 +2669,9 @@ async fn restart_rebuilds_ready_wave_and_accepts_parent_after_no_pr_delivery() {
     db.wait_for_comments("3", 1).await;
     closed_event(&h, 2).await;
     let key = "user:lead-bot:forgejo:shylock/forge-bot:issue:1";
-    let session = h.sessions.get(key).unwrap();
-    assert_eq!(session.runs.len(), 2);
-    assert!(
-        session.runs[1]
-            .summary
-            .as_deref()
-            .unwrap()
-            .contains("--model chosen")
-    );
+    assert_eq!(h.sessions.get(key).unwrap().runs.len(), 1);
     assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "open");
-    let work = review_event(79, 3, "lead-bot", "@shylock-bot implement task 3, see #1");
+    let work = db.handoff_event(3);
     for expected in [1, 0] {
         assert_eq!(accepted(&h.app, "issue_comment", &work).await, expected);
         assert_idle(&h).await;
@@ -2256,7 +2683,15 @@ async fn restart_rebuilds_ready_wave_and_accepts_parent_after_no_pr_delivery() {
     let h = workflow_harness(dir.path(), &base, false);
     assert_eq!(accepted(&h.app, "issue_comment", &work).await, 0);
     closed_event(&h, 2).await;
-    assert_eq!(h.sessions.get(key).unwrap().runs.len(), 3);
+    let parent = h.sessions.get(key).unwrap();
+    assert_eq!(parent.runs.len(), 2);
+    assert!(
+        parent.runs[1]
+            .summary
+            .as_deref()
+            .unwrap()
+            .contains("--model chosen")
+    );
     let s = db.0.lock().unwrap();
     assert_eq!(s["closed"], json!(["3", "1"]));
     assert_eq!(s["comments"]["3"].as_array().unwrap().len(), 2);
@@ -2479,7 +2914,15 @@ async fn dismissed_approval_on_indirect_prerequisite_blocks_dispatch_and_handoff
         s["reviews"][0]["dismissed"] = json!(false);
     }
     closed_event(&h, 2).await;
-    assert_eq!(h.sessions.list().len(), 1);
+    assert!(h.sessions.list().is_empty());
+    assert_eq!(
+        db.0.lock().unwrap()["comments"]["3"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["user"]["login"],
+        "lead-bot"
+    );
     assert_eq!(
         db.0.lock().unwrap()["issues"]["3"]["assignees"][0]["login"],
         "shylock-bot"

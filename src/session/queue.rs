@@ -135,6 +135,8 @@ impl Capacity {
 struct ActiveRun {
     job_id: Uuid,
     cancel: oneshot::Sender<()>,
+    /// Coalesce dependency events while the orchestrator owns the handoffs.
+    recheck_parent: Option<oneshot::Sender<ForgeMessage>>,
 }
 
 /// The agent currently running a conversation, with the context it was given.
@@ -709,24 +711,7 @@ impl Dispatcher {
     /// A comment that addresses more than one configured user is rejected
     /// rather than routed arbitrarily.
     pub fn route(&self, message: &ForgeMessage) -> Result<Option<(Mention, String)>> {
-        let matches = self.inner.identities.matching_user_mentions(&message.body);
-        let (recipient, range) = match matches.as_slice() {
-            [] => return Ok(None),
-            [(user, range)] => (*user, range.clone()),
-            many => {
-                let logins: Vec<&str> = many.iter().map(|(user, _)| user.login.as_str()).collect();
-                return Err(BotError::Unauthorized(format!(
-                    "comment addresses multiple agent users: {}",
-                    logins.join(", ")
-                )));
-            }
-        };
-        let mut rounds = RoundOptions::default();
-        let Some(mention) = parse_options(
-            &message.body,
-            range,
-            (recipient.role == UserRole::Navigator).then_some(&mut rounds),
-        ) else {
+        let Some((recipient, mention)) = self.inner.parse_recipient(&message.body)? else {
             return Ok(None);
         };
         let agent = mention
@@ -1348,6 +1333,12 @@ fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::Unbounde
     let inner = inner.clone();
     let job_id = job.id;
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let (recheck_parent, recheck) = (job.message.forge == crate::location::ForgeKind::Forgejo
+        && inner
+            .user_for(job.user_id.as_deref())
+            .is_ok_and(|user| user.role == UserRole::Orchestrator))
+    .then(oneshot::channel)
+    .unzip();
     inner
         .active
         .lock()
@@ -1357,6 +1348,7 @@ fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::Unbounde
             ActiveRun {
                 job_id,
                 cancel: cancel_tx,
+                recheck_parent,
             },
         );
     // The job leaves the waiting count exactly once, here, as it starts. The
@@ -1395,6 +1387,17 @@ fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::Unbounde
         if cancelled {
             inner.terminated(&terminated).await;
         }
+        if let Some(mut recheck) = recheck
+            && let Ok(parent) = recheck.try_recv()
+        {
+            let _guard = inner.reconciliation.lock().await;
+            let dispatcher = Dispatcher {
+                inner: inner.clone(),
+            };
+            if let Err(error) = dispatcher.resume_parent(parent, None).await {
+                tracing::warn!(%error, key, "deferred parent reconciliation pending");
+            }
+        }
     });
 }
 
@@ -1420,6 +1423,34 @@ impl Drop for DoneGuard {
 }
 
 impl Inner {
+    /// Reconciliation must recognize exactly the mentions that route accepts.
+    fn parse_recipient(
+        &self,
+        body: &str,
+    ) -> Result<Option<(&crate::identity::UserRuntime, Mention)>> {
+        let matches = self.identities.matching_user_mentions(body);
+        let (recipient, range) = match matches.as_slice() {
+            [] => return Ok(None),
+            [(user, range)] => (*user, range.clone()),
+            many => {
+                let logins: Vec<&str> = many.iter().map(|(user, _)| user.login.as_str()).collect();
+                return Err(BotError::Unauthorized(format!(
+                    "comment addresses multiple agent users: {}",
+                    logins.join(", ")
+                )));
+            }
+        };
+        let mut rounds = RoundOptions::default();
+        let Some(mention) = parse_options(
+            body,
+            range,
+            (recipient.role == UserRole::Navigator).then_some(&mut rounds),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some((recipient, mention)))
+    }
+
     /// Match the caller for prompt routing. Authorization is checked separately
     /// at submission. Automatic events use a synthetic author.
     fn requester_role(&self, message: &ForgeMessage) -> Option<crate::config::UserRole> {
@@ -1782,6 +1813,14 @@ impl Inner {
                 return;
             }
         };
+
+        if user.role == UserRole::Orchestrator
+            && job.message.forge == crate::location::ForgeKind::Forgejo
+        {
+            // We are registered in active. Drain any reconciliation that
+            // already passed its active check before allowing forge writes.
+            drop(self.reconciliation.lock().await);
+        }
 
         let dependency_action = if job.message.event == issues::UPDATE && job.navigator.is_none() {
             let current = self.refresh_update(&mut job).await;

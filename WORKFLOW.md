@@ -53,17 +53,22 @@ that person in the reply. The agent posts each result directly, even when
    denied assignment, failed dependency write or unconfirmed closure
    belongs on the issue. Leave it open. After resolving the problem,
    verify the state and dispatch outstanding work or retry closure.
-4. When a dependency closes, the coordinator dispatches newly ready work.
+4. When a dependency closes, the queue releases newly ready work for
+   orchestrator parents. Planners still receive dispatch prompts.
    Once all dependencies close, the coordinator verifies the integrated
    result, posts acceptance checks and closes the parent.
 
 ### Forgejo queue integration
 
 A signed issue close wakes the queue. It reads the issue, dependents,
-assignments and prerequisites again. It resumes the assigned coordinator
-on the parent when more work is ready or all dependencies have closed.
-An authorized request to that coordinator must be visible in the issue
-or its comments.
+assignments and prerequisites again. An authorized request to the sole
+coordinator must be visible in the open parent issue or its comments.
+For orchestrator parents the queue uses that account to assign each newly
+ready child to the default agent, confirm the assignment and post one
+top-level handoff linking the parent. Normal comment delivery checks the
+assignment and prerequisites again. The queue skips existing handoffs
+and checks assignment history before resuming an interrupted handoff.
+Check the parent for blockers if ownership or delivery is uncertain.
 
 Enable Forgejo issue, PR and comment events. Give the participating accounts
 [issue write access](README.md#forgejo-issue-dependencies). The default
@@ -194,14 +199,16 @@ config first, then update the guide and test it from a clean checkout.
 | Where | What happens |
 | --- | --- |
 | Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates or reuses linked child issues with scope, validation steps, prerequisite numbers and native dependencies. |
-| Ready child | Once prerequisites and required merges are confirmed, the orchestrator assigns the issue to the default agent. It dispatches once on the child, linking the parent and mentioning only that agent. |
+| Ready child | The orchestrator assigns and dispatches the initially ready children. The queue dispatches later children as prerequisites and required merges are verified. |
 | Child's PR | The worker records validation on the PR and requests review on each new head when configured. |
 | Child result | The assignee posts checks and links. Verified closure unblocks the next task. |
 
-After each wave, the orchestrator checks the parent checklist and dispatches
-newly ready work once. It verifies the combined result against the original
-acceptance checks after all children close. It delegates gaps and repeats
-verification before closing the parent.
+Explicit follow-ups still reach the orchestrator. Dependency changes resume
+it once for integrated acceptance when every child has closed and required
+merges are verified. It updates the parent checklist against the original
+checks and delegates any gaps as new children. Completing a new child or
+reclosing a reopened child allows another integrated check. The parent
+stays open until acceptance passes.
 
 ## Navigator · decide what to improve
 

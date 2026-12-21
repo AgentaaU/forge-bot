@@ -368,8 +368,11 @@ closes verified tasks without a PR. For tasks delivered by a PR, put
 `Closes #N` in the PR description so the forge closes the issue on merge.
 Leave blockers visible and issues open until resolved. The Forgejo queue
 checks native links and assignments on child closure, recovery and poll
-passes. It resumes the coordinator on the parent to dispatch newly ready
-tasks or verify the integrated result. Only close a parent after acceptance.
+passes. The orchestrator dispatches the initially ready tasks. The queue
+uses the orchestrator account to assign and dispatch later tasks directly
+to the default agent. It resumes the orchestrator once for integrated
+acceptance after every child closes and required merges are verified.
+Only close a parent after acceptance.
 
 Enable [Forgejo issue dependencies](#forgejo-issue-dependencies) and
 grant the participating accounts issue access. See the [workflow and

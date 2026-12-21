@@ -61,7 +61,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         ) {
             (Dispatch, Some(_), _) => template!("planner/resume-issue"),
             (Accept, Some(_), _) => template!("planner/accept-issue"),
-            (Dispatch, _, Some(_)) => template!("orchestrator/resume-issue"),
+            (Dispatch, _, Some(_)) => unreachable!("only acceptance resumes an orchestrator"),
             (Accept, _, Some(_)) => template!("orchestrator/accept-issue"),
             // Navigator's work handoff belongs to the research sequence.
             (Dispatch, None, None) => template!("navigator/blocked"),
@@ -858,6 +858,9 @@ mod tests {
                 ("dispatch", DependencyAction::Dispatch),
                 ("accept", DependencyAction::Accept),
             ] {
+                if role == UserRole::Orchestrator && action == DependencyAction::Dispatch {
+                    continue;
+                }
                 context.dependency_action = Some(action);
                 let prompt = build_prompt(&request, &context);
                 assert_eq!(prompt, build_follow_up_prompt(&request, &context));
