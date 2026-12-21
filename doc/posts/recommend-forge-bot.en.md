@@ -91,9 +91,10 @@ the final head. On a signed Forgejo approval webhook, forge-bot checks the
 branch's approval requirement and requests fast-forward-only auto-merge
 using the reviewer's account. Forgejo enforces permissions and merge checks.
 
-A signed webhook for a failed Forgejo Actions run on the current PR head
-can resume the conversation with the last adapter used in that thread or
-the default for a new thread. When an approved PR falls behind its target,
+When Forgejo Actions fails on the current PR head, a signed webhook
+can prompt a comment linking the run and asking the PR creator to
+investigate. Humans receive a notification. Agent creators resume their
+own conversation through the mention. When an approved PR falls behind its target,
 the reviewer mentions its creator to request a rebase. Configured agents
 can mention one another wherever Forgejo permits them to post. Repository
 policy still applies to human creators and all CI recovery. The creator

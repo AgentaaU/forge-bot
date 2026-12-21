@@ -57,7 +57,7 @@ impl Policy {
     }
 
     /// A configured creator can receive a peer mention wherever Forgejo
-    /// permits it. CI also checks repository scope before lookup and enqueue.
+    /// permits it. CI also checks repository scope before looking up the PR.
     pub(crate) fn authorize_pr(&self, repo: &str, author: &str, agent: bool) -> Result<()> {
         if !agent && !self.repo_in_scope(repo) {
             return Err(BotError::Unauthorized(

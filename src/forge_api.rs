@@ -117,6 +117,21 @@ pub trait ForgeApi: Send + Sync {
         Err(BotError::ForgeApi("comment recovery unavailable".into()))
     }
 
+    /// A different agent may have published the request before a restart.
+    async fn has_issue_comment_from(
+        &self,
+        message: &ForgeMessage,
+        logins: &[&str],
+        marker: &str,
+    ) -> Result<bool> {
+        for login in logins {
+            if self.has_issue_comment(message, login, marker).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Look for a marked reply in the same thread used by `reply`.
     async fn has_reply(&self, message: &ForgeMessage, login: &str, marker: &str) -> Result<bool> {
         self.has_issue_comment(message, login, marker).await
@@ -345,7 +360,7 @@ impl HttpForgeApi {
     async fn find_comment(
         &self,
         message: &ForgeMessage,
-        login: &str,
+        logins: &[&str],
         marker: &str,
         inline: Option<&ReviewCommentTarget>,
     ) -> Result<bool> {
@@ -376,7 +391,9 @@ impl HttpForgeApi {
                 .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
             let comments: Vec<serde_json::Value> = response.json().await?;
             if comments.iter().any(|comment| {
-                authored_marker(comment, login, marker)
+                logins
+                    .iter()
+                    .any(|login| authored_marker(comment, login, marker))
                     && inline.is_none_or(|target| {
                         crate::forge::forgejo::review_reply_target_with_id(
                             comment,
@@ -720,7 +737,7 @@ impl ForgeApi for HttpForgeApi {
             ReplyTarget::ReviewComment(target) if target.line != 0 => Some(target),
             _ => None,
         };
-        self.find_comment(message, login, marker, inline).await
+        self.find_comment(message, &[login], marker, inline).await
     }
 
     async fn has_issue_comment(
@@ -729,7 +746,16 @@ impl ForgeApi for HttpForgeApi {
         login: &str,
         marker: &str,
     ) -> Result<bool> {
-        self.find_comment(message, login, marker, None).await
+        self.find_comment(message, &[login], marker, None).await
+    }
+
+    async fn has_issue_comment_from(
+        &self,
+        message: &ForgeMessage,
+        logins: &[&str],
+        marker: &str,
+    ) -> Result<bool> {
+        self.find_comment(message, logins, marker, None).await
     }
 
     async fn create_issue(&self, parent: &ForgeMessage, title: &str, body: &str) -> Result<u64> {

@@ -161,7 +161,7 @@ Implemented:
 - [x] GitHub and GitLab adapters
 - [x] Per-user systemd service (no root)
 - [x] Polling ingester for deployments where the bot cannot create a webhook: discovers every repository visible to the token and refreshes the list, so new repositories are picked up automatically
-- [x] Signed Forgejo webhooks for Actions failures and creator mentions on approved PRs that fall behind their target branch
+- [x] Signed Forgejo webhooks mention the PR creator when Actions fails or an approved PR falls behind its target branch
 - [x] Agent capacity / quota handling: a failed run that looks like a usage limit, rate limit or provider overload marks the agent unavailable for a cooldown and the job is retried on another available agent (adapters that cannot even start are skipped too). The requested (or default) agent is always tried first, even while it is cooling down, so a recovered quota is picked up without a restart; a successful run clears the mark. The cooldown only removes an agent from the *automatic* fallback list, and the fallback notice names each skipped agent with the reason it was taken out of rotation (for example `capacity limit` or `start failed`); when none is left the bot replies `No available agent` listing those reasons
 - [x] Web status page: `/status` renders every known thread with its state
   (running / queued / idle), the agent involved, the queued follow-ups and the
@@ -1224,9 +1224,11 @@ The mention is matched case-insensitively and only at a word boundary, so
 - Webhook serving requires a nonempty secret for every configured forge. Missing
   or empty secrets reject deliveries. Use `forge-bot poll` for polling without a
   webhook listener.
-- Signed Forgejo events can trigger automatic CI recovery in repositories
-  covered by `[policy]`. The PR author must be listed in `allowed_users`
-  or be a configured agent. Ignored users are excluded.
+- In repositories covered by `[policy]`, a signed Forgejo Actions failure
+  on the current PR head can [notify the PR creator](doc/forgejo-webhook.md#automatic-ci-work-and-stale-pr-mentions).
+  Human creators must be listed in `allowed_users` and receive a notification
+  only. Configured agent creators receive a mention in their own conversation.
+  Ignored users are excluded.
   Only list authors whose code you trust to run with bot credentials,
   including on fork PRs. Review the
   [upgrade instructions](deploy.md#upgrading-automatic-pr-work) before restarting.

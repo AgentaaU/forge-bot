@@ -262,9 +262,14 @@ fn configure_ci(config: &mut Config, url: &str) {
 }
 
 #[tokio::test]
-async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
+async fn ci_failure_requires_signature_and_current_open_pr_and_retries_denied_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api(pr_payload(true)).await;
+    let (db, url, server) = Workflow::start().await;
+    {
+        let mut s = db.0.lock().unwrap();
+        s["pr"] = pr_payload(true);
+        s["comments"]["7"] = json!([]);
+    }
     let payload = json!({
         "action": "failure", "run": {
             "id": 88, "commit_sha": "merge123", "html_url": "https://forge.test/actions/runs/88",
@@ -285,40 +290,61 @@ async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-    let dir2 = tempfile::tempdir().unwrap();
-    let configure = |config: &mut Config| configure_ci(config, &url);
-    let unavailable = harness_with(dir2.path(), configure);
-    std::fs::remove_dir(dir2.path().join("jobs")).unwrap();
-    let failed = unavailable
+    let enabled = stale_harness(dir.path(), &url);
+    assert_unsigned_rejected(&enabled.app, "action_run_failure", &payload).await;
+    assert_eq!(db.0.lock().unwrap()["comments"]["7"], json!([]));
+
+    // A denied write is retryable. A stale or closed PR must never be notified.
+    db.0.lock().unwrap()["deny_comments"] = json!(true);
+    let failed = enabled
         .app
+        .clone()
         .oneshot(signed_request("action_run_failure", &payload))
         .await
         .unwrap();
     assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
-    let enabled = harness_with(dir2.path(), configure);
-    assert_unsigned_rejected(&enabled.app, "action_run_failure", &payload).await;
-    assert!(enabled.sessions.pending_jobs().unwrap().is_empty());
-    assert_eq!(
-        accepted(&enabled.app, "action_run_failure", &payload).await,
-        1
-    );
-    assert_eq!(
-        accepted(&enabled.app, "action_run_failure", &payload).await,
-        0
-    );
-    wait_for_jobs(&enabled.sessions).await;
-    assert_eq!(enabled.sessions.list()[0].runs.len(), 1);
-    let restarted = harness_with(dir2.path(), configure);
-    assert_eq!(
-        accepted(&restarted.app, "action_run_failure", &payload).await,
-        0
-    );
-    // A distinct run must be rejected on head mismatch alone.
-    let stale = payload.replace("head123", "oldhead").replace("88", "89");
+    db.0.lock().unwrap()["deny_comments"] = json!(false);
+    let stale = payload.replace("head123", "oldhead");
     assert_eq!(
         accepted(&enabled.app, "action_run_failure", &stale).await,
         0
     );
+    db.0.lock().unwrap()["pr"]["state"] = json!("closed");
+    assert_eq!(
+        accepted(&enabled.app, "action_run_failure", &payload).await,
+        0
+    );
+    assert_eq!(db.0.lock().unwrap()["comments"]["7"], json!([]));
+
+    db.0.lock().unwrap()["pr"]["state"] = json!("open");
+    assert_eq!(
+        accepted(&enabled.app, "action_run_failure", &payload).await,
+        0
+    );
+    assert_eq!(
+        db.0.lock().unwrap()["comments"]["7"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // A distinct run on the same head gets its own comment.
+    let next = json!({"run":{"id":89, "index":42, "commit_sha":"head123",
+        "repository":{"full_name":"shylock/forge-bot"}}});
+    assert_eq!(
+        accepted(&enabled.app, "action_run_failure", &next.to_string()).await,
+        0
+    );
+    let s = db.0.lock().unwrap();
+    let comments = s["comments"]["7"].as_array().unwrap();
+    assert_eq!(comments.len(), 2);
+    assert!(
+        comments[1]["body"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{url}/shylock/forge-bot/actions/runs/42"))
+    );
+    assert!(enabled.sessions.pending_jobs().unwrap().is_empty());
     server.abort();
 }
 
@@ -329,67 +355,277 @@ fn ci_event() -> String {
         "event_payload": trigger.to_string()}}).to_string()
 }
 
-/// Issue #137: a signed forge event has no mention to choose an adapter, so it
-/// must continue the conversation with the agent the thread already used
-/// instead of snapping back to the registry default.
 #[tokio::test]
-async fn auto_trigger_reuses_the_threads_previous_agent() {
+async fn ci_skips_pre_upgrade_jobs_and_requires_a_peer_for_the_default_creator() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api(pr_payload(true)).await;
-    let harness = harness_with(dir.path(), |config| {
-        config.agent_sequence = vec!["custom".into(), "other".into()];
-        config.agents.overrides.insert(
-            "other".into(),
-            AgentConfig {
-                command: Some("cat".into()),
-                ..Default::default()
-            },
-        );
-        configure_ci(config, &url);
-    });
-    let key = "user:default:forgejo:shylock/forge-bot:pr:7";
+    let mut pr = pr_payload(true);
+    pr["user"]["login"] = json!("shylock-bot");
+    let (url, server) = mock_pr_api(pr).await;
+    std::fs::write(
+        dir.path().join("auto-triggers.json"),
+        r#"["ci:shylock/forge-bot:88:7"]"#,
+    )
+    .unwrap();
+    let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+    let h = harness_with_api(dir.path(), |config| configure_ci(config, &url), api.clone());
+    assert_eq!(accepted(&h.app, "action_run_failure", &ci_event()).await, 0);
+    let new_run = ci_event().replace("88", "89");
+    let response = h
+        .app
+        .oneshot(signed_request("action_run_failure", &new_run))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(api.comments().is_empty());
+    assert!(h.sessions.pending_jobs().unwrap().is_empty());
+    server.abort();
+}
 
-    // A human mention explicitly selects the non-default `other` adapter.
-    let mention = json!({
-        "action": "created",
-        "issue": {"number": 7, "title": "Fix it", "pull_request": {"url": "x"},
-                  "html_url": "http://forge.local:3000/shylock/forge-bot/pulls/7"},
-        "comment": {"id": 77, "body": "@shylock-bot --agent=other please do the thing",
-                    "user": {"login": "shylock"}},
-        "repository": {"full_name": "shylock/forge-bot"},
-        "sender": {"login": "shylock"}
-    })
-    .to_string();
+fn ci_comment(base: &str, id: u64, sender: &str, body: &str) -> String {
+    let event = json!({
+        "action":"created", "repository":{"full_name":"shylock/forge-bot"},
+        "issue":{"number":7, "title":"Fix it", "pull_request":{},
+                 "html_url":format!("{base}/shylock/forge-bot/pulls/7")}
+    });
+    thread_comment(event, id, sender, body).to_string()
+}
+
+#[tokio::test]
+async fn failed_ci_mentions_only_the_live_creator_and_routes_once() {
+    for (creator, sender, recipient) in [
+        ("shylock", "shylock-bot", None),
+        ("review-bot", "shylock-bot", Some("review-bot")),
+        ("SHYLOCK-BOT", "review-bot", Some("default")),
+    ] {
+        let (db, base, server) = Workflow::start().await;
+        {
+            let mut s = db.0.lock().unwrap();
+            s["pr"] = pr_payload(true);
+            s["pr"]["user"]["login"] = json!(creator);
+            s["comments"]["7"] = json!([]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let h = stale_harness(dir.path(), &base);
+        // The payload always says shylock, even when the live creator is an agent.
+        let event = ci_event();
+        let results = tokio::join!(
+            accepted(&h.app, "action_run_failure", &event),
+            accepted(&h.app, "action_run_failure", &event)
+        );
+        assert_eq!(results, (0, 0));
+        assert!(h.sessions.pending_jobs().unwrap().is_empty());
+
+        // A fresh session directory must still recognize the published request.
+        let restart = tempfile::tempdir().unwrap();
+        let h = stale_harness(restart.path(), &base);
+        assert_eq!(accepted(&h.app, "action_run_failure", &event).await, 0);
+        let comment = {
+            let s = db.0.lock().unwrap();
+            let comments = s["comments"]["7"].as_array().unwrap();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0]["user"]["login"], sender);
+            let body = comments[0]["body"].as_str().unwrap();
+            assert!(body.starts_with(&format!("@{creator} ")));
+            assert_eq!(body.matches('@').count(), 1);
+            assert!(body.contains("investigate"));
+            assert!(body.contains("https://forge.test/actions/runs/88"));
+            ci_comment(&base, 78, sender, body)
+        };
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &comment).await,
+            usize::from(recipient.is_some())
+        );
+        assert_eq!(accepted(&h.app, "issue_comment", &comment).await, 0);
+        let jobs = h.sessions.pending_jobs().unwrap();
+        assert_eq!(jobs.len(), usize::from(recipient.is_some()));
+        if let Some(user) = recipient {
+            assert_eq!(jobs[0].user_id.as_deref(), Some(user));
+            assert!(jobs[0].message.is_pull_request);
+            assert_eq!(jobs[0].message.number, Some(7));
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn ci_redelivery_after_sender_change_keeps_one_comment_and_one_job() {
+    let (db, base, server) = Workflow::start().await;
+    {
+        let mut s = db.0.lock().unwrap();
+        s["pr"] = pr_payload(true);
+        s["pr"]["user"]["login"] = json!("shylock-bot");
+        s["comments"]["7"] = json!([]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let planner = |config: &mut Config| {
+        add_planner(config, "plan-bot");
+        config.users.get_mut("plan-bot").unwrap().token = Some("planner-token".into());
+    };
+    let first = pr_harness(dir.path(), &base, planner);
+    let event = ci_event();
+    assert_eq!(accepted(&first.app, "action_run_failure", &event).await, 0);
+    let comment = db.0.lock().unwrap()["comments"]["7"][0].clone();
+    assert_eq!(comment["user"]["login"], "plan-bot");
+    let delivery = ci_comment(&base, 78, "plan-bot", comment["body"].as_str().unwrap());
+    assert_eq!(accepted(&first.app, "issue_comment", &delivery).await, 1);
+    drop(first);
+
+    // A new reviewer takes precedence over the planner for future requests.
+    let second = pr_harness(dir.path(), &base, |config| {
+        planner(config);
+        add_reviewer(config);
+    });
+    assert_eq!(accepted(&second.app, "action_run_failure", &event).await, 0);
+    let comments = db.0.lock().unwrap()["comments"]["7"].clone();
+    for (i, posted) in comments.as_array().unwrap().iter().enumerate() {
+        let delivery = ci_comment(
+            &base,
+            78 + i as u64,
+            posted["user"]["login"].as_str().unwrap(),
+            posted["body"].as_str().unwrap(),
+        );
+        assert_eq!(accepted(&second.app, "issue_comment", &delivery).await, 0);
+    }
+    assert_eq!(comments, json!([comment]));
+    let jobs = second.sessions.pending_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].user_id.as_deref(), Some("default"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn ci_marker_on_forge_requires_a_trusted_agent_but_can_outlive_sender_selection() {
+    let (db, base, server) = Workflow::start().await;
+    {
+        let mut s = db.0.lock().unwrap();
+        s["pr"] = pr_payload(true);
+        s["pr"]["user"]["login"] = json!("shylock-bot");
+        s["comments"]["7"] = json!([
+            {"user":{"login":"PLAN-BOT"}, "body":"Earlier request\n\n<!-- forge-bot:ci:88 -->"},
+            {"user":{"login":"shylock"}, "body":"Copied marker\n\n<!-- forge-bot:ci:89 -->"}
+        ]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let h = pr_harness(dir.path(), &base, |config| {
+        add_planner(config, "plan-bot");
+        add_reviewer(config);
+    });
+    for event in [ci_event(), ci_event().replace("88", "89")] {
+        assert_eq!(accepted(&h.app, "action_run_failure", &event).await, 0);
+    }
+    let s = db.0.lock().unwrap();
+    let comments = s["comments"]["7"].as_array().unwrap();
+    assert_eq!(comments.len(), 3);
+    assert_eq!(comments[2]["user"]["login"], "review-bot");
+    assert!(
+        comments[2]["body"]
+            .as_str()
+            .unwrap()
+            .contains("actions/runs/89")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn ci_branch_failure_retries_only_the_blocked_pr_in_either_order() {
+    for order in [[7, 8], [8, 7]] {
+        let (db, base, server) = Workflow::start().await;
+        {
+            let mut s = db.0.lock().unwrap();
+            s["pr"] = pr_payload(true);
+            s["pr"]["user"]["login"] = json!("shylock-bot");
+            s["replacement"] = pr_payload(true);
+            s["replacement"]["number"] = json!(8);
+            s["open_pulls"] = json!(order.map(|number| json!({"number":number})));
+            s["comments"]["7"] = json!([]);
+            s["comments"]["8"] = json!([]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let h = pr_harness(dir.path(), &base, |_| {});
+        let event = json!({"run":{"id":88, "commit_sha":"head123",
+            "repository":{"full_name":"shylock/forge-bot"}}})
+        .to_string();
+        for _ in 0..2 {
+            let response = h
+                .app
+                .clone()
+                .oneshot(signed_request("action_run_failure", &event))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let s = db.0.lock().unwrap();
+            assert_eq!(s["comments"]["7"], json!([]));
+            let human = s["comments"]["8"].as_array().unwrap();
+            assert_eq!(human.len(), 1, "order {order:?}");
+            assert!(human[0]["body"].as_str().unwrap().starts_with("@shylock "));
+        }
+        drop(h);
+        let repaired = pr_harness(dir.path(), &base, add_reviewer);
+        assert_eq!(
+            accepted(&repaired.app, "action_run_failure", &event).await,
+            0
+        );
+        let s = db.0.lock().unwrap();
+        for pr in ["7", "8"] {
+            assert_eq!(s["comments"][pr].as_array().unwrap().len(), 1);
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn ci_mention_resumes_the_creators_conversation_and_adapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pr = pr_payload(true);
+    pr["user"]["login"] = json!("plan-bot");
+    let (url, server) = mock_pr_api(pr).await;
+    let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+    let harness = harness_with_api(
+        dir.path(),
+        |config| {
+            add_planner(config, "plan-bot");
+            config.agent_sequence = vec!["custom".into(), "other".into()];
+            config.agents.overrides.insert(
+                "other".into(),
+                AgentConfig {
+                    command: Some("cat".into()),
+                    ..Default::default()
+                },
+            );
+            configure_ci(config, &url);
+        },
+        api.clone(),
+    );
+    let key = "user:plan-bot:forgejo:shylock/forge-bot:pr:7";
+    let mention = ci_comment(
+        &url,
+        77,
+        "shylock",
+        "@plan-bot --agent=other please do the thing",
+    );
     assert_eq!(accepted(&harness.app, "issue_comment", &mention).await, 1);
     wait_for_jobs(&harness.sessions).await;
-    assert_eq!(
-        harness
-            .sessions
-            .get(key)
-            .unwrap()
-            .runs
-            .last()
-            .unwrap()
-            .agent,
-        "other"
-    );
 
-    // An admin choice for ordinary mentions must not replace the thread's
-    // remembered adapter when an automatic follow-up is submitted.
-    harness
-        .dispatcher
-        .set_user_agent("default", Some("custom".into()));
-
-    // The automatic CI trigger has no mention but must keep using
-    // `other` for the same thread rather than falling back to `custom`.
     assert_eq!(
         accepted(&harness.app, "action_run_failure", &ci_event()).await,
-        1
+        0
     );
+    let comments = api.comments();
+    assert_eq!(comments.len(), 1);
+    let reply = ci_comment(&url, 78, "shylock-bot", &comments[0].1);
+    assert_eq!(accepted(&harness.app, "issue_comment", &reply).await, 1);
     wait_for_jobs(&harness.sessions).await;
+    assert_eq!(harness.sessions.list().len(), 1);
     let session = harness.sessions.get(key).unwrap();
-    assert_eq!(session.agent, "other");
-    assert_eq!(session.runs.last().unwrap().agent, "other");
+    assert_eq!(session.runs.len(), 2);
+    assert_eq!(session.runs[1].agent, "other");
+    assert!(
+        session.runs[1]
+            .prompt
+            .as_ref()
+            .unwrap()
+            .contains("https://forge.test/actions/runs/88")
+    );
     server.abort();
 }
 
@@ -534,28 +770,6 @@ async fn github_comment_with_forgejo_planner_login_uses_default_guidance() {
         .unwrap();
     let prompt = session.runs[0].summary.as_ref().unwrap();
     snapshot_prompt("github_default", &dir, prompt);
-}
-
-#[tokio::test]
-async fn automatic_ci_with_planner_named_forgejo_event_keeps_event_guidance() {
-    let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api(pr_payload(true)).await;
-    let harness = harness_with(dir.path(), |config| {
-        add_planner(config, "forgejo-event");
-        configure_ci(config, &url);
-    });
-    assert_eq!(
-        accepted(&harness.app, "action_run_failure", &ci_event()).await,
-        1
-    );
-    wait_for_jobs(&harness.sessions).await;
-    server.abort();
-    let session = harness
-        .sessions
-        .get("user:default:forgejo:shylock/forge-bot:pr:7")
-        .unwrap();
-    let prompt = session.runs[0].summary.as_ref().unwrap();
-    snapshot_prompt("automatic_ci", &dir, &prompt.replace(&url, "[forge]"));
 }
 
 // Forgejo is the durable record in these tests. The server survives replacing
@@ -708,6 +922,15 @@ impl Workflow {
                             if body["body"].as_str().is_some_and(|text| text.contains("<!-- forge-bot:stale:")) {
                                 assert_eq!(headers["authorization"], "token reviewer-token");
                             }
+                            if body["body"].as_str().is_some_and(|text| text.contains("<!-- forge-bot:ci:")) {
+                                let sender = match headers["authorization"].to_str().unwrap() {
+                                    "token worker-token" => "shylock-bot",
+                                    "token planner-token" => "plan-bot",
+                                    "token reviewer-token" => "review-bot",
+                                    other => panic!("unexpected CI sender {other}"),
+                                };
+                                body["user"] = json!({"login":sender});
+                            }
                             if body["user"].is_null() {
                                 body["user"] = json!({"login":"review-bot"});
                             }
@@ -793,6 +1016,9 @@ impl Workflow {
                             return (headers, Json(Value::Array(others)));
                         }
                         assert_eq!(params["page"], "2");
+                    }
+                    if s["open_pulls"].is_array() {
+                        return (headers, Json(s["open_pulls"].clone()));
                     }
                     (headers, Json(json!([s["pr"]])))
                 }))
@@ -1048,17 +1274,27 @@ fn stale_harness(dir: &std::path::Path, base: &str) -> Harness {
 }
 
 fn stale_with_policy(dir: &std::path::Path, base: &str, policy: PolicyConfig) -> Harness {
+    pr_harness(dir, base, |config| {
+        config.policy = policy;
+        add_reviewer(config);
+    })
+}
+
+fn add_reviewer(config: &mut Config) {
+    add_planner(config, "review-bot");
+    let reviewer = config.users.get_mut("review-bot").unwrap();
+    reviewer.role = UserRole::Reviewer;
+    reviewer.token = Some("reviewer-token".into());
+}
+
+fn pr_harness(dir: &std::path::Path, base: &str, users: impl FnOnce(&mut Config)) -> Harness {
     let configure = |config: &mut Config| {
         let passwd = config.executor.passwd_file.clone();
         config.executor = Default::default();
         config.executor.passwd_file = passwd;
-        config.forges.forgejo.as_mut().unwrap().base_url = base.into();
+        configure_ci(config, base);
         config.users.get_mut("default").unwrap().token = Some("worker-token".into());
-        config.policy = policy;
-        add_planner(config, "review-bot");
-        let reviewer = config.users.get_mut("review-bot").unwrap();
-        reviewer.role = UserRole::Reviewer;
-        reviewer.token = Some("reviewer-token".into());
+        users(config);
     };
     // Keep mentioned jobs queued while testing the live per-user HTTP clients.
     harness_with_sampler(dir, configure, Arc::new(NoopForgeApi), || {
@@ -5536,24 +5772,31 @@ async fn automatic_ci_checks_the_live_pr_author_including_configured_identities(
         // repository. It must still exclude untrusted PRs from CI recovery.
         for repo_only in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let harness = harness_with(dir.path(), |config| {
-                configure_ci(config, &url);
-                if repo_only {
-                    config.policy.allowed_users.clear();
-                }
-                with_human(config);
-                add_planner(config, "plan-bot");
-                config.policy.ignored_users = vec!["PLAN-BOT".into()];
-            });
+            let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+            let harness = harness_with_api(
+                dir.path(),
+                |config| {
+                    configure_ci(config, &url);
+                    if repo_only {
+                        config.policy.allowed_users.clear();
+                    }
+                    with_human(config);
+                    add_planner(config, "plan-bot");
+                    config.policy.ignored_users = vec!["PLAN-BOT".into()];
+                    add_planner(config, "peer-bot");
+                    config.users.get_mut("peer-bot").unwrap().token = Some("peer-token".into());
+                },
+                api.clone(),
+            );
 
             // The event names shylock regardless of the live PR author.
             assert_eq!(
                 accepted(&harness.app, "action_run_failure", &ci_event()).await,
-                expected,
+                0,
                 "{author:?}, repo_only={repo_only}"
             );
-            wait_for_jobs(&harness.sessions).await;
-            assert_eq!(harness.sessions.list().len(), expected, "{author:?}");
+            assert_eq!(api.comments().len(), expected, "{author:?}");
+            assert!(harness.sessions.pending_jobs().unwrap().is_empty());
         }
         server.abort();
     }

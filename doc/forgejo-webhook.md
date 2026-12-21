@@ -283,9 +283,28 @@ before restarting.
   makes an unknown creator trusted. Include only users whose PR code you
   trust to run with bot credentials, including code from forks.
 
-Subscribe to `action_run_failure` to continue the agent conversation for a
-failed Forgejo Actions run on the current PR head. Older runs are ignored.
-The bot remembers processed run IDs in the session directory.
+Subscribe to `action_run_failure` and `issue_comment` for CI recovery.
+When a Forgejo Actions run fails on the current head of an open PR,
+forge-bot posts a top-level comment linking the run and asking only the
+live PR creator to investigate. A human receives a notification. For a
+configured agent, the comment goes through normal mention routing in
+that agent’s conversation, including its linked issue and saved choices.
+The failure event itself queues no job.
+
+The default account reads the PR and posts the comment unless it created
+the PR. Self-mentions are ignored, so a default agent’s own PRs need
+another agent to comment. Forge-bot prefers a reviewer, then the first
+other agent with its own token. Ignored accounts cannot send the request.
+The sender needs permission to read and post PR comments.
+
+A branch run can match multiple open PRs. If a PR lookup or notification
+fails, forge-bot checks the remaining PRs before returning HTTP 502.
+Restore access or configure a missing peer, then redeliver the event.
+Forge-bot records each confirmed notification by repository, PR and run
+so a change of sender does not repeat the request. If the local record is
+unavailable, forge-bot also checks the PR for the run marker in comments
+from configured, non-ignored agent peers. A copied marker from a human
+cannot suppress a notification.
 
 For stale PR notifications, configure a reviewer with permission to comment
 and keep `pull_request_review_approved`, `pull_request`, `push` and

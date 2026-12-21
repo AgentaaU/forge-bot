@@ -416,8 +416,18 @@ impl Dispatcher {
         self.policy().authorize_pr(repo, pr_author, agent)
     }
 
-    /// Recheck automatic policy at the queue boundary using the API's PR author.
-    pub(crate) async fn submit_auto(
+    pub(crate) fn authorize_ci(&self, repo: &str, pr_author: &str) -> Result<()> {
+        if !self.policy().repo_in_scope(repo) {
+            return Err(BotError::Unauthorized(
+                "repository is not enabled for automatic CI recovery".into(),
+            ));
+        }
+        self.authorize_pr_author(repo, pr_author)
+    }
+
+    // Exercise recovery and acknowledgements for jobs queued by older versions.
+    #[cfg(test)]
+    async fn submit_auto(
         &self,
         message: ForgeMessage,
         mention: Mention,
@@ -425,12 +435,7 @@ impl Dispatcher {
         pr_author: &str,
         key: String,
     ) -> Result<bool> {
-        if !self.policy().repo_in_scope(&message.repository) {
-            return Err(BotError::Unauthorized(
-                "repository is not enabled for automatic CI recovery".into(),
-            ));
-        }
-        self.authorize_pr_author(&message.repository, pr_author)?;
+        self.authorize_ci(&message.repository, pr_author)?;
         Ok(self
             .enqueue(message, mention, agent_name, None, Some(key))
             .await?
@@ -747,7 +752,7 @@ impl Dispatcher {
 
     /// Adapter to use for a signed forge event that has no user mention.
     ///
-    /// An automatic trigger (a failed CI run or a merge conflict) continues the
+    /// A legacy automatic trigger without a mention continues the
     /// conversation the thread already started, so it reuses the adapter that
     /// most recently ran for that conversation instead of jumping back to the
     /// registry default. The registry default is used for a thread with no

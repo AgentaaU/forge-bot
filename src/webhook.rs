@@ -1631,23 +1631,19 @@ async fn receive(
         }
     }
 
-    // A description mention and a stale PR notification are independent.
-    if forge == "forgejo" {
-        match state
+    // Automatic requests only enqueue work when their comments arrive.
+    if forge == "forgejo"
+        && let Err(error) = state
             .dispatcher
             .auto()
             .handle(&state.config, &state.dispatcher, &event, &body)
             .await
-        {
-            Ok(count) => accepted += count,
-            Err(error) => {
-                tracing::warn!(%error, "failed to process automatic trigger");
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "error": error.to_string() })),
-                );
-            }
-        }
+    {
+        tracing::warn!(%error, "failed to process automatic trigger");
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": error.to_string() })),
+        );
     }
 
     if merge_failed {

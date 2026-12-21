@@ -426,7 +426,7 @@ pub struct UserConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UserRole {
-    /// The one primary account. Automatic CI work targets it.
+    /// The primary account for implementation and Forgejo API access.
     Default,
     /// Posts an implementation plan and hands it to the default account.
     Planner,

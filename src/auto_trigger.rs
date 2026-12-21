@@ -9,10 +9,7 @@ use url::Url;
 
 use crate::config::{Config, ForgejoConfig};
 use crate::error::{BotError, Result};
-use crate::forge::{ForgeMessage, ReplyTarget, forgejo_issue_ref};
 use crate::forge_api::{HttpForgeApi, MergeEvent};
-use crate::location::ForgeKind;
-use crate::mention::Mention;
 use crate::session::Dispatcher;
 
 const MAX_SEEN: usize = 4096;
@@ -79,9 +76,9 @@ impl AutoTrigger {
         dispatcher: &Dispatcher,
         event: &str,
         body: &[u8],
-    ) -> Result<usize> {
+    ) -> Result<()> {
         if !matches!(event, "action_run_failure" | "pull_request" | "push") {
-            return Ok(0);
+            return Ok(());
         }
         let payload: Value = serde_json::from_slice(body)?;
         let repo = if event == "action_run_failure" {
@@ -94,14 +91,14 @@ impl AutoTrigger {
         if repo.is_empty()
             || (event == "action_run_failure" && !dispatcher.policy().repo_in_scope(repo))
         {
-            return Ok(0);
+            return Ok(());
         }
         let Some(forgejo) = config.forges.forgejo.as_ref() else {
-            return Ok(0);
+            return Ok(());
         };
-        // Mentionless execution requires an authenticated delivery.
+        // Only signed deliveries may cause the bot to post a request.
         if forgejo.webhook_secret.as_deref().is_none_or(str::is_empty) {
-            return Ok(0);
+            return Ok(());
         }
         match event {
             "action_run_failure" => self.ci_failure(forgejo, repo, &payload, dispatcher).await,
@@ -109,7 +106,7 @@ impl AutoTrigger {
                 self.stale_pulls(forgejo, repo, event, &payload, dispatcher)
                     .await
             }
-            _ => Ok(0),
+            _ => Ok(()),
         }
     }
 
@@ -119,15 +116,15 @@ impl AutoTrigger {
         repo: &str,
         payload: &Value,
         dispatcher: &Dispatcher,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let Some(run) = payload.get("run") else {
-            return Ok(0);
+            return Ok(());
         };
         let (Some(run_id), Some(run_sha)) = (
             run.get("id").and_then(Value::as_i64),
             run.get("commit_sha").and_then(Value::as_str),
         ) else {
-            return Ok(0);
+            return Ok(());
         };
         let trigger: Value = run
             .get("event_payload")
@@ -147,40 +144,49 @@ impl AutoTrigger {
                 .filter_map(|pr| pr.get("number").and_then(Value::as_u64))
                 .collect()
         };
-        let mut accepted = 0;
+        let run_url = run["html_url"]
+            .as_str()
+            .and_then(|url| Url::parse(url).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https") && !url.as_str().contains('@'))
+            .map(|url| url.to_string())
+            .unwrap_or_else(|| {
+                let web = forgejo.web_base().trim_end_matches('/');
+                let index = run["index"].as_i64().unwrap_or(run_id);
+                format!("{web}/{repo}/actions/runs/{index}")
+            });
+        let event_head = trigger
+            .pointer("/pull_request/head/sha")
+            .and_then(Value::as_str);
+        let mut failure = None;
         for number in candidates {
-            let pr = self.get_pr(base, token, repo, number).await?;
-            if dispatcher
-                .authorize_pr_author(repo, pr_author(&pr))
-                .is_err()
-            {
+            let pr = match self.get_pr(base, token, repo, number).await {
+                Ok(pr) => pr,
+                Err(error) => {
+                    tracing::warn!(%error, repo, number, run_id, "could not read pull request for CI failure");
+                    failure = Some(error);
+                    continue;
+                }
+            };
+            let creator = pr_author(&pr);
+            if dispatcher.authorize_ci(repo, creator).is_err() {
                 continue;
             }
             if pr.get("state").and_then(Value::as_str) != Some("open") {
                 continue;
             }
             let head = pr.pointer("/head/sha").and_then(Value::as_str);
-            let event_head = trigger
-                .pointer("/pull_request/head/sha")
-                .and_then(Value::as_str);
             if head.is_none() || (head != Some(run_sha) && head != event_head) {
                 continue; // A newer push already superseded this failure.
             }
-            let key = format!("ci:{repo}:{run_id}:{number}");
-            let run_url = run
-                .get("html_url")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let instruction = format!(
-                "Investigate and fix the failed Forgejo Actions run {run_id} for this pull request. Run: {run_url}. Verify the fix and update the branch."
-            );
-            let message =
-                auto_message(base, repo, number, &pr, "action_run_failure", &instruction)?;
-            accepted += self
-                .submit(dispatcher, key, message, instruction, pr_author(&pr))
-                .await?;
+            if let Err(error) = dispatcher
+                .notify_ci_failure(repo, number, creator, run_id, &run_url)
+                .await
+            {
+                tracing::warn!(%error, repo, number, run_id, "could not notify PR creator of CI failure");
+                failure = Some(error);
+            }
         }
-        Ok(accepted)
+        failure.map_or(Ok(()), Err)
     }
 
     async fn stale_pulls(
@@ -190,10 +196,10 @@ impl AutoTrigger {
         event: &str,
         payload: &Value,
         dispatcher: &Dispatcher,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let users = dispatcher.identities();
         if users.reviewer_for(&users.default_user().login).is_none() {
-            return Ok(0);
+            return Ok(());
         }
         let branch = match event {
             "push" => payload["ref"]
@@ -215,11 +221,11 @@ impl AutoTrigger {
                         .check_pull(repo, number, MergeEvent::Refresh(None))
                         .await?;
                 }
-                return Ok(0);
+                return Ok(());
             }
             _ => None,
         };
-        let Some(branch) = branch else { return Ok(0) };
+        let Some(branch) = branch else { return Ok(()) };
         let (base, token) = default_api(forgejo, dispatcher)?;
         let mut failure = None;
         for pr in self.open_prs(base, token, repo).await? {
@@ -234,7 +240,7 @@ impl AutoTrigger {
             }
         }
         // The mention in the reviewer's comment routes any resulting job.
-        failure.map_or(Ok(0), Err)
+        failure.map_or(Ok(()), Err)
     }
 
     /// Record `key` as handled and persist the seen set. Returns `false` when
@@ -274,30 +280,6 @@ impl AutoTrigger {
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, &self.path)?;
         Ok(())
-    }
-
-    async fn submit(
-        &self,
-        dispatcher: &Dispatcher,
-        key: String,
-        message: ForgeMessage,
-        instruction: String,
-        pr_author: &str,
-    ) -> Result<usize> {
-        let mention = Mention {
-            ascension: None,
-            model: None,
-            effort: None,
-            agent: None,
-            message: instruction,
-        };
-        // An automatic trigger continues the thread's conversation, so it
-        // reuses the adapter the thread last ran instead of the default.
-        let agent = dispatcher.auto_trigger_agent(&message);
-        let accepted = dispatcher
-            .submit_auto(message, mention, &agent, pr_author, key)
-            .await?;
-        Ok(usize::from(accepted))
     }
 
     pub(crate) fn is_seen(&self, key: &str) -> bool {
@@ -351,89 +333,4 @@ fn pr_author(pr: &Value) -> &str {
     pr.pointer("/user/login")
         .and_then(Value::as_str)
         .unwrap_or_default()
-}
-
-fn auto_message(
-    base: &str,
-    repo: &str,
-    number: u64,
-    pr: &Value,
-    event: &str,
-    instruction: &str,
-) -> Result<ForgeMessage> {
-    // Prefer the public `html_url` the API returns so every user-facing link
-    // (the status page, the agent prompt) points at the web UI rather than the
-    // internal API `base_url`.
-    let location_text = pr
-        .get("html_url")
-        .and_then(Value::as_str)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("{base}/{repo}/pulls/{number}"));
-    let location = Url::parse(&location_text).map_err(|error| BotError::InvalidLocation {
-        location: location_text,
-        reason: error.to_string(),
-    })?;
-    let body = pr.get("body").and_then(Value::as_str).unwrap_or_default();
-    Ok(ForgeMessage {
-        forge: ForgeKind::Forgejo,
-        location,
-        body: instruction.to_owned(),
-        author: AUTO_TRIGGER_AUTHOR.into(),
-        repository: repo.to_owned(),
-        comment_id: None,
-        review_id: None,
-        number: Some(number),
-        is_pull_request: true,
-        linked_issue: forgejo_issue_ref(body),
-        event: event.to_owned(),
-        title: pr.get("title").and_then(Value::as_str).map(str::to_owned),
-        reply_target: ReplyTarget::Conversation,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn auto_message_prefers_the_public_html_url() {
-        let pr = json!({
-            "html_url": "https://forgejo.example.com/o/r/pulls/7",
-            "title": "t",
-            "body": "Fixes #3",
-        });
-        let message = auto_message(
-            "http://127.0.0.1:3000",
-            "o/r",
-            7,
-            &pr,
-            "action_run_failure",
-            "fix CI",
-        )
-        .unwrap();
-        assert_eq!(
-            message.location.as_str(),
-            "https://forgejo.example.com/o/r/pulls/7"
-        );
-    }
-
-    #[test]
-    fn auto_message_falls_back_to_the_api_base() {
-        let pr = json!({ "title": "t" });
-        let message = auto_message(
-            "http://127.0.0.1:3000",
-            "o/r",
-            7,
-            &pr,
-            "action_run_failure",
-            "fix CI",
-        )
-        .unwrap();
-        assert_eq!(
-            message.location.as_str(),
-            "http://127.0.0.1:3000/o/r/pulls/7"
-        );
-    }
 }

@@ -286,6 +286,63 @@ impl Dispatcher {
         Ok(())
     }
 
+    pub(crate) async fn notify_ci_failure(
+        &self,
+        repo: &str,
+        pr: u64,
+        creator: &str,
+        run_id: i64,
+        run_url: &str,
+    ) -> Result<()> {
+        let Some(message) = self.inner.agent_message(repo, pr) else {
+            return Ok(());
+        };
+        // Reuse the pre-upgrade CI key, independent of the posting account.
+        // Record completion only after the comment is confirmed on the PR.
+        let _guard = self.inner.reconciliation.lock().await;
+        let key = format!("ci:{repo}:{run_id}:{pr}");
+        if self.inner.auto.is_seen(&key) {
+            return Ok(());
+        }
+
+        // A previous sender can still be trusted even if its token has changed.
+        // Self-mentions and ignored accounts cannot deliver a request.
+        let users = self.identities();
+        let peers = users.users().iter().filter(|user| {
+            user.is_agent()
+                && !user.login.eq_ignore_ascii_case(creator)
+                && !self.policy().is_ignored(&user.login)
+        });
+        let logins: Vec<_> = peers.clone().map(|user| user.login.as_str()).collect();
+        let default = users.default_user();
+        let sender = if default.login.eq_ignore_ascii_case(creator) {
+            peers
+                .filter(|user| user.token.is_some())
+                .min_by_key(|user| user.role != UserRole::Reviewer)
+                .ok_or_else(|| {
+                    BotError::Config(
+                        "CI notifications for the default agent need another agent with a Forgejo token".into(),
+                    )
+                })?
+        } else {
+            default
+        };
+
+        let api = self.inner.api_for(Some(&sender.id));
+        let marker = format!("<!-- forge-bot:ci:{run_id} -->");
+        if !api
+            .has_issue_comment_from(&message, &logins, &marker)
+            .await?
+        {
+            let body = format!(
+                "@{creator} Please investigate the failed [Forgejo Actions run {run_id}]({run_url}) on this PR.\n\n{marker}"
+            );
+            api.post_issue_comment(&message, &body).await?;
+        }
+        self.inner.auto.remember(&key)?;
+        Ok(())
+    }
+
     pub(crate) async fn check_pull(
         &self,
         repo: &str,

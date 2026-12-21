@@ -121,6 +121,12 @@ keep `push` and `issue_comment` enabled and give the reviewer permission to
 post PR comments. The default agent needs API access to read PRs for branch
 updates and CI recovery.
 
+For CI recovery, keep `action_run_failure` and `issue_comment` enabled.
+Give the default agent permission to read and post PR comments. For PRs
+it creates, a separate agent must post the request because self-mentions
+are ignored. Give that account its own token and comment access. Forge-bot
+prefers a reviewer when available.
+
 ### Upgrading automatic PR work
 
 Before restarting, remove `auto_allowed_repos` and `auto_allowed_pr_authors`

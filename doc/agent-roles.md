@@ -42,12 +42,13 @@ pages and proposed defaults up front would have made both decisions visible.
 
 ## Why use the existing account?
 
-Forge-bot supports three [roles](../src/config.rs). The one required
-`default` agent handles implementation and any enabled automatic CI
-work. Approved stale PRs go back to their creators. A `reviewer` is optional. A `human` receives notifications and runs no
-agent. Agents can share a [Linux account](../src/executor.rs) while keeping
-separate Forgejo logins, checkouts and [conversations](../src/agent/mod.rs). An issue and a linked PR
-can share context and explicit agent/model choices within one agent user.
+The required [`default` agent](../src/config.rs) handles implementation.
+Failed CI runs and approved stale PRs go back to their creators.
+A `reviewer` is optional. A `human` receives notifications and runs no
+agent. Agents can share a
+[Linux account](../src/executor.rs) while keeping separate Forgejo logins,
+checkouts and [conversations](../src/agent/mod.rs). An issue and a linked
+PR can share context and explicit agent/model choices within one agent user.
 A new planner would need to pass its conclusions to another user through the
 forge. The implementer would still need to inspect the code and verify them.
 
