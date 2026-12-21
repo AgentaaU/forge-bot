@@ -262,23 +262,28 @@ impl HttpForgeApi {
         self.assign(child, callee).await
     }
 
-    pub(super) async fn schedule_merge(
+    pub(super) async fn try_merge(
         &self,
         message: &ForgeMessage,
         pr: u64,
         reviewer: &str,
         event: MergeEvent<'_>,
-    ) -> Result<Option<StalePull>> {
+    ) -> Result<PullDecision> {
         let repo = &message.repository;
         let pull = self.pull_details(repo, pr).await?;
         let Some(target) = merge_target(&pull, repo, pr)? else {
-            return Ok(None);
+            return Ok(PullDecision::Done);
         };
+        if let MergeEvent::Retry(expected) = event
+            && *expected != target
+        {
+            return Ok(PullDecision::Done);
+        }
         if let MergeEvent::Refresh(branch) = event
             && (branch.is_some_and(|name| name != target.branch)
                 || target.ancestry(&pull) != Ancestry::Stale)
         {
-            return Ok(None);
+            return Ok(PullDecision::Done);
         }
         let branch: String =
             url::form_urlencoded::byte_serialize(target.branch.as_bytes()).collect();
@@ -293,14 +298,14 @@ impl HttpForgeApi {
             return Err(BotError::ForgeApi("incorrect base branch".into()));
         }
         let reviews = self.pages(message, &format!("pulls/{pr}/reviews")).await?;
-        if !approvals_met(&reviews, reviewer, target.head, rules.required_approvals)? {
-            return Ok(None);
+        if !approvals_met(&reviews, reviewer, &target.head, rules.required_approvals)? {
+            return Ok(PullDecision::Done);
         }
-        // The merge endpoint guards the head, but has no corresponding base
-        // parameter. Recheck both after reading the rules and all reviews.
+        // The merge endpoint guards the head but has no base parameter.
+        // Recheck both after reading the rules and all review pages.
         let current = self.pull_details(repo, pr).await?;
-        if merge_target(&current, repo, pr)? != Some(target) {
-            return Ok(None);
+        if merge_target(&current, repo, pr)?.as_ref() != Some(&target) {
+            return Ok(PullDecision::Done);
         }
         let ancestry = target.ancestry(&current);
         if ancestry == Ancestry::Stale {
@@ -308,14 +313,14 @@ impl HttpForgeApi {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| BotError::ForgeApi("missing PR creator".into()))?;
-            return Ok(Some(StalePull {
+            return Ok(PullDecision::Stale(StalePull {
                 author: author.into(),
-                head: target.head.into(),
-                base: target.base.into(),
+                head: target.head,
+                base: target.base,
             }));
         }
-        if ancestry != Ancestry::Current || !matches!(event, MergeEvent::Approval) {
-            return Ok(None);
+        if ancestry != Ancestry::Current || matches!(event, MergeEvent::Refresh(_)) {
+            return Ok(PullDecision::Done);
         }
         if !rules.user_can_merge {
             return Err(BotError::ForgePermissionDenied(
@@ -323,26 +328,30 @@ impl HttpForgeApi {
             ));
         }
 
+        // A native Forgejo schedule follows the PR across pushes even when
+        // head_commit_id is supplied. Only an immediate merge checks the SHA.
         let response = self
             .repo_request(message, Method::POST, &format!("pulls/{pr}/merge"))?
             .json(&json!({
                 "Do": "fast-forward-only",
-                "merge_when_checks_succeed": true,
+                "merge_when_checks_succeed": false,
                 "head_commit_id": target.head,
             }))
             .send()
             .await?;
         let status = response.status();
         if status.is_success() {
-            return Ok(None);
+            return Ok(PullDecision::Done);
         }
-        // Forgejo owns the pending schedule. A redelivery can encounter it
-        // again, but other conflicts (including a different SHA) must surface.
         let body = response.text().await?;
-        if status == reqwest::StatusCode::CONFLICT
-            && body.contains("already scheduled to auto merge")
+        // Other 405s include review and branch protection failures.
+        const CHECKS_BLOCKED: &str =
+            "not allowed to merge [reason: Not all required status checks successful]";
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            && serde_json::from_str::<Value>(&body)
+                .is_ok_and(|error| error["message"] == CHECKS_BLOCKED)
         {
-            return Ok(None);
+            return Ok(PullDecision::WaitingForChecks(target));
         }
         Err(forge_error(status, &body))
     }
@@ -419,11 +428,11 @@ struct BranchRules {
     user_can_merge: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct MergeTarget<'a> {
-    head: &'a str,
-    branch: &'a str,
-    base: &'a str,
+#[derive(Clone, PartialEq)]
+pub struct MergeTarget {
+    head: String,
+    branch: String,
+    base: String,
 }
 
 #[derive(PartialEq)]
@@ -433,7 +442,7 @@ enum Ancestry {
     Unknown,
 }
 
-impl MergeTarget<'_> {
+impl MergeTarget {
     // A clean merge may still need a rebase. Only a confirmed merge base
     // can establish whether a fast-forward is possible.
     fn ancestry(&self, pull: &Value) -> Ancestry {
@@ -451,7 +460,7 @@ impl MergeTarget<'_> {
     }
 }
 
-fn merge_target<'a>(pull: &'a Value, repo: &str, pr: u64) -> Result<Option<MergeTarget<'a>>> {
+fn merge_target(pull: &Value, repo: &str, pr: u64) -> Result<Option<MergeTarget>> {
     if pull["merged"] == true || pull["state"] == "closed" || pull["draft"] == true {
         return Ok(None);
     }
@@ -473,12 +482,13 @@ fn merge_target<'a>(pull: &'a Value, repo: &str, pr: u64) -> Result<Option<Merge
             .ok_or_else(invalid)
     };
     Ok(Some(MergeTarget {
-        head: sha("head")?,
+        head: sha("head")?.into(),
         branch: pull["base"]["ref"]
             .as_str()
             .filter(|name| !matches!(*name, "" | "." | ".."))
-            .ok_or_else(invalid)?,
-        base: sha("base")?,
+            .ok_or_else(invalid)?
+            .into(),
+        base: sha("base")?.into(),
     }))
 }
 

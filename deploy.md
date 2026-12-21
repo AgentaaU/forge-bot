@@ -106,12 +106,15 @@ add `127.0.0.1` to `[webhook] ALLOWED_HOST_LIST` in `app.ini`, or keep the
 poller enabled instead. A collaborator token cannot create hooks — use the
 poller in that case.
 
-For automatic merge scheduling, keep the helper's
+For automatic fast-forward merges, keep the helper's
 `pull_request_review_approved` subscription and the `pull_request` event
-for merge reconciliation. Polling alone does not schedule merges. The
+for merge reconciliation. Polling alone does not start merges. The
 configured reviewer's token needs read access to PRs, reviews and branches,
 permission to merge into the base branch and permission to close linked
 issues. Enable fast-forward-only merges in the repository settings.
+When upgrading, check for existing native auto-merge schedules and cancel
+any that could follow a push. Redeliver the approval for each affected PR
+to start [SHA-pinned retries](doc/forgejo-webhook.md#events).
 For [stale PR mentions](doc/forgejo-webhook.md#automatic-ci-work-and-stale-pr-mentions),
 keep `push` and `issue_comment` enabled and allow the repository and PR
 creators in `auto_allowed_repos` and `auto_allowed_pr_authors`. The reviewer

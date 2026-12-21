@@ -14,7 +14,7 @@ Latest decisions: #103 — finding 103 → try 103
 Navigator has enough evidence to recommend the next action.
 #105 — finding 105 → try 105
 #106 — finding 106 → try 106
-Round 2, step 3 of 4. Research relevant expert or academic work. Cite original sources.
+Round 2, step 3 of 4. Research relevant agent skill, expert or academic work. Cite original sources.
 
 Use "$TMPDIR" for scratch files and the checkout for persistent work. Research only. Leave posting and issue closure to forge-bot.
 Return only JSON without at signs. Supply nonempty strings "findings", "evidence" (sources or reproduction), "limitations" (including missing evidence) and "next_action" (all actions in priority order).

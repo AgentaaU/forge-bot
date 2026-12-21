@@ -430,9 +430,11 @@ it skips this instruction.
 The reviewer sends findings to the implementing agent for fixes and
 fresh review. Once clean, it rebases, squashes, retests and formally approves
 the tested head. On a signed Forgejo approval webhook, forge-bot uses the
-reviewer's token to request fast-forward-only auto-merge once the configured
-reviewer and enough distinct reviewers have approved that head to meet the
-base branch requirement. Forgejo enforces the required checks.
+reviewer's token to request a fast-forward to the approved head once the
+configured reviewer and enough distinct reviewers have approved it to meet
+the base branch requirement. If required checks are pending, forge-bot
+[rechecks the PR and reviews](doc/forgejo-webhook.md#events) and retries
+the fast-forward for the same SHA.
 Keep the [closing reference](WORKFLOW.md#implementation-and-review) in
 the PR description on every update. Use ordinary links for coordination
 parents and partial work.

@@ -146,8 +146,10 @@ On an issue or PR, give the default agent a change and a way to verify it.
 5. Each signed Forgejo approval triggers a fresh check of the PR, base branch
    and formal reviews. The configured reviewer must approve the current head,
    even when the branch requires zero approvals. Once the branch threshold is
-   met, forge-bot uses the reviewer's token to request fast-forward-only
-   auto-merge for that SHA. Forgejo enforces checks and branch protections.
+   met, forge-bot uses the reviewer's token to request an immediate
+   fast-forward to that SHA. If required checks block the merge, it
+   rechecks the target, branch rules and reviews before each retry.
+   A replacement head needs fresh approval from the configured reviewer.
 
 When a PR delivers issue #11, put `Closes #11` in the PR description
 and keep it on updates, with or without a reviewer. Keep

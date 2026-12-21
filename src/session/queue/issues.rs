@@ -3,7 +3,7 @@
 use super::*;
 use crate::agent::DependencyAction;
 use crate::forge::reference;
-use crate::forge_api::{Issue, Issues, MergeCheck, MergeEvent};
+use crate::forge_api::{Issue, Issues, MergeCheck, MergeEvent, MergeTarget, PullDecision};
 use crate::location::ForgeKind;
 use crate::session::status::dependencies::{Graph, Unavailable};
 
@@ -305,13 +305,28 @@ impl Dispatcher {
         if self.policy().is_ignored(&reviewer.login) {
             return Ok(());
         }
-        let _guard = self.inner.reconciliation.lock().await;
+        let mut pending = self.inner.reconciliation.lock().await;
         let api = self.inner.api_for(Some(&reviewer.id));
-        let Some(stale) = api
+        let stale = match api
             .check_approved_pull(&message, pr, &reviewer.login, event)
             .await?
-        else {
-            return Ok(());
+        {
+            PullDecision::Done => return Ok(()),
+            PullDecision::WaitingForChecks(target) => {
+                let key = (repo.to_owned(), pr);
+                if pending.get(&key) != Some(&target) {
+                    pending.insert(key, target.clone());
+                    tokio::spawn(Self::retry_merge(
+                        self.inner.clone(),
+                        message,
+                        pr,
+                        reviewer.clone(),
+                        target,
+                    ));
+                }
+                return Ok(());
+            }
+            PullDecision::Stale(stale) => stale,
         };
         if !self.auto_authorized(repo, &stale.author)
             || reviewer.login.eq_ignore_ascii_case(&stale.author)
@@ -330,6 +345,50 @@ impl Dispatcher {
             stale.author
         );
         api.post_issue_comment(&message, &body).await
+    }
+
+    // Forgejo 17 has no general commit-status webhook. Retry only a
+    // previously approved target, releasing the reconciliation lock while
+    // waiting. The timer grants no authority: every attempt reads the PR,
+    // branch permissions and all reviews again before a pinned write.
+    async fn retry_merge(
+        inner: Arc<Inner>,
+        message: ForgeMessage,
+        pr: u64,
+        reviewer: Arc<crate::identity::UserRuntime>,
+        target: MergeTarget,
+    ) {
+        let repo = &message.repository;
+        let key = (repo.clone(), pr);
+        let api = inner.api_for(Some(&reviewer.id));
+        let mut delay = Duration::from_secs(15);
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(300));
+            let mut pending = inner.reconciliation.lock().await;
+            if pending.get(&key) != Some(&target) {
+                return;
+            }
+            match api
+                .check_approved_pull(&message, pr, &reviewer.login, MergeEvent::Retry(&target))
+                .await
+            {
+                Ok(PullDecision::WaitingForChecks(_)) => continue,
+                Ok(_) => (),
+                Err(error) => {
+                    tracing::warn!(%error, repo, pr, "could not recheck approved merge");
+                    if let BotError::Http(err) = &error
+                        && (err.is_timeout()
+                            || err.is_connect()
+                            || err.status().is_some_and(|s| s.is_server_error()))
+                    {
+                        continue;
+                    }
+                }
+            }
+            pending.remove(&key);
+            return;
+        }
     }
 
     pub(crate) async fn pull_changed(&self, repo: &str, pr: u64) {

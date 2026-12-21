@@ -92,7 +92,8 @@ struct Inner {
     /// Active adapter choices, initialized from explicitly saved defaults.
     user_agents: Mutex<HashMap<String, String>>,
     tx: mpsc::Sender<Job>,
-    reconciliation: tokio::sync::Mutex<()>,
+    /// Serialize forge reconciliation and coalesce pending CI timers per PR.
+    reconciliation: tokio::sync::Mutex<HashMap<(String, u64), crate::forge_api::MergeTarget>>,
     pressure: pressure::Gate,
     admissions: Mutex<Admissions>,
     /// Conversation key -> agent currently running for it, so a follow-up can

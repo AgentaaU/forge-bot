@@ -216,17 +216,26 @@ and all review pages using the configured reviewer's token. Each login's
 latest formal decision counts once. Only official, current, undismissed
 approvals of the exact head qualify. The configured reviewer must be among
 them, even if the branch requires zero approvals. A current official request
-for changes blocks scheduling.
+for changes blocks merging.
 
-When the threshold is met, forge-bot rechecks the head and base. It schedules
-fast-forward-only auto-merge with checks enabled only when the merge base
-matches the target commit. If the merge base is missing or malformed, the bot
-defers both scheduling and creator notification. Redeliver the approval once
-Forgejo reports the merge base. The reviewer account needs permission to merge.
+When the threshold is met, forge-bot rechecks the head and base. If the
+merge base matches the target commit, it requests an immediate fast-forward
+to the approved SHA. The reviewer needs permission to merge. If the merge
+base is missing or malformed, the bot defers both merging and creator
+notification. Redeliver the approval once Forgejo reports the merge base.
 
-A failed lookup or merge request is logged and returns HTTP 502. After fixing
-the cause, redeliver the approval to recheck live state. Forgejo keeps any
-existing schedule. On merge, Forgejo applies the
+If required checks block the merge, forge-bot retries after 15 seconds,
+doubling the delay up to five minutes. Before each attempt it rereads the
+PR, branch rules and reviews. A changed head, target branch or base commit
+ends the retry. Each merge request pins the approved SHA and leaves branch
+protections in force. Forge-bot never forces a merge or creates a native
+Forgejo auto-merge schedule. Such a schedule can follow the PR across pushes.
+
+Retries run in memory and need no CI webhook or comment poller. After a
+restart during pending CI, redeliver the approval to resume checks. A failed
+lookup or merge request during the webhook returns HTTP 502. Background
+errors appear in the log. After fixing the cause, redeliver the approval
+to recheck live state. On merge, Forgejo applies the
 [closing reference](../WORKFLOW.md#implementation-and-review)
 in the PR description. Subscribe to `issues` for dependency wakeups.
 

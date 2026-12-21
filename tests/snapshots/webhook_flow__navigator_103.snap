@@ -10,7 +10,7 @@ improve setup
 
 Latest decisions: #101 — finding 101 → try 101
 #102 — finding 102 → try 102
-Round 1, step 3 of 4. Research relevant expert or academic work. Cite original sources.
+Round 1, step 3 of 4. Research relevant agent skill, expert or academic work. Cite original sources.
 
 Use "$TMPDIR" for scratch files and the checkout for persistent work. Research only. Leave posting and issue closure to forge-bot.
 Return only JSON without at signs. Supply nonempty strings "findings", "evidence" (sources or reproduction), "limitations" (including missing evidence) and "next_action" (all actions in priority order).

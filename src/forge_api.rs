@@ -15,7 +15,7 @@ use crate::forge::{ForgeMessage, ReplyTarget, ReviewCommentTarget};
 use crate::location::{ForgeKind, ForgeLocation};
 
 mod workflow;
-pub use workflow::{Issue, Issues};
+pub use workflow::{Issue, Issues, MergeTarget};
 
 /// One read-only graph page. Invalid rows still count toward pagination.
 pub struct GraphPage {
@@ -31,12 +31,19 @@ pub enum MergeCheck {
     ClosedDependency,
 }
 
-/// Only an approval event may request a merge. Refreshes just check
-/// whether the approved head needs work after a target branch change.
+/// Only a signed approval starts a merge. A retry is limited to the
+/// original target. Refreshes just check for stale branches.
 #[derive(Clone, Copy)]
 pub enum MergeEvent<'a> {
     Approval,
+    Retry(&'a MergeTarget),
     Refresh(Option<&'a str>),
+}
+
+pub enum PullDecision {
+    Done,
+    WaitingForChecks(MergeTarget),
+    Stale(StalePull),
 }
 
 pub struct StalePull {
@@ -146,15 +153,14 @@ pub trait ForgeApi: Send + Sync {
     async fn conversation(&self, _message: &ForgeMessage) -> Result<Vec<(String, String)>> {
         Ok(vec![])
     }
-    /// Return an approved stale head for a creator handoff. Only approval
-    /// events may schedule a protected fast-forward for a current head.
+    /// Revalidate the live PR and reviews before any pinned fast-forward.
     async fn check_approved_pull(
         &self,
         _message: &ForgeMessage,
         _pr: u64,
         _reviewer: &str,
         _event: MergeEvent<'_>,
-    ) -> Result<Option<StalePull>> {
+    ) -> Result<PullDecision> {
         Err(BotError::ForgeApi("approval check unavailable".into()))
     }
     /// Implementation issue and PR author for a verified reviewed merge.
@@ -682,8 +688,8 @@ impl ForgeApi for HttpForgeApi {
         pr: u64,
         reviewer: &str,
         event: MergeEvent<'_>,
-    ) -> Result<Option<StalePull>> {
-        self.schedule_merge(message, pr, reviewer, event).await
+    ) -> Result<PullDecision> {
+        self.try_merge(message, pr, reviewer, event).await
     }
     async fn approved_merge(
         &self,

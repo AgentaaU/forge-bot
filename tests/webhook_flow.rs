@@ -564,6 +564,35 @@ impl Workflow {
         .expect("recovery did not publish its comment");
     }
 
+    fn finish_merge(s: &mut Value) {
+        s["pr"]["merged"] = json!(true);
+        s["pr"]["state"] = json!("closed");
+        s["pr"]["merge_commit_sha"] = s["pr"]["head"]["sha"].clone();
+    }
+
+    // A native schedule follows the PR across pushes, even if the
+    // replacement head's review has not been marked stale yet.
+    fn pass_ci(s: &mut Value) {
+        s["green"] = json!(true);
+        if s["scheduled"] == true {
+            Self::finish_merge(s);
+        }
+    }
+
+    async fn advance_retry(&self, seconds: u64, condition: impl Fn(&Value) -> bool) {
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !condition(&self.0.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("merge retry did not run");
+    }
+
     async fn start() -> (Self, String, tokio::task::JoinHandle<()>) {
         use axum::extract::{Path, Query, State};
         type Params = Query<std::collections::HashMap<String, String>>;
@@ -716,7 +745,8 @@ impl Workflow {
                 .route(
                     "/pulls/{n}",
                     get(|State(db): State<Self>, Path(n): Path<u64>| async move {
-                        let s = db.0.lock().unwrap();
+                        let mut s = db.0.lock().unwrap();
+                        s["pull_reads"] = json!(s["pull_reads"].as_u64().unwrap_or(0) + 1);
                         if s["replacement"]["number"] == n {
                             return Json(s["replacement"].clone());
                         }
@@ -732,6 +762,7 @@ impl Workflow {
                         if !s["after_reviews"].is_null() {
                             s["pr"] = s["after_reviews"].take();
                         }
+                        s["review_reads"] = json!(s["review_reads"].as_u64().unwrap_or(0) + 1);
                         let reviews = s["reviews"].as_array().unwrap();
                         let page = params["page"].parse::<usize>().unwrap();
                         if s["fail_page"] == page {
@@ -750,8 +781,21 @@ impl Workflow {
                 .route("/pulls/7/merge", post(|State(db): State<Self>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
                     let mut s = db.0.lock().unwrap();
                     s["posts"].as_array_mut().unwrap().push(json!([headers["authorization"].to_str().unwrap(),body]));
-                    if s["conflict"] == true {
+                    if s["push_at_write"] == true {
+                        s["pr"]["head"]["sha"] = json!("c".repeat(40));
+                    }
+                    if s["conflict"] == true || body["head_commit_id"] != s["pr"]["head"]["sha"] {
                         return (StatusCode::CONFLICT,"Wrong commit ID");
+                    }
+                    if s["blocked"] == true {
+                        return (StatusCode::METHOD_NOT_ALLOWED, r#"{"message":"Please try again later"}"#);
+                    }
+                    if body["merge_when_checks_succeed"] == false {
+                        if s["green"] == true {
+                            Self::finish_merge(&mut s);
+                            return (StatusCode::OK, "");
+                        }
+                        return (StatusCode::METHOD_NOT_ALLOWED, r#"{"message":"not allowed to merge [reason: Not all required status checks successful]"}"#);
                     }
                     if s["scheduled"] == true {
                         return (StatusCode::CONFLICT,"pull request is already scheduled to auto merge when checks succeed");
@@ -887,6 +931,15 @@ fn pending_review(s: &mut Value, required: u64) {
     s["reviews"][0]["official"] = json!(true);
     s["rules"] = json!({"name":"release/next","user_can_merge":true,"required_approvals":required});
     s["posts"] = json!([]);
+}
+
+fn merge_requests(token: &str, count: usize) -> Value {
+    let request = json!([format!("token {token}"), {
+        "Do": "fast-forward-only",
+        "merge_when_checks_succeed": false,
+        "head_commit_id": "a".repeat(40)
+    }]);
+    Value::Array(vec![request; count])
 }
 
 fn approval_event(id: u64, login: &str, content: &str) -> String {
@@ -1149,7 +1202,7 @@ async fn stale_notification_requires_live_approval_and_trusted_creator() {
 }
 
 #[tokio::test]
-async fn approval_threshold_schedules_as_reviewer_and_only_merge_closes_issue() {
+async fn approval_before_ci_retries_as_reviewer_and_only_merge_closes_issue() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
     pending_review(&mut db.0.lock().unwrap(), 2);
@@ -1191,20 +1244,115 @@ async fn approval_threshold_schedules_as_reviewer_and_only_merge_closes_issue() 
         assert_eq!(accepted(&h.app, APPROVAL, &second).await, 0);
     }
     {
-        let mut s = db.0.lock().unwrap();
-        let request = json!(["token reviewer-token",{"Do":"fast-forward-only",
-            "merge_when_checks_succeed":true,"head_commit_id":"a".repeat(40)}]);
-        // Redelivery encounters Forgejo's existing schedule while CI is pending.
-        assert_eq!(s["posts"], json!([request, request]));
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["posts"], merge_requests("reviewer-token", 2));
         assert_eq!(s["closed"], json!([]));
-        s["pr"]["merged"] = json!(true);
-        s["pr"]["state"] = json!("closed");
+        assert_eq!(s["pr"]["merged"], false);
     }
-    accepted(&h.app, APPROVAL, &second).await;
+    // Both deliveries share one timer. The first retry still finds pending CI.
+    db.advance_retry(16, |s| s["posts"].as_array().unwrap().len() >= 3)
+        .await;
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["posts"], merge_requests("reviewer-token", 3));
+        Workflow::pass_ci(&mut s);
+        assert_eq!(s["pr"]["merged"], false);
+    }
+    db.advance_retry(31, |s| s["pr"]["merged"] == true).await;
+    merge_event(&h, 7).await;
     let s = db.0.lock().unwrap();
-    assert_eq!(s["posts"].as_array().unwrap().len(), 2);
+    assert_eq!(s["posts"], merge_requests("reviewer-token", 4));
+    assert_eq!(s["pr"]["merge_commit_sha"], "a".repeat(40));
     assert_eq!(s["closed"], json!(["1"]));
     server.abort();
+}
+
+#[tokio::test]
+async fn approval_after_ci_merges_without_another_event() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = workflow_harness(dir.path(), &base, true);
+    {
+        let mut s = db.0.lock().unwrap();
+        pending_review(&mut s, 1);
+        Workflow::pass_ci(&mut s);
+    }
+    let approval = approval_event(3, "review-bot", "");
+    assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["pr"]["merged"], true);
+    assert_eq!(s["pr"]["merge_commit_sha"], "a".repeat(40));
+    assert_eq!(s["posts"], merge_requests("test", 1));
+    server.abort();
+}
+
+#[tokio::test]
+async fn pending_approval_never_follows_a_push_or_a_revoked_review() {
+    for case in [
+        "push",
+        "push_at_write",
+        "other_reviewer",
+        "dismissed",
+        "threshold",
+        "retarget",
+    ] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = workflow_harness(dir.path(), &base, true);
+        pending_review(&mut db.0.lock().unwrap(), 1);
+        let approval = approval_event(3, "review-bot", "");
+        assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
+        // Change the live PR *after* the handler has returned. CI can
+        // succeed on B while A's approval is still reported as current.
+        {
+            let mut s = db.0.lock().unwrap();
+            assert_eq!(s["posts"], merge_requests("test", 1));
+            match case {
+                "push" | "other_reviewer" => s["pr"]["head"]["sha"] = json!("c".repeat(40)),
+                "push_at_write" => s["push_at_write"] = json!(true),
+                "dismissed" => s["reviews"][0]["dismissed"] = json!(true),
+                "threshold" => s["rules"]["required_approvals"] = json!(2),
+                "retarget" => s["pr"]["base"]["ref"] = json!("main"),
+                _ => unreachable!(),
+            }
+            if case == "other_reviewer" {
+                s["reviews"][0]["dismissed"] = json!(true);
+                let mut other = s["reviews"][0].clone();
+                other["id"] = json!(4);
+                other["user"]["login"] = json!("someone");
+                other["dismissed"] = json!(false);
+                other["commit_id"] = s["pr"]["head"]["sha"].clone();
+                s["reviews"].as_array_mut().unwrap().push(other);
+            }
+            Workflow::pass_ci(&mut s);
+            s["pull_reads"] = json!(0);
+            s["review_reads"] = json!(0);
+        }
+        db.advance_retry(16, |s| match case {
+            "dismissed" | "threshold" => s["review_reads"] == 1,
+            "push_at_write" => s["posts"].as_array().unwrap().len() == 2,
+            _ => s["pull_reads"] == 1,
+        })
+        .await;
+        if case == "other_reviewer" {
+            let other = approval_event(4, "someone", "");
+            assert_eq!(accepted(&h.app, APPROVAL, &other).await, 0);
+        } else {
+            // Wait for the in-flight retry to release the reconciliation
+            // lock before asserting that it made no further writes.
+            let event = json!({"repository":{"full_name":"shylock/forge-bot"},
+                "action":"label_updated","pull_request":{"number":7}});
+            assert_eq!(
+                accepted(&h.app, "pull_request", &event.to_string()).await,
+                0
+            );
+        }
+        let s = db.0.lock().unwrap();
+        let attempts = if case == "push_at_write" { 2 } else { 1 };
+        assert_eq!(s["posts"], merge_requests("test", attempts), "{case}");
+        assert_eq!(s["pr"]["merged"], false, "{case}");
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -1226,6 +1374,7 @@ async fn approval_requires_live_target_and_complete_reads_and_preserves_mentions
         "page",
         "incomplete",
         "conflict",
+        "blocked",
     ] {
         {
             let mut s = db.0.lock().unwrap();
@@ -1247,7 +1396,7 @@ async fn approval_requires_live_target_and_complete_reads_and_preserves_mentions
                         .push(json!({"id":4,"state":"COMMENT"}));
                     s["fail_page"] = json!(2);
                 }
-                "conflict" => s["conflict"] = json!(true),
+                "conflict" | "blocked" => s[case] = json!(true),
                 _ => unreachable!(),
             }
         }
@@ -1259,7 +1408,7 @@ async fn approval_requires_live_target_and_complete_reads_and_preserves_mentions
             .unwrap();
         let failed = matches!(
             case,
-            "rules" | "permission" | "page" | "incomplete" | "conflict"
+            "rules" | "permission" | "page" | "incomplete" | "conflict" | "blocked"
         );
         assert_eq!(
             response.status(),
@@ -1270,15 +1419,20 @@ async fn approval_requires_live_target_and_complete_reads_and_preserves_mentions
             },
             "{case}"
         );
-        let s = db.0.lock().unwrap();
-        assert_eq!(
-            s["posts"].as_array().unwrap().len(),
-            usize::from(case == "conflict"),
-            "{case}"
-        );
+        let mut s = db.0.lock().unwrap();
+        let attempted = matches!(case, "conflict" | "blocked");
+        let expected = if attempted {
+            merge_requests("test", 1)
+        } else {
+            json!([])
+        };
+        assert_eq!(s["posts"], expected, "{case}");
+        Workflow::pass_ci(&mut s);
+        assert_eq!(s["pr"]["merged"], false, "{case}");
         assert_eq!(s["closed"], json!([]));
     }
     state["rules"]["required_approvals"] = json!(0);
+    Workflow::pass_ci(&mut state);
     *db.0.lock().unwrap() = state;
     let denied = event.replace("shylock/forge-bot", "other/private");
     assert_eq!(accepted(&h.app, APPROVAL, &denied).await, 0);
@@ -1286,7 +1440,7 @@ async fn approval_requires_live_target_and_complete_reads_and_preserves_mentions
     let mention = approval_event(5, "shylock", "@shylock-bot --agent=custom check again");
     assert_eq!(accepted(&h.app, APPROVAL, &mention).await, 1);
     assert_idle(&h).await;
-    assert_eq!(db.0.lock().unwrap()["scheduled"], true);
+    assert_eq!(db.0.lock().unwrap()["pr"]["merged"], true);
     server.abort();
 }
 
