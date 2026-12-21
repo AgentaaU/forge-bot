@@ -42,10 +42,10 @@ fn forge_cli(forge: Option<ForgeKind>) -> Option<&'static str> {
 fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     if let Some(nav) = &context.navigator {
         return match nav.step {
-            1 => template!("navigator-step-1"),
-            2 => template!("navigator-step-2"),
-            3 => template!("navigator-step-3"),
-            4 => template!("navigator-step-4"),
+            1 => template!("navigator/step-1"),
+            2 => template!("navigator/step-2"),
+            3 => template!("navigator/step-3"),
+            4 => template!("navigator/step-4"),
             _ => unreachable!("invalid Navigator step"),
         };
     }
@@ -61,8 +61,8 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             (Dispatch, _, Some(_)) => template!("orchestrator/resume-issue"),
             (Accept, _, Some(_)) => template!("orchestrator/accept-issue"),
             // Navigator's work handoff belongs to the research sequence.
-            (Dispatch, None, None) => template!("navigator-blocked"),
-            (Accept, None, None) => template!("navigator-resume"),
+            (Dispatch, None, None) => template!("navigator/blocked"),
+            (Accept, None, None) => template!("navigator/resume"),
         };
     }
     macro_rules! pr {

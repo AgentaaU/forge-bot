@@ -2,9 +2,8 @@
 
 [forge-bot selects one complete prompt](../../src/agent/prompt.rs) for each
 call. Use lowercase, hyphen-separated names with a `.txt` extension. The
-directory identifies the role, except for the shared follow-up and Navigator
-files at the top level. The filename identifies the scenario. Reuse the same
-file for optional settings.
+directory identifies the role. Only shared follow-ups live at the top level.
+The filename identifies the scenario. Reuse the same file for optional settings.
 
 ## Ordinary follow-ups
 
@@ -61,17 +60,17 @@ without mentions, except for replies using `reviewer/follow-up-issue-human.txt`.
 
 ## Navigator
 
-Navigator files use the `navigator-` prefix in this directory. The number
-in `navigator-step-<n>.txt` identifies the step within each research round.
+Navigator prompts live in [`navigator/`](navigator/). The number in
+`step-<n>.txt` identifies the step within each research round.
 
 | File | When to use it |
 | --- | --- |
-| `navigator-step-1.txt` | Compare project status with the goal. |
-| `navigator-step-2.txt` | Research public user feedback on comparable products. |
-| `navigator-step-3.txt` | Research expert or academic work. |
-| `navigator-step-4.txt` | Test as a user and decide whether the evidence suffices. |
-| `navigator-blocked.txt` | Check the work handoff for blockers without dispatching again. |
-| `navigator-resume.txt` | Resume acceptance of the integrated result. |
+| `step-1.txt` | Compare project status with the goal. |
+| `step-2.txt` | Research public user feedback on comparable products. |
+| `step-3.txt` | Research expert or academic work. |
+| `step-4.txt` | Test as a user and decide whether the evidence suffices. |
+| `blocked.txt` | Check the work handoff for blockers without dispatching again. |
+| `resume.txt` | Resume acceptance of the integrated result. |
 
 ## Estimating preset context
 
