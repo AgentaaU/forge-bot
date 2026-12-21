@@ -263,18 +263,30 @@ ignored. Events without a mention or supported automatic trigger are accepted
 
 ## Automatic CI work and stale PR mentions
 
-Signed webhook deliveries require a configured secret and API token.
-Set both `[policy].auto_allowed_repos` and `auto_allowed_pr_authors`.
-Both lists default to empty. The `allowed_repos` restriction still applies
-and `allow_all` alone does not enable automatic work. Only allow PR authors
-whose code you trust with bot credentials, including authors of fork PRs.
+Automatic work starts on eligible signed deliveries once the webhook secret,
+API access and ordinary `[policy]` settings are in place. On upgrade, check
+[existing subscriptions and permissions](../deploy.md#upgrading-automatic-pr-work)
+before restarting.
+
+- A nonempty `allowed_repos` restricts both workflows to listed repositories.
+  Configured agents can mention each other by default. With both lists
+  empty, a reviewer can still ask an agent creator to rebase a stale PR.
+  CI recovery requires a nonempty `allowed_users` or `allowed_repos`, even
+  with `allow_all = true`.
+- Forge-bot reads the PR creator from the live PR. The login must appear in
+  `allowed_users` or belong to a configured agent. The default agent uses
+  `[forgejo].bot_username`. A `human` role alone grants no access.
+- `ignored_users` always wins. Neither `allow_all` nor a repository entry
+  makes an unknown creator trusted. Include only users whose PR code you
+  trust to run with bot credentials, including code from forks.
 
 Subscribe to `action_run_failure` to continue the agent conversation for a
 failed Forgejo Actions run on the current PR head. Older runs are ignored.
 The bot remembers processed run IDs in the session directory.
 
-For approved PRs, keep `pull_request_review_approved`, `pull_request`,
-`push` and `issue_comment` enabled. The registration script includes them
+For stale PR notifications, configure a reviewer with permission to comment
+and keep `pull_request_review_approved`, `pull_request`, `push` and
+`issue_comment` enabled. The registration script includes them
 by default. A push to a target branch or a merged PR prompts a check of
 open PRs targeting that branch. An approval or PR update checks that PR
 even when a description mention also queues a job. Forge-bot compares the

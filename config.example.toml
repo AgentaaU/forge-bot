@@ -117,19 +117,20 @@ bot_username = "forge-bot"
 # passwd_file = "/etc/passwd"
 
 [policy]
-# Automatic CI work and stale PR mentions are disabled by default, including with allow_all.
-# Both lists are required; only trust PR authors whose code may run with bot credentials.
-# allowed_repos restrictions also apply to automatic work.
-auto_allowed_repos = []
-auto_allowed_pr_authors = []
-# `allow_all = true` disables authorization entirely. Use only for local
-# testing.
+# Configured agents can mention peers by default, including a reviewer
+# asking an agent to rebase an approved PR. Leave allow_all off for this.
+# Setting it to true also allows anyone to request work in any repository.
 allow_all = false
-# A user is allowed when it appears here; an empty list means "any user".
+# These users can request work and their PRs qualify for CI recovery.
+# Only list authors whose PR code you trust to run with bot credentials.
 allowed_users = ["admin"]
-# A repository is allowed when it appears here; an empty list means "any repo".
-# At least one of the two lists must be non-empty unless `allow_all` is set.
+# An empty repository list places no restriction on repositories.
+# With only repositories listed, anyone there can request work, but
+# only configured agents' PRs qualify for CI recovery and stale mentions.
+# With both lists empty, peer mentions work and CI recovery stays off.
 allowed_repos = ["org/repo"]
+# Ignored users cannot trigger work, even if listed above.
+ignored_users = []
 
 [workspace]
 # Prepare a Git checkout before invoking an agent.

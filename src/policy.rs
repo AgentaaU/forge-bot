@@ -17,24 +17,12 @@ pub struct Policy {
     allowed_users: HashSet<String>,
     allowed_repos: HashSet<String>,
     ignored_users: HashSet<String>,
-    auto_allowed_repos: HashSet<String>,
-    auto_allowed_pr_authors: HashSet<String>,
 }
 
 impl Policy {
     pub fn new(config: &PolicyConfig) -> Self {
         Self {
             allow_all: config.allow_all,
-            auto_allowed_repos: config
-                .auto_allowed_repos
-                .iter()
-                .map(|r| r.to_lowercase())
-                .collect(),
-            auto_allowed_pr_authors: config
-                .auto_allowed_pr_authors
-                .iter()
-                .map(|u| u.to_lowercase())
-                .collect(),
             allowed_users: config
                 .allowed_users
                 .iter()
@@ -53,28 +41,30 @@ impl Policy {
         }
     }
 
-    /// Check scope before any automatic-trigger API access or branch mutation.
-    /// `allow_all` never grants permission for automatic work.
-    pub(crate) fn authorize_auto_repo(&self, repo: &str) -> Result<()> {
-        let repo = repo.to_lowercase();
-        if self.auto_allowed_repos.contains(&repo)
-            && (self.allowed_repos.is_empty() || self.allowed_repos.contains(&repo))
-        {
-            Ok(())
-        } else {
-            Err(BotError::Unauthorized(
-                "repository is not allowed for automatic work".into(),
-            ))
-        }
+    pub(crate) fn repo_in_scope(&self, repo: &str) -> bool {
+        self.allowed_repos.is_empty() || self.allowed_repos.contains(&repo.to_lowercase())
     }
 
-    pub(crate) fn authorize_auto(&self, repo: &str, author: &str) -> Result<()> {
-        self.authorize_auto_repo(repo)?;
+    pub(crate) fn has_allowlist(&self) -> bool {
+        !self.allowed_users.is_empty() || !self.allowed_repos.is_empty()
+    }
+
+    /// Agent mentions alone do not enable issue reconciliation or merges.
+    pub(crate) fn workflow_enabled(&self) -> bool {
+        self.allow_all || self.has_allowlist()
+    }
+
+    /// Stale PR comments and CI recovery both require a trusted live creator.
+    /// Neither `allow_all` nor a repository entry establishes author trust.
+    pub(crate) fn authorize_pr(&self, repo: &str, author: &str, agent: bool) -> Result<()> {
+        if !self.repo_in_scope(repo) {
+            return Err(BotError::Unauthorized(
+                "repository is not allowed for automatic work".into(),
+            ));
+        }
         if !author.is_empty()
             && !self.is_ignored(author)
-            && self
-                .auto_allowed_pr_authors
-                .contains(&author.to_lowercase())
+            && (agent || self.allowed_users.contains(&author.to_lowercase()))
         {
             Ok(())
         } else {
@@ -108,34 +98,22 @@ impl Policy {
             )));
         }
 
-        if self.allow_all
-            || (agent
-                && (!self.allowed_users.is_empty() || !self.allowed_repos.is_empty())
-                && (self.allowed_repos.is_empty()
-                    || self
-                        .allowed_repos
-                        .contains(&message.repository.to_lowercase())))
-        {
+        if self.allow_all {
             return Ok(());
         }
 
-        // An empty policy denies everyone: authentication is not
-        // authorization, and the operator must opt in.
-        if self.allowed_users.is_empty() && self.allowed_repos.is_empty() {
+        // Configured agents can mention peers even before any human is allowed.
+        if !agent && !self.has_allowlist() {
             return Err(BotError::Unauthorized(
                 "no users or repositories are allow-listed".into(),
             ));
         }
 
-        let author = message.author.to_lowercase();
-        let repo = message.repository.to_lowercase();
+        let user_ok = agent
+            || self.allowed_users.is_empty()
+            || self.allowed_users.contains(&message.author.to_lowercase());
 
-        // A non-empty list restricts; an empty list means "no restriction" for
-        // that dimension, as long as the other dimension is configured.
-        let user_ok = self.allowed_users.is_empty() || self.allowed_users.contains(&author);
-        let repo_ok = self.allowed_repos.is_empty() || self.allowed_repos.contains(&repo);
-
-        if user_ok && repo_ok {
+        if user_ok && self.repo_in_scope(&message.repository) {
             Ok(())
         } else {
             Err(BotError::Unauthorized(format!(
@@ -171,49 +149,54 @@ mod tests {
     }
 
     #[test]
-    fn automatic_policy_requires_explicit_scope_and_trusted_author() {
+    fn pr_notifications_require_repository_scope_and_a_trusted_creator() {
         for allow_all in [false, true] {
             let mut config = PolicyConfig {
                 allow_all,
                 ..Default::default()
             };
-            assert!(
-                Policy::new(&config)
-                    .authorize_auto("o/r", "trusted")
-                    .is_err()
-            );
-            config.auto_allowed_repos = vec!["O/R".into()];
-            assert!(
-                Policy::new(&config)
-                    .authorize_auto("o/r", "trusted")
-                    .is_err()
-            );
-            config.auto_allowed_pr_authors = vec!["Trusted".into()];
             let policy = Policy::new(&config);
-            assert!(policy.authorize_auto("o/r", "trusted").is_ok());
-            assert!(policy.authorize_auto("o/other", "trusted").is_err());
-            assert!(policy.authorize_auto("o/r", "untrusted").is_err());
-            assert!(policy.authorize_auto("o/r", "").is_err());
-            config.allowed_repos = vec!["other/repo".into()];
-            assert!(
-                Policy::new(&config)
-                    .authorize_auto("o/r", "trusted")
-                    .is_err()
-            );
+            assert!(policy.authorize_pr("o/r", "bot", true).is_ok());
+            assert!(policy.authorize_pr("o/r", "stranger", false).is_err());
+            config.allowed_repos = vec!["O/R".into()];
+            let policy = Policy::new(&config);
+            assert!(policy.authorize_pr("o/r", "bot", true).is_ok());
+            assert!(policy.authorize_pr("o/r", "stranger", false).is_err());
+
+            config.allowed_users = vec!["Trusted".into()];
+            let policy = Policy::new(&config);
+            assert!(policy.authorize_pr("o/r", "trusted", false).is_ok());
+            assert!(policy.authorize_pr("o/r", "bot", true).is_ok());
+            assert!(policy.authorize_pr("o/other", "trusted", false).is_err());
+            assert!(policy.authorize_pr("o/other", "bot", true).is_err());
+            assert!(policy.authorize_pr("o/r", "stranger", false).is_err());
+            assert!(policy.authorize_pr("o/r", "", false).is_err());
+
             config.allowed_repos.clear();
-            config.ignored_users = vec!["trusted".into()];
-            assert!(
-                Policy::new(&config)
-                    .authorize_auto("o/r", "trusted")
-                    .is_err()
-            );
+            let mut policy = Policy::new(&config);
+            assert!(policy.authorize_pr("o/other", "trusted", false).is_ok());
+            policy.ignore_user("TRUSTED");
+            policy.ignore_user("BOT");
+            assert!(policy.authorize_pr("o/r", "trusted", false).is_err());
+            assert!(policy.authorize_pr("o/r", "bot", true).is_err());
         }
     }
 
     #[test]
-    fn denies_by_default() {
-        let policy = Policy::new(&PolicyConfig::default());
+    fn only_configured_agents_can_mention_peers_by_default() {
+        let mut policy = Policy::new(&PolicyConfig::default());
         assert!(policy.authorize(&msg("alice", "o/r")).is_err());
+        assert!(
+            policy
+                .authorize_with_agent(&msg("bot", "o/r"), true)
+                .is_ok()
+        );
+        policy.ignore_user("bot");
+        assert!(
+            policy
+                .authorize_with_agent(&msg("bot", "o/r"), true)
+                .is_err()
+        );
     }
 
     #[test]

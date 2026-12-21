@@ -7,13 +7,12 @@ use std::sync::Mutex;
 use serde_json::Value;
 use url::Url;
 
-use crate::config::Config;
+use crate::config::{Config, ForgejoConfig};
 use crate::error::{BotError, Result};
 use crate::forge::{ForgeMessage, ReplyTarget, forgejo_issue_ref};
 use crate::forge_api::{HttpForgeApi, MergeEvent};
 use crate::location::ForgeKind;
 use crate::mention::Mention;
-use crate::policy::Policy;
 use crate::session::Dispatcher;
 
 const MAX_SEEN: usize = 4096;
@@ -92,38 +91,23 @@ impl AutoTrigger {
         }
         .and_then(Value::as_str)
         .unwrap_or_default();
-        if repo.is_empty() {
+        if repo.is_empty() || !dispatcher.policy().repo_in_scope(repo) {
             return Ok(0);
         }
-        if Policy::new(&config.policy)
-            .authorize_auto_repo(repo)
-            .is_err()
-        {
+        if event == "action_run_failure" && !dispatcher.policy().has_allowlist() {
             return Ok(0);
         }
         let Some(forgejo) = config.forges.forgejo.as_ref() else {
             return Ok(0);
         };
-        // Mentionless execution requires an authenticated delivery, and the
-        // default user lists PRs and owns automatic CI work.
+        // Mentionless execution requires an authenticated delivery.
         if forgejo.webhook_secret.as_deref().is_none_or(str::is_empty) {
             return Ok(0);
         }
-        let global_token = forgejo.token.as_deref();
-        let default_user = dispatcher.identities().default_user();
-        let Some(token) = default_user.effective_token(global_token) else {
-            return Err(BotError::Config(
-                "automatic Forgejo triggers require a Forgejo API token".into(),
-            ));
-        };
-        let base = forgejo.base_url.trim_end_matches('/');
         match event {
-            "action_run_failure" => {
-                self.ci_failure(base, token, repo, &payload, dispatcher)
-                    .await
-            }
+            "action_run_failure" => self.ci_failure(forgejo, repo, &payload, dispatcher).await,
             "pull_request" | "push" => {
-                self.stale_pulls(base, token, repo, event, &payload, dispatcher)
+                self.stale_pulls(forgejo, repo, event, &payload, dispatcher)
                     .await
             }
             _ => Ok(0),
@@ -132,8 +116,7 @@ impl AutoTrigger {
 
     async fn ci_failure(
         &self,
-        base: &str,
-        token: &str,
+        forgejo: &ForgejoConfig,
         repo: &str,
         payload: &Value,
         dispatcher: &Dispatcher,
@@ -155,6 +138,7 @@ impl AutoTrigger {
         let number = trigger
             .pointer("/pull_request/number")
             .and_then(Value::as_u64);
+        let (base, token) = default_api(forgejo, dispatcher)?;
         let candidates = if let Some(number) = number {
             vec![number]
         } else {
@@ -167,7 +151,10 @@ impl AutoTrigger {
         let mut accepted = 0;
         for number in candidates {
             let pr = self.get_pr(base, token, repo, number).await?;
-            if !dispatcher.auto_authorized(repo, pr_author(&pr)) {
+            if dispatcher
+                .authorize_pr_author(repo, pr_author(&pr))
+                .is_err()
+            {
                 continue;
             }
             if pr.get("state").and_then(Value::as_str) != Some("open") {
@@ -199,8 +186,7 @@ impl AutoTrigger {
 
     async fn stale_pulls(
         &self,
-        base: &str,
-        token: &str,
+        forgejo: &ForgejoConfig,
         repo: &str,
         event: &str,
         payload: &Value,
@@ -235,6 +221,7 @@ impl AutoTrigger {
             _ => None,
         };
         let Some(branch) = branch else { return Ok(0) };
+        let (base, token) = default_api(forgejo, dispatcher)?;
         let mut failure = None;
         for pr in self.open_prs(base, token, repo).await? {
             if pr["base"]["ref"] == branch
@@ -343,6 +330,22 @@ impl AutoTrigger {
             .get(url)
             .header("Authorization", format!("token {token}"))
     }
+}
+
+// Only CI recovery and listing PRs need the default user's API token.
+// A single-PR refresh uses the reviewer's client.
+fn default_api<'a>(
+    forgejo: &'a ForgejoConfig,
+    dispatcher: &'a Dispatcher,
+) -> Result<(&'a str, &'a str)> {
+    let token = dispatcher
+        .identities()
+        .default_user()
+        .effective_token(forgejo.token.as_deref())
+        .ok_or_else(|| {
+            BotError::Config("automatic Forgejo triggers require a Forgejo API token".into())
+        })?;
+    Ok((forgejo.base_url.trim_end_matches('/'), token))
 }
 
 fn pr_author(pr: &Value) -> &str {

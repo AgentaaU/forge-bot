@@ -588,31 +588,21 @@ pub struct GitlabConfig {
 #[serde(default)]
 #[derive(Default)]
 pub struct PolicyConfig {
-    /// When true, every user and repository is allowed. Intended for local
-    /// debugging only.
+    /// Allow mentions from any user and repository for local debugging.
+    /// Does not grant permission for automatic PR work.
     pub allow_all: bool,
     pub allowed_users: Vec<String>,
     pub allowed_repos: Vec<String>,
-    /// Automatic work is disabled unless both lists explicitly allow it.
-    pub auto_allowed_repos: Vec<String>,
-    /// Trusted PR authors, including authors of fork PRs. Signing alone is insufficient.
-    pub auto_allowed_pr_authors: Vec<String>,
-    /// Users whose comments are always ignored (normally the bot itself).
+    /// Ignored authors cannot trigger mentions or automatic PR work.
     pub ignored_users: Vec<String>,
 }
 
 impl PolicyConfig {
     fn ensure_defaults(&mut self) {
-        if self.allowed_users.is_empty() && self.allowed_repos.is_empty() {
-            // An empty policy would silently deny everything. Be explicit about
-            // the safe default while still allowing operators to opt into
-            // `allow_all`.
-            if !self.allow_all {
-                tracing::warn!(
-                    "policy: no allowed_users/allowed_repos configured; the bot will reject \
-                     every trigger until the policy is filled in or `allow_all = true` is set"
-                );
-            }
+        if !self.allow_all && self.allowed_users.is_empty() && self.allowed_repos.is_empty() {
+            tracing::warn!(
+                "policy: only configured agents can mention peers. Set allowed_users or allowed_repos to allow human requests"
+            );
         }
     }
 }

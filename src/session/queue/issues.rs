@@ -293,8 +293,14 @@ impl Dispatcher {
         pr: u64,
         event: MergeEvent<'_>,
     ) -> Result<()> {
-        let Some(message) = self.inner.issue_message(repo, pr) else {
+        let Some(message) = self.inner.agent_message(repo, pr) else {
             return Ok(());
+        };
+        // With only agent mentions enabled, an approval can prompt a rebase
+        // request but must never schedule a merge.
+        let event = match event {
+            MergeEvent::Approval if !self.policy().workflow_enabled() => MergeEvent::Refresh(None),
+            other => other,
         };
         let Some(reviewer) = self
             .identities()
@@ -328,7 +334,7 @@ impl Dispatcher {
             }
             PullDecision::Stale(stale) => stale,
         };
-        if !self.auto_authorized(repo, &stale.author)
+        if self.authorize_pr_author(repo, &stale.author).is_err()
             || reviewer.login.eq_ignore_ascii_case(&stale.author)
         {
             return Ok(());
@@ -728,6 +734,13 @@ impl Inner {
     }
 
     fn issue_message(&self, repo: &str, number: u64) -> Option<ForgeMessage> {
+        if !self.policy.workflow_enabled() {
+            return None;
+        }
+        self.agent_message(repo, number)
+    }
+
+    fn agent_message(&self, repo: &str, number: u64) -> Option<ForgeMessage> {
         let mut parts = repo.split('/');
         for part in [parts.next()?, parts.next()?] {
             if matches!(part, "" | "." | "..")

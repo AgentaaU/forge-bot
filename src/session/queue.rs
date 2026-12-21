@@ -408,8 +408,12 @@ impl Dispatcher {
             .await
     }
 
-    pub(crate) fn auto_authorized(&self, repo: &str, pr_author: &str) -> bool {
-        self.inner.policy.authorize_auto(repo, pr_author).is_ok()
+    pub(crate) fn authorize_pr_author(&self, repo: &str, pr_author: &str) -> Result<()> {
+        let agent = self
+            .identities()
+            .by_login(pr_author)
+            .is_some_and(|user| user.is_agent());
+        self.policy().authorize_pr(repo, pr_author, agent)
     }
 
     /// Recheck automatic policy at the queue boundary using the API's PR author.
@@ -421,9 +425,12 @@ impl Dispatcher {
         pr_author: &str,
         key: String,
     ) -> Result<bool> {
-        self.inner
-            .policy
-            .authorize_auto(&message.repository, pr_author)?;
+        if !self.policy().has_allowlist() {
+            return Err(BotError::Unauthorized(
+                "automatic CI recovery requires a configured policy".into(),
+            ));
+        }
+        self.authorize_pr_author(&message.repository, pr_author)?;
         Ok(self
             .enqueue(message, mention, agent_name, None, Some(key))
             .await?
@@ -4494,8 +4501,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
         config.policy.allow_all = true;
-        config.policy.auto_allowed_repos = vec!["o/r".into()];
-        config.policy.auto_allowed_pr_authors = vec!["trusted".into()];
+        config.policy.allowed_repos = vec!["o/r".into()];
+        config.policy.allowed_users = vec!["trusted".into()];
         config.users.get_mut("default").unwrap().agent = Some("codex".into());
         config.agent_sequence = vec!["custom".into()];
         config.agents.overrides.insert(
@@ -4567,8 +4574,8 @@ mod tests {
         config.reply.ack = true;
         config.policy.allow_all = true;
         config.agent_sequence = vec!["steering".into()];
-        config.policy.auto_allowed_repos = vec!["o/r".into()];
-        config.policy.auto_allowed_pr_authors = vec!["trusted".into()];
+        config.policy.allowed_repos = vec!["o/r".into()];
+        config.policy.allowed_users = vec!["trusted".into()];
         let config = Arc::new(config);
 
         let steering = Arc::new(SteeringAgent::new());
@@ -8548,8 +8555,8 @@ echo finished
         let dir = tempfile::tempdir().unwrap();
         let (mut config, log, release) = gated_config(dir.path(), 4);
         config.reply.ack = true;
-        config.policy.auto_allowed_repos = vec!["o/r".into()];
-        config.policy.auto_allowed_pr_authors = vec!["trusted".into()];
+        config.policy.allowed_repos = vec!["o/r".into()];
+        config.policy.allowed_users = vec!["trusted".into()];
         let mut lead = config.users["default"].clone();
         lead.role = UserRole::Orchestrator;
         lead.agent = Some("gate".into());
@@ -8836,8 +8843,8 @@ echo finished
         let log = dir.path().join("codex.jsonl");
         let mut config = explicit_config(dir.path());
         config.policy.allow_all = true;
-        config.policy.auto_allowed_repos = vec!["o/r".into()];
-        config.policy.auto_allowed_pr_authors = vec!["trusted".into()];
+        config.policy.allowed_repos = vec!["o/r".into()];
+        config.policy.allowed_users = vec!["trusted".into()];
         config.capacity.fallback = false;
         config.agents.overrides.insert(
             "codex".into(),
@@ -10045,6 +10052,22 @@ echo finished
         wait_for_drain(&sessions).await;
     }
 
+    #[tokio::test]
+    async fn default_peer_permission_does_not_authorize_ci_at_queue_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let dispatcher = dispatcher_for(test_config(dir.path()), dir.path());
+        let mut pr = untracked_pr();
+        pr.author = AUTO_TRIGGER_AUTHOR.into();
+        pr.event = "action_run_failure".into();
+        pr.comment_id = None;
+        let mention = crate::mention::extract_mention("@agent repair CI", "@agent").unwrap();
+        let result = dispatcher
+            .submit_auto(pr, mention, "codex", "agent", "ci:o/r:88:1".into())
+            .await;
+        assert!(matches!(result, Err(BotError::Unauthorized(_))));
+        assert!(!dispatcher.auto().is_seen("ci:o/r:88:1"));
+    }
+
     /// A signed forge event states what triggered the run instead of implying
     /// a user mentioned the bot.
     #[tokio::test]
@@ -10052,8 +10075,8 @@ echo finished
         let dir = tempfile::tempdir().unwrap();
         let (mut config, log, release) = gated_config(dir.path(), 1);
         config.reply.ack = true;
-        config.policy.auto_allowed_repos = vec!["o/r".into()];
-        config.policy.auto_allowed_pr_authors = vec!["trusted".into()];
+        config.policy.allowed_repos = vec!["o/r".into()];
+        config.policy.allowed_users = vec!["trusted".into()];
         let config = Arc::new(config);
         let registry = isolated_registry(&config, &["gate"]);
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
@@ -10135,8 +10158,8 @@ echo finished
         let dir = tempfile::tempdir().unwrap();
         let (mut config, log, release) = gated_config(dir.path(), 1);
         config.reply.ack = true;
-        config.policy.auto_allowed_repos = vec!["o/r".into()];
-        config.policy.auto_allowed_pr_authors = vec!["trusted".into()];
+        config.policy.allowed_repos = vec!["o/r".into()];
+        config.policy.allowed_users = vec!["trusted".into()];
         let config = Arc::new(config);
         let registry = isolated_registry(&config, &["gate"]);
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());

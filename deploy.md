@@ -48,9 +48,10 @@ The important fields:
   `agent_sequence = ["pi-rpc", "codex", "agy", "claude"]` to change the order.
   See the [migration notes](README.md#upgrading-from-one-shot-adapters) for old configurations.)
 * `[forgejo]` `base_url`, `bot_username`;
-* `[policy]` `allowed_users` / `allowed_repos`; an empty `allowed_repos` lets
-  the configured users trigger the bot on any repository, while leaving both
-  lists empty denies everyone;
+* `[policy]` `allowed_users` and `allowed_repos`. Configured agents can
+  mention peers by default. List repositories to restrict where they can
+  do so. With both lists empty and `allow_all = false`, human requests,
+  CI recovery and merge scheduling stay disabled.
 * `[pi_rpc]` TTL, timeout, model/provider, and
   `no_session = false` to persist conversations. The pool has no size limit of
   its own; `[session] workers` is the single total agent count. An idle process
@@ -115,10 +116,30 @@ issues. Enable fast-forward-only merges in the repository settings.
 When upgrading, check for existing native auto-merge schedules and cancel
 any that could follow a push. Redeliver the approval for each affected PR
 to start [SHA-pinned retries](doc/forgejo-webhook.md#events).
+
 For [stale PR mentions](doc/forgejo-webhook.md#automatic-ci-work-and-stale-pr-mentions),
-keep `push` and `issue_comment` enabled and allow the repository and PR
-creators in `auto_allowed_repos` and `auto_allowed_pr_authors`. The reviewer
-needs permission to post PR comments.
+keep `push` and `issue_comment` enabled and give the reviewer permission to
+post PR comments. The default agent needs API access to read PRs for branch
+updates and CI recovery.
+
+### Upgrading automatic PR work
+
+Before restarting, remove `auto_allowed_repos` and `auto_allowed_pr_authors`
+from `[policy]`. Forge-bot ignores these keys, including old restrictions.
+Review `allowed_repos`, `allowed_users`, `ignored_users` and the configured
+agent logins. Adding a person to `allowed_users` also permits their mentions.
+An empty `allowed_repos` covers every repository that sends events. Even
+with both ordinary lists empty, a reviewer can now mention a configured
+agent on an approved stale PR. CI recovery requires at least one nonempty
+ordinary list.
+
+**Existing signed hooks can start automatic work on the next delivery**,
+even if both old lists were empty. The registration helper subscribes to
+`action_run_failure` and `push` by default. Remove `action_run_failure` from
+the hook to disable CI recovery. With a reviewer configured, approvals and
+PR updates can also trigger stale checks independently of pushes. See the
+[webhook guide](doc/forgejo-webhook.md#automatic-ci-work-and-stale-pr-mentions)
+for the full eligibility rules.
 
 ## 4. Start
 

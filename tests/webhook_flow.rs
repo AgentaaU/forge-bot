@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use forge_bot::agent::AgentRegistry;
-use forge_bot::config::{AgentConfig, Config, UserConfig, UserRole};
+use forge_bot::config::{AgentConfig, Config, PolicyConfig, UserConfig, UserRole};
 use forge_bot::forge::hmac_sha256_hex;
 use forge_bot::forge_api::NoopForgeApi;
 use forge_bot::session::{Dispatcher, SessionStore};
@@ -117,8 +117,6 @@ fn harness_with_sampler(
         bot_username: Some("shylock-bot".into()),
         ..Default::default()
     });
-    config.policy.auto_allowed_repos = vec!["shylock/forge-bot".into()];
-    config.policy.auto_allowed_pr_authors = vec!["shylock".into()];
     // Every run belongs to a configured user.
     config.users.insert(
         "default".into(),
@@ -192,12 +190,15 @@ fn pr_payload(mergeable: bool) -> Value {
     })
 }
 
-async fn mock_pr_api() -> (String, tokio::task::JoinHandle<()>) {
-    let list = pr_payload(true);
+async fn mock_pr_api(pr: Value) -> (String, tokio::task::JoinHandle<()>) {
+    let list = pr.clone();
     let app = Router::new()
         .route(
             "/api/v1/repos/shylock/forge-bot/pulls/7",
-            get(move || async move { Json(pr_payload(true)) }),
+            get(move || {
+                let pr = pr.clone();
+                async move { Json(pr) }
+            }),
         )
         .route(
             "/api/v1/repos/shylock/forge-bot/pulls",
@@ -213,6 +214,15 @@ async fn mock_pr_api() -> (String, tokio::task::JoinHandle<()>) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, task)
+}
+
+async fn assert_unsigned_rejected(app: &Router, event: &str, payload: &str) {
+    let mut request = signed_request(event, payload);
+    request.headers_mut().remove("x-forgejo-signature");
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 async fn accepted(app: &Router, event: &str, payload: &str) -> usize {
@@ -242,10 +252,19 @@ async fn wait_for_jobs(sessions: &SessionStore) {
     panic!("jobs did not drain");
 }
 
+fn configure_ci(config: &mut Config, url: &str) {
+    config.policy.allow_all = false;
+    config.policy.allowed_repos = vec!["shylock/forge-bot".into()];
+    config.policy.allowed_users = vec!["shylock".into()];
+    let forgejo = config.forges.forgejo.as_mut().unwrap();
+    forgejo.base_url = url.into();
+    forgejo.token = Some("test".into());
+}
+
 #[tokio::test]
 async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api().await;
+    let (url, server) = mock_pr_api(pr_payload(true)).await;
     let payload = json!({
         "action": "failure", "run": {
             "id": 88, "commit_sha": "merge123", "html_url": "https://forge.test/actions/runs/88",
@@ -255,8 +274,7 @@ async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
     })
     .to_string();
     let disabled = harness_with(dir.path(), |config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url.clone();
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
+        configure_ci(config, &url);
         config.forges.forgejo.as_mut().unwrap().webhook_secret = None;
     });
     let response = disabled
@@ -268,10 +286,7 @@ async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     let dir2 = tempfile::tempdir().unwrap();
-    let configure = |config: &mut Config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url.clone();
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    };
+    let configure = |config: &mut Config| configure_ci(config, &url);
     let unavailable = harness_with(dir2.path(), configure);
     std::fs::remove_dir(dir2.path().join("jobs")).unwrap();
     let failed = unavailable
@@ -281,6 +296,8 @@ async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
         .unwrap();
     assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
     let enabled = harness_with(dir2.path(), configure);
+    assert_unsigned_rejected(&enabled.app, "action_run_failure", &payload).await;
+    assert!(enabled.sessions.pending_jobs().unwrap().is_empty());
     assert_eq!(
         accepted(&enabled.app, "action_run_failure", &payload).await,
         1
@@ -289,15 +306,15 @@ async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
         accepted(&enabled.app, "action_run_failure", &payload).await,
         0
     );
-    let restarted = harness_with(dir2.path(), |config| {
-        config.forges.forgejo.as_mut().unwrap().base_url = url;
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-    });
+    wait_for_jobs(&enabled.sessions).await;
+    assert_eq!(enabled.sessions.list()[0].runs.len(), 1);
+    let restarted = harness_with(dir2.path(), configure);
     assert_eq!(
         accepted(&restarted.app, "action_run_failure", &payload).await,
         0
     );
-    let stale = payload.replace("head123", "oldhead");
+    // A distinct run must be rejected on head mismatch alone.
+    let stale = payload.replace("head123", "oldhead").replace("88", "89");
     assert_eq!(
         accepted(&enabled.app, "action_run_failure", &stale).await,
         0
@@ -306,9 +323,10 @@ async fn auto_ci_failure_requires_secret_and_current_pr_and_dedupes() {
 }
 
 fn ci_event() -> String {
+    let trigger = json!({"pull_request":{"number":7, "user":{"login":"shylock"}}});
     json!({"run": {"id": 88, "commit_sha":"head123", "html_url":"https://forge.test/actions/runs/88",
         "repository":{"full_name":"shylock/forge-bot"},
-        "event_payload": "{\"pull_request\":{\"number\":7}}"}}).to_string()
+        "event_payload": trigger.to_string()}}).to_string()
 }
 
 /// Issue #137: a signed forge event has no mention to choose an adapter, so it
@@ -317,7 +335,7 @@ fn ci_event() -> String {
 #[tokio::test]
 async fn auto_trigger_reuses_the_threads_previous_agent() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api().await;
+    let (url, server) = mock_pr_api(pr_payload(true)).await;
     let harness = harness_with(dir.path(), |config| {
         config.agent_sequence = vec!["custom".into(), "other".into()];
         config.agents.overrides.insert(
@@ -327,8 +345,7 @@ async fn auto_trigger_reuses_the_threads_previous_agent() {
                 ..Default::default()
             },
         );
-        config.forges.forgejo.as_mut().unwrap().base_url = url;
-        config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
+        configure_ci(config, &url);
     });
     let key = "user:default:forgejo:shylock/forge-bot:pr:7";
 
@@ -522,12 +539,10 @@ async fn github_comment_with_forgejo_planner_login_uses_default_guidance() {
 #[tokio::test]
 async fn automatic_ci_with_planner_named_forgejo_event_keeps_event_guidance() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, server) = mock_pr_api().await;
+    let (url, server) = mock_pr_api(pr_payload(true)).await;
     let harness = harness_with(dir.path(), |config| {
         add_planner(config, "forgejo-event");
-        let forgejo = config.forges.forgejo.as_mut().unwrap();
-        forgejo.base_url = url.clone();
-        forgejo.token = Some("test".into());
+        configure_ci(config, &url);
     });
     assert_eq!(
         accepted(&harness.app, "action_run_failure", &ci_event()).await,
@@ -829,7 +844,6 @@ fn workflow_with_load(dir: &std::path::Path, base: &str, review: bool, held: boo
         |config| {
             config.policy.allow_all = false;
             config.policy.allowed_repos = vec!["shylock/forge-bot".into()];
-            config.policy.auto_allowed_repos.clear();
             config.policy.allowed_users = vec!["shylock".into()];
             config.reply.result = true;
             add_planner(config, "plan-bot");
@@ -979,13 +993,26 @@ async fn closing_reference_wakes_dependents_on_forgejo_closure_without_a_backlin
 }
 
 fn stale_harness(dir: &std::path::Path, base: &str) -> Harness {
+    stale_with_policy(
+        dir,
+        base,
+        PolicyConfig {
+            allowed_repos: vec!["shylock/forge-bot".into()],
+            allowed_users: vec!["shylock".into(), "creator".into(), "ignored".into()],
+            ignored_users: vec!["Ignored".into()],
+            ..Default::default()
+        },
+    )
+}
+
+fn stale_with_policy(dir: &std::path::Path, base: &str, policy: PolicyConfig) -> Harness {
     let configure = |config: &mut Config| {
         let passwd = config.executor.passwd_file.clone();
         config.executor = Default::default();
         config.executor.passwd_file = passwd;
         config.forges.forgejo.as_mut().unwrap().base_url = base.into();
         config.users.get_mut("default").unwrap().token = Some("worker-token".into());
-        config.policy.auto_allowed_pr_authors = vec!["shylock-bot".into(), "creator".into()];
+        config.policy = policy;
         add_planner(config, "review-bot");
         let reviewer = config.users.get_mut("review-bot").unwrap();
         reviewer.role = UserRole::Reviewer;
@@ -1012,6 +1039,59 @@ fn stale_push() -> String {
 }
 
 #[tokio::test]
+async fn default_policy_allows_reviewer_mentions_without_enabling_ci_or_merges() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = stale_with_policy(dir.path(), &base, Default::default());
+    let approval = approval_event(3, "review-bot", "");
+    pending_review(&mut db.0.lock().unwrap(), 1);
+    assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["posts"], json!([]));
+        approved_stale_pull(&mut s);
+        s["pr"]["user"]["login"] = json!("stranger");
+    }
+    assert_eq!(accepted(&h.app, "push", &stale_push()).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["comments"]["7"], json!([]));
+        s["pr"]["user"]["login"] = json!("shylock-bot");
+    }
+    assert_eq!(accepted(&h.app, "push", &stale_push()).await, 0);
+    assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
+    let body = {
+        let s = db.0.lock().unwrap();
+        let comments = s["comments"]["7"].as_array().unwrap();
+        assert_eq!(comments.len(), 1);
+        comments[0]["body"].as_str().unwrap().to_owned()
+    };
+    assert!(body.starts_with("@shylock-bot "));
+    let ci = ci_event().replace("head123", &"a".repeat(40));
+    assert_eq!(accepted(&h.app, "action_run_failure", &ci).await, 0);
+    assert!(h.sessions.pending_jobs().unwrap().is_empty());
+
+    for (id, author, expected) in [
+        (80, "stranger", 0),
+        (81, "shylock-bot", 0),
+        (82, "review-bot", 1),
+    ] {
+        let thread = json!({
+            "action":"created", "repository":{"full_name":"shylock/forge-bot"},
+            "issue":{"number":7, "pull_request":{}, "html_url":format!("{base}/shylock/forge-bot/pulls/7")}
+        });
+        let payload = thread_comment(thread, id, author, &body);
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &payload.to_string()).await,
+            expected,
+            "{author}"
+        );
+    }
+    assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn approved_stale_pull_mentions_only_creator_once_per_head_and_base() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1023,6 +1103,7 @@ async fn approved_stale_pull_mentions_only_creator_once_per_head_and_base() {
         s["replacement"] = json!({"number":8, "merged":true});
     }
     let push = stale_push();
+    assert_unsigned_rejected(&h.app, "push", &push).await;
     let other = push.replace("release/next", "other");
     assert_eq!(accepted(&h.app, "push", &other).await, 0);
     assert_eq!(db.0.lock().unwrap()["comments"]["7"], json!([]));
@@ -1160,6 +1241,7 @@ async fn stale_notification_requires_live_approval_and_trusted_creator() {
         "wrong_head",
         "threshold",
         "untrusted",
+        "ignored",
         "draft",
         "changed",
         "creator",
@@ -1175,7 +1257,7 @@ async fn stale_notification_requires_live_approval_and_trusted_creator() {
                 "dismissed" => s["reviews"][0]["dismissed"] = json!(true),
                 "wrong_head" => s["reviews"][0]["commit_id"] = json!("f".repeat(40)),
                 "threshold" => s["rules"]["required_approvals"] = json!(2),
-                "untrusted" => s["pr"]["user"]["login"] = json!("untrusted"),
+                "untrusted" | "ignored" => s["pr"]["user"]["login"] = json!(case),
                 "draft" => s["pr"]["draft"] = json!(true),
                 "changed" => {
                     s["after_reviews"] = s["pr"].clone();
@@ -5313,77 +5395,64 @@ async fn notifications_json_resets_a_stale_generation() {
 
 #[tokio::test]
 async fn automatic_policy_denies_before_api_access() {
-    for mode in ["empty", "excluded", "scope"] {
+    for mode in ["empty", "excluded"] {
         let dir = tempfile::tempdir().unwrap();
         let harness = harness_with(dir.path(), |config| {
             // No token and an unreachable API: denied scope must return before either is used.
             config.forges.forgejo.as_mut().unwrap().base_url = "http://127.0.0.1:1".into();
-            match mode {
-                "empty" => config.policy.auto_allowed_repos.clear(),
-                "excluded" => config.policy.allowed_repos = vec!["other/repo".into()],
-                _ => config.policy.auto_allowed_repos = vec!["other/repo".into()],
+            add_planner(config, "review-bot");
+            config.users.get_mut("review-bot").unwrap().role = UserRole::Reviewer;
+            if mode == "excluded" {
+                config.policy.allowed_repos = vec!["other/repo".into()];
             }
         });
-        for (event, payload) in [
-            (
-                "action_run_failure",
-                json!({"run": {"repository": {"full_name": "shylock/forge-bot"}}}),
-            ),
-            (
-                "push",
-                json!({"repository": {"full_name": "shylock/forge-bot"}, "ref": "refs/heads/main"}),
-            ),
-            (
-                "pull_request",
-                json!({"action": "synchronized", "repository": {"full_name": "shylock/forge-bot"}, "pull_request": {"number": 7}}),
-            ),
-        ] {
-            assert_eq!(accepted(&harness.app, event, &payload.to_string()).await, 0);
+        assert_eq!(
+            accepted(&harness.app, "action_run_failure", &ci_event()).await,
+            0
+        );
+        if mode == "excluded" {
+            assert_eq!(accepted(&harness.app, "push", &stale_push()).await, 0);
         }
         assert!(harness.sessions.pending_jobs().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
-async fn automatic_work_rejects_untrusted_or_missing_pr_author_before_mutation() {
-    for author in [Some("untrusted"), None] {
-        let dir = tempfile::tempdir().unwrap();
+async fn automatic_ci_checks_the_live_pr_author_including_configured_identities() {
+    for (author, expected) in [
+        (Some("untrusted"), 0),
+        (None, 0),
+        (Some("default"), 0),     // A table key, not the default agent's login.
+        (Some("alice"), 0),       // A human notification recipient.
+        (Some("plan-bot"), 0),    // An explicitly ignored agent.
+        (Some("SHYLOCK-BOT"), 1), // The default agent's effective login.
+    ] {
         let mut pr = pr_payload(false);
         pr["user"] = author.map(|a| json!({"login": a})).unwrap_or(Value::Null);
-        let mutations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = mutations.clone();
-        let api = Router::new()
-            .route(
-                "/api/v1/repos/shylock/forge-bot/pulls/7",
-                get(move || {
-                    let pr = pr.clone();
-                    async move { Json(pr) }
-                }),
-            )
-            .route(
-                "/api/v1/repos/shylock/forge-bot/pulls/7/update",
-                post(move || {
-                    let counter = counter.clone();
-                    async move {
-                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        StatusCode::CONFLICT
-                    }
-                }),
+        let (url, server) = mock_pr_api(pr).await;
+        // An empty user list permits ordinary mentions by anyone in this
+        // repository. It must still exclude untrusted PRs from CI recovery.
+        for repo_only in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let harness = harness_with(dir.path(), |config| {
+                configure_ci(config, &url);
+                if repo_only {
+                    config.policy.allowed_users.clear();
+                }
+                with_human(config);
+                add_planner(config, "plan-bot");
+                config.policy.ignored_users = vec!["PLAN-BOT".into()];
+            });
+
+            // The event names shylock regardless of the live PR author.
+            assert_eq!(
+                accepted(&harness.app, "action_run_failure", &ci_event()).await,
+                expected,
+                "{author:?}, repo_only={repo_only}"
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
-        let harness = harness_with(dir.path(), |config| {
-            config.forges.forgejo.as_mut().unwrap().base_url = url;
-            config.forges.forgejo.as_mut().unwrap().token = Some("test".into());
-        });
-        let conflict = json!({"action": "synchronized", "repository": {"full_name": "shylock/forge-bot"}, "pull_request": {"number": 7}});
-        let ci = json!({"run": {"id": 88, "commit_sha": "head123", "repository": {"full_name": "shylock/forge-bot"}, "event_payload": "{\"pull_request\":{\"number\":7}}"}});
-        for (event, payload) in [("pull_request", conflict), ("action_run_failure", ci)] {
-            assert_eq!(accepted(&harness.app, event, &payload.to_string()).await, 0);
+            wait_for_jobs(&harness.sessions).await;
+            assert_eq!(harness.sessions.list().len(), expected, "{author:?}");
         }
-        assert_eq!(mutations.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(harness.sessions.pending_jobs().unwrap().is_empty());
         server.abort();
     }
 }

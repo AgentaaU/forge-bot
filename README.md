@@ -439,10 +439,11 @@ Keep the [closing reference](WORKFLOW.md#implementation-and-review) in
 the PR description on every update. Use ordinary links for coordination
 parents and partial work.
 
-Configured agents can mention peers within the repository policy even when
-`allowed_users` lists only humans. Forge-bot ignores self-mentions, comments
-addressed to multiple agents, and explicitly ignored authors. Use a separate
-comment containing only the intended agent handle for each handoff.
+Configured agents can mention peers by default, even with both policy lists
+empty. Set `allowed_repos` to restrict where they can hand off work.
+Forge-bot ignores self-mentions, comments addressed to multiple agents,
+and explicitly ignored authors. Use a separate comment containing only
+the intended agent handle for each handoff.
 
 A `role = "human"` user is a person, not an agent. It is never routed a run,
 its `host_user` may be omitted, and it is not added to the policy's ignored
@@ -589,11 +590,10 @@ Quick repository hook: **Settings → Webhooks → Add webhook → Forgejo**, ta
 **Issue comments**. For reviewed merges, also subscribe to
 `pull_request_review_approved` and `pull_request` and grant the reviewer
 account permission to merge into the target branches. Include `push` to
-detect target branch advances. For repositories and PR creators enabled in
-the automatic work policy, the reviewer mentions the creator once per
-approved head and target commit pair. The creator handles the rebase,
-validation and fresh review request. Forge-bot never updates the PR branch
-as part of this check.
+detect target branch advances. For eligible PRs, the reviewer mentions
+the creator once per approved head and target commit pair. The creator
+handles the rebase, validation and fresh review request. Forge-bot leaves
+the PR branch untouched.
 
 The endpoint also accepts GitHub (`/webhooks/github`) and GitLab
 (`/webhooks/gitlab`) webhooks, selected by URL path.
@@ -1218,13 +1218,16 @@ The mention is matched case-insensitively and only at a word boundary, so
 - Webhook serving requires a nonempty secret for every configured forge. Missing
   or empty secrets reject deliveries. Use `forge-bot poll` for polling without a
   webhook listener.
-- Automatic CI work and stale PR mentions are disabled by default, even with `allow_all`.
-  Set both `[policy].auto_allowed_repos` and `auto_allowed_pr_authors` to opt in.
-  Repository restrictions in `allowed_repos` still apply; PR authors (including
-  fork PR authors) must be explicitly trusted before automatic mentions or agent runs.
+- Signed Forgejo events can trigger CI recovery and stale PR mentions
+  in repositories covered by `[policy]`. The PR author must be listed in
+  `allowed_users` or be a configured agent. Ignored users are excluded.
+  Only list authors whose code you trust to run with bot credentials,
+  including on fork PRs. Review the
+  [upgrade instructions](deploy.md#upgrading-automatic-pr-work) before restarting.
 - Description edits authorize the event sender, and missing edit actors are rejected.
-- Authorization is separate from authentication. With no allow-list and no
-  `allow_all`, the bot rejects everything.
+- With both allowlists empty and `allow_all = false`, only configured agents
+  can mention peers. A reviewer can request a rebase from an agent creator.
+  Human requests, automatic CI recovery and merge scheduling stay disabled.
 - Unconfigured forge bot logins are ignored automatically; configured accounts
   may invoke peers, with self-mentions blocked.
 - Agents receive a scoped forge token plus `FORGEJO_URL`/`FORGE_TOKEN` in their

@@ -104,7 +104,7 @@ fn print_summary(config: &Config) -> anyhow::Result<()> {
         && !config.policy.allow_all
     {
         eprintln!(
-            "warning: the policy allows nobody; set allowed_users/allowed_repos or allow_all"
+            "warning: only configured agents can mention peers. Set allowed_users or allowed_repos to allow human requests"
         );
     }
     if let Some(forgejo) = &config.forges.forgejo

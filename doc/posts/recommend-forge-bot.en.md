@@ -91,14 +91,17 @@ the final head. On a signed Forgejo approval webhook, forge-bot checks the
 branch's approval requirement and requests fast-forward-only auto-merge
 using the reviewer's account. Forgejo enforces permissions and merge checks.
 
-Forgejo also supports opt-in automatic work from signed webhook events:
-Actions failures and PR conflicts can start an agent without a fresh mention.
-These triggers continue the thread's conversation and reuse the adapter that
-last ran there, or the default for a new thread. Automatic work is disabled by
-default; operators must explicitly allow repositories and PR authors through
-`[policy].auto_allowed_repos` and `auto_allowed_pr_authors`. Agents report initial
-results without mentions. When replying to a follow-up from the first
-configured human, they mention that person.
+A signed webhook for a failed Forgejo Actions run on the current PR head
+can resume the conversation with the last adapter used in that thread or
+the default for a new thread. When an approved PR falls behind its target,
+the reviewer mentions its creator to request a rebase. Both workflows use
+the repository policy. The creator must be listed in `allowed_users` or be
+a configured agent. Ignored authors are excluded. Agents can mention
+peers by default. CI recovery requires at least one ordinary allowlist
+to be populated.
+
+Agents report initial results without mentions. When replying to a
+follow-up from the first configured human, they mention that person.
 
 ## Who should try it?
 
