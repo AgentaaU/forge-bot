@@ -43,6 +43,24 @@ for (const { card, incoming, outgoing } of cards.values()) {
 const depth = Math.ceil(lanes.length / 2);
 if (depth > 1) graph.style.paddingInline = depth * pitch + 'px';
 
+// Reserve a horizontal track for each side route across the entire row.
+// Turn the outermost lanes closest to the cards so the turns nest. Direct
+// edges run straight through the tracks before curving in the grid gap.
+function spaceTurns(group, key) {
+    group.sort((a, b) => Math.abs(b.lane) - Math.abs(a.lane));
+    let distance = 0;
+    for (const edge of group) {
+        if (edge.lane) distance += pitch;
+        edge[key] = distance;
+    }
+    return distance + 'px';
+}
+
+rows.forEach((row, index) => {
+    row.style.marginTop = spaceTurns(edges.filter(e => e.target.row === index), 'entry');
+    row.style.marginBottom = spaceTurns(edges.filter(e => e.source.row === index), 'exit');
+});
+
 function anchor(box, group, edge) {
     return box.left + box.width * (group.indexOf(edge) + 1) / (group.length + 1);
 }
@@ -61,16 +79,22 @@ function drawDependencies() {
         const y = from.bottom - bounds.top;
         const endX = anchor(to, target.incoming, edge) - bounds.left;
         const endY = to.top - bounds.top;
+        const exitY = y + edge.exit;
+        const entryY = endY - edge.entry;
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        let d = `M${x} ${y}`;
+        if (edge.exit) d += ` V${exitY}`;
         if (lane === 0) {
-            const mid = (y + endY) / 2;
-            path.setAttribute('d', `M${x} ${y} C${x} ${mid} ${endX} ${mid} ${endX} ${endY}`);
+            const mid = (exitY + entryY) / 2;
+            d += ` C${x} ${mid} ${endX} ${mid} ${endX} ${entryY}`;
         } else {
             const offset = (Math.abs(lane) - .5) * pitch;
             const side = lane < 0 ? left - offset : right + offset;
-            const turn = 12 + 9 * Math.abs(lane) / depth;
-            path.setAttribute('d', `M${x} ${y} v${turn} H${side} V${endY - turn} H${endX} V${endY}`);
+            d += ` H${side} V${entryY} H${endX}`;
         }
+        // A zero-length final segment can turn the SVG marker sideways.
+        if (edge.entry) d += ` V${endY}`;
+        path.setAttribute('d', d);
         return path;
     });
     arrows.replaceChildren(...paths);

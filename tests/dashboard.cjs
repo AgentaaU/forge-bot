@@ -14,6 +14,16 @@ const node = (number, targets, title) => asset('dependency-node.html')
     .replace('{current}', number === 2 ? ' aria-current="true"' : '');
 const row = (...nodes) => '<div class="dependency-row">' + nodes.join('') + '</div>';
 
+async function renderGraph(page, cards) {
+    await page.goto('about:blank');
+    await page.setContent(asset('dependencies.html')
+        .replace('<link rel="stylesheet" href="/dashboard.css">',
+            '<style>' + asset('dashboard.css') + '</style>')
+        .replaceAll('{repository}', 'o/r').replace('{message}', '').replace('{query}', 'key=test')
+        .replace('{cards}', cards).replace('{script}', () => asset('dependencies.js')));
+    await page.waitForSelector('svg g path', { state: 'attached' });
+}
+
 for (const engine of [chromium, firefox]) {
     test(engine.name() + ' narrow dashboard keeps empty states and settings in view', async () => {
         const browser = await engine.launch();
@@ -133,13 +143,7 @@ for (const engine of [chromium, firefox]) {
                 for (const [a, b] of [[4, 5], [5, 4]]) {
                     const cards = [`#2 #${a}`, `#3 #${b}`, '#4', '#5', '']
                         .map((targets, i) => row(node(i + 1, targets, 'Step ' + (i + 1)))).join('');
-                    await page.goto('about:blank');
-                    await page.setContent(asset('dependencies.html')
-                        .replace('<link rel="stylesheet" href="/dashboard.css">',
-                            '<style>' + asset('dashboard.css') + '</style>')
-                        .replaceAll('{repository}', 'o/r').replace('{message}', '').replace('{query}', 'key=test')
-                        .replace('{cards}', cards).replace('{script}', () => asset('dependencies.js')));
-                    await page.waitForSelector('svg g path', { state: 'attached' });
+                    await renderGraph(page, cards);
                     const edges = await page.locator('svg g path').evaluateAll(paths => {
                         const origin = paths[0].ownerSVGElement.getBoundingClientRect();
                         const boxes = [...document.querySelectorAll('.dependency-node')]
@@ -165,6 +169,54 @@ for (const engine of [chromium, firefox]) {
                         assert.ok(Math.abs(skip.end - incoming.end) >= 12);
                     }
                     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+                }
+            }
+        } finally {
+            await browser.close();
+        }
+    });
+
+    test(engine.name() + ' dense dependency rows keep horizontal lines apart', async () => {
+        const browser = await engine.launch();
+        try {
+            const page = await browser.newPage();
+            // The graph from #545 has six side routes leaving one card, and routes
+            // from opposite sides arriving at different cards in the same row.
+            const cards = row(node(14, '#15 #16 #17 #18 #19 #20 #21', 'Parent')) +
+                row(node(21, '#20', 'Finish')) +
+                row(node(20, '#15 #16 #17 #18 #19', 'Compare')) +
+                row(node(18, '', 'Test'), node(19, '#15 #16 #17', 'Integrate')) +
+                row(node(16, '#15', 'First'), node(17, '#15', 'Second')) +
+                row(node(15, '', 'Prepare'));
+            for (const width of [320, 1280]) {
+                await page.setViewportSize({ width, height: 800 });
+                await renderGraph(page, cards);
+                const runs = await page.locator('svg g path').evaluateAll(paths => {
+                    const runs = [];
+                    for (const path of paths) {
+                        const length = path.getTotalLength();
+                        let last = path.getPointAtLength(0);
+                        for (let d = 4; d < length; d += 4) {
+                            const point = path.getPointAtLength(d);
+                            if (Math.abs(point.y - last.y) < .001) {
+                                const run = runs.at(-1);
+                                if (run?.end === last) run.end = point;
+                                else runs.push({ start: last, end: point });
+                            }
+                            last = point;
+                        }
+                    }
+                    return runs.map(({ start, end }) => ({
+                        left: Math.min(start.x, end.x), right: Math.max(start.x, end.x), y: start.y,
+                    }));
+                });
+                assert.equal(runs.length, 20); // Two turns for each of ten non-adjacent edges.
+                for (const a of runs) {
+                    for (const b of runs) {
+                        if (a !== b && a.left < b.right && b.left < a.right) {
+                            assert.ok(Math.abs(a.y - b.y) >= 10, `lines overlap at ${a.y} and ${b.y}`);
+                        }
+                    }
                 }
             }
         } finally {
