@@ -217,8 +217,19 @@ dd { margin: .25rem 0 0; }
 .state.running { background: var(--selected); color: var(--accent); }
 .state.queued { color: var(--warning); }
 .table-scroll { overflow-x: auto; margin-top: 1rem; }
-/* Flip the native scrollbar to the top and keep the table upright. */
-#status-threads, #status-threads > table { transform: scaleY(-1); }
+/* Without the sticky scrollbar, flip the native one above the headers. */
+#status-scrollbar[hidden] + #status-threads,
+#status-scrollbar[hidden] + #status-threads > table { transform: scaleY(-1); }
+#status-scrollbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 1rem 1px 0; /* Match the space inside the table region's borders. */
+  min-height: 1rem; /* Leave room for overlay scrollbars too. */
+  overflow-x: auto;
+}
+#status-scrollbar > div { height: 1px; }
+#status-scrollbar:not([hidden]) + #status-threads { margin-top: 0; scrollbar-width: none; }
 table {
   width: 100%;
   border-collapse: collapse;
