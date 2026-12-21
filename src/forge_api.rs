@@ -17,6 +17,12 @@ use crate::location::{ForgeKind, ForgeLocation};
 mod workflow;
 pub use workflow::{Issue, Issues};
 
+/// One read-only graph page. Invalid rows still count toward pagination.
+pub struct GraphPage {
+    pub issues: Vec<Result<Issue>>,
+    pub has_more: bool,
+}
+
 /// A legacy delivery may satisfy a closed dependency after a later native
 /// closure, but must never close an issue that has since been reopened.
 #[derive(Clone, Copy, PartialEq)]
@@ -124,6 +130,17 @@ pub trait ForgeApi: Send + Sync {
     /// List repository issues or one direction of an issue dependency.
     async fn issues_for(&self, _message: &ForgeMessage, _relation: Issues) -> Result<Vec<Issue>> {
         Ok(vec![])
+    }
+    /// Fetch just one page for display. Workflow decisions must use the
+    /// complete, strictly validated list from `issues_for`.
+    async fn graph_page(
+        &self,
+        _message: &ForgeMessage,
+        _relation: Issues,
+        _page: u64,
+        _seen: usize,
+    ) -> Result<GraphPage> {
+        Err(BotError::ForgeApi("graph lookup unavailable".into()))
     }
     /// Top-level comment authors and bodies in publication order.
     async fn conversation(&self, _message: &ForgeMessage) -> Result<Vec<(String, String)>> {
@@ -646,6 +663,15 @@ impl ForgeApi for HttpForgeApi {
     }
     async fn issues_for(&self, message: &ForgeMessage, relation: Issues) -> Result<Vec<Issue>> {
         self.read_issues(message, relation).await
+    }
+    async fn graph_page(
+        &self,
+        message: &ForgeMessage,
+        relation: Issues,
+        page: u64,
+        seen: usize,
+    ) -> Result<GraphPage> {
+        self.read_graph_page(message, relation, page, seen).await
     }
     async fn conversation(&self, message: &ForgeMessage) -> Result<Vec<(String, String)>> {
         self.issue_comments(message).await
@@ -1999,6 +2025,41 @@ mod tests {
             title: None,
             reply_target: ReplyTarget::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn mixed_repositories_are_partial_only_for_graph_reads() {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new().route(
+            "/api/v1/repos/a/b/issues/22/dependencies",
+            get(|| async {
+                Json(serde_json::json!([
+                    {"number": 1, "repository": {"full_name": "a/b"}, "state": "open"},
+                    {"number": 2, "repository": {"full_name": "other/repo"}, "state": "closed"},
+                ]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forgejo = ForgejoConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: Some("test".into()),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = HttpForgeApi::new(config_with(Some(forgejo), None, None)).unwrap();
+        let message = issue_message();
+        let page = api
+            .graph_page(&message, Issues::Dependencies, 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.issues[0].as_ref().unwrap().number, 1);
+        assert!(page.issues[1].is_err());
+        assert!(
+            api.issues_for(&message, Issues::Dependencies)
+                .await
+                .is_err()
+        );
+        server.abort();
     }
 
     #[tokio::test]

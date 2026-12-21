@@ -888,6 +888,20 @@ activity. Command lines, raw tool output, and reasoning stay private. Live outpu
 kept in memory (up to 1 MiB per run) and disappears when the run finishes;
 the final result summary remains in the run history.
 
+On the details page, **Dependency graph** opens
+`/status/dependencies?key=...` for the thread’s issue. A linked pull request
+uses its issue’s graph. **A → B** means A depends on B. Each issue links to
+Forgejo and lists its prerequisites in text. The selected issue is highlighted.
+Use **Back to details** to return to the same run history.
+
+Opening the graph reads native dependencies and dependents in the permitted
+repository, including closed issues and issues without a bot session. The graph
+keeps verified relationships if a later page fails or a row belongs to another
+repository. It marks partial results as incomplete. Each request is limited to
+32 issues, 64 pages of relationships and eight seconds. Other forges and
+unlinked pull requests show an explanation. Status and live details refreshes
+never fetch the graph.
+
 The Effort column shows the effective reasoning effort known for the current or
 most recent run, also exposed as `effort` in `/status.json`. Codex app-server
 reports the effort used for its turn, Pi RPC reports its thinking level, and CLI

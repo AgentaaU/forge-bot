@@ -3851,6 +3851,417 @@ async fn statistics_page_renders_when_empty() {
     assert!(html.contains("<dt>Cache hit</dt><dd>—</dd>"), "{html}");
 }
 
+async fn status_get(h: &Harness, uri: &str, expected: StatusCode) -> String {
+    let response = h
+        .app
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{uri}");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    body_text(response).await
+}
+
+async fn graph_harness(
+    dir: &std::path::Path,
+    mock: Router,
+) -> (Harness, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::default();
+    cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        token: Some("test".into()),
+        ..Default::default()
+    });
+    let app = Router::new().nest("/api/v1/repos/shylock/forge-bot", mock);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let h = harness_with_api(
+        dir,
+        |config| {
+            config.session.recover = false;
+            config.forges.forgejo.as_mut().unwrap().web_url =
+                Some("https://public.test/forge/".into());
+        },
+        Arc::new(forge_bot::forge_api::HttpForgeApi::new(cfg).unwrap()),
+    );
+    (h, server)
+}
+
+#[tokio::test]
+async fn dependency_graph_walks_both_directions_from_a_linked_pr_only_on_demand() {
+    use axum::extract::{Path, Query};
+    type Params = Query<std::collections::HashMap<String, usize>>;
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = reads.clone();
+    let issue = |number: u64| {
+        json!({
+            "number": number, "repository": {"full_name": "shylock/forge-bot"},
+            "title": format!("Task <{number}> & \"title\""),
+            "state": if number == 4 { "closed" } else { "open" },
+        })
+    };
+    let mock = Router::new().route(
+        "/issues/{n}",
+        get(move |Path(n): Path<u64>| {
+            calls.lock().unwrap().push((n, "issue".to_owned(), 0));
+            async move { Json(issue(n)) }
+        }),
+    );
+    let calls = reads.clone();
+    let mock = mock.route(
+        "/issues/{n}/{relation}",
+        get(
+            move |Path((n, relation)): Path<(u64, String)>, Query(params): Params| {
+                let page = params["page"];
+                calls.lock().unwrap().push((n, relation.clone(), page));
+                async move {
+                    let numbers = match (n, relation.as_str()) {
+                        (1, "dependencies") | (4, "blocks") => vec![2, 3],
+                        (2 | 3, "dependencies") => vec![4],
+                        (2 | 3, "blocks") => vec![1],
+                        _ => vec![],
+                    };
+                    let rows = numbers
+                        .iter()
+                        .skip(page - 1)
+                        .take(1)
+                        .map(|&n| issue(n))
+                        .collect::<Vec<_>>();
+                    ([("x-total-count", numbers.len().to_string())], Json(rows))
+                }
+            },
+        ),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (h, server) = graph_harness(dir.path(), mock).await;
+    let event =
+        review_event(100, 7, "shylock", "@shylock-bot run").replace("Closes #1", "Closes #2");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    assert_idle(&h).await;
+    reads.lock().unwrap().clear();
+
+    let query = "key=user%3Adefault%3Aforgejo%3Ashylock%2Fforge-bot%3Aissue%3A2";
+    let graph = format!("/status/dependencies?{query}");
+    let details = format!("/status/details?{query}");
+    let list = status_get(&h, "/status", StatusCode::OK).await;
+    assert!(list.contains(&details) && !list.contains("/status/dependencies"));
+    assert!(
+        status_get(&h, &details, StatusCode::OK)
+            .await
+            .contains(&graph)
+    );
+    status_get(&h, &format!("/status/details.json?{query}"), StatusCode::OK).await;
+    status_get(
+        &h,
+        &graph.replace("issue%3A2", "issue%3A1"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert!(reads.lock().unwrap().is_empty());
+
+    let html = status_get(&h, &graph, StatusCode::OK).await;
+    server.abort();
+    assert!(html.contains(&details));
+    assert!(!html.contains("Incomplete") && !html.contains("refresh"));
+    assert_eq!(html.matches("class=\"dependency-node\"").count(), 4);
+    assert!(html.contains("id=\"issue-2\" data-depends=\"#4\" aria-current=\"true\""));
+    assert!(html.contains("A → B means A depends on B"));
+    assert!(html.contains("Depends on #2, #3"));
+    assert_eq!(html.matches("Depends on #4").count(), 2);
+    assert_eq!(html.matches("state closed").count(), 1);
+    assert_eq!(html.matches("state open").count(), 3);
+    assert!(html.contains("Task &lt;4&gt; &amp; &quot;title&quot;"));
+    for n in 1..=4 {
+        assert_eq!(
+            html.matches(&format!(
+                "https://public.test/forge/shylock/forge-bot/issues/{n}\""
+            ))
+            .count(),
+            1
+        );
+    }
+    let reads = reads.lock().unwrap();
+    assert_eq!(reads.len(), 11);
+    assert_eq!(reads[0], (2, "issue".into(), 0));
+    for n in 1..=4 {
+        for relation in ["dependencies", "blocks"] {
+            assert!(reads.contains(&(n, relation.into(), 1)));
+        }
+    }
+    assert!(reads.contains(&(1, "dependencies".into(), 2)));
+    assert!(reads.contains(&(4, "blocks".into(), 2)));
+}
+
+#[tokio::test]
+async fn dependency_graph_bounds_page_requests_and_keeps_earlier_pages() {
+    use axum::extract::{Path, Query};
+    type Params = Query<std::collections::HashMap<String, usize>>;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let issue = |number| {
+        json!({
+            "number": number, "repository": {"full_name": "shylock/forge-bot"}, "state": "open",
+        })
+    };
+    let reads = calls.clone();
+    let mock = Router::new()
+        .route(
+            "/issues/{n}",
+            get(move |Path(n): Path<u64>| async move { Json(issue(n)) }),
+        )
+        .route(
+            "/issues/{n}/{relation}",
+            get(
+                move |Path((n, relation)): Path<(u64, String)>, Query(params): Params| {
+                    let page = params["page"];
+                    reads.lock().unwrap().push((n, relation.clone(), page));
+                    async move {
+                        let (total, rows) = match (n, relation.as_str()) {
+                            // Page one alone exceeds the node cap.
+                            (1, "dependencies") => {
+                                let start = 2 + (page as u64 - 1) * 50;
+                                (500, (start..start + 50).map(issue).collect())
+                            }
+                            // A short first page, then a failed read.
+                            (100, "dependencies") if page == 1 => (3, vec![issue(101), issue(102)]),
+                            (100, "dependencies") => return Err(StatusCode::SERVICE_UNAVAILABLE),
+                            // No verified nodes. Both directions share the page budget.
+                            (200, "dependencies") => (32, vec![json!({"number":page})]),
+                            (200, "blocks") => (500, vec![json!({"number":page})]),
+                            _ => (0, vec![]),
+                        };
+                        Ok(([("x-total-count", total.to_string())], Json(rows)))
+                    }
+                },
+            ),
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let (h, server) = graph_harness(dir.path(), mock).await;
+    for n in [1, 100, 200] {
+        let event = review_event(n, n, "shylock", "@shylock-bot run");
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+        calls.lock().unwrap().clear();
+        let uri = format!(
+            "/status/dependencies?key=user%3Adefault%3Aforgejo%3Ashylock%2Fforge-bot%3Aissue%3A{n}"
+        );
+        let html = status_get(&h, &uri, StatusCode::OK).await;
+        let calls = calls.lock().unwrap();
+        assert!(html.contains("Incomplete graph"));
+        match n {
+            1 => {
+                assert_eq!(calls.as_slice(), &[(1, "dependencies".into(), 1)]);
+                assert_eq!(html.matches("class=\"dependency-node\"").count(), 32);
+                assert!(html.contains("Depends on #2, #3") && html.contains(", #32</small>"));
+            }
+            100 => {
+                assert_eq!(calls.len(), 7);
+                assert_eq!(calls[1], (100, "dependencies".into(), 2));
+                assert_eq!(html.matches("class=\"dependency-node\"").count(), 3);
+                assert!(html.contains("Depends on #101, #102"));
+            }
+            _ => {
+                assert_eq!(calls.len(), 64);
+                assert_eq!(calls[63], (200, "blocks".into(), 32));
+                assert_eq!(html.matches("class=\"dependency-node\"").count(), 1);
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn dependency_graph_flags_repeated_and_overlapping_pages() {
+    use axum::extract::{Path, Query};
+    type Params = Query<std::collections::HashMap<String, usize>>;
+    let issue = |number: u64| {
+        json!({
+            "number": number, "repository": {"full_name": "shylock/forge-bot"}, "state": "open",
+        })
+    };
+    let mock = Router::new()
+        .route(
+            "/issues/{n}",
+            get(move |Path(n): Path<u64>| async move { Json(issue(n)) }),
+        )
+        .route(
+            "/issues/{n}/{relation}",
+            get(
+                move |Path((n, relation)): Path<(u64, String)>, Query(params): Params| async move {
+                    // The raw row count reaches the advertised total on page two.
+                    let (total, numbers) = match (n, relation.as_str(), params["page"]) {
+                        (10, "dependencies", 1 | 2) => (2, vec![2]),
+                        (11, "dependencies", 1) | (12, "blocks", 1) => (4, vec![2, 3]),
+                        (11, "dependencies", 2) | (12, "blocks", 2) => (4, vec![3, 4]),
+                        _ => (0, vec![]),
+                    };
+                    let rows = numbers.into_iter().map(issue).collect::<Vec<_>>();
+                    ([("x-total-count", total.to_string())], Json(rows))
+                },
+            ),
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let (h, server) = graph_harness(dir.path(), mock).await;
+    for n in [10, 11, 12] {
+        let event = review_event(n, n, "shylock", "@shylock-bot run");
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+        let uri = format!(
+            "/status/dependencies?key=user%3Adefault%3Aforgejo%3Ashylock%2Fforge-bot%3Aissue%3A{n}"
+        );
+        let html = status_get(&h, &uri, StatusCode::OK).await;
+        assert!(
+            html.contains("Incomplete graph"),
+            "missing warning for #{n}"
+        );
+        match n {
+            10 => assert!(html.contains("id=\"issue-10\" data-depends=\"#2\"")),
+            11 => assert!(html.contains("id=\"issue-11\" data-depends=\"#2 #3 #4\"")),
+            _ => {
+                for dependent in 2..=4 {
+                    assert!(
+                        html.contains(&format!("id=\"issue-{dependent}\" data-depends=\"#12\""))
+                    );
+                }
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn dependency_graph_distinguishes_isolated_unavailable_and_partial_results() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let now = chrono::Utc::now();
+    for (forge, kind) in [("forgejo", "issue"), ("forgejo", "pr"), ("github", "issue")] {
+        std::fs::write(sessions.join(format!("{forge}-{kind}.json")), json!({
+            "key": format!("{forge}:shylock/forge-bot:{kind}:1"),
+            "repository": "shylock/forge-bot", "location": "https://forge.test/shylock/forge-bot/issues/1",
+            "agent": "custom", "created_at": now, "updated_at": now, "runs": [],
+        }).to_string()).unwrap();
+    }
+    let mut cfg = Config::default();
+    cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+        base_url: base,
+        token: Some("test".into()),
+        ..Default::default()
+    });
+    let h = harness_with_api(
+        dir.path(),
+        |config| config.session.recover = false,
+        Arc::new(forge_bot::forge_api::HttpForgeApi::new(cfg).unwrap()),
+    );
+    let uri = "/status/dependencies?key=forgejo%3Ashylock%2Fforge-bot%3Aissue%3A1";
+    let graph = || status_get(&h, uri, StatusCode::OK);
+    assert!(
+        status_get(&h, &uri.replace("issue", "pr"), StatusCode::OK)
+            .await
+            .contains("no linked issue")
+    );
+    assert!(
+        status_get(&h, &uri.replace("forgejo", "github"), StatusCode::OK)
+            .await
+            .contains("does not support")
+    );
+    db.0.lock().unwrap()["deps"] = json!({"1":[]});
+    let html = graph().await;
+    assert!(html.contains("no dependencies or dependents"));
+    assert!(html.contains("/status/details?key=forgejo%3Ashylock%2Fforge-bot%3Aissue%3A1"));
+
+    db.0.lock().unwrap()["deps"] = json!({"1":[2],"2":[1]});
+    let html = graph().await;
+    assert_eq!(html.matches("class=\"dependency-node\"").count(), 2);
+    assert!(html.contains("Depends on #1") && html.contains("Depends on #2"));
+    assert!(!html.contains("Incomplete"));
+
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["2"]["repository"]["full_name"] = json!("other/repo");
+        s["issues"]["4"] = s["issues"]["3"].clone();
+        s["issues"]["4"]["number"] = json!(4);
+        s["deps"] = json!({"1":[2,3],"3":[4],"4":[]});
+    }
+    let html = graph().await;
+    assert!(html.contains("Incomplete graph"));
+    assert!(!html.contains("id=\"issue-2\""));
+    assert!(html.contains("id=\"issue-1\" data-depends=\"#3\""));
+    assert!(html.contains("id=\"issue-3\" data-depends=\"#4\""));
+    assert!(html.contains("id=\"issue-4\""));
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"] = json!({"1":(2..=40).collect::<Vec<_>>()});
+        for n in 2..=40 {
+            let mut issue = s["issues"]["1"].clone();
+            issue["number"] = json!(n);
+            s["issues"][n.to_string()] = issue;
+            s["deps"][n.to_string()] = json!([]);
+        }
+    }
+    let html = graph().await;
+    assert_eq!(html.matches("class=\"dependency-node\"").count(), 32);
+    assert!(html.contains("Incomplete graph"));
+    db.0.lock().unwrap()["issues"]["1"] = Value::Null;
+    assert!(graph().await.contains("Could not load the issue"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn dependency_graph_keeps_verified_issues_at_the_deadline() {
+    use forge_bot::error::Result;
+    use forge_bot::forge::ForgeMessage;
+    use forge_bot::forge_api::{ForgeApi, Issue, Issues};
+
+    struct SlowReader;
+
+    #[async_trait::async_trait]
+    impl ForgeApi for SlowReader {
+        async fn post_comment(&self, _: &url::Url, _: &str) -> Result<()> {
+            panic!("unexpected write");
+        }
+
+        async fn issue(&self, _: &ForgeMessage) -> Result<Option<Issue>> {
+            Ok(Some(Issue {
+                number: 1,
+                closed: false,
+                closed_at: None,
+                assignees: vec![],
+                author: String::new(),
+                body: String::new(),
+                title: Some("Verified issue".into()),
+            }))
+        }
+
+        async fn graph_page(
+            &self,
+            _: &ForgeMessage,
+            _: Issues,
+            _: u64,
+            _: usize,
+        ) -> Result<forge_bot::forge_api::GraphPage> {
+            std::future::pending().await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with_api(
+        dir.path(),
+        |config| config.session.recover = false,
+        Arc::new(SlowReader),
+    );
+    assert_eq!(accepted(&h.app, "issue_comment", PAYLOAD).await, 1);
+    assert_idle(&h).await;
+    tokio::time::pause();
+    let uri = "/status/dependencies?key=user%3Adefault%3Aforgejo%3Ashylock%2Fforge-bot%3Aissue%3A1";
+    let html = tokio::time::timeout(Duration::from_secs(9), status_get(&h, uri, StatusCode::OK))
+        .await
+        .unwrap();
+    assert!(html.contains("Incomplete graph") && html.contains("Verified issue"));
+    assert!(!html.contains("no dependencies or dependents"));
+}
+
 #[tokio::test]
 async fn details_show_output_while_the_agent_is_running() {
     let dir = tempfile::tempdir().unwrap();

@@ -9,6 +9,8 @@
 //! *queued* when it has no run in flight but still has a pending job. Anything
 //! else is *idle*.
 
+pub(crate) mod dependencies;
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -220,16 +222,18 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
     }
 }
 
+pub(crate) fn conversation_key(key: &str) -> &str {
+    key.strip_prefix("user:")
+        .and_then(|rest| rest.split_once(':').map(|(_, rest)| rest))
+        .unwrap_or(key)
+}
+
 /// Recover the issue/PR number and kind from a session key, which is the only
 /// place the persisted session keeps them. A per-user key is prefixed with
 /// `user:<id>:`, which is stripped first. Falls back to a plain issue when the
 /// key is not in the expected `forge:repository:kind:number` shape.
 fn key_parts(key: &str) -> (Option<u64>, String) {
-    let key = key
-        .strip_prefix("user:")
-        .and_then(|rest| rest.split_once(':').map(|(_, rest)| rest))
-        .unwrap_or(key);
-    let parts: Vec<&str> = key.splitn(4, ':').collect();
+    let parts: Vec<&str> = conversation_key(key).splitn(4, ':').collect();
     match parts.as_slice() {
         [_, _, kind, number] => (number.parse().ok(), thread_type(*kind == "pr").to_owned()),
         _ => (None, "issue".to_owned()),
@@ -431,13 +435,14 @@ fn cache_text(cache: Option<TokenUsage>) -> String {
     }
 }
 
+fn thread_query(thread: &ThreadStatus) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("key", &thread.key)
+        .finish()
+}
+
 fn render_row(thread: &ThreadStatus, now: DateTime<Utc>) -> String {
-    let details_url = format!(
-        "/status/details?{}",
-        url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("key", &thread.key)
-            .finish()
-    );
+    let details_url = format!("/status/details?{}", thread_query(thread));
     let number = thread.number.map(|n| format!(" #{n}")).unwrap_or_default();
     let repository = escape_html(&thread.repository);
     let thread_cell = format!(
@@ -622,6 +627,7 @@ pub fn render_details(
     format!(
         include_str!("../../web/details.html"),
         refresh = refresh,
+        query = thread_query(thread),
         runs = runs.into_iter().rev().collect::<String>(),
         follow_up_count = follow_up_count,
         title = escape_html(&title),
@@ -788,6 +794,10 @@ mod tests {
         assert_eq!(thread.number, Some(3));
         assert_eq!(thread.thread_type, "issue");
         assert_eq!(thread.location, "http://forge.local/other/repo/issues/3");
+        assert!(
+            render_details(thread, None, None)
+                .contains("/status/dependencies?key=forgejo%3Aother%2Frepo%3Aissue%3A3")
+        );
         assert_eq!(thread.state, ThreadState::Queued);
     }
 
@@ -1067,6 +1077,20 @@ mod tests {
         assert!(html.contains("http://forge.local/owner/repo/issues/1"));
         assert!(html.contains("<th>Details</th>"));
         assert!(html.contains("/status/details?key=forgejo%3Aowner%2Frepo%3Aissue%3A1"));
+    }
+
+    #[test]
+    fn dependency_links_preserve_the_exact_user_key_on_live_details() {
+        let stored = session("user:a+b&c:forgejo:owner/repo:issue:1", vec![running()]);
+        let threads = snapshot(vec![stored.clone()], vec![]);
+        let query = "key=user%3Aa%2Bb%26c%3Aforgejo%3Aowner%2Frepo%3Aissue%3A1";
+        let thread = &threads[0];
+        let details = render_details(thread, Some(&stored), None);
+        assert!(details.contains(&format!("/status/dependencies?{query}")));
+        assert!(details.contains("http-equiv=\"refresh\""));
+        let html = dependencies::render(thread, Err(dependencies::Unavailable::Lookup));
+        assert!(html.contains(&format!("/status/details?{query}")));
+        assert!(!html.contains("http-equiv=\"refresh\""));
     }
 
     #[test]

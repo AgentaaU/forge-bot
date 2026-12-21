@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dependency graph — {repository}</title>
+<link rel="stylesheet" href="/dashboard.css">
+</head><body>
+<main>
+<nav class="sections" aria-label="Main navigation">
+  <a href="/"><span aria-hidden="true">f.</span>forge-bot</a>
+  <a href="/status" aria-current="page">Status</a>
+  <a href="/statistics">Statistics</a>
+  <a href="/role">Role</a>
+  <a href="/admin">Admin</a>
+  <a href="/notifications">Notifications</a>
+</nav>
+<header class="title">
+  <h1>Dependency graph</h1>
+  <a class="button" href="/status/details?{query}">Back to details</a>
+</header>
+<p class="sub"><strong>{repository}</strong> · A → B means A depends on B</p>
+<p class="graph-message">{message}</p>
+<div class="dependency-scroll" role="region" aria-label="Issue dependencies" tabindex="0">
+  <div id="dependencies">
+    <svg aria-hidden="true">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L10 5 L0 10 Z"/>
+        </marker>
+      </defs>
+      <g marker-end="url(#arrow)"></g>
+    </svg>
+    {cards}
+  </div>
+</div>
+</main>
+<script>{script}</script>
+</body></html>

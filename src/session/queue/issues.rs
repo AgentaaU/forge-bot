@@ -5,6 +5,12 @@ use crate::agent::DependencyAction;
 use crate::forge::reference;
 use crate::forge_api::{Issue, Issues, MergeCheck, MergeEvent};
 use crate::location::ForgeKind;
+use crate::session::status::dependencies::{Graph, Unavailable};
+
+const MAX_GRAPH_ISSUES: usize = 32;
+// Bound requests independently of node count. A page can contain only
+// duplicates or issues outside the authorized repository.
+const MAX_GRAPH_PAGES: usize = 2 * MAX_GRAPH_ISSUES;
 
 pub(super) const UPDATE: &str = "issue_dependencies";
 
@@ -13,6 +19,112 @@ impl Dispatcher {
         self.inner
             .api_for(Some(&self.identities().default_user().id))
             .as_ref()
+    }
+
+    /// Read only the connected component of the tracked conversation. Linked
+    /// PRs already have an issue key, even when the first job is still queued.
+    pub(crate) async fn dependency_graph(
+        &self,
+        thread: &ThreadStatus,
+    ) -> std::result::Result<Graph, Unavailable> {
+        let key = status::conversation_key(&thread.key);
+        if !key.starts_with("forgejo:") {
+            return Err(Unavailable::Unsupported);
+        }
+        if thread.thread_type == "pull_request" {
+            return Err(Unavailable::Unlinked);
+        }
+        let repo = &thread.repository;
+        let number = thread.number.ok_or(Unavailable::Lookup)?;
+        let root = self
+            .inner
+            .issue_message(repo, number)
+            .filter(|message| SessionStore::key(message, None) == key)
+            .ok_or(Unavailable::Lookup)?;
+
+        let mut graph = Graph::default();
+        let read = self.read_dependency_graph(root, &mut graph);
+        // A single deadline covers the root, both directions and all pages.
+        if tokio::time::timeout(Duration::from_secs(8), read)
+            .await
+            .is_err()
+        {
+            graph.incomplete = true;
+        }
+        if graph.nodes.is_empty() {
+            Err(Unavailable::Lookup)
+        } else {
+            Ok(graph)
+        }
+    }
+
+    async fn read_dependency_graph(&self, root: ForgeMessage, graph: &mut Graph) {
+        let api = self.reader();
+        let Ok(Some(issue)) = api.issue(&root).await else {
+            return;
+        };
+        graph.add_issue(issue, &root.location);
+        let mut pages_left = MAX_GRAPH_PAGES;
+        let mut queue = VecDeque::from([root]);
+        while let Some(message) = queue.pop_front() {
+            let current = message.number.expect("authorized issue");
+            for relation in [Issues::Dependencies, Issues::Dependents] {
+                // Forgejo counts rows, but overlapping pages can reach that
+                // total while omitting issues. Check uniqueness per list.
+                let mut rows_read = 0;
+                let mut numbers = HashSet::new();
+                for page in 1.. {
+                    if pages_left == 0 {
+                        graph.incomplete = true;
+                        return;
+                    }
+                    pages_left -= 1;
+                    let Ok(related) = api.graph_page(&message, relation, page, rows_read).await
+                    else {
+                        graph.incomplete = true;
+                        break;
+                    };
+                    rows_read += related.issues.len();
+                    for row in related.issues {
+                        let Ok(issue) = row else {
+                            graph.incomplete = true;
+                            continue;
+                        };
+                        let other = issue.number;
+                        if !numbers.insert(other) {
+                            graph.incomplete = true;
+                            continue;
+                        }
+                        if !graph.nodes.contains_key(&other) {
+                            if graph.nodes.len() == MAX_GRAPH_ISSUES {
+                                graph.incomplete = true;
+                                return;
+                            }
+                            let Some(next) = self.inner.issue_message(&message.repository, other)
+                            else {
+                                graph.incomplete = true;
+                                continue;
+                            };
+                            graph.add_issue(issue, &next.location);
+                            queue.push_back(next);
+                        }
+                        let edge = if matches!(relation, Issues::Dependencies) {
+                            (current, other)
+                        } else {
+                            (other, current)
+                        };
+                        graph.edges.insert(edge);
+                    }
+                    if !related.has_more {
+                        break;
+                    }
+                    if graph.nodes.len() == MAX_GRAPH_ISSUES {
+                        graph.incomplete = true;
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     pub(super) async fn recover_issues(&self) {

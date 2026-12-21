@@ -25,6 +25,20 @@ pub enum Issues {
     Dependents,
 }
 
+impl Issues {
+    fn path(self, message: &ForgeMessage) -> Result<String> {
+        Ok(match self {
+            Issues::Open => "issues?type=issues&state=open".into(),
+            Issues::ClosureBlockers => {
+                "issues?type=issues&state=closed&q=%22issue+closure+could+not+be+confirmed%22"
+                    .into()
+            }
+            Issues::Dependencies => format!("issues/{}/dependencies", dispatch_number(message)?),
+            Issues::Dependents => format!("issues/{}/blocks", dispatch_number(message)?),
+        })
+    }
+}
+
 impl Issue {
     fn parse(message: &ForgeMessage, value: &Value, expected: Option<u64>) -> Result<Self> {
         let number = value["number"]
@@ -78,43 +92,72 @@ impl HttpForgeApi {
         let mut page = 1;
         let mut items = Vec::new();
         loop {
-            let response = request()?
-                .query(&[("page", page), ("limit", limit)])
-                .send()
-                .await?
-                .error_for_status()?;
-            let next = next_comment_page(&response)?;
-            let total = response
-                .headers()
-                .get("x-total-count")
-                .and_then(|h| h.to_str().ok()?.parse::<usize>().ok());
-            // Forgejo encodes an empty timeline page as either [] or null
-            // with a zero count. Never treat an unconfirmed null as EOF.
-            let values: Vec<Value> = if timeline && total == Some(0) {
-                response.json::<Option<_>>().await?.unwrap_or_default()
-            } else {
-                response.json().await?
-            };
-            let count = values.len();
-            if count > 0 && items.last() == values.last() {
+            let (values, has_more) =
+                Self::fetch_page(request()?, page, limit, items.len(), timeline).await?;
+            if !values.is_empty() && items.last() == values.last() {
                 return Err(BotError::ForgeApi("repeated Forgejo page".into()));
             }
             items.extend(values);
-            // Timeline counts are page-local. Even a short page without a
-            // next link can precede a reopen. Read every page through EOF.
-            let Some(next) = next.or_else(|| {
-                ((timeline && count > 0)
-                    || total.is_some_and(|n| n > items.len())
-                    || (total.is_none() && count as u64 == limit))
-                    .then_some(page + 1)
-            }) else {
+            if !has_more {
                 return Ok(items);
-            };
-            if count == 0 || next != page + 1 {
-                return Err(BotError::ForgeApi("invalid Forgejo pagination".into()));
             }
-            page = next;
+            page += 1;
         }
+    }
+
+    async fn fetch_page(
+        request: reqwest::RequestBuilder,
+        page: u64,
+        limit: u64,
+        seen: usize,
+        timeline: bool,
+    ) -> Result<(Vec<Value>, bool)> {
+        let response = request
+            .query(&[("page", page), ("limit", limit)])
+            .send()
+            .await?
+            .error_for_status()?;
+        let next = next_comment_page(&response)?;
+        let total = response
+            .headers()
+            .get("x-total-count")
+            .and_then(|h| h.to_str().ok()?.parse::<usize>().ok());
+        // Forgejo encodes an empty timeline page as either [] or null
+        // with a zero count. Never treat an unconfirmed null as EOF.
+        let values: Vec<Value> = if timeline && total == Some(0) {
+            response.json::<Option<_>>().await?.unwrap_or_default()
+        } else {
+            response.json().await?
+        };
+        let count = values.len();
+        // Timeline counts are page-local. Even a short page without a
+        // next link can precede a reopen. Read every page through EOF.
+        let has_more = next.is_some()
+            || (timeline && count > 0)
+            || total.is_some_and(|n| n > seen + count)
+            || (total.is_none() && count as u64 == limit);
+        if (has_more && count == 0) || next.is_some_and(|n| n != page + 1) {
+            return Err(BotError::ForgeApi("invalid Forgejo pagination".into()));
+        }
+        Ok((values, has_more))
+    }
+
+    pub(super) async fn read_graph_page(
+        &self,
+        message: &ForgeMessage,
+        relation: Issues,
+        page: u64,
+        seen: usize,
+    ) -> Result<GraphPage> {
+        let request = self.repo_request(message, Method::GET, &relation.path(message)?)?;
+        let (values, has_more) = Self::fetch_page(request, page, 50, seen, false).await?;
+        Ok(GraphPage {
+            issues: values
+                .iter()
+                .map(|v| Issue::parse(message, v, None))
+                .collect(),
+            has_more,
+        })
     }
 
     pub(super) async fn read_issue(&self, message: &ForgeMessage) -> Result<Issue> {
@@ -134,15 +177,7 @@ impl HttpForgeApi {
         message: &ForgeMessage,
         relation: Issues,
     ) -> Result<Vec<Issue>> {
-        let path = match relation {
-            Issues::Open => "issues?type=issues&state=open".into(),
-            Issues::ClosureBlockers => {
-                "issues?type=issues&state=closed&q=%22issue+closure+could+not+be+confirmed%22"
-                    .into()
-            }
-            Issues::Dependencies => format!("issues/{}/dependencies", dispatch_number(message)?),
-            Issues::Dependents => format!("issues/{}/blocks", dispatch_number(message)?),
-        };
+        let path = relation.path(message)?;
         self.pages(message, &path)
             .await?
             .iter()

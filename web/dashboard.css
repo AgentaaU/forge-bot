@@ -367,3 +367,48 @@ summary { cursor: pointer; font-weight: 600; color: var(--accent); }
   .search input { padding-inline: .5rem; }
   #diagnostics-button { display: block; width: 100%; margin-bottom: .5rem; }
 }
+
+/* Issue dependency graph */
+.graph-message { color: var(--warning); }
+.graph-message:empty, .dependency-scroll:not(:has(.dependency-node)), .dependency-node small:empty { display: none; }
+.dependency-scroll { overflow-x: auto; margin-top: 1rem; }
+#dependencies {
+  position: relative;
+  display: grid;
+  gap: 3rem;
+  min-width: min-content;
+  padding: 1.5rem 1rem;
+}
+#dependencies svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  fill: var(--accent);
+}
+#dependencies svg g { fill: none; stroke: var(--accent); stroke-width: 2; }
+.dependency-row { display: flex; justify-content: center; gap: 1rem; }
+.dependency-node {
+  display: flex;
+  flex: 0 1 19rem;
+  min-width: 7.5rem;
+  flex-direction: column;
+  gap: .35rem;
+  border: 1px solid var(--field);
+  border-radius: .8rem;
+  background: var(--panel);
+  color: var(--ink);
+  padding: clamp(.6rem, 1.5vw, 1rem);
+  text-decoration: none;
+}
+.dependency-node[aria-current] {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: var(--selected);
+}
+.dependency-node:hover strong { text-decoration: underline; }
+.dependency-node strong { color: var(--accent); margin-right: .3rem; }
+.dependency-node .open { --dot: #2aac78; }
+.dependency-node .closed { --dot: #93a19b; }
+.dependency-node small { margin-top: auto; }

@@ -101,6 +101,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/status", get(status_page))
         .route("/status/details", get(status_details))
+        .route("/status/dependencies", get(status_dependencies))
         .route("/status/details.json", get(status_details_json))
         .route("/status.json", get(status_json))
         .route("/role", get(role_page))
@@ -1107,6 +1108,18 @@ async fn status_details(
     }
 }
 
+async fn status_dependencies(
+    State(state): State<AppState>,
+    Query(query): Query<DetailsQuery>,
+) -> Response {
+    let thread = match status_thread(&state, &query.key) {
+        Ok(thread) => thread,
+        Err(error) => return fresh(error),
+    };
+    let graph = state.dispatcher.dependency_graph(&thread).await;
+    fresh_html(status::dependencies::render(&thread, graph))
+}
+
 async fn status_details_json(
     State(state): State<AppState>,
     Query(query): Query<DetailsQuery>,
@@ -1127,14 +1140,21 @@ type ThreadDetails = (
     Option<String>,
 );
 
-fn thread_details(state: &AppState, key: &str) -> Result<ThreadDetails, (StatusCode, String)> {
-    let thread = state
+fn status_thread(
+    state: &AppState,
+    key: &str,
+) -> Result<status::ThreadStatus, (StatusCode, String)> {
+    state
         .dispatcher
         .threads()
         .map_err(thread_status_error)?
         .into_iter()
         .find(|thread| thread.key == key)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "thread not found\n".to_owned()))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "thread not found\n".to_owned()))
+}
+
+fn thread_details(state: &AppState, key: &str) -> Result<ThreadDetails, (StatusCode, String)> {
+    let thread = status_thread(state, key)?;
     let session = state.dispatcher.session(key);
     let live_output = session
         .as_ref()

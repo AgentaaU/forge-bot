@@ -11,7 +11,10 @@
 </nav>
 <header class="title">
   <h1>{title}</h1>
-  <a class="button" href="{location}">Open thread</a>
+  <div class="row">
+    <a class="button" href="{location}">Open thread</a>
+    <a class="button" href="/status/dependencies?{query}">Dependency graph</a>
+  </div>
 </header>
 <p class="sub"><span class="state {state}">{state}</span> · Runs <strong>{count}</strong> · Follow-ups <strong>{follow_up_count}</strong></p>
 {runs}

@@ -6,6 +6,14 @@ const { chromium, firefox } = require('playwright');
 
 const asset = name => fs.readFileSync('web/' + name, 'utf8');
 
+const node = (number, targets, title) => asset('dependency-node.html')
+    .replaceAll('{number}', number).replace('{targets}', targets)
+    .replace('{depends}', targets && 'Depends on ' + targets.replace(' ', ', '))
+    .replaceAll('{state}', number === 4 ? 'closed' : 'open')
+    .replace('{title}', title).replace('{location}', 'https://forge.test/o/r/issues/' + number)
+    .replace('{current}', number === 2 ? ' aria-current="true"' : '');
+const row = (...nodes) => '<div class="dependency-row">' + nodes.join('') + '</div>';
+
 for (const engine of [chromium, firefox]) {
     test(engine.name() + ' narrow dashboard keeps empty states and settings in view', async () => {
         const browser = await engine.launch();
@@ -39,6 +47,126 @@ for (const engine of [chromium, firefox]) {
                 .replace('{rows}', '').replace('{thread_rows}', ''));
             assert.equal(await page.locator('#user-settings select').count(), 3);
             assert.ok(await fits('#user-settings select, button[data-user]'));
+        } finally {
+            await browser.close();
+        }
+    });
+
+    test(engine.name() + ' dependency graph keeps the thread, arrow direction and keyboard order', async () => {
+        const browser = await engine.launch();
+        try {
+            const page = await browser.newPage();
+            const query = 'key=user%3Adefault%3Aforgejo%3Ao%2Fr%3Aissue%3A2';
+            const details = '/status/details?' + query;
+            const graph = '/status/dependencies?' + query;
+            const cards = row(node(1, '#2 #3', 'Ship the dashboard')) +
+                row(node(2, '#4', 'Test ' + 'LongTitle'.repeat(10)), node(3, '#4', 'Update docs')) +
+                row(node(4, '', 'Prepare data'));
+            const pages = {
+                '/status': asset('status.html').replace('{rows}', asset('status-row.html')
+                    .replace('{details_url}', details)).replace('{table_scroll_script}', ''),
+                [details]: asset('details.html').replace('{query}', query).replace('{refresh}', '')
+                    .replaceAll('{title}', 'o/r #2').replace('{runs}', ''),
+                [graph]: asset('dependencies.html').replace('{query}', query).replace('{cards}', cards)
+                    .replaceAll('{repository}', 'o/r').replace('{message}', '')
+                    .replace('{script}', () => asset('dependencies.js')),
+            };
+            await page.route('http://dashboard.test/**', route => {
+                const { pathname, search } = new URL(route.request().url());
+                return pathname === '/dashboard.css'
+                    ? route.fulfill({ contentType: 'text/css', body: asset('dashboard.css') })
+                    : route.fulfill({ contentType: 'text/html', body: pages[pathname + search] });
+            });
+            for (const width of [1280, 320]) {
+                await page.setViewportSize({ width, height: 800 });
+                for (const colorScheme of ['light', 'dark']) {
+                    await page.emulateMedia({ colorScheme });
+                    await page.goto('http://dashboard.test/status');
+                    await page.getByText('View', { exact: true }).click();
+                    await page.getByRole('link', { name: 'Dependency graph' }).press('Enter');
+                    await page.waitForURL('http://dashboard.test' + graph);
+                    await page.waitForSelector('svg g path', { state: 'attached' });
+                    assert.deepEqual(await page.locator('.dependency-node .state').allTextContents(),
+                        ['open', 'open', 'open', 'closed']);
+                    const edges = await page.locator('svg g path').evaluateAll(paths => {
+                        const nodes = [...document.querySelectorAll('.dependency-node')];
+                        return paths.map(path => {
+                            const origin = path.ownerSVGElement.getBoundingClientRect();
+                            const endpoint = start => {
+                                const p = path.getPointAtLength(start ? 0 : path.getTotalLength());
+                                return nodes.find(node => {
+                                    const r = node.getBoundingClientRect();
+                                    return r.left < origin.left + p.x && origin.left + p.x < r.right &&
+                                        Math.abs(origin.top + p.y - (start ? r.bottom : r.top)) < 1;
+                                })?.id;
+                            };
+                            return [endpoint(true), endpoint(false)];
+                        });
+                    });
+                    assert.deepEqual(edges, [['issue-1', 'issue-2'], ['issue-1', 'issue-3'],
+                        ['issue-2', 'issue-4'], ['issue-3', 'issue-4']]);
+                    assert.ok(await page.locator('.dependency-node').evaluateAll(nodes =>
+                        document.documentElement.scrollWidth === innerWidth && nodes.every(node =>
+                            node.getBoundingClientRect().right <= innerWidth && node.scrollWidth <= node.clientWidth)));
+                    const back = page.getByRole('link', { name: 'Back to details' });
+                    await back.focus();
+                    await page.keyboard.press('Tab');
+                    for (let n = 1; n <= 4; n++) {
+                        await page.keyboard.press('Tab');
+                        assert.equal(await page.evaluate(() => document.activeElement.id), 'issue-' + n);
+                    }
+                    await back.press('Enter');
+                    await page.waitForURL('http://dashboard.test' + details);
+                }
+            }
+        } finally {
+            await browser.close();
+        }
+    });
+
+    test(engine.name() + ' skip edges have distinct routes and arrowheads', async () => {
+        const browser = await engine.launch();
+        try {
+            const page = await browser.newPage();
+            for (const width of [320, 1280]) {
+                await page.setViewportSize({ width, height: 800 });
+                for (const [a, b] of [[4, 5], [5, 4]]) {
+                    const cards = [`#2 #${a}`, `#3 #${b}`, '#4', '#5', '']
+                        .map((targets, i) => row(node(i + 1, targets, 'Step ' + (i + 1)))).join('');
+                    await page.goto('about:blank');
+                    await page.setContent(asset('dependencies.html')
+                        .replace('<link rel="stylesheet" href="/dashboard.css">',
+                            '<style>' + asset('dashboard.css') + '</style>')
+                        .replaceAll('{repository}', 'o/r').replace('{message}', '').replace('{query}', 'key=test')
+                        .replace('{cards}', cards).replace('{script}', () => asset('dependencies.js')));
+                    await page.waitForSelector('svg g path', { state: 'attached' });
+                    const edges = await page.locator('svg g path').evaluateAll(paths => {
+                        const origin = paths[0].ownerSVGElement.getBoundingClientRect();
+                        const boxes = [...document.querySelectorAll('.dependency-node')]
+                            .map(node => node.getBoundingClientRect());
+                        return paths.map(path => {
+                            const length = path.getTotalLength();
+                            const start = path.getPointAtLength(0);
+                            const end = path.getPointAtLength(length);
+                            const from = boxes.findIndex(r => Math.abs(r.bottom - origin.top - start.y) < 1) + 1;
+                            const to = boxes.findIndex(r => Math.abs(r.top - origin.top - end.y) < 1) + 1;
+                            const middle = path.getPointAtLength(length / 2);
+                            return { from, to, start: start.x, end: end.x, middle: middle.x };
+                        });
+                    });
+                    assert.deepEqual(edges.map(e => [e.from, e.to]),
+                        [[1, 2], [1, a], [2, 3], [2, b], [3, 4], [4, 5]]);
+                    const skips = edges.filter(e => e.to > e.from + 1);
+                    assert.ok(Math.abs(skips[0].middle - skips[1].middle) >= 10);
+                    for (const skip of skips) {
+                        const outgoing = edges.find(e => e !== skip && e.from === skip.from);
+                        const incoming = edges.find(e => e !== skip && e.to === skip.to);
+                        assert.ok(Math.abs(skip.start - outgoing.start) >= 12);
+                        assert.ok(Math.abs(skip.end - incoming.end) >= 12);
+                    }
+                    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+                }
+            }
         } finally {
             await browser.close();
         }
