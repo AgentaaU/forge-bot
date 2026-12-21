@@ -20,8 +20,8 @@ jobs:
       - name: Prepare Rust environment
         id: rust-env
         env:
-          RUST_MIRROR: ${{ vars.RUST_MIRROR || 'https://rsproxy.cn' }}
-          CRATES_MIRROR: ${{ vars.CRATES_MIRROR || 'https://rsproxy.cn/index' }}
+          RUST_MIRROR: ${{ vars.RUST_MIRROR || 'https://mirrors.ustc.edu.cn/rust-static' }}
+          CRATES_MIRROR: ${{ vars.CRATES_MIRROR || 'https://mirrors.ustc.edu.cn/crates.io-index' }}
         run: bash contrib/prepare-rust-env.sh --use-mirrors
       - name: Set up pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
