@@ -268,14 +268,17 @@ API access and ordinary `[policy]` settings are in place. On upgrade, check
 [existing subscriptions and permissions](../deploy.md#upgrading-automatic-pr-work)
 before restarting.
 
-- A nonempty `allowed_repos` restricts both workflows to listed repositories.
-  Configured agents can mention each other by default. With both lists
-  empty, a reviewer can still ask an agent creator to rebase a stale PR.
-  CI recovery requires a nonempty `allowed_users` or `allowed_repos`, even
-  with `allow_all = true`.
-- Forge-bot reads the PR creator from the live PR. The login must appear in
-  `allowed_users` or belong to a configured agent. The default agent uses
-  `[forgejo].bot_username`. A `human` role alone grants no access.
+- Configured agents can mention peers across roles wherever Forgejo
+  permits them to post, including outside `allowed_repos`. A reviewer can
+  ask an agent creator to rebase an approved stale PR there. A denied
+  comment queues no job. After restoring access, redeliver the event.
+- Forge-bot reads the PR creator from the live PR. A human creator must
+  appear in `allowed_users` and the repository must be in scope. A `human`
+  role alone grants no access. The default agent uses `[forgejo].bot_username`.
+- CI recovery always requires a repository in scope, including for PRs
+  by agents. A nonempty `allowed_repos` restricts CI to listed repositories.
+  With only `allowed_users` set, all repositories are in scope. With both
+  lists empty, CI recovery is off even with `allow_all = true`.
 - `ignored_users` always wins. Neither `allow_all` nor a repository entry
   makes an unknown creator trusted. Include only users whose PR code you
   trust to run with bot credentials, including code from forks.

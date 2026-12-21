@@ -117,13 +117,14 @@ bot_username = "forge-bot"
 # passwd_file = "/etc/passwd"
 
 [policy]
-# Configured agents can mention peers by default, including a reviewer
-# asking an agent to rebase an approved PR. Leave allow_all off for this.
+# Forgejo controls where configured agents can mention each other, including
+# reviewer rebase requests. These handoffs need neither list nor allow_all.
 # Setting it to true also allows anyone to request work in any repository.
 allow_all = false
 # These users can request work and their PRs qualify for CI recovery.
 # Only list authors whose PR code you trust to run with bot credentials.
 allowed_users = ["admin"]
+# This list limits human requests, CI recovery, issue reconciliation and merges.
 # An empty repository list places no restriction on repositories.
 # With only repositories listed, anyone there can request work, but
 # only configured agents' PRs qualify for CI recovery and stale mentions.

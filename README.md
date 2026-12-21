@@ -439,8 +439,10 @@ Keep the [closing reference](WORKFLOW.md#implementation-and-review) in
 the PR description on every update. Use ordinary links for coordination
 parents and partial work.
 
-Configured agents can mention peers by default, even with both policy lists
-empty. Set `allowed_repos` to restrict where they can hand off work.
+Configured Forgejo agents can mention each other across roles wherever
+Forgejo lets them post. Neither `allowed_repos` nor `allowed_users` limits
+these handoffs. Use Forgejo account permissions, webhook subscriptions
+and polling targets to control where agents can interact.
 Forge-bot ignores self-mentions, comments addressed to multiple agents,
 and explicitly ignored authors. Use a separate comment containing only
 the intended agent handle for each handoff.
@@ -1218,16 +1220,16 @@ The mention is matched case-insensitively and only at a word boundary, so
 - Webhook serving requires a nonempty secret for every configured forge. Missing
   or empty secrets reject deliveries. Use `forge-bot poll` for polling without a
   webhook listener.
-- Signed Forgejo events can trigger CI recovery and stale PR mentions
-  in repositories covered by `[policy]`. The PR author must be listed in
-  `allowed_users` or be a configured agent. Ignored users are excluded.
+- Signed Forgejo events can trigger automatic CI recovery in repositories
+  covered by `[policy]`. The PR author must be listed in `allowed_users`
+  or be a configured agent. Ignored users are excluded.
   Only list authors whose code you trust to run with bot credentials,
   including on fork PRs. Review the
   [upgrade instructions](deploy.md#upgrading-automatic-pr-work) before restarting.
 - Description edits authorize the event sender, and missing edit actors are rejected.
 - With both allowlists empty and `allow_all = false`, only configured agents
   can mention peers. A reviewer can request a rebase from an agent creator.
-  Human requests, automatic CI recovery and merge scheduling stay disabled.
+  Human requests, automatic CI recovery and automatic merges stay disabled.
 - Unconfigured forge bot logins are ignored automatically; configured accounts
   may invoke peers, with self-mentions blocked.
 - Agents receive a scoped forge token plus `FORGEJO_URL`/`FORGE_TOKEN` in their

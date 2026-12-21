@@ -41,23 +41,25 @@ impl Policy {
         }
     }
 
+    /// Scope for human requests and automatic CI recovery. A user-only
+    /// policy covers every repository, while two empty lists cover none.
     pub(crate) fn repo_in_scope(&self, repo: &str) -> bool {
-        self.allowed_repos.is_empty() || self.allowed_repos.contains(&repo.to_lowercase())
-    }
-
-    pub(crate) fn has_allowlist(&self) -> bool {
-        !self.allowed_users.is_empty() || !self.allowed_repos.is_empty()
+        if self.allowed_repos.is_empty() {
+            !self.allowed_users.is_empty()
+        } else {
+            self.allowed_repos.contains(&repo.to_lowercase())
+        }
     }
 
     /// Agent mentions alone do not enable issue reconciliation or merges.
-    pub(crate) fn workflow_enabled(&self) -> bool {
-        self.allow_all || self.has_allowlist()
+    pub(crate) fn workflow_enabled(&self, repo: &str) -> bool {
+        self.allow_all || self.repo_in_scope(repo)
     }
 
-    /// Stale PR comments and CI recovery both require a trusted live creator.
-    /// Neither `allow_all` nor a repository entry establishes author trust.
+    /// A configured creator can receive a peer mention wherever Forgejo
+    /// permits it. CI also checks repository scope before lookup and enqueue.
     pub(crate) fn authorize_pr(&self, repo: &str, author: &str, agent: bool) -> Result<()> {
-        if !self.repo_in_scope(repo) {
+        if !agent && !self.repo_in_scope(repo) {
             return Err(BotError::Unauthorized(
                 "repository is not allowed for automatic work".into(),
             ));
@@ -89,7 +91,7 @@ impl Policy {
         self.authorize_with_agent(message, false)
     }
 
-    /// Configured agents may hand work to peers within the repository policy.
+    /// Forgejo controls where configured agents can post handoffs.
     pub(crate) fn authorize_with_agent(&self, message: &ForgeMessage, agent: bool) -> Result<()> {
         if self.is_ignored(&message.author) {
             return Err(BotError::Unauthorized(format!(
@@ -98,19 +100,11 @@ impl Policy {
             )));
         }
 
-        if self.allow_all {
+        if agent || self.allow_all {
             return Ok(());
         }
 
-        // Configured agents can mention peers even before any human is allowed.
-        if !agent && !self.has_allowlist() {
-            return Err(BotError::Unauthorized(
-                "no users or repositories are allow-listed".into(),
-            ));
-        }
-
-        let user_ok = agent
-            || self.allowed_users.is_empty()
+        let user_ok = self.allowed_users.is_empty()
             || self.allowed_users.contains(&message.author.to_lowercase());
 
         if user_ok && self.repo_in_scope(&message.repository) {
@@ -149,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn pr_notifications_require_repository_scope_and_a_trusted_creator() {
+    fn peer_notifications_bypass_repository_scope_but_ci_stays_restricted() {
         for allow_all in [false, true] {
             let mut config = PolicyConfig {
                 allow_all,
@@ -168,7 +162,8 @@ mod tests {
             assert!(policy.authorize_pr("o/r", "trusted", false).is_ok());
             assert!(policy.authorize_pr("o/r", "bot", true).is_ok());
             assert!(policy.authorize_pr("o/other", "trusted", false).is_err());
-            assert!(policy.authorize_pr("o/other", "bot", true).is_err());
+            assert!(policy.authorize_pr("o/other", "bot", true).is_ok());
+            assert!(!policy.repo_in_scope("o/other"));
             assert!(policy.authorize_pr("o/r", "stranger", false).is_err());
             assert!(policy.authorize_pr("o/r", "", false).is_err());
 
@@ -229,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_handoffs_keep_repository_and_explicit_ignore_restrictions() {
+    fn agent_handoffs_bypass_allowlists_but_honor_explicit_ignores() {
         let mut policy = Policy::new(&PolicyConfig {
             allowed_users: vec!["alice".into()],
             allowed_repos: vec!["o/r".into()],
@@ -244,7 +239,7 @@ mod tests {
         assert!(
             policy
                 .authorize_with_agent(&msg("bot", "o/other"), true)
-                .is_err()
+                .is_ok()
         );
         policy.ignore_user("bot");
         assert!(

@@ -296,10 +296,12 @@ impl Dispatcher {
         let Some(message) = self.inner.agent_message(repo, pr) else {
             return Ok(());
         };
-        // With only agent mentions enabled, an approval can prompt a rebase
-        // request but must never schedule a merge.
+        // Outside the workflow scope, only check for a rebase request.
+        // A peer mention must never grant permission to merge.
         let event = match event {
-            MergeEvent::Approval if !self.policy().workflow_enabled() => MergeEvent::Refresh(None),
+            MergeEvent::Approval if !self.policy().workflow_enabled(repo) => {
+                MergeEvent::Refresh(None)
+            }
             other => other,
         };
         let Some(reviewer) = self
@@ -734,7 +736,7 @@ impl Inner {
     }
 
     fn issue_message(&self, repo: &str, number: u64) -> Option<ForgeMessage> {
-        if !self.policy.workflow_enabled() {
+        if !self.policy.workflow_enabled(repo) {
             return None;
         }
         self.agent_message(repo, number)
@@ -786,8 +788,9 @@ impl Inner {
         let Some(reviewer) = self.identities.reviewer_for(&worker.login) else {
             return Ok(true);
         };
-        // A reassignment does not erase implementation evidence.
-        let Some(message) = self.issue_message(repo, child.number) else {
+        // A peer handoff can require this read even outside the scope of
+        // automatic issue reconciliation. Reassignment does not erase evidence.
+        let Some(message) = self.agent_message(repo, child.number) else {
             return Ok(false);
         };
         let api = self.api_for(Some(&reviewer.id));

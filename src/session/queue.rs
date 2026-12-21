@@ -425,9 +425,9 @@ impl Dispatcher {
         pr_author: &str,
         key: String,
     ) -> Result<bool> {
-        if !self.policy().has_allowlist() {
+        if !self.policy().repo_in_scope(&message.repository) {
             return Err(BotError::Unauthorized(
-                "automatic CI recovery requires a configured policy".into(),
+                "repository is not enabled for automatic CI recovery".into(),
             ));
         }
         self.authorize_pr_author(&message.repository, pr_author)?;
@@ -10092,7 +10092,11 @@ echo finished
 
         // The queue boundary must reject denied authors and repository scope
         // even if a caller bypasses the webhook's automatic-trigger handler.
-        for (repo, author) in [("o/r", "untrusted"), ("o/other", "trusted")] {
+        for (repo, author) in [
+            ("o/r", "untrusted"),
+            ("o/other", "trusted"),
+            ("o/other", "agent"),
+        ] {
             let result = dispatcher
                 .submit_auto(
                     message_at(repo, 9),

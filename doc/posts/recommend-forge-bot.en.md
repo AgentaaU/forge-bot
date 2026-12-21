@@ -94,11 +94,11 @@ using the reviewer's account. Forgejo enforces permissions and merge checks.
 A signed webhook for a failed Forgejo Actions run on the current PR head
 can resume the conversation with the last adapter used in that thread or
 the default for a new thread. When an approved PR falls behind its target,
-the reviewer mentions its creator to request a rebase. Both workflows use
-the repository policy. The creator must be listed in `allowed_users` or be
-a configured agent. Ignored authors are excluded. Agents can mention
-peers by default. CI recovery requires at least one ordinary allowlist
-to be populated.
+the reviewer mentions its creator to request a rebase. Configured agents
+can mention one another wherever Forgejo permits them to post. Repository
+policy still applies to human creators and all CI recovery. The creator
+must be listed in `allowed_users` or be a configured agent. Ignored authors
+are excluded.
 
 Agents report initial results without mentions. When replying to a
 follow-up from the first configured human, they mention that person.

@@ -91,10 +91,9 @@ impl AutoTrigger {
         }
         .and_then(Value::as_str)
         .unwrap_or_default();
-        if repo.is_empty() || !dispatcher.policy().repo_in_scope(repo) {
-            return Ok(0);
-        }
-        if event == "action_run_failure" && !dispatcher.policy().has_allowlist() {
+        if repo.is_empty()
+            || (event == "action_run_failure" && !dispatcher.policy().repo_in_scope(repo))
+        {
             return Ok(0);
         }
         let Some(forgejo) = config.forges.forgejo.as_ref() else {

@@ -699,6 +699,9 @@ impl Workflow {
                                 body["user"] = json!({"login":"review-bot"});
                             }
                             let mut s = db.0.lock().unwrap();
+                            if s["deny_comments"] == true {
+                                return StatusCode::FORBIDDEN;
+                            }
                             if s["fail_resolution"] == true
                                 && body["body"].as_str().unwrap().contains("Closure confirmed")
                             {
@@ -831,14 +834,17 @@ fn workflow_harness(dir: &std::path::Path, base: &str, review: bool) -> Harness 
     workflow_with_load(dir, base, review, false)
 }
 
-fn workflow_with_load(dir: &std::path::Path, base: &str, review: bool, held: bool) -> Harness {
+fn workflow_api(base: &str) -> Arc<dyn forge_bot::forge_api::ForgeApi> {
     let mut cfg = Config::default();
     cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
         base_url: base.into(),
         token: Some("test".into()),
         ..Default::default()
     });
-    let api = forge_bot::forge_api::HttpForgeApi::new(cfg).unwrap();
+    Arc::new(forge_bot::forge_api::HttpForgeApi::new(cfg).unwrap())
+}
+
+fn workflow_with_load(dir: &std::path::Path, base: &str, review: bool, held: bool) -> Harness {
     harness_with_sampler(
         dir,
         |config| {
@@ -882,7 +888,7 @@ esac
 echo "Verified the current task. $*"
 "#.into(), "fixture".into()]);
         },
-        Arc::new(api),
+        workflow_api(base),
         move || forge_bot::load::Readings {
             memory_available: Some(if held { 5. } else { 75. }),
             ..Default::default()
@@ -1040,9 +1046,23 @@ fn stale_push() -> String {
 
 #[tokio::test]
 async fn default_policy_allows_reviewer_mentions_without_enabling_ci_or_merges() {
+    check_peer_mentions(PolicyConfig::default()).await;
+}
+
+#[tokio::test]
+async fn peer_mentions_use_forge_access_outside_the_local_allowlists() {
+    check_peer_mentions(PolicyConfig {
+        allowed_repos: vec!["other/repo".into()],
+        allowed_users: vec!["stranger".into()],
+        ..Default::default()
+    })
+    .await;
+}
+
+async fn check_peer_mentions(policy: PolicyConfig) {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let h = stale_with_policy(dir.path(), &base, Default::default());
+    let h = stale_with_policy(dir.path(), &base, policy);
     let approval = approval_event(3, "review-bot", "");
     pending_review(&mut db.0.lock().unwrap(), 1);
     assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
@@ -1057,6 +1077,22 @@ async fn default_policy_allows_reviewer_mentions_without_enabling_ci_or_merges()
         let mut s = db.0.lock().unwrap();
         assert_eq!(s["comments"]["7"], json!([]));
         s["pr"]["user"]["login"] = json!("shylock-bot");
+        s["deny_comments"] = json!(true);
+    }
+    // The reviewer cannot post when Forgejo denies write access. Redelivery
+    // after permission is granted must still produce exactly one comment.
+    let response = h
+        .app
+        .clone()
+        .oneshot(signed_request("push", &stale_push()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(h.sessions.pending_jobs().unwrap().is_empty());
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["comments"]["7"], json!([]));
+        s["deny_comments"] = json!(false);
     }
     assert_eq!(accepted(&h.app, "push", &stale_push()).await, 0);
     assert_eq!(accepted(&h.app, APPROVAL, &approval).await, 0);
@@ -1516,8 +1552,16 @@ async fn approval_requires_live_target_and_complete_reads_and_preserves_mentions
     state["rules"]["required_approvals"] = json!(0);
     Workflow::pass_ci(&mut state);
     *db.0.lock().unwrap() = state;
+    // A peer notification still needs the live PR. The forge returns 404
+    // for this private repository, so the lookup is retryable and no merge runs.
     let denied = event.replace("shylock/forge-bot", "other/private");
-    assert_eq!(accepted(&h.app, APPROVAL, &denied).await, 0);
+    let response = h
+        .app
+        .clone()
+        .oneshot(signed_request(APPROVAL, &denied))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(db.0.lock().unwrap()["posts"], json!([]));
     let mention = approval_event(5, "shylock", "@shylock-bot --agent=custom check again");
     assert_eq!(accepted(&h.app, APPROVAL, &mention).await, 1);
@@ -2054,6 +2098,33 @@ async fn legacy_reciprocal_links_require_a_matching_merge_and_retry_failed_closu
             .unwrap()
             .contains("Closure confirmed")
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn peer_handoff_outside_allowlists_still_checks_live_prerequisites() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with_api(
+        dir.path(),
+        |config| {
+            config.policy.allow_all = false;
+            config.policy.allowed_repos = vec!["other/repo".into()];
+            add_planner(config, "lead-bot");
+            config.users.get_mut("lead-bot").unwrap().role = UserRole::Orchestrator;
+            add_planner(config, "review-bot");
+            config.users.get_mut("review-bot").unwrap().role = UserRole::Reviewer;
+        },
+        workflow_api(&base),
+    );
+    db.0.lock().unwrap()["issues"]["3"]["assignees"] = json!([{"login":"shylock-bot"}]);
+    for (id, state, runs) in [(90, "open", 0), (91, "closed", 1)] {
+        db.0.lock().unwrap()["issues"]["2"]["state"] = json!(state);
+        let event = review_event(id, 3, "lead-bot", "@shylock-bot implement task 3");
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+        assert_eq!(h.sessions.list().len(), runs, "{state}");
+    }
     server.abort();
 }
 
@@ -5394,14 +5465,12 @@ async fn notifications_json_resets_a_stale_generation() {
 }
 
 #[tokio::test]
-async fn automatic_policy_denies_before_api_access() {
+async fn ci_policy_denies_before_api_access() {
     for mode in ["empty", "excluded"] {
         let dir = tempfile::tempdir().unwrap();
         let harness = harness_with(dir.path(), |config| {
             // No token and an unreachable API: denied scope must return before either is used.
             config.forges.forgejo.as_mut().unwrap().base_url = "http://127.0.0.1:1".into();
-            add_planner(config, "review-bot");
-            config.users.get_mut("review-bot").unwrap().role = UserRole::Reviewer;
             if mode == "excluded" {
                 config.policy.allowed_repos = vec!["other/repo".into()];
             }
@@ -5410,9 +5479,6 @@ async fn automatic_policy_denies_before_api_access() {
             accepted(&harness.app, "action_run_failure", &ci_event()).await,
             0
         );
-        if mode == "excluded" {
-            assert_eq!(accepted(&harness.app, "push", &stale_push()).await, 0);
-        }
         assert!(harness.sessions.pending_jobs().unwrap().is_empty());
     }
 }

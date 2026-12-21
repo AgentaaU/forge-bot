@@ -48,10 +48,9 @@ The important fields:
   `agent_sequence = ["pi-rpc", "codex", "agy", "claude"]` to change the order.
   See the [migration notes](README.md#upgrading-from-one-shot-adapters) for old configurations.)
 * `[forgejo]` `base_url`, `bot_username`;
-* `[policy]` `allowed_users` and `allowed_repos`. Configured agents can
-  mention peers by default. List repositories to restrict where they can
-  do so. With both lists empty and `allow_all = false`, human requests,
-  CI recovery and merge scheduling stay disabled.
+* `[policy]` `allowed_users` and `allowed_repos`. With both lists empty and
+  `allow_all = false`, human requests, CI recovery and automatic merges
+  stay disabled. Forgejo controls where configured agents can mention peers.
 * `[pi_rpc]` TTL, timeout, model/provider, and
   `no_session = false` to persist conversations. The pool has no size limit of
   its own; `[session] workers` is the single total agent count. An idle process
@@ -128,10 +127,13 @@ Before restarting, remove `auto_allowed_repos` and `auto_allowed_pr_authors`
 from `[policy]`. Forge-bot ignores these keys, including old restrictions.
 Review `allowed_repos`, `allowed_users`, `ignored_users` and the configured
 agent logins. Adding a person to `allowed_users` also permits their mentions.
-An empty `allowed_repos` covers every repository that sends events. Even
-with both ordinary lists empty, a reviewer can now mention a configured
-agent on an approved stale PR. CI recovery requires at least one nonempty
-ordinary list.
+With only `allowed_users` set, CI recovery covers every repository that
+sends events. With both lists empty, CI recovery stays off.
+
+**Review webhook scope, polling targets and agent account permissions.**
+Configured agents can hand off work even outside `allowed_repos`. This
+includes a reviewer asking an agent creator to rebase an approved stale PR.
+Forgejo controls access to the repository and permission to post.
 
 **Existing signed hooks can start automatic work on the next delivery**,
 even if both old lists were empty. The registration helper subscribes to

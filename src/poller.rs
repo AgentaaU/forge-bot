@@ -1277,7 +1277,9 @@ mod tests {
         let mut config = test_config(dir.path(), &base);
         config.poller.repositories = vec!["o/r".into()];
         config.poller.page_limit = 1;
-        // Match the peer handoff in the reported failure.
+        // A polled peer handoff also works outside the human request scope.
+        config.policy.allow_all = false;
+        config.policy.allowed_repos = vec!["other/repo".into()];
         let mut reviewer = config.users["default"].clone();
         reviewer.role = crate::config::UserRole::Reviewer;
         config.users.insert("shylock-reviewer".into(), reviewer);
