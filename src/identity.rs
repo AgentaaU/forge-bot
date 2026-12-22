@@ -81,6 +81,28 @@ pub(crate) enum NavigationScope {
     None,
 }
 
+/// Step-four choices after applying role preferences and fallbacks.
+#[derive(Debug, Clone, Default)]
+pub struct NavigatorTargets {
+    pub orchestrator: String,
+    pub planner: String,
+    pub default: String,
+}
+
+impl NavigatorTargets {
+    // Several choices can name the same account. Check the actual role
+    // before any role that would fall back to it.
+    pub(crate) fn scope_for(&self, choice: &str) -> Option<NavigationScope> {
+        Some(match choice {
+            "none" => NavigationScope::None,
+            login if login == self.default => NavigationScope::Default,
+            login if login == self.planner => NavigationScope::Planner,
+            login if login == self.orchestrator => NavigationScope::Orchestrator,
+            _ => return None,
+        })
+    }
+}
+
 /// The resolved identity set for a running bot.
 #[derive(Debug, Clone)]
 pub struct Identities {
@@ -104,6 +126,22 @@ impl Identities {
             .iter()
             .find(|user| user.role == UserRole::Default)
             .expect("resolution guarantees exactly one default user")
+    }
+
+    pub(crate) fn navigator_targets(&self) -> NavigatorTargets {
+        let choice = |scope| {
+            let target = self.navigator_target(scope).expect("implementation role");
+            // "none" is also a valid login. A colon cannot occur in a login.
+            match target.login.as_str() {
+                "none" => "user:none".to_owned(),
+                login => login.to_owned(),
+            }
+        };
+        NavigatorTargets {
+            orchestrator: choice(NavigationScope::Orchestrator),
+            planner: choice(NavigationScope::Planner),
+            default: choice(NavigationScope::Default),
+        }
     }
 
     pub(crate) fn navigator_target(&self, scope: NavigationScope) -> Option<&UserRuntime> {
@@ -341,6 +379,27 @@ mod tests {
                 config.users.remove("plan");
             }
         }
+    }
+
+    #[test]
+    fn navigator_distinguishes_the_none_login_from_no_handoff() {
+        let config = config_with_users(&[
+            ("worker", UserRole::Default, "agent"),
+            ("none", UserRole::Planner, "agent"),
+            ("other", UserRole::Planner, "agent"),
+        ]);
+        let ids = Identities::resolve(&config, &names()).unwrap();
+        let targets = ids.navigator_targets();
+        assert_eq!(targets.orchestrator, "user:none");
+        assert_eq!(targets.planner, "user:none");
+        assert!(matches!(
+            targets.scope_for("none"),
+            Some(NavigationScope::None)
+        ));
+        let scope = targets.scope_for("user:none").unwrap();
+        assert!(matches!(scope, NavigationScope::Planner));
+        assert_eq!(ids.navigator_target(scope).unwrap().login, "none");
+        assert!(targets.scope_for("other").is_none());
     }
 
     #[test]

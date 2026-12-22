@@ -3,7 +3,7 @@
 use super::issues::Closure;
 use super::*;
 use crate::agent::NavigatorContext;
-use crate::identity::NavigationScope;
+use crate::identity::{NavigationScope, NavigatorTargets};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -73,14 +73,14 @@ enum Decision {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Report {
+struct Report<S = NavigationScope> {
     findings: String,
     evidence: String,
     limitations: String,
     next_action: String,
     decision: Option<Decision>,
     // Older checkpoints have no scope and must not dispatch work.
-    scope: Option<NavigationScope>,
+    scope: Option<S>,
 }
 
 // Published alongside the work link. Match the original authorized request
@@ -292,8 +292,10 @@ fn invalid_field(s: &str) -> bool {
 }
 
 impl Report {
-    fn parse(text: &str, step: u8) -> Option<Self> {
-        let report: Self = serde_json::from_str(text).ok()?;
+    fn parse(text: &str, step: u8, targets: &NavigatorTargets) -> Option<Self> {
+        // Live reports name a prompted account. Keep the role-based checkpoint
+        // format so already published decisions resume with the same semantics.
+        let report: Report<String> = serde_json::from_str(text).ok()?;
         if report.decision.is_some() != (step == 4)
             || report.scope.is_some() != (step == 4)
             || [
@@ -307,7 +309,17 @@ impl Report {
         {
             return None;
         }
-        Some(report)
+        Some(Self {
+            findings: report.findings,
+            evidence: report.evidence,
+            limitations: report.limitations,
+            next_action: report.next_action,
+            decision: report.decision,
+            scope: match report.scope {
+                Some(choice) => Some(targets.scope_for(&choice)?),
+                None => None,
+            },
+        })
     }
 
     fn body(&self) -> String {
@@ -364,8 +376,9 @@ impl Navigation {
         (self.id, self.round)
     }
 
-    pub(super) fn context(&self) -> NavigatorContext {
+    pub(super) fn context(&self, targets: NavigatorTargets) -> NavigatorContext {
         NavigatorContext {
+            targets,
             sequence_id: self.id,
             parent: format!(
                 "{} ({})",
@@ -920,7 +933,8 @@ impl Inner {
                     next.mention.message.clone_from(goal);
                     Some(Phase::Verified(result))
                 }
-                _ => Report::parse(text, nav.step).map(Phase::Publishing),
+                _ => Report::parse(text, nav.step, &self.identities.navigator_targets())
+                    .map(Phase::Publishing),
             })
             .flatten();
         let Some(phase) = phase else {
@@ -1334,7 +1348,7 @@ mod tests {
                 parent.clone(),
                 RoundOptions::default(),
             )
-            .context()
+            .context(Default::default())
         };
         let mut context = AgentContext {
             forge: Some(parent.forge),
@@ -1357,16 +1371,35 @@ mod tests {
 
     #[test]
     fn only_an_unambiguous_report_can_advance() {
+        let targets = NavigatorTargets {
+            orchestrator: "lead".into(),
+            planner: "plan".into(),
+            default: "worker".into(),
+        };
+        let parse = |text: &str, step| Report::parse(text, step, &targets);
         let valid = r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d"}"#;
-        assert!(Report::parse(valid, 1).is_some());
-        assert!(Report::parse(valid, 4).is_none());
+        assert!(parse(valid, 1).is_some());
+        assert!(parse(valid, 4).is_none());
         let old = valid.replace('}', r#","decision":"enough"}"#);
         assert!(serde_json::from_str::<Report>(&old).is_ok());
-        assert!(Report::parse(&old, 4).is_none());
-        for scope in ["orchestrator", "planner", "default", "none", "unknown"] {
+        assert!(parse(&old, 4).is_none());
+        for scope in [
+            "lead",
+            "plan",
+            "worker",
+            "none",
+            "unknown",
+            "@lead",
+            "orchestrator",
+            "planner",
+            "default",
+        ] {
             let input = old.replace('}', &format!(r#","scope":"{scope}"}}"#));
-            assert_eq!(Report::parse(&input, 4).is_some(), scope != "unknown");
-            assert!(Report::parse(&input, 3).is_none());
+            assert_eq!(
+                parse(&input, 4).is_some(),
+                matches!(scope, "lead" | "plan" | "worker" | "none")
+            );
+            assert!(parse(&input, 3).is_none());
         }
         for invalid in [
             valid.replace("\"b\"", "\" \""),
@@ -1374,7 +1407,7 @@ mod tests {
             valid.replace('}', ",\"decision\":\"enough\"}"),
             format!("prose {valid}"),
         ] {
-            assert!(Report::parse(&invalid, 1).is_none());
+            assert!(parse(&invalid, 1).is_none());
         }
     }
 

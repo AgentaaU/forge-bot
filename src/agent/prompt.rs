@@ -170,6 +170,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
             round: 1,
             step: 1,
             decisions: "{latest decisions}".into(),
+            targets: Default::default(),
         }),
         is_reviewer,
         issue_number: Some(1),
@@ -326,6 +327,9 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         "decisions" => navigator().decisions.clone(),
         "round" => navigator().round.to_string(),
         "step" => navigator().step.to_string(),
+        "orchestrator" => navigator().targets.orchestrator.clone(),
+        "planner" => navigator().targets.planner.clone(),
+        "default" => navigator().targets.default.clone(),
         "event" => if context.automatic_event {
             "event"
         } else {
@@ -440,6 +444,7 @@ mod tests {
             round: 1,
             step: 1,
             decisions: String::new(),
+            targets: Default::default(),
         });
         assert_preset_tokens(&context, 147);
         context.navigator.as_mut().unwrap().decisions = "決定 {{ parent }}".repeat(1024);
@@ -1004,6 +1009,11 @@ mod tests {
             round: 3,
             step: 4,
             decisions: "{message}".into(),
+            targets: crate::identity::NavigatorTargets {
+                orchestrator: "lead-bot".into(),
+                planner: "plan-bot".into(),
+                default: "worker-bot".into(),
+            },
         });
         for step in 1..=4 {
             context.navigator.as_mut().unwrap().step = step;

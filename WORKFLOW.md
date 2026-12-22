@@ -253,10 +253,15 @@ the first available role in the appropriate row.
 | Straightforward change | Default |
 | Goal satisfied or research only | No handoff |
 
-For example, Navigator can reproduce a broken setup link and report
-`decision: enough` with `scope: default`. It has enough evidence to stop
-researching once the round bounds allow it. The default agent still needs
-to fix the link and verify the setup instructions.
+Forge-bot resolves these choices before sending the step-four prompt.
+Navigator returns one of the listed logins without an at sign in `scope`,
+or `none` to skip the handoff. An account named `none` appears as `user:none`
+to keep that choice distinct.
+
+For example, with `forge-bot` as the default login, Navigator can reproduce
+a broken setup link and report `decision: enough` with `scope: forge-bot`.
+Research stops once the round bounds allow it. The default agent still
+needs to fix the link and verify the setup instructions.
 
 The recipient uses its own agent and model settings and inherits the signed
 effort offset. Navigator assigns the work issue and records the goal

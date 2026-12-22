@@ -111,6 +111,7 @@ pub struct NavigatorContext {
     pub round: u32,
     pub step: u8,
     pub decisions: String,
+    pub targets: crate::identity::NavigatorTargets,
 }
 
 /// Action selected from the freshly verified parent dependencies.

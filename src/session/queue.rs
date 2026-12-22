@@ -2044,7 +2044,10 @@ impl Inner {
             issue_after_pr_review: reviewer && !job.message.is_pull_request && !first_pr_review,
             planner_target: (user.role == crate::config::UserRole::Planner)
                 .then(|| self.identities.default_user().login.clone()),
-            navigator: job.navigator.as_deref().map(Navigation::context),
+            navigator: job
+                .navigator
+                .as_deref()
+                .map(|nav| nav.context(self.identities.navigator_targets())),
             orchestrator_target: (user.role == crate::config::UserRole::Orchestrator)
                 .then(|| self.identities.default_user().login.clone()),
             requester_role: self.requester_role(&job.message),

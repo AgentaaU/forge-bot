@@ -217,7 +217,7 @@ for line in sys.stdin:
             report = dict(findings="setup", evidence="test", limitations="local", next_action="document")
             if "step 4 of 4" in params["input"][0]["text"]:
                 report["decision"] = "enough"
-                report["scope"] = "default"
+                report["scope"] = "shylock-bot"
             answer = json.dumps(report)
             if mode == "invalid":
                 answer += " trailing prose"

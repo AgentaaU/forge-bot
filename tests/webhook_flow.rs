@@ -8271,16 +8271,18 @@ fn navigator_harness(
             decision=''
             next_action="try $n"
             if grep -q "step 4 of 4" "$TRACE/$n" && [ "$MODE" != missing ]; then
-                scope=default
+                scope=shylock-bot
                 case $MODE in
                     changed) if [ "$n" -gt 104 ]; then scope=none; fi;;
                     twice|shared*) if [ "$n" -gt 109 ]; then scope=none; fi;;
-                    planner|orchestrator|none|invalid) scope=$MODE;;
-                    fallback|bare) scope=orchestrator;;
+                    planner|fallback) scope=plan-bot;;
+                    orchestrator) scope=lead-bot;;
+                    none|invalid) scope=$MODE;;
                 esac
-                if [ "$scope" = orchestrator ] || [ "$scope" = none ]; then
-                    next_action='1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller.'
-                fi
+                case $MODE in
+                    orchestrator|fallback|bare|none)
+                        next_action='1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller.';;
+                esac
                 decision=',"decision":"enough"'
                 if [ "$MODE" = continue ] && [ "$n" = 104 ]; then decision=',"decision":"continue"'; fi
                 decision=$decision',"scope":"'$scope'"'
@@ -8867,6 +8869,15 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         wait_for_jobs(&h.sessions).await;
         let step_four = std::fs::read_to_string(dir.path().join("104")).unwrap();
         assert!(step_four.contains(r#""next_action" (all actions in priority order)"#));
+        let lead = login.unwrap_or("shylock-bot");
+        let planner = match mode {
+            "orchestrator" => "forgejo-event",
+            "fallback" => "plan-bot",
+            _ => "shylock-bot",
+        };
+        assert!(step_four.contains(&format!(r#""{lead}" for long or multi-task work"#)));
+        assert!(step_four.contains(&format!(r#""{planner}" for one change"#)));
+        assert!(step_four.contains(r#""shylock-bot" for a straightforward change"#));
 
         let comments = api.comments();
         assert_eq!(comments.len(), 8 + usize::from(login.is_some()));
