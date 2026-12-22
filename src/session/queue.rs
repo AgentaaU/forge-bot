@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use crate::agent::capacity::is_capacity_limited;
 use crate::agent::{
-    Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, FollowUpFailure, OriginalTurn,
-    UnavailableReason, build_follow_up_prompt, build_prompt, estimate_preset_tokens,
+    Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, ContextReport, FollowUpFailure,
+    OriginalTurn, UnavailableReason, build_follow_up_prompt, build_prompt, estimate_preset_tokens,
 };
 use crate::auto_trigger::{AUTO_TRIGGER_AUTHOR, AutoTrigger};
 use crate::config::{Config, UserRole};
@@ -777,7 +777,9 @@ impl Dispatcher {
                     .lock()
                     .expect("model mutex poisoned")
                     .clone();
-                run.context_usage = entry.context.context_usage();
+                let report = entry.context.context_report();
+                run.context_usage = report.usage;
+                run.context_compressions = report.compressions;
                 run.effort = entry
                     .context
                     .reported_effort
@@ -1370,8 +1372,11 @@ fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::Unbounde
                 std::future::pending::<()>().await;
             }
         };
+        // Cancellation drops the handler and its RunningGuard before recording the
+        // outcome. Keep the current attempt's readings alive across that drop.
+        let mut reported_context = Default::default();
         let finished = tokio::select! {
-            () = inner.handle(job) => true,
+            () = inner.handle(job, &mut reported_context) => true,
             () = cancel => false,
         };
         // Settle under the lock that `terminate` uses. Removing our entry here
@@ -1385,7 +1390,8 @@ fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::Unbounde
             !finished || cancel_rx.try_recv().is_ok()
         };
         if cancelled {
-            inner.terminated(&terminated).await;
+            let report = *reported_context.lock().expect("context mutex poisoned");
+            inner.terminated(&terminated, report).await;
         }
         if let Some(mut recheck) = recheck
             && let Ok(parent) = recheck.try_recv()
@@ -1791,7 +1797,11 @@ impl Inner {
         }
     }
 
-    async fn handle(self: &Arc<Self>, mut job: Job) {
+    async fn handle(
+        self: &Arc<Self>,
+        mut job: Job,
+        reported_context: &mut Arc<Mutex<ContextReport>>,
+    ) {
         let key = job.session_key();
         let user_id = job.user_id.clone();
 
@@ -2029,7 +2039,7 @@ impl Inner {
             live_output: self.sessions.live_output(job.id),
             reported_model: Default::default(),
             reported_effort: Default::default(),
-            reported_context: Default::default(),
+            reported_context: Arc::clone(reported_context),
             executor: self.executor.clone(),
             host_user,
             user_id: user_id.clone(),
@@ -2089,11 +2099,9 @@ impl Inner {
         let settings = self.run_settings(&job, &user);
 
         for (index, name) in candidates.iter().enumerate() {
-            // A fallback is a separate adapter call.
             if index > 0 {
                 self.pressure.wait().await;
             }
-            context.reported_context = Default::default();
             context.explicit_model = job.mention.model.is_some();
             context.explicit_effort = job.mention.effort.is_some();
             // Inline or inherited model requirements pin this invocation to its adapter.
@@ -2186,6 +2194,11 @@ impl Inner {
                 self.pressure.wait().await;
             }
 
+            // Switch the cancellation report when the fallback takes over the run.
+            if index > 0 {
+                *reported_context = Default::default();
+                context.reported_context = Arc::clone(reported_context);
+            }
             if let Err(error) = self.sessions.set_running_agent(
                 &key,
                 job.id,
@@ -2217,7 +2230,7 @@ impl Inner {
             // starts with reported_model cleared above.
             let agent_failure = |error: &BotError| {
                 let mut outcome = permission_aware_failure(&job, error);
-                outcome.context_usage = context.context_usage();
+                outcome.capture_context(&context);
                 outcome.model = context
                     .reported_model
                     .lock()
@@ -2285,7 +2298,7 @@ impl Inner {
                 Err(error) => agent_failure(&error),
             };
 
-            outcome.context_usage = outcome.context_usage.or_else(|| context.context_usage());
+            outcome.capture_context(&context);
             outcome.effort = outcome.effort.or_else(|| {
                 context
                     .reported_effort
@@ -2719,7 +2732,7 @@ impl Inner {
 
     /// Record and announce a run stopped by [`Dispatcher::terminate`]. The
     /// agent process is already gone when this runs.
-    async fn terminated(self: &Arc<Self>, job: &Job) {
+    async fn terminated(self: &Arc<Self>, job: &Job, report: ContextReport) {
         let key = job.session_key();
         let agent = self
             .sessions
@@ -2733,7 +2746,11 @@ impl Inner {
                     .map(|run| run.agent.clone())
             })
             .unwrap_or_else(|| job.agent.clone());
-        let outcome = AgentOutcome::failure("terminated by an administrator", Default::default());
+        let outcome = AgentOutcome {
+            context_usage: report.usage,
+            context_compressions: report.compressions,
+            ..AgentOutcome::failure("terminated by an administrator", Default::default())
+        };
         if job.navigator.is_some() {
             self.stop_navigation(job, "cancelled by administrator")
                 .await;
@@ -4107,6 +4124,7 @@ mod tests {
                 context.repository.clone(),
                 context.workspace.to_string_lossy().into_owned(),
             ));
+            context.record_compression();
             context.report_context(Some(32_000), Some(128_000));
             self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.release.notified().await;
@@ -4237,6 +4255,7 @@ mod tests {
         assert_eq!(steering.runs(), 1);
         let live = dispatcher.threads().unwrap();
         assert_eq!(live[0].context_percent, Some(25.0));
+        assert_eq!(live[0].context_compressions, Some(1));
         assert_eq!(live[0].preset_context_percent, Some(0.16796875)); // 215 fixed tokens
         steering.ready.store(true, Ordering::SeqCst);
         if fallback {
@@ -4276,6 +4295,7 @@ mod tests {
         assert_eq!(run.preset_tokens, Some(17));
         let reopened = status::snapshot(vec![stored.clone()], vec![]);
         assert_eq!(reopened[0].preset_context_percent, Some(0.01328125));
+        assert_eq!(reopened[0].context_compressions, Some(1));
         let prompts = [run.prompt.as_deref().unwrap(), &run.follow_up_prompts[0]];
         insta::assert_snapshot!(
             "startup_follow_up",
@@ -7445,6 +7465,7 @@ mod tests {
             }
             async fn run(&self, _: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
                 context.report_context(Some(3000), Some(4000));
+                context.record_compression();
                 Ok(AgentOutcome::failure(
                     "You have hit your usage limit",
                     Duration::ZERO,
@@ -7521,6 +7542,7 @@ mod tests {
             assert_eq!(session.runs[0].success, Some(false));
             assert_eq!(session.runs[0].agent, names[1]);
             assert_eq!(session.runs[0].context_usage, None);
+            assert_eq!(session.runs[0].context_compressions, None);
             let summary = session.runs[0].summary.as_deref().unwrap();
             assert!(
                 summary.contains("usage limit") && summary.contains(expected),
@@ -9473,6 +9495,57 @@ echo finished
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(sessions.pending_jobs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn termination_persists_context_for_the_current_attempt_only() {
+        for requested in ["steering", "capacity-agent"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = capacity_config(dir.path());
+            config.agent_sequence = vec!["capacity-agent".into(), "steering".into()];
+            let config = Arc::new(config);
+            let mut registry =
+                registry_with_limited_agent(&config, &["capacity-agent", "steering"]);
+            let steering = Arc::new(SteeringAgent::new());
+            Arc::get_mut(&mut registry)
+                .unwrap()
+                .insert_for_test("steering", steering.clone());
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let dispatcher = Dispatcher::new(
+                config.clone(),
+                registry,
+                sessions.clone(),
+                Arc::new(NoopForgeApi),
+                Policy::new(&config.policy),
+            )
+            .unwrap();
+
+            let mention = crate::mention::extract_mention("@agent go", "@agent").unwrap();
+            dispatcher
+                .submit(message("o/r"), mention, requested)
+                .await
+                .unwrap();
+            wait_for_counter(&steering.runs, 1).await;
+            // When steering is the fallback, the previous agent already recorded
+            // one compression at 75% usage. Neither reading should carry over.
+            let live = dispatcher.threads().unwrap().pop().unwrap();
+            assert_eq!(live.agent, "steering");
+            assert_eq!(live.context_compressions, Some(1));
+            assert_eq!(live.context_percent, Some(25.0));
+            assert!(dispatcher.terminate(&live.key));
+            wait_for_drain(&sessions).await;
+
+            let stopped = dispatcher.threads().unwrap().pop().unwrap();
+            assert_eq!(stopped.last_success, Some(false));
+            assert_eq!(stopped.context_compressions, Some(1));
+            assert_eq!(stopped.context_percent, Some(25.0));
+            let reopened = SessionStore::open(dir.path()).unwrap();
+            let session = reopened.get(&live.key).unwrap();
+            let run = session.runs.last().unwrap();
+            assert_eq!(run.agent, "steering");
+            assert_eq!(run.context_compressions, Some(1));
+            assert_eq!(run.context_usage.unwrap().percent(), Some(25.0));
+        }
     }
 
     /// Terminating a thread stops its run, records it as failed, and frees the

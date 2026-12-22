@@ -76,6 +76,8 @@ pub struct ThreadStatus {
     pub cache: Option<TokenUsage>,
     /// Share of the model window occupied at the latest reported call.
     pub context_percent: Option<f64>,
+    /// Completed context compressions in the same attempt.
+    pub context_compressions: Option<u64>,
     /// Estimated share of that window used by the latest prompt's fixed text.
     pub preset_context_percent: Option<f64>,
     /// Follow-up mentions waiting behind the current run.
@@ -137,6 +139,7 @@ pub fn snapshot(sessions: Vec<Session>, pending: Vec<Job>) -> Vec<ThreadStatus> 
             effort: None,
             cache: None,
             context_percent: None,
+            context_compressions: None,
             preset_context_percent: None,
             queued: waiting.len() + 1,
             runs: 0,
@@ -204,6 +207,7 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
         effort: latest.and_then(|run| run.effort.clone()),
         cache: latest.and_then(|run| run.cache),
         context_percent: latest.and_then(|run| run.context_usage?.percent()),
+        context_compressions: latest.and_then(|run| run.context_compressions),
         preset_context_percent: latest.and_then(|run| {
             ContextUsage {
                 used: run.preset_tokens?,
@@ -435,6 +439,18 @@ fn cache_text(cache: Option<TokenUsage>) -> String {
     }
 }
 
+fn context_cell(thread: &ThreadStatus) -> String {
+    let usage = thread
+        .context_percent
+        .map(|percent| format!("{percent:.1}%"))
+        .unwrap_or_else(|| "—".to_owned());
+    match thread.context_compressions {
+        None => usage,
+        Some(1) => format!("{usage} (1 compression)"),
+        Some(count) => format!("{usage} ({count} compressions)"),
+    }
+}
+
 fn thread_query(thread: &ThreadStatus) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .append_pair("key", &thread.key)
@@ -510,10 +526,7 @@ fn render_row(thread: &ThreadStatus, now: DateTime<Utc>) -> String {
             .map(escape_html)
             .unwrap_or_else(|| "—".to_owned()),
         cache = cache_rate(thread.cache),
-        context = thread
-            .context_percent
-            .map(|percent| format!("{percent:.1}%"))
-            .unwrap_or_else(|| "—".to_owned()),
+        context = context_cell(thread),
         preset = thread
             .preset_context_percent
             .map(|percent| format!("{percent:.4}%"))
@@ -748,6 +761,7 @@ mod tests {
             summary: Some("done".into()),
             model: Some("openai/test-model".into()),
             effort: Some("high".into()),
+            context_compressions: None,
             context_usage: Some(crate::agent::ContextUsage {
                 used: 1005,
                 capacity: 4000,
@@ -776,6 +790,7 @@ mod tests {
             effort: None,
             cache: None,
             context_usage: None,
+            context_compressions: None,
         }
     }
 
@@ -837,6 +852,10 @@ mod tests {
             let json = serde_json::to_value(&threads[0]).unwrap();
             assert_eq!(json.get("context_percent"), Some(&serde_json::Value::Null));
             assert_eq!(
+                json.get("context_compressions"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(
                 json.get("preset_context_percent"),
                 Some(&serde_json::Value::Null)
             );
@@ -864,6 +883,32 @@ mod tests {
             0.0
         );
         assert!(render_html(&threads, None).contains("<td>—</td><td>0.0%</td>"));
+    }
+
+    #[test]
+    fn context_compressions_follow_the_current_run_even_without_a_window() {
+        let key = "forgejo:owner/repo:issue:1";
+        let mut previous = finished(true);
+        previous.context_compressions = Some(2);
+        for pending in [vec![], vec![job(1, false, "codex")]] {
+            let threads = snapshot(vec![session(key, vec![previous.clone()])], pending);
+            let json = serde_json::to_value(&threads[0]).unwrap();
+            assert_eq!(json["context_compressions"], 2);
+            assert_eq!(json["context_percent"], 25.125);
+            assert!(render_html(&threads, None).contains("<td>25.1% (2 compressions)</td>"));
+        }
+
+        for (count, expected) in [
+            (None, "—"),
+            (Some(0), "— (0 compressions)"),
+            (Some(1), "— (1 compression)"),
+        ] {
+            let mut active = running();
+            active.context_compressions = count;
+            let threads = snapshot(vec![session(key, vec![previous.clone(), active])], vec![]);
+            assert_eq!(threads[0].context_compressions, count);
+            assert_eq!(context_cell(&threads[0]), expected);
+        }
     }
 
     #[test]
@@ -1214,6 +1259,7 @@ mod tests {
             effort: Some("<script>effort</script>".into()),
             cache: None,
             context_percent: None,
+            context_compressions: None,
             preset_context_percent: None,
             queued: 0,
             runs: 0,

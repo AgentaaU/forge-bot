@@ -186,7 +186,7 @@ impl CodexAppServerAgent {
                 .await
         };
         if let Ok(outcome) = &mut result {
-            outcome.context_usage = context.context_usage();
+            outcome.capture_context(context);
             outcome.effort = context
                 .reported_effort
                 .lock()
@@ -234,6 +234,7 @@ impl CodexAppServerAgent {
             .lock()
             .expect("effort mutex poisoned") = effort.clone();
 
+        context.start_compression_tracking();
         let mut attempt = 0;
         loop {
             // Subscribe before `turn/start` so no part of the turn is missed.
@@ -320,6 +321,12 @@ impl CodexAppServerAgent {
                 };
                 let method = event["method"].as_str().unwrap_or_default();
                 if event["params"]["turnId"].as_str() == Some(&turn_id) {
+                    // Codex may also emit the deprecated thread/compacted for the same item.
+                    if method == "item/completed"
+                        && event["params"]["item"]["type"] == "contextCompaction"
+                    {
+                        context.record_compression();
+                    }
                     answer.update(method, &event["params"]);
                     if let Some(output) = &context.live_output {
                         progress.update(output, method, &event["params"]);
@@ -945,12 +952,15 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut config = base_config(&dir.path().join("log.jsonl"));
             config.env.insert("FAKE_CODEX_WINDOW".into(), window.into());
+            config.env.insert("FAKE_CODEX_COMPACT".into(), "1".into());
             let agent = agent(config, Arc::new(SessionStore::load(dir.path())));
             let ctx = context(dir.path());
             let outcome = agent.run(&request(), &ctx).await.unwrap();
             assert!(outcome.success);
             assert_eq!(outcome.context_usage, None);
-            assert_eq!(ctx.context_usage(), None);
+            assert_eq!(ctx.context_report().usage, None);
+            assert_eq!(outcome.context_compressions, Some(1));
+            assert_eq!(ctx.context_report().compressions, Some(1));
             assert_eq!(outcome.usage.unwrap().hit_rate(), Some(75.0));
         }
     }
@@ -979,8 +989,10 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 1_000);
         assert_eq!(usage.cached_tokens, 750);
         assert_eq!(usage.hit_rate(), Some(75.0));
-        assert_eq!(outcome.context_usage, ctx.context_usage());
+        assert_eq!(outcome.context_usage, ctx.context_report().usage);
         assert_eq!(outcome.context_usage.unwrap().percent(), Some(25.125));
+        // A smaller call by itself does not establish that compaction took place.
+        assert_eq!(outcome.context_compressions, Some(0));
         // The thread id was persisted for the next comment.
         assert_eq!(
             sessions.get("codex", "forgejo:o/r:1").as_deref(),

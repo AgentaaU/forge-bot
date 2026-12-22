@@ -33,6 +33,7 @@ pub async fn exchange(
 ) -> io::Result<Value> {
     let mut lines = BufReader::new(stdout).lines();
     write_message(&mut stdin, prompt).await?;
+    ctx.start_compression_tracking();
     let mut inbox = live.register(ctx);
     let mut pending: HashMap<String, Ack> = HashMap::new();
     let result = loop {
@@ -54,6 +55,9 @@ pub async fn exchange(
                             };
                             let _ = ack.send(Some(receipt));
                         }
+                    }
+                    Some("system") if event["subtype"] == "compact_boundary" => {
+                        ctx.record_compression();
                     }
                     Some("assistant") => {
                         if let Some(out) = &ctx.live_output

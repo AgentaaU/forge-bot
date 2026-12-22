@@ -182,8 +182,8 @@ pub struct AgentContext {
     pub reported_model: Arc<Mutex<Option<String>>>,
     /// Effective reasoning effort observed by the adapter, when known.
     pub reported_effort: Arc<Mutex<Option<String>>>,
-    /// Latest model call in this attempt, shared with the live status page.
-    pub reported_context: Arc<Mutex<Option<ContextUsage>>>,
+    /// Context readings for this attempt, shared with the live status page.
+    pub reported_context: Arc<Mutex<ContextReport>>,
     /// Launches this run's child process (cgroup executor).
     pub executor: Arc<crate::executor::Executor>,
     /// Linux account the agent runs as. Always set in production; only a
@@ -238,15 +238,30 @@ impl AgentContext {
     }
 
     pub(crate) fn report_context(&self, used: Option<u64>, capacity: Option<u64>) {
-        *self
-            .reported_context
+        self.reported_context
             .lock()
-            .expect("context mutex poisoned") = used
+            .expect("context mutex poisoned")
+            .usage = used
             .zip(capacity.filter(|&size| size > 0))
             .map(|(used, capacity)| ContextUsage { used, capacity });
     }
 
-    pub(crate) fn context_usage(&self) -> Option<ContextUsage> {
+    pub(crate) fn start_compression_tracking(&self) {
+        self.reported_context
+            .lock()
+            .expect("context mutex poisoned")
+            .compressions = Some(0);
+    }
+
+    pub(crate) fn record_compression(&self) {
+        let mut report = self
+            .reported_context
+            .lock()
+            .expect("context mutex poisoned");
+        *report.compressions.get_or_insert(0) += 1;
+    }
+
+    pub(crate) fn context_report(&self) -> ContextReport {
         *self
             .reported_context
             .lock()
@@ -346,6 +361,13 @@ impl TokenUsage {
     }
 }
 
+/// A completed compression can be reported even when the window size is unknown.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContextReport {
+    pub usage: Option<ContextUsage>,
+    pub compressions: Option<u64>,
+}
+
 /// Tokens occupied at the latest model call, independent of prompt cache totals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
@@ -412,8 +434,16 @@ pub struct AgentOutcome {
     pub usage: Option<TokenUsage>,
     #[serde(default)]
     pub context_usage: Option<ContextUsage>,
+    #[serde(default)]
+    pub context_compressions: Option<u64>,
 }
 impl AgentOutcome {
+    pub(crate) fn capture_context(&mut self, context: &AgentContext) {
+        let report = context.context_report();
+        self.context_usage = self.context_usage.or(report.usage);
+        self.context_compressions = self.context_compressions.or(report.compressions);
+    }
+
     pub fn success(summary: impl Into<String>, duration: Duration) -> Self {
         Self {
             replay_unsafe: false,
@@ -426,6 +456,7 @@ impl AgentOutcome {
             effort: None,
             usage: None,
             context_usage: None,
+            context_compressions: None,
             follow_up_failure: None,
         }
     }
@@ -442,6 +473,7 @@ impl AgentOutcome {
             effort: None,
             usage: None,
             context_usage: None,
+            context_compressions: None,
             follow_up_failure: None,
         }
     }

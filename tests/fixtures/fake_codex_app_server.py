@@ -133,12 +133,20 @@ def finish_turn(turn_status=None):
     send({"method": "item/agentMessage/delta",
           "params": {"threadId": thread_id, "turnId": "turn-1", "itemId": "i1",
                      "delta": "REPLY"}})
-    # A smaller latest call after compaction, then an unrelated turn.
+    # A smaller latest call, then an unrelated turn.
     for turn_id, used, window in [
         ("turn-1", 3000, 4000),
         ("turn-1", 1005, json.loads(os.getenv("FAKE_CODEX_WINDOW", "4000"))),
         ("other", 20, 4000),
     ]:
+        if used == 1005 and os.getenv("FAKE_CODEX_COMPACT"):
+            params = {"threadId": thread_id, "turnId": turn_id}
+            item = {"type": "contextCompaction", "id": "compact-1"}
+            for method in ["item/started", "item/completed"]:
+                send({"method": method, "params": {**params, "item": item}})
+            send({"method": "thread/compacted", "params": params})
+            send({"method": "item/completed",
+                  "params": {**params, "turnId": "other", "item": item}})
         tokens = {"last": {"inputTokens": used - 5, "cachedInputTokens": min(750, used - 5),
                            "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": used},
                   "total": {"totalTokens": 4005}}

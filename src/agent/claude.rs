@@ -221,6 +221,7 @@ impl Agent for ClaudeAgent {
         let home = self.env.get("CLAUDE_CONFIG_DIR").map(Path::new);
         outcome.model = model_from_session(&id, home);
         outcome.effort = ctx.effort.clone();
+        outcome.capture_context(ctx);
         *ctx.reported_model.lock().unwrap() = outcome.model.clone();
         Ok(outcome)
     }
@@ -407,6 +408,18 @@ exit 1"#).await;
             retry_after(&outcome.summary, chrono::Utc::now()),
             Some(Duration::from_secs(30))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keeps_completed_claude_compressions_on_failure() {
+        let outcome = run_failure_fixture(
+            r#"echo '{"type":"system","subtype":"status","status":"compacting"}'
+echo '{"type":"system","subtype":"compact_boundary"}'
+echo '{"type":"result","is_error":true,"result":"failed"}'"#,
+        )
+        .await;
+        assert_eq!(outcome.context_compressions, Some(1));
     }
 
     #[cfg(unix)]

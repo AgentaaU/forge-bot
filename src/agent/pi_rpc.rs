@@ -635,6 +635,15 @@ impl PiRpcClient {
                         }
                     }
                 }
+                "compaction_end" | "auto_compaction_end" => {
+                    if let Some((context, _)) = telemetry
+                        && record["result"].is_object()
+                        && record["aborted"] != true
+                        && record["errorMessage"].is_null()
+                    {
+                        context.record_compression();
+                    }
+                }
                 "message_end" => {
                     let message = &record["message"];
                     if message["role"] == "assistant" {
@@ -1490,6 +1499,7 @@ impl Agent for PiPoolAgent {
             .expect("effort mutex poisoned") = state.effort.clone();
         let model = state.model.clone();
         *context.reported_model.lock().expect("model mutex poisoned") = model.clone();
+        context.start_compression_tracking();
         match guard
             .client_mut()?
             .prompt_with_output(&prompt, timeout, Some((context, state.context_window)))
@@ -1509,7 +1519,7 @@ impl Agent for PiPoolAgent {
                 }
                 guard.completed = true;
                 let mut outcome = AgentOutcome::success(text, started.elapsed());
-                outcome.context_usage = context.context_usage();
+                outcome.capture_context(context);
                 outcome.model = model;
                 outcome.effort = state.effort.clone();
                 outcome.usage = (usage.prompt_tokens > 0).then_some(usage);
@@ -1518,7 +1528,7 @@ impl Agent for PiPoolAgent {
             Err(error) => {
                 guard.invalidate();
                 let mut outcome = AgentOutcome::failure(error.to_string(), started.elapsed());
-                outcome.context_usage = context.context_usage();
+                outcome.capture_context(context);
                 outcome.model = model;
                 outcome.effort = state.effort.clone();
                 Ok(outcome)
@@ -2756,6 +2766,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn counts_only_completed_pi_compactions_across_usage_updates() {
+        let (outcome, _) = run_rpc_events(json!([
+            {"type": "compaction_start", "reason": "overflow"},
+            {"type": "compaction_end", "result": {"tokensBefore": 3800},
+             "aborted": false, "willRetry": true},
+            {"type": "message_end", "message": {
+                "role": "assistant", "usage": {"totalTokens": 500}
+            }},
+            {"type": "compaction_end", "aborted": true},
+            {"type": "compaction_end", "aborted": false, "errorMessage": "failed"},
+            {"type": "auto_compaction_end", "result": {"tokensBefore": 3700}, "aborted": false},
+            {"type": "agent_settled"}
+        ]))
+        .await;
+        assert!(outcome.success);
+        assert_eq!(outcome.context_compressions, Some(2));
+        assert_eq!(outcome.context_usage.unwrap().used, 500);
+    }
+
+    #[tokio::test]
     async fn pi_context_distinguishes_missing_totals_and_failed_calls() {
         for (reason, input, expected) in [
             ("stop", 30, Some(7.75)),
@@ -2871,7 +2901,7 @@ mod tests {
         };
 
         let outcome = agent.run(&request, &context).await.unwrap();
-        assert_eq!(outcome.context_usage, context.context_usage());
+        assert_eq!(outcome.context_usage, context.context_report().usage);
         assert_eq!(outcome.context_usage.unwrap().percent(), Some(7.75));
         let usage = outcome.usage.expect("pi reports prompt usage");
         assert_eq!(usage.prompt_tokens, 1_000);

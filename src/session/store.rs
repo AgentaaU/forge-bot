@@ -49,6 +49,9 @@ pub struct RunRecord {
     pub cache: Option<TokenUsage>,
     #[serde(default)]
     pub context_usage: Option<ContextUsage>,
+    /// Completed compressions in this attempt, absent for older runs and unsupported agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_compressions: Option<u64>,
 }
 
 impl RunRecord {
@@ -646,6 +649,7 @@ impl SessionStore {
             effort: None,
             cache: None,
             context_usage: None,
+            context_compressions: None,
         });
 
         self.persist_locked(session)?;
@@ -752,6 +756,7 @@ impl SessionStore {
             run.effort = outcome.effort.clone();
             run.cache = outcome.usage;
             run.context_usage = outcome.context_usage;
+            run.context_compressions = outcome.context_compressions;
         }
         session.agent = agent.to_owned();
         session.updated_at = Utc::now();
@@ -1960,6 +1965,7 @@ mod tests {
         assert!(legacy.follow_up_prompts.is_empty());
         assert_eq!(legacy.effort, None);
         assert_eq!(legacy.context_usage, None);
+        assert_eq!(legacy.context_compressions, None);
     }
 
     #[test]

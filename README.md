@@ -866,9 +866,16 @@ reports the enabled forges and agents.
 **Context** shows the percentage of the model’s context window occupied at
 the latest reported call in the active run, or in the last finished run when
 idle or queued. Codex app-server and Pi RPC report token counts and window
-sizes. The percentage can decrease after compaction. Until both values are
-known and the window size is positive, the page shows **—** and
-`/status.json` returns `null` for the numeric `context_percent` field.
+sizes. Until both values are known and the window size is positive, the page
+shows **—** and `/status.json` returns `null` for `context_percent`.
+
+The same cell shows how often the agent compressed its context during that
+run, for example **25.1% (2 compressions)**. Codex app-server, Pi RPC and
+Claude Code report completed compressions independently of the percentage.
+The count resets when a new run or fallback agent starts. Older runs and
+agents without compression reporting omit the count. In `/status.json`,
+`context_compressions` is an integer for reporting agents and `null` when
+unknown.
 
 **Preset** estimates the percentage of the same window used by forge-bot’s
 fixed text in the latest prompt. A live follow-up replaces the previous
