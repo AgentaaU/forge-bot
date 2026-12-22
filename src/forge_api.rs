@@ -155,12 +155,15 @@ pub trait ForgeApi: Send + Sync {
         Ok(vec![])
     }
     /// Issue numbers whose latest dependency link was added by this assignee.
-    /// The caller intersects these with the live, directed dependencies.
+    /// Count links after the first verified (author, body) handoff in the
+    /// current assignment. None means no matching handoff. An empty set
+    /// means a handoff exists but there are no nested links yet.
     async fn dependencies_added_by(
         &self,
         _message: &ForgeMessage,
         _login: &str,
-    ) -> Result<HashSet<u64>> {
+        _handoffs: &[(&str, &str)],
+    ) -> Result<Option<HashSet<u64>>> {
         Err(BotError::ForgeApi("dependency history unavailable".into()))
     }
     /// Fetch just one page for display. Workflow decisions must use the
@@ -712,8 +715,9 @@ impl ForgeApi for HttpForgeApi {
         &self,
         message: &ForgeMessage,
         login: &str,
-    ) -> Result<HashSet<u64>> {
-        self.read_dependency_history(message, login).await
+        handoffs: &[(&str, &str)],
+    ) -> Result<Option<HashSet<u64>>> {
+        self.read_dependency_history(message, login, handoffs).await
     }
     async fn graph_page(
         &self,

@@ -77,6 +77,8 @@ bot_username = "forge-bot"
 # token = "change-me-planner"
 #
 # Optional. Coordinate dependent issues and choose an agent by task size.
+# Delegation requires a planner. On Forgejo issues both accounts need
+# tokens. On PRs a second orchestrator must be available.
 # [users.forge-orchestrator]
 # role = "orchestrator"
 # host_user = "forge-orchestrator"

@@ -2139,6 +2139,7 @@ mod tests {
         let agent = PiPoolAgent::new(&config, sessions.clone(), 1);
         assert!(agent.run(&request, &context).await.unwrap().success);
         assert_eq!(sessions.pi_baseline(&id), None);
+        context.is_orchestrator = true;
         context.orchestrator_targets = Some(crate::agent::fixtures::orchestrator_targets());
         assert!(agent.run(&request, &context).await.unwrap().success);
         assert_eq!(

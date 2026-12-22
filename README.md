@@ -450,9 +450,10 @@ Configured Forgejo agents can mention each other across roles wherever
 Forgejo lets them post. Neither `allowed_repos` nor `allowed_users` limits
 these handoffs. Use Forgejo account permissions, webhook subscriptions
 and polling targets to control where agents can interact.
-Forge-bot ignores self-mentions, comments addressed to multiple agents,
-and explicitly ignored authors. Use a separate comment containing only
-the intended agent handle for each handoff.
+Forge-bot ignores comments addressed to multiple agents and explicitly
+ignored authors. It ignores self-mentions except when an orchestrator
+[delegates to a separate assigned child issue](WORKFLOW.md#orchestrator--coordinate-dependent-tasks).
+Use a separate comment mentioning only the intended agent for each handoff.
 
 A `role = "human"` user is a person, not an agent. It is never routed a run,
 its `host_user` may be omitted, and it is not added to the policy's ignored
@@ -1247,7 +1248,7 @@ The mention is matched case-insensitively and only at a word boundary, so
   can mention peers. A reviewer can request a rebase from an agent creator.
   Human requests, automatic CI recovery and automatic merges stay disabled.
 - Unconfigured forge bot logins are ignored automatically; configured accounts
-  may invoke peers, with self-mentions blocked.
+  may invoke peers. Only orchestrators can address themselves on a linked child issue.
 - Agents receive a scoped forge token plus `FORGEJO_URL`/`FORGE_TOKEN` in their
   environment. They are *not* given an administrator token; grant only the
   scopes needed to comment and push.

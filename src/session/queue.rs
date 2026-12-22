@@ -383,21 +383,23 @@ impl Dispatcher {
         let author = (message.forge == crate::location::ForgeKind::Forgejo)
             .then(|| self.inner.identities.by_login(&message.author))
             .flatten();
-        // Only a configured *agent* may hand work to a peer. A configured
+        // Only a configured *agent* may hand off work. A configured
         // human is a notification recipient, not an agent, so it must clear
         // the normal user allow-list like any other author.
         let author_is_agent = author.as_ref().is_some_and(|user| user.is_agent());
+        self.inner
+            .policy
+            .authorize_with_agent(&message, author_is_agent)?;
         if author_is_agent {
             let recipient = self.inner.identities.recipient(&message.body)?;
-            if recipient.login.eq_ignore_ascii_case(&message.author) {
+            if recipient.login.eq_ignore_ascii_case(&message.author)
+                && !self.inner.is_child_handoff(&message, recipient).await?
+            {
                 return Err(BotError::Unauthorized(
                     "agent self-mention is ignored".into(),
                 ));
             }
         }
-        self.inner
-            .policy
-            .authorize_with_agent(&message, author_is_agent)?;
         let key = delivery_key(&message);
         let durable = (message.forge == crate::location::ForgeKind::Forgejo).then(|| {
             if author_is_agent {
@@ -1853,8 +1855,12 @@ impl Inner {
         } else {
             None
         };
-        if job.is_assignment() && job.navigator.is_none() && user.role != UserRole::Reviewer {
-            match self.assignment_ready(&job, &user.login).await {
+        if job.is_assignment()
+            && job.navigator.is_none()
+            && (user.role != UserRole::Reviewer
+                || user.login.eq_ignore_ascii_case(&job.message.author))
+        {
+            match self.assignment_ready(&job, &user).await {
                 Ok(true) => {}
                 result => {
                     if self.claim_outcome(&job) {
@@ -1920,6 +1926,35 @@ impl Inner {
                     .get(&key)
                     .is_some_and(|session| session.is_follow_up(job.id))
             }
+        };
+
+        // Shared follow-ups contain no delegation fields. Resolve all required
+        // targets before checkout or dispatch, so a failed setup can be retried
+        // with the full initial prompt.
+        let is_orchestrator = user.role == UserRole::Orchestrator;
+        let orchestrator_targets = if is_orchestrator && (!follow_up || dependency_action.is_some())
+        {
+            match self.identities.orchestrator_targets(
+                &user,
+                job.message.forge == crate::location::ForgeKind::Forgejo
+                    && !job.message.is_pull_request,
+            ) {
+                Ok(targets) => Some(targets),
+                Err(error) => {
+                    self.finish(
+                        &key,
+                        &job,
+                        &job.agent,
+                        &AgentOutcome::failure(error, Duration::ZERO),
+                        Some(error),
+                        None,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        } else {
+            None
         };
 
         // The addressed user's own token, with the default user inheriting the
@@ -2058,13 +2093,8 @@ impl Inner {
                 .navigator
                 .as_deref()
                 .map(|nav| nav.context(self.identities.navigator_targets())),
-            orchestrator_targets: (user.role == UserRole::Orchestrator).then(|| {
-                self.identities.orchestrator_targets(
-                    &user.login,
-                    job.message.forge == crate::location::ForgeKind::Forgejo
-                        && !job.message.is_pull_request,
-                )
-            }),
+            is_orchestrator,
+            orchestrator_targets,
             requester_role: self.requester_role(&job.message),
             humans: self
                 .identities
@@ -7114,6 +7144,18 @@ mod tests {
         }
     }
 
+    fn add_orchestration_users(config: &mut Config) {
+        for (login, role) in [
+            ("lead", UserRole::Orchestrator),
+            ("planner", UserRole::Planner),
+        ] {
+            let mut user = config.users["default"].clone();
+            user.role = role;
+            user.token = Some(format!("{login}-token"));
+            config.users.insert(login.into(), user);
+        }
+    }
+
     #[cfg(unix)]
     async fn check_stream_dispatch(name: &str, mode: &str) {
         let dir = tempfile::tempdir().unwrap();
@@ -7129,9 +7171,7 @@ mod tests {
         let mut config = test_config(root);
         let orchestrator = mode.starts_with("hold_");
         if orchestrator {
-            let mut lead = config.users["default"].clone();
-            lead.role = UserRole::Orchestrator;
-            config.users.insert("lead".into(), lead);
+            add_orchestration_users(&mut config);
         }
         config.policy.allow_all = true;
         config.reply.ack = true;
@@ -8531,10 +8571,8 @@ echo finished
         let dir = tempfile::tempdir().unwrap();
         let (mut config, log, release) = gated_config(dir.path(), 1);
         config.reply.ack = delay_ack;
-        let mut lead = config.users["default"].clone();
-        lead.role = UserRole::Orchestrator;
-        lead.agent = Some("gate".into());
-        config.users.insert("lead".into(), lead);
+        add_orchestration_users(&mut config);
+        config.users.get_mut("lead").unwrap().agent = Some("gate".into());
         let config = Arc::new(config);
         let api = Arc::new(SlowChildAck::default());
         let (sampled, mut samples) = mpsc::unbounded_channel();
@@ -8631,10 +8669,8 @@ echo finished
         config.reply.ack = true;
         config.policy.allowed_repos = vec!["o/r".into()];
         config.policy.allowed_users = vec!["trusted".into()];
-        let mut lead = config.users["default"].clone();
-        lead.role = UserRole::Orchestrator;
-        lead.agent = Some("gate".into());
-        config.users.insert("lead".into(), lead);
+        add_orchestration_users(&mut config);
+        config.users.get_mut("lead").unwrap().agent = Some("gate".into());
         let config = Arc::new(config);
         let api = Arc::new(EditableApi::default());
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());

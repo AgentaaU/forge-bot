@@ -1211,7 +1211,7 @@ async fn status_json(State(state): State<AppState>, Query(query): Query<StatusQu
 const DEFAULT_DESCRIPTION: &str =
     "Responds to an issue comment with a reviewer and a human available.";
 const PLANNER_DESCRIPTION: &str = "Posts a plan and asks the default agent to implement it.";
-const ORCHESTRATOR_DESCRIPTION: &str = "Plans dependent issues, delegates ready work to the default agent, a planner or another orchestrator and verifies the integrated result.";
+const ORCHESTRATOR_DESCRIPTION: &str = "Plans dependent issues, delegates ready work to the default agent, a planner or an orchestrator and verifies the integrated result.";
 const NAVIGATOR_DESCRIPTION: &str = "Runs four research issues per round, then dispatches actionable work to one agent on a new issue. Resumes on the goal issue for acceptance when the work issue closes. Chooses by scope and falls back from orchestrator to planner to default.";
 const REVIEWER_DESCRIPTION: &str = "Responds to a review request on a pull request.";
 const HUMAN_DESCRIPTION: &str = "Humans receive notifications and can help when an agent needs assistance. This role runs no agent and has no prompt template.";

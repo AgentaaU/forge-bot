@@ -10,4 +10,6 @@ Record any gaps as new child issues with scope, checks and native dependencies. 
 - @worker --ascension=+2 (default) for simple, direct work or when no specialist fits.
 - @planner --ascension=+2 (planner) for medium tasks that need a plan and validation steps.
 - @other-lead --ascension=+2 (orchestrator) for large, long-running tasks that need subagents.
-Assign each ready fix to the chosen agent and dispatch it once in a new top-level comment on that issue. Link the parent and mention only the chosen agent. End the turn after dispatch. The queue releases dependent fixes and resumes acceptance when all children are complete.
+Assign each ready fix to the chosen agent and dispatch it once in a new top-level comment on that issue. Mention only the chosen agent at the start of the comment.
+Link this parent as #4 in each handoff.
+End the turn after dispatch. The queue releases dependent fixes and resumes acceptance when all children are complete.

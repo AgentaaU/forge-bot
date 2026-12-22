@@ -470,7 +470,10 @@ impl SessionStore {
         let previous = selections.users.get(&key);
         let workflow = Self::key(&job.message, None);
         let offset = selections.ascensions.get(&workflow).copied();
-        job.mention.ascension = job.mention.ascension.or(offset).filter(|n| *n != 0);
+        // Preserve an explicit reset in the conversation settings so replay
+        // cannot resurrect a previous offset from forge history.
+        let selected_offset = job.mention.ascension.or(offset);
+        job.mention.ascension = selected_offset.filter(|n| *n != 0);
         let explicit_agent = job.mention.agent.as_deref().filter(|name| !name.is_empty());
         let agent = explicit_agent
             .map(str::to_owned)
@@ -534,7 +537,7 @@ impl SessionStore {
         let staged = self.dir.join("jobs").join(format!("{}.selection", job.id));
         let auto_key = job.auto_key.as_deref().filter(|_| persist_job);
         let mut rollback = None;
-        let next = if previous != Some(&selection) || offset != job.mention.ascension {
+        let next = if previous != Some(&selection) || offset != selected_offset {
             // Prepare the previous snapshot before admission. A failed event
             // checkpoint may mean there is no space left to write one.
             if auto_key.is_some() && path.try_exists()? {
@@ -544,7 +547,7 @@ impl SessionStore {
             }
             let mut next = selections.clone();
             next.users.insert(key, selection);
-            if let Some(n) = job.mention.ascension {
+            if let Some(n) = selected_offset {
                 next.ascensions.insert(workflow, n);
             } else {
                 next.ascensions.remove(&workflow);
@@ -1250,6 +1253,7 @@ mod tests {
         store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
         assert_eq!(plain.mention.model.as_deref(), Some("latest"));
         assert_eq!(plain.mention.ascension, None);
+        assert_eq!(store.workflow_ascension(&plain.message), Some(0));
         let mut offsets: Vec<_> = store
             .pending_jobs()
             .unwrap()

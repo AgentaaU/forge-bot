@@ -103,12 +103,12 @@ impl NavigatorTargets {
     }
 }
 
-/// Effective logins an orchestrator can mention, one per available role.
+/// Complete set of logins required by an orchestrator delegation prompt.
 #[derive(Debug, Clone)]
 pub struct OrchestratorTargets {
     pub default: String,
-    pub planner: Option<String>,
-    pub orchestrator: Option<String>,
+    pub planner: String,
+    pub orchestrator: String,
 }
 
 /// The resolved identity set for a running bot.
@@ -180,21 +180,43 @@ impl Identities {
 
     pub(crate) fn orchestrator_targets(
         &self,
-        login: &str,
+        owner: &UserRuntime,
         forgejo_issue: bool,
-    ) -> OrchestratorTargets {
+    ) -> std::result::Result<OrchestratorTargets, &'static str> {
         // Forgejo checks the assignment with the recipient's own API client.
         // Only the default account can inherit the global token.
         let peer = |role| {
-            self.peers(role, login)
+            self.peers(role, &owner.login)
                 .find(|user| !forgejo_issue || user.token.is_some())
                 .map(|user| user.login.clone())
         };
-        OrchestratorTargets {
+        // Only a separate child issue can start a new conversation
+        // with the same account. A PR handoff stays on the same PR.
+        let orchestrator = peer(UserRole::Orchestrator)
+            .or_else(|| (forgejo_issue && owner.token.is_some()).then(|| owner.login.clone()));
+        let (planner, orchestrator) = match (peer(UserRole::Planner), orchestrator) {
+            (Some(planner), Some(orchestrator)) => (planner, orchestrator),
+            (None, None) => {
+                return Err(
+                    "Cannot build the orchestrator prompt. Configure eligible accounts for planner_login and orchestrator_login.",
+                );
+            }
+            (None, _) => {
+                return Err(
+                    "Cannot build the orchestrator prompt. Configure an eligible planner for planner_login.",
+                );
+            }
+            (_, None) => {
+                return Err(
+                    "Cannot build the orchestrator prompt. Configure an eligible orchestrator for orchestrator_login.",
+                );
+            }
+        };
+        Ok(OrchestratorTargets {
             default: self.default_user().login.clone(),
-            planner: peer(UserRole::Planner),
-            orchestrator: peer(UserRole::Orchestrator),
-        }
+            planner,
+            orchestrator,
+        })
     }
 
     /// Every configured human recipient, in configuration order.

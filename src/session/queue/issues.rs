@@ -619,6 +619,7 @@ fn actionable(
 
 struct ParentUpdate {
     action: DependencyAction,
+    ascension: Option<i8>,
     message: ForgeMessage,
     snapshot: String,
     key: String,
@@ -687,7 +688,7 @@ impl Inner {
         }
         let comments = api.conversation(&message).await?;
         let Some(plan) = self
-            .ready_plan(&message, owner, &comments, dependencies)
+            .ready_plan(&message, &parent, owner, &comments, dependencies)
             .await?
         else {
             return Ok(vec![]);
@@ -756,11 +757,11 @@ impl Inner {
         // Assignment alone is not authorization. Require a visible request
         // from an allowed participant to this specific coordinator.
         let request = (parent.author, parent.body);
-        let authorized = |message: &mut ForgeMessage, handoff: Option<&navigator::Handoff>| {
+        let authorized = |message: &mut ForgeMessage, handoff: &navigator::Handoff| {
             std::iter::once(&request)
                 .chain(comments.iter())
                 .find(|(author, body)| {
-                    handoff.is_none_or(|h| h.matches_request(body))
+                    handoff.matches_request(body)
                         && self
                             .authorized_request(message, owner, author, body)
                             .is_some()
@@ -772,6 +773,7 @@ impl Inner {
             message.body = format!("{} {snapshot}", owner.trigger());
             ParentUpdate {
                 action,
+                ascension: plan.ascension,
                 message,
                 snapshot,
                 key,
@@ -802,7 +804,7 @@ impl Inner {
                     if refresh.is_some_and(|expected| expected != key) {
                         continue;
                     }
-                    let Some((_, body)) = authorized(&mut message, Some(&handoff)) else {
+                    let Some((_, body)) = authorized(&mut message, &handoff) else {
                         continue;
                     };
                     message.body.clone_from(body);
@@ -825,19 +827,32 @@ impl Inner {
         }
         // A missing handoff must not downgrade verification to a legacy
         // acceptance prompt that allows the agent to close the goal itself.
-        if refresh.is_some_and(|key| key.starts_with("navigator:"))
-            || authorized(&mut message, None).is_none()
-        {
+        if refresh.is_some_and(|key| key.starts_with("navigator:")) {
             return Ok(vec![]);
         }
-        let key = format!(
+        let mut key = format!(
             "dependencies:{}:{}:{}:{label}:{closed:?}:{prerequisites:?}:{ready:?}:{pending:?}",
             message.repository.to_lowercase(),
             parent.number,
             owner.id
         );
-        if owner.role == UserRole::Orchestrator && refresh.is_some_and(|expected| expected != key) {
-            return Ok(vec![]);
+        if owner.role == UserRole::Orchestrator {
+            // A setup error gets one report per graph, without consuming
+            // acceptance. A queued job can switch receipts after a restart
+            // only if the underlying graph still matches.
+            const MISSING_TARGETS: &str = ":missing-targets";
+            if refresh.is_some_and(|expected| {
+                expected.strip_suffix(MISSING_TARGETS).unwrap_or(expected) != key
+            }) {
+                return Ok(vec![]);
+            }
+            if self.identities.orchestrator_targets(owner, true).is_err() {
+                // Losing a target after acceptance needs no new report.
+                if refresh.is_none() && self.auto.is_seen(&key) {
+                    return Ok(vec![]);
+                }
+                key.push_str(MISSING_TARGETS);
+            }
         }
         let snapshot = match action {
             DependencyAction::Accept => format!("Closed dependencies {done:?}."),
@@ -874,6 +889,11 @@ impl Inner {
         }
         job.message = update.message;
         job.mention.message = update.snapshot;
+        // Recover from the fresh graph without saving a historical offset as
+        // a new conversation preference when the automatic job is enqueued.
+        if let Some(offset) = update.ascension {
+            job.mention.ascension = Some(offset).filter(|n| *n != 0);
+        }
         if job.auto_key.as_ref() != Some(&update.key) {
             // Serialize the replacement with admission. A poll may already
             // have queued this snapshot, in which case its job wins.
@@ -979,26 +999,30 @@ impl Inner {
 
     /// Check the actual destination just before a queued handoff runs. A
     /// delayed delivery may now point to a closed or reassigned issue.
-    pub(super) async fn assignment_ready(&self, job: &Job, login: &str) -> Result<bool> {
+    pub(super) async fn assignment_ready(&self, job: &Job, user: &UserRuntime) -> Result<bool> {
         let api = self.api_for(job.user_id.as_deref());
+        let same_account = user.login.eq_ignore_ascii_case(&job.message.author);
+        if same_account && (user.role != UserRole::Orchestrator || user.token.is_none()) {
+            return Ok(false);
+        }
         let Some(issue) = api.issue(&job.message).await? else {
-            return Ok(true);
+            return Ok(!same_account);
         };
         if issue.closed {
             return Ok(false);
         }
         if self.requester_role(&job.message) == Some(UserRole::Orchestrator)
-            && !api
-                .issues_for(&job.message, Issues::Dependents)
-                .await?
-                .iter()
-                .any(|parent| !parent.closed && parent.assigned_to(&job.message.author))
+            && !self.has_coordination_parent(
+                &api.issues_for(&job.message, Issues::Dependents).await?,
+                &job.message,
+                same_account.then_some(job.message.body.as_str()),
+            )
         {
             return Err(BotError::ForgeApi(
                 "missing coordination parent dependency".into(),
             ));
         }
-        if !issue.assigned_to(login)
+        if !issue.assigned_to(&user.login)
             || !self
                 .prerequisites_met(
                     &job.message.repository,

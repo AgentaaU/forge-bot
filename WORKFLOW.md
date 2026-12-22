@@ -21,7 +21,7 @@ decision you need help with.
 The tree shows how a goal breaks down. **You choose where to start.**
 Navigator automatically hands off actionable recommendations. The
 orchestrator can delegate a ready task to the default agent, a planner
-or another orchestrator, depending on its scope.
+or an orchestrator, depending on its scope.
 
 The examples use the [sample account names](README.md#agent-users). Exactly
 one `default` is required. All other roles are optional. Use a new top-level
@@ -70,7 +70,7 @@ assignment and prerequisites again. The queue skips existing handoffs
 and checks assignment history before resuming an interrupted handoff.
 Check the parent for blockers if ownership or delivery is uncertain.
 
-When an orchestrator delegates an issue to a planner or another orchestrator,
+When an orchestrator delegates an issue to a planner or an orchestrator,
 the queue checks that issue’s timeline against its current dependencies.
 Links the specialist added during the assignment identify its own children,
 including reused issues that have yet to receive a handoff. Other dependencies
@@ -206,14 +206,40 @@ config first, then update the guide and test it from a clean checkout.
 ```
 
 For initial work and fixes found during acceptance, forge-bot lists one
-login per available role in the orchestrator prompt. It uses the first
-matching user by configuration key and skips the current orchestrator.
-For Forgejo issue handoffs, planners and peer orchestrators need their own
-tokens so the queue can verify their assignments. Forge-bot skips accounts
-without a token when choosing these specialists.
+login for each of the default, planner and orchestrator roles. It prefers
+the first eligible peer by configuration key. On Forgejo, planners and
+orchestrators need their own tokens for issue handoffs so the queue can
+verify assignments. If a role cannot be filled, forge-bot reports the
+missing login in the conversation and run history and stops before
+dispatch. For automatic acceptance, repeated polls suppress duplicate
+errors for the same plan. Once the login is available, the next poll or
+replayed close can resume acceptance. Ordinary follow-ups have no
+delegation fields.
+
+With no eligible peer orchestrator, the current orchestrator can coordinate
+a separate Forgejo child issue. Keep both issues open and assigned solely
+to that account. Make the parent depend on the child and verify the child’s
+prerequisites. Start a new top-level comment on the child with the
+orchestrator’s handle and link the parent by number or URL. For example,
+on a child of #10, post the following comment.
+
+```text
+@forge-orchestrator Coordinate the migration and its validation for #10.
+```
+
+The child has its own conversation. The first verified handoff in the
+current assignment marks the start of its nested plan. Earlier links
+remain prerequisites and cannot trigger acceptance on their own. A peer
+handoff requires an open parent assigned to the caller that depends on
+this child. A request without that parent or from an earlier assignment
+leaves a directly authorized plan intact.
+
+A retry can change the effort offset, including
+resetting it with `--ascension=+0`. PR handoffs stay on the same PR, so
+they still require a different agent.
 
 Choose the default agent for direct work, a planner for medium tasks
-needing a plan and checks, or another orchestrator for large tasks
+needing a plan and checks, or an orchestrator for large tasks
 requiring subagents. Use the default agent when no specialist fits.
 
 | Where | What happens |

@@ -166,8 +166,8 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         orchestrator_targets: (role == UserRole::Orchestrator).then(|| {
             crate::identity::OrchestratorTargets {
                 default: "{default}".into(),
-                planner: Some("{planner}".into()),
-                orchestrator: Some("{orchestrator}".into()),
+                planner: "{planner}".into(),
+                orchestrator: "{orchestrator}".into(),
             }
         }),
         navigator: (role == UserRole::Navigator).then(|| super::NavigatorContext {
@@ -220,16 +220,7 @@ fn inline_target(context: &AgentContext) -> Option<&ReviewCommentTarget> {
 fn context_lines(template: &str, context: &AgentContext) -> String {
     let issue = context.is_issue() && context.issue_number.is_some_and(|n| n > 0);
     let reviewer = context.reviewer.is_some();
-    let targets = context.orchestrator_targets.as_ref();
     let optional = [
-        (
-            "{{ planner_login }}",
-            targets.is_some_and(|t| t.planner.is_some()),
-        ),
-        (
-            "{{ orchestrator_login }}",
-            targets.is_some_and(|t| t.orchestrator.is_some()),
-        ),
         ("{{ forge }}", context.forge.is_some()),
         ("{{ forge_cli }}", forge_cli(context.forge).is_some()),
         ("{{ repository }}", !context.repository.is_empty()),
@@ -359,11 +350,8 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         .into(),
         "target" => context.planner_target.clone().expect("planner template"),
         "default_login" => targets().default.clone(),
-        "planner_login" => targets().planner.clone().expect("planner available"),
-        "orchestrator_login" => targets()
-            .orchestrator
-            .clone()
-            .expect("orchestrator available"),
+        "planner_login" => targets().planner.clone(),
+        "orchestrator_login" => targets().orchestrator.clone(),
         "login" => review_author(context)
             .expect("agent review template")
             .into(),
@@ -720,17 +708,15 @@ mod tests {
     }
 
     #[test]
-    fn peer_orchestrator_is_available_without_a_planner() {
+    fn delegation_fields_are_required_only_for_orchestrator_handoffs() {
         let (mut request, mut context) = sample();
         request.message = "Keep {{ planner_login }} and {{ orchestrator_login }} literal.".into();
-        let mut targets = orchestrator_targets();
-        targets.planner = None;
-        context.orchestrator_targets = Some(targets);
+        context.orchestrator_targets = Some(orchestrator_targets());
         let prompt = build_prompt(&request, &context);
         assert!(prompt.contains(&request.message));
         assert!(prompt.contains("@worker"));
         assert!(prompt.contains("@other-lead"));
-        assert!(!prompt.contains("@planner"));
+        assert!(prompt.contains("@planner"));
         let follow_up = build_follow_up_prompt(&request, &context);
         context.orchestrator_targets = None;
         assert_eq!(follow_up, build_follow_up_prompt(&request, &context));
@@ -890,6 +876,7 @@ mod tests {
         let (mut request, mut context) = sample();
         request.location = "https://forge.example/o/r/issues/4".parse().unwrap();
         request.message = "Dependency #5 closed.".into();
+        context.issue_number = Some(4);
         context.is_pull_request = false;
         context.reply_target = ReplyTarget::Conversation;
         context.ascension = 2;

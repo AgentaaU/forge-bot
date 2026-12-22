@@ -207,12 +207,13 @@ impl HttpForgeApi {
         &self,
         task: &ForgeMessage,
         login: &str,
-    ) -> Result<HashSet<u64>> {
+        handoffs: &[(&str, &str)],
+    ) -> Result<Option<HashSet<u64>>> {
         let number = dispatch_number(task)?;
         let events = self
             .pages(task, &format!("issues/{number}/timeline"))
             .await?;
-        Ok(links_added_by(&task.repository, login, events))
+        Ok(links_added_by(&task.repository, login, handoffs, events))
     }
 
     async fn last_assignment_by(
@@ -514,7 +515,15 @@ impl MergeTarget {
 
 // Timeline entries are chronological. A removal or a new link by a
 // different user supersedes any earlier link for that issue.
-fn links_added_by(repo: &str, login: &str, events: Vec<Value>) -> HashSet<u64> {
+fn links_added_by(
+    repo: &str,
+    login: &str,
+    handoffs: &[(&str, &str)],
+    events: Vec<Value>,
+) -> Option<HashSet<u64>> {
+    // A parent can assign itself before linking prerequisites. Only the
+    // first verified handoff in this assignment starts the nested plan.
+    let mut started = false;
     let mut links = HashSet::new();
     for event in events {
         let added = match event["type"].as_str() {
@@ -525,8 +534,18 @@ fn links_added_by(repo: &str, login: &str, events: Vec<Value>) -> HashSet<u64> {
                     .is_some_and(|name| name.eq_ignore_ascii_case(login)) =>
             {
                 links.clear();
+                started = false;
                 continue;
             }
+            Some("comment") if !started => {
+                started = event["body"].as_str().is_some_and(|body| {
+                    handoffs
+                        .iter()
+                        .any(|(author, request)| body == *request && authored_by(&event, author))
+                });
+                continue;
+            }
+            _ if !started => continue,
             Some("add_dependency") => true,
             Some("remove_dependency") => false,
             _ => continue,
@@ -548,7 +567,7 @@ fn links_added_by(repo: &str, login: &str, events: Vec<Value>) -> HashSet<u64> {
             links.remove(&index);
         }
     }
-    links
+    started.then_some(links)
 }
 
 fn merge_target(pull: &Value, repo: &str, pr: u64) -> Result<Option<MergeTarget>> {
@@ -670,8 +689,11 @@ mod tests {
         let mut foreign = link("lead", 4);
         foreign["dependent_issue"]["repository"]["full_name"] = json!("other/repo");
         let events = vec![
+            json!({"type":"comment","user":{"login":"lead"},"body":"old plan"}),
             link("lead", 1),
             json!({"type":"assignees","assignee":{"login":"Lead"}}),
+            link("lead", 6),
+            json!({"type":"comment","user":{"login":"peer"},"body":"new plan"}),
             link("lead", 2),
             removed,
             link("lead", 3),
@@ -680,7 +702,47 @@ mod tests {
             link("other", 5),
             link("LEAD", 5),
         ];
-        assert_eq!(links_added_by("a/b", "lead", events), HashSet::from([5]));
+        assert_eq!(
+            links_added_by(
+                "a/b",
+                "lead",
+                &[("lead", "old plan"), ("peer", "new plan")],
+                events
+            ),
+            Some(HashSet::from([5]))
+        );
+    }
+
+    #[test]
+    fn self_delegation_requires_a_matching_timeline_comment_after_assignment() {
+        let link = |n| {
+            json!({"type":"add_dependency", "user":{"login":"lead"},
+            "dependent_issue":{"number":n, "repository":{"full_name":"a/b"}}})
+        };
+        let handoff = json!({"type":"comment","user":{"login":"lead"},"body":"delegate"});
+        let mut events = vec![
+            handoff.clone(),
+            link(1),
+            json!({"type":"assignees","assignee":{"login":"Lead"}}),
+            json!({"type":"comment","user":{"login":"other"},"body":"delegate"}),
+            json!({"type":"comment","user":{"login":"lead"},"body":"status"}),
+            link(2),
+        ];
+        let handoffs = &[("lead", "delegate")];
+        assert_eq!(
+            links_added_by("a/b", "lead", handoffs, events.clone()),
+            None
+        );
+        events.push(handoff.clone());
+        assert_eq!(
+            links_added_by("a/b", "lead", handoffs, events.clone()),
+            Some(HashSet::new())
+        );
+        events.extend([link(3), handoff, link(4)]);
+        assert_eq!(
+            links_added_by("a/b", "lead", handoffs, events),
+            Some(HashSet::from([3, 4]))
+        );
     }
 
     fn vote(id: u64, login: &str) -> Value {

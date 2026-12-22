@@ -1305,6 +1305,7 @@ mod tests {
         let turns = turn_params(&log);
         assert_eq!(turns[3]["effort"], "high");
         assert_eq!(turns[4]["effort"], "high");
+        ctx.is_orchestrator = true;
         ctx.orchestrator_targets = Some(crate::agent::fixtures::orchestrator_targets());
         assert!(agent.run(&request(), &ctx).await.unwrap().success);
         assert_eq!(turn_params(&log)[5]["effort"], "low");
