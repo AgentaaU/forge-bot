@@ -272,8 +272,8 @@ no_session = false
 # points it at that conversation's own session: it switches back to the session
 # file the conversation used earlier or starts a fresh session (`new_session`)
 # for a brand-new thread. A new thread therefore never inherits the previous
-# thread's context. Set to false to reuse idle processes across conversations
-# in the workspace and carry their earlier session.
+# thread's context. Set to false to share sessions across ordinary conversations
+# in the workspace. Navigator tasks always use separate sessions.
 session_per_conversation = true
 # args = []
 

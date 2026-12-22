@@ -279,10 +279,10 @@ records the goal.
 ```
 
 Forge-bot [schedules each round](src/session/queue/navigator.rs) as three
-successive runs. Each step has its own linked issue, history and report.
-All three steps use the same checkout and resume the same backend conversation
-when supported. The next round starts fresh with the goal and up to three
-recent decision summaries.
+research steps followed by a merge. Each step has its own linked issue,
+conversation and report. The steps share a checkout and the original goal.
+Research prompts omit findings and recommendations from other steps and
+earlier rounds.
 
 1. Compare project status, open issues, PRs and checks with the goal.
 2. Research relevant agent skills, expert or academic work and cite original
@@ -297,13 +297,17 @@ recent decision summaries.
 
 The third report compares expected and observed behavior, attempts and
 obstacles for each scenario. It separates simulated observations and their
-limitations from public feedback. Navigator weighs both sources to decide
-whether the evidence suffices and prioritize next actions. It assigns further
-testing to agents unless the requester explicitly requires human feedback.
+limitations from public feedback. Navigator assigns further testing to
+agents unless the requester explicitly requires human feedback.
 
-Navigator returns findings, evidence, limitations and a next action.
-Forge-bot publishes the full report on each child and links a summary on
-the parent. For actionable work, Navigator creates one work issue linking the
+Each step returns findings, evidence, limitations and proposed actions.
+Only after all three reports pass validation does Navigator start a fresh
+conversation to merge them. It reconciles conflicting evidence, combines
+and prioritizes the actions, and decides whether more research is needed.
+Forge-bot publishes the full reports on their issues, with the synthesis
+alongside the third report, and links summaries on the parent.
+
+For actionable work, Navigator creates one work issue linking the
 goal, the final round's three reports and the full prioritized list. The
 original issue or PR shows the research summary and a link to the waiting
 work issue.
@@ -318,9 +322,9 @@ the first available role in the appropriate row.
 | Straightforward change | Default |
 | Goal satisfied or research only | No handoff |
 
-Forge-bot resolves these choices before sending the third prompt. The first
-two reports omit `decision` and `scope`. The third must include both, even
-when continuing research.
+Forge-bot resolves these choices before sending the merge prompt. All
+three research reports omit `decision` and `scope`. The merged report
+must include both, even when continuing research.
 Navigator returns one of the listed logins without an at sign in `scope`,
 or `none` to skip the handoff. An account named `none` appears as `user:none`
 to keep that choice distinct.
@@ -344,9 +348,10 @@ the goal. A closed dependency or an unrelated commit alone cannot trigger
 another round.
 
 * **Verified changes.** The goal stays open. Navigator automatically runs
-  all three steps on a fresh checkout with the original request, the previous
-  round's findings and the verified changes. This repeats after each delivery
-  without a new mention. Step three's `enough` applies to the version studied.
+  a new round with the original request. Step one checks the updated project
+  on a fresh checkout. The verification findings and evidence stay on the
+  goal issue. This repeats after each delivery without a new mention.
+  The merged report’s `enough` applies to the version studied.
 * **Satisfied without changes.** Navigator closes the accepted goal. A
   research-only or satisfied round with `scope: none` can finish directly.
 * **Blocked or uncertain.** The goal stays open. Check the work issue,
@@ -371,10 +376,11 @@ waits. Once the dependencies are ready again, Navigator uses the original
 request and the evidence on the goal to start the pending round exactly once.
 The verified work itself must still have the same closure time.
 
-Place round options before the request. Without a maximum, step three can
+Place round options before the request. Without a maximum, the merge can
 stop with `enough` once `--min_round` is met (default one), or choose
 `continue`. Setting `--max_round=2` schedules exactly two rounds (six
-runs), even after an early `enough`. The maximum also applies after delivery.
+research runs and two merges), even after an early `enough`. The maximum also
+applies after delivery.
 If the limit prevents reassessment, Navigator reports it and leaves the goal
 open. Cancellation, failure, an invalid report or uncertain issue creation
 can halt the sequence.

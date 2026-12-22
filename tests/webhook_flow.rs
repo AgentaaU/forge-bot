@@ -9224,18 +9224,22 @@ fn navigator_harness(
             agent.args = Some(vec!["-c".into(), r#"
             set -eu
             n=$FORGE_BOT_ISSUE_NUMBER
-            cat > "$TRACE/$n"
+            prompt="$TRACE/$n"
+            case "$FIXTURE_CONVERSATION" in
+                *:merge) prompt="$TRACE/merge-$n";;
+            esac
+            cat > "$prompt"
             echo "$n ${FORGEJO_TOKEN:-no-token} $* $FIXTURE_HOST_USER $FIXTURE_CONVERSATION" >> "$TRACE/sequence"
-            if grep -q '^Verify the delivery for round' "$TRACE/$n"; then
+            if grep -q '^Verify the delivery for round' "$prompt"; then
                 result=$MODE
                 case $MODE in
                     shared*)
-                        if grep -q 'Delegated work #104' "$TRACE/$n"; then
-                            cp "$TRACE/$n" "$TRACE/verify-104"
+                        if grep -q 'Delegated work #104' "$prompt"; then
+                            cp "$prompt" "$TRACE/verify-104"
                             result=changed
                             if [ "$MODE" = shared-blocked ]; then result=blocked; fi
                         else
-                            cp "$TRACE/$n" "$TRACE/verify-108"
+                            cp "$prompt" "$TRACE/verify-108"
                             result=satisfied
                         fi;;
                 esac
@@ -9244,7 +9248,7 @@ fn navigator_harness(
                 printf '{"result":"%s","findings":"verified delivery","evidence":"tested shorter route and optional early combat"}' "$result"
                 exit
             fi
-            if ! grep -q 'acting as a Navigator' "$TRACE/$n"; then
+            if ! grep -q 'acting as a Navigator' "$prompt"; then
                 echo "Checked the implementation."
                 exit
             fi
@@ -9254,8 +9258,9 @@ fn navigator_harness(
                 retry) if [ "$n" = 101 ]; then exit 1; fi; MODE=none;;
             esac
             decision=''
-            next_action="try $n"
-            if grep -q 'Include "decision"' "$TRACE/$n" && [ "$MODE" != missing ]; then
+            next_action="action from $n"
+            if grep -q 'Include "decision"' "$prompt" && [ "$MODE" != missing ]; then
+                next_action="combined actions for $n"
                 scope=shylock-bot
                 case $MODE in
                     changed) if [ "$n" -gt 103 ]; then scope=none; fi;;
@@ -9265,7 +9270,7 @@ fn navigator_harness(
                     none|invalid) scope=$MODE;;
                 esac
                 case $MODE in
-                    orchestrator|fallback|bare|none)
+                    orchestrator|fallback|bare)
                         next_action='1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller.';;
                 esac
                 decision=',"decision":"enough"'
@@ -9372,7 +9377,7 @@ async fn verify_new_closure(first: &str) {
         closed_event(&restarted, 104).await;
     }
     let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-    assert_eq!(trace.lines().count(), 8, "{trace}");
+    assert_eq!(trace.lines().count(), 10, "{trace}");
     assert_eq!(trace.lines().filter(|l| l.starts_with("1 ")).count(), 2);
     let s = db.0.lock().unwrap();
     assert_eq!(s["closed"].as_array().unwrap().last(), Some(&json!("1")));
@@ -9508,28 +9513,26 @@ async fn resume_after_sibling_reopens(lost_response: bool) {
         2,
         "{trace}"
     );
-    assert_eq!(trace.lines().count(), 11, "{trace}");
+    assert_eq!(trace.lines().count(), 14, "{trace}");
     let prompt = std::fs::read_to_string(dir.path().join("109")).unwrap();
-    for expected in [
-        "Round 2, step 1",
-        "Improve combat",
-        "finding 103",
-        "Work #104",
-        "tested shorter route and optional early combat",
-    ] {
-        assert!(prompt.contains(expected), "{prompt}");
-    }
+    assert!(prompt.contains("Round 2, step 1") && prompt.contains("Improve combat"));
+    assert!(!prompt.contains("Work #104") && !prompt.contains("optional early combat"));
     assert!(!prompt.contains("Improve the map"));
+    assert!(!prompt.contains("finding ") && !prompt.contains("combined actions"));
     let s = db.0.lock().unwrap();
-    assert_eq!(
-        s["comments"]["1"]
-            .as_array()
+    let mut verdicts = s["comments"]["1"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|comment| comment["body"].as_str())
+        .filter(|body| body.starts_with("Work #104 "));
+    assert!(
+        verdicts
+            .next()
             .unwrap()
-            .iter()
-            .filter(|comment| comment["body"].as_str().unwrap().starts_with("Work #104 "))
-            .count(),
-        1
+            .contains("tested shorter route and optional early combat")
     );
+    assert!(verdicts.next().is_none());
     assert_eq!(s["issues"]["1"]["state"], "closed");
     assert!(
         s["closed"]
@@ -9608,14 +9611,23 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
             assert!(acceptance.contains(&format!("Delegated work #{work}.")));
             assert!(acceptance.contains(goal) && acceptance.contains("unrelated commits"));
             if i + 1 < rounds {
-                let prompt =
-                    std::fs::read_to_string(dir.path().join((work + 1).to_string())).unwrap();
-                assert!(prompt.contains(&format!("Round {}, step 1 of 3", i + 2)));
-                assert!(prompt.contains(goal) && prompt.contains(&format!("finding {}", work - 1)));
-                assert!(
-                    prompt.contains(&format!("Work #{work}"))
-                        && prompt.contains("optional early combat")
-                );
+                assert!(acceptance.contains(&format!("finding {}", work - 1)));
+                for step in 1..=3 {
+                    let prompt =
+                        std::fs::read_to_string(dir.path().join((work + step).to_string()))
+                            .unwrap();
+                    assert!(prompt.contains(&format!("Round {}, step {step} of 3", i + 2)));
+                    assert!(prompt.contains(goal));
+                    for prior in [
+                        "finding ",
+                        "combined actions",
+                        "Work #",
+                        "verified delivery",
+                        "optional early combat",
+                    ] {
+                        assert!(!prompt.contains(prior), "{prompt}");
+                    }
+                }
             }
         }
         let s = db.0.lock().unwrap();
@@ -9641,14 +9653,14 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
             "{mode}"
         );
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-        assert_eq!(trace.lines().count(), rounds * 3 + deliveries, "{mode}");
+        assert_eq!(trace.lines().count(), rounds * 4 + deliveries, "{mode}");
         assert!(trace.lines().all(|line| line.contains("--model chosen")));
         server.abort();
     }
 }
 
 #[tokio::test]
-async fn navigator_shares_each_round_across_independent_issues_until_the_bound_or_decision() {
+async fn navigator_isolates_research_and_merges_only_complete_rounds() {
     for (bounds, mode, count, stop) in [
         ("--max_round=2", "enough", 6, "maximum rounds reached"),
         (
@@ -9688,22 +9700,22 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
         );
         assert_eq!(h.sessions.list().len(), count);
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-        assert_eq!(trace.lines().count(), count);
-        let keys: Vec<_> = trace
+        let runs = count + count / 3;
+        assert_eq!(trace.lines().count(), runs, "{trace}");
+        let keys: std::collections::HashSet<_> = trace
             .lines()
             .map(|line| line.split_whitespace().last().unwrap())
             .collect();
-        if count == 6 {
-            assert_ne!(keys[0], keys[3]);
-        }
+        assert_eq!(keys.len(), runs);
+        let mut calls = trace.lines();
         for (i, (title, body)) in issues[..count].iter().enumerate() {
             let n = i + 101;
-            let key = keys[i / 3 * 3];
-            assert!(key.starts_with("user:nav:forgejo:shylock/forge-bot:navigator:"));
-            assert_eq!(
-                trace.lines().nth(i).unwrap(),
-                format!("{n} nav-token --model chosen planner {key}")
+            let prefix = format!(
+                "{n} nav-token --model chosen planner user:nav:forgejo:shylock/forge-bot:navigator:"
             );
+            let call = calls.next().unwrap();
+            assert!(call.starts_with(&prefix));
+            assert!(call.ends_with(&format!(":{}:{}", i / 3 + 1, i % 3 + 1)));
             assert!(body.contains("/issues/1#issuecomment-77"));
             assert!(body.contains("forge-bot:navigator:"));
             assert!(!body.contains('@'));
@@ -9715,20 +9727,33 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             ][i % 3];
             assert_eq!(title, &format!("Navigator round {step} · {topic}"));
             let prompt = std::fs::read_to_string(dir.path().join(n.to_string())).unwrap();
-            // The second round includes the first round's decision.
-            let name = if i < 3 {
-                format!("navigator_{n}")
-            } else {
-                format!("navigator_{mode}_{n}")
-            };
-            insta::assert_snapshot!(name, prompt.replace(" \n", "␠\n"));
+            assert!(!prompt.contains("finding ") && !prompt.contains("action from "));
+            assert!(!prompt.contains("decision") && !prompt.contains("combined actions"));
+            snapshot_prompt(&format!("navigator_{n}"), &dir, &prompt);
+            let final_step = i % 3 == 2;
+            if final_step {
+                let call = calls.next().unwrap();
+                assert!(call.starts_with(&prefix) && call.ends_with(":merge"));
+                let merge = std::fs::read_to_string(dir.path().join(format!("merge-{n}"))).unwrap();
+                for child in 101..=n {
+                    assert_eq!(merge.contains(&format!("finding {child}")), child >= n - 2);
+                    assert_eq!(
+                        merge.contains(&format!("action from {child}")),
+                        child >= n - 2
+                    );
+                }
+                assert_eq!(merge.matches("small sample").count(), 3);
+                assert_eq!(merge.matches("source\"").count(), 3);
+                assert!(!merge.contains("combined actions"));
+                snapshot_prompt(&format!("navigator_merge_{n}"), &dir, &merge);
+            }
             let session = h
                 .sessions
                 .get(&format!("user:nav:forgejo:shylock/forge-bot:issue:{n}"))
                 .unwrap();
-            assert_eq!(session.runs.len(), 1);
+            assert_eq!(session.runs.len(), 1 + usize::from(final_step));
             assert_eq!(
-                session.runs[0].success,
+                session.runs.last().unwrap().success,
                 Some(i + 1 != count || !matches!(mode, "fail" | "missing" | "invalid"))
             );
         }
@@ -9759,6 +9784,17 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
                     "Navigator has enough evidence to recommend the next action."
                 };
                 assert!(posts[4].1.contains(recommendation));
+                assert!(posts[4].1.contains("### Round synthesis"));
+                assert!(
+                    posts[4]
+                        .1
+                        .contains(&format!("action from {}", 103 + round * 3))
+                );
+                assert!(
+                    posts[4]
+                        .1
+                        .contains(&format!("combined actions for {}", 103 + round * 3))
+                );
                 let summary = &posts[5].1;
                 assert!(summary.contains(recommendation));
                 if (round + 1) * 3 < count {
@@ -9781,7 +9817,7 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             assert!(body.starts_with("@shylock-bot --ascension=-2 Implement"));
             assert!(body.contains("prioritized list"));
             let body = &issues[count].1;
-            assert!(body.contains(&format!("try {}", 100 + count)));
+            assert!(body.contains(&format!("combined actions for {}", 100 + count)));
             for i in 0..count {
                 assert_eq!(body.contains(&format!("#{}", 101 + i)), i >= count - 3);
             }
@@ -9857,17 +9893,17 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         let payload = nav_payload("").replace("improve setup", goal);
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
         wait_for_jobs(&h.sessions).await;
-        let step_three = std::fs::read_to_string(dir.path().join("103")).unwrap();
-        assert!(step_three.contains(r#""next_action" (all actions in priority order)"#));
+        let merge = std::fs::read_to_string(dir.path().join("merge-103")).unwrap();
+        assert!(merge.contains(r#""next_action" (all actions in priority order)"#));
         let lead = login.unwrap_or("shylock-bot");
         let planner = match mode {
             "orchestrator" => "forgejo-event",
             "fallback" => "plan-bot",
             _ => "shylock-bot",
         };
-        assert!(step_three.contains(&format!(r#""{lead}" for long or multi-task work"#)));
-        assert!(step_three.contains(&format!(r#""{planner}" for one change"#)));
-        assert!(step_three.contains(r#""shylock-bot" for a straightforward change"#));
+        assert!(merge.contains(&format!(r#""{lead}" for long or multi-task work"#)));
+        assert!(merge.contains(&format!(r#""{planner}" for one change"#)));
+        assert!(merge.contains(r#""shylock-bot" for a straightforward change"#));
 
         let comments = api.comments();
         assert_eq!(comments.len(), 6 + usize::from(login.is_some()));
@@ -9900,7 +9936,7 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
                 .unwrap()
                 .lines()
                 .count(),
-            4
+            5
         );
         assert_eq!(api.issues().len(), 4);
         assert_eq!(api.comments().len(), 7);
@@ -9956,7 +9992,7 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         assert!(work.contains("#101, #102, #103"));
         deliver_navigator_handoff_twice(&h, event.clone(), body).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-        assert_eq!(trace.lines().count(), 4);
+        assert_eq!(trace.lines().count(), 5);
         let worker = trace.lines().last().unwrap();
         assert!(worker.contains(" --model recipient "), "{worker}");
         assert!(worker.contains(&format!("user:{id}:forgejo:")));
@@ -10376,7 +10412,7 @@ async fn navigator_reports_codex_policy_stop_on_parent_and_child() {
 }
 
 #[test]
-fn navigator_codex_resumes_each_round_across_restart() {
+fn navigator_codex_isolates_steps_and_merges_across_restart() {
     use forge_bot::error::Result;
     use forge_bot::forge::ForgeMessage;
     use forge_bot::forge_api::{ForgeApi, RecordingForgeApi};
@@ -10455,8 +10491,14 @@ fn navigator_codex_resumes_each_round_across_restart() {
 
     let threads: Vec<String> =
         serde_json::from_slice(&std::fs::read(dir.path().join("threads.json")).unwrap()).unwrap();
-    assert_eq!(threads.len(), 2);
-    assert_ne!(threads[0], threads[1]);
+    assert_eq!(threads.len(), 8);
+    assert_eq!(
+        threads
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        8
+    );
     let calls: Vec<Value> = std::fs::read_to_string(dir.path().join("rpc.log"))
         .unwrap()
         .lines()
@@ -10468,18 +10510,16 @@ fn navigator_codex_resumes_each_round_across_restart() {
             )
         })
         .collect();
-    assert_eq!(calls.len(), 12);
+    assert_eq!(calls.len(), 16);
     let (steps, _) = calls.as_chunks::<2>();
-    assert_ne!(steps[0][0]["params"]["cwd"], steps[3][0]["params"]["cwd"]);
+    assert_ne!(steps[0][0]["params"]["cwd"], steps[4][0]["params"]["cwd"]);
     for (i, [thread, turn]) in steps.iter().enumerate() {
-        let id = &threads[i / 3];
-        if i % 3 == 0 {
-            assert_eq!(thread["method"], "thread/start");
-        } else {
-            assert_eq!(thread["method"], "thread/resume");
-            assert_eq!(thread["params"]["threadId"], *id);
-            assert_eq!(thread["params"]["cwd"], steps[i - 1][0]["params"]["cwd"]);
-        }
+        let id = &threads[i];
+        assert_eq!(thread["method"], "thread/start");
+        assert_eq!(
+            thread["params"]["cwd"],
+            steps[i / 4 * 4][0]["params"]["cwd"]
+        );
         assert_eq!(turn["method"], "turn/start");
         assert_eq!(turn["params"]["threadId"], *id);
     }
@@ -10645,7 +10685,7 @@ async fn navigator_resumes_only_pending_closure_after_denial_or_lost_response() 
             let restarted = navigator_harness(dir.path(), api, "enough");
             wait_for_jobs(&restarted.sessions).await;
             let runs = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-            assert_eq!(runs.lines().count(), 3);
+            assert_eq!(runs.lines().count(), 4);
             assert!(
                 reports
                     .0
@@ -10887,6 +10927,36 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
     assert!(original[4].1.contains(":1:3:child -->"));
     assert!(original[5].1.contains(":1:3:parent -->"));
     assert!(original[6].1.contains(":1:3:handoff -->"));
+    // Restore the cursor on either side of enqueueing the merge. The saved
+    // reports must suffice even when the backend has no prior sessions.
+    for phase in ["ReadyToMerge", "Merging"] {
+        let resume = tempfile::tempdir().unwrap();
+        let mut checkpoint = serde_json::to_value(&original[4].2).unwrap();
+        checkpoint["navigator"]["phase"] = json!(phase);
+        *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
+        current
+            .lock()
+            .unwrap()
+            .save_job(&serde_json::from_value(checkpoint).unwrap())
+            .unwrap();
+        *posts.lock().unwrap() = original[..4].to_vec();
+        next.store(104, Ordering::SeqCst);
+        reports.0.lock().unwrap().remove(&104);
+        reports.0.lock().unwrap().get_mut(&103).unwrap()["state"] = json!("open");
+        let restarted = navigator_harness(resume.path(), api.clone(), "enough");
+        assert_idle(&restarted).await;
+        let trace = std::fs::read_to_string(resume.path().join("sequence")).unwrap();
+        assert_eq!(trace.lines().count(), 1, "{trace}");
+        assert!(trace.trim_end().ends_with(":merge"));
+        let prompt = std::fs::read_to_string(resume.path().join("merge-103")).unwrap();
+        for n in 101..=103 {
+            assert!(prompt.contains(&format!("action from {n}")));
+        }
+        let actual = posts.lock().unwrap();
+        assert_eq!(actual.len(), 7);
+        assert_eq!(actual[4].1, original[4].1);
+        assert_eq!(actual[6].1, original[6].1);
+    }
     for index in [4, 5, 6] {
         *copied.lock().unwrap() = original[index].1.clone();
         for accepted_by_forge in [true, false] {

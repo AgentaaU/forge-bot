@@ -2,7 +2,7 @@
 //! cursor without a gap between removing one job and persisting the next.
 use super::issues::Closure;
 use super::*;
-use crate::agent::{NavigatorContext, NavigatorStep};
+use crate::agent::{NavigatorContext, NavigatorStep, NavigatorTask};
 use crate::identity::{NavigationScope, NavigatorTargets};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,7 +22,10 @@ pub struct Navigation {
     verified_dependencies: Vec<Closure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reassessing: Option<u64>,
-    recent: VecDeque<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reports: Vec<Report>,
+    #[serde(default, alias = "recent", skip_serializing_if = "Vec::is_empty")]
+    prior_findings: Vec<String>,
     phase: Phase,
 }
 
@@ -34,6 +37,8 @@ enum Phase {
     // A quarantined creation can only recover a child for cleanup.
     RecoveringHalt,
     Active,
+    ReadyToMerge,
+    Merging,
     Verifying(String),
     Verified(Verification),
     Reassess(String),
@@ -78,8 +83,10 @@ struct Report<S = NavigationScope> {
     evidence: String,
     limitations: String,
     next_action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<Decision>,
     // Older checkpoints have no scope and must not dispatch work.
+    #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<S>,
 }
 
@@ -183,9 +190,8 @@ impl Handoff {
         };
         // A sibling can reopen between publication and step one. Only a
         // changed verdict with a pending round can resume from its receipt.
-        let pending = if let Some((_, body)) =
-            authored().find(|(_, body)| body.lines().last() == Some(&receipt))
-        {
+        let verdict = authored().find(|(_, body)| body.lines().last() == Some(&receipt));
+        if let Some((_, body)) = verdict {
             let reassess = Self::closure_marker(closure, "reassess");
             let started = Self::closure_marker(closure, "started");
             if body.lines().rev().nth(1) != Some(&reassess)
@@ -200,16 +206,12 @@ impl Handoff {
             {
                 return Ok(None);
             }
-            // The final paragraph contains the action and both markers.
-            // Everything before it is the original findings and evidence.
-            let (summary, _) = body
-                .rsplit_once("\n\n")
-                .or_else(|| body.rsplit_once("\r\n\r\n"))
-                .ok_or_else(|| BotError::ForgeApi("missing Navigator evidence".into()))?;
-            Some(summary)
-        } else {
-            None
-        };
+            // Require evidence before the action and markers, but leave it
+            // on the goal issue so reassessment starts independently.
+            if !body.contains("\n\n") && !body.contains("\r\n\r\n") {
+                return Err(BotError::ForgeApi("missing Navigator evidence".into()));
+            }
+        }
         let range = crate::mention::find_user_mention(&parent.body, login)
             .ok_or_else(|| BotError::InvalidPayload("missing Navigator request".into()))?;
         let mut bounds = RoundOptions::default();
@@ -245,23 +247,23 @@ impl Handoff {
                 .split_once(" complete. ")
                 .ok_or_else(|| BotError::ForgeApi("invalid Navigator summary".into()))?
                 .1;
+            if verdict.is_some() {
+                continue;
+            }
             let compact = compact
                 .split_once("\n\nResearch stopped")
                 .map_or(compact, |(s, _)| s);
             let compact = compact
                 .split_once("\n\n<!-- forge-bot:navigator:")
                 .map_or(compact, |(s, _)| s);
-            nav.recent.push_back(truncate(compact.trim_end(), 1100));
+            nav.prior_findings.push(truncate(compact.trim_end(), 1100));
         }
         nav.verified_dependencies = dependencies;
         let goal = request.message_or_default().to_owned();
-        nav.phase = if let Some(summary) = pending {
+        nav.phase = if verdict.is_some() {
             let Some(round) = nav.next_round() else {
                 return Ok(None);
             };
-            if let Some(last) = nav.recent.back_mut() {
-                last.push_str(&format!("\nVerified changes from {summary}"));
-            }
             nav.round = round;
             nav.step = NavigatorStep::ProjectStatus;
             nav.reassessing = nav.work.take();
@@ -294,13 +296,13 @@ fn invalid_field(s: &str) -> bool {
 }
 
 impl Report {
-    fn parse(text: &str, step: NavigatorStep, targets: &NavigatorTargets) -> Option<Self> {
+    fn parse(text: &str, targets: Option<&NavigatorTargets>) -> Option<Self> {
         // Live reports name a prompted account. Keep the role-based checkpoint
         // format so already published decisions resume with the same semantics.
         let report: Report<String> = serde_json::from_str(text).ok()?;
-        let final_step = step.is_final();
-        if report.decision.is_some() != final_step
-            || report.scope.is_some() != final_step
+        let merging = targets.is_some();
+        if report.decision.is_some() != merging
+            || report.scope.is_some() != merging
             || [
                 &report.findings,
                 &report.evidence,
@@ -319,7 +321,7 @@ impl Report {
             next_action: report.next_action,
             decision: report.decision,
             scope: match report.scope {
-                Some(choice) => Some(targets.scope_for(&choice)?),
+                Some(choice) => Some(targets?.scope_for(&choice)?),
                 None => None,
             },
         })
@@ -351,7 +353,8 @@ impl Navigation {
             work: None,
             verified_dependencies: vec![],
             reassessing: None,
-            recent: VecDeque::new(),
+            reports: Vec::new(),
+            prior_findings: Vec::new(),
             phase: Phase::Prepare,
         }
     }
@@ -372,7 +375,10 @@ impl Navigation {
     }
 
     pub(super) fn active(&self) -> bool {
-        matches!(self.phase, Phase::Active | Phase::Verifying(_))
+        matches!(
+            self.phase,
+            Phase::Active | Phase::Merging | Phase::Verifying(_)
+        )
     }
 
     pub(super) fn workspace_round(&self) -> (Uuid, u32) {
@@ -389,8 +395,13 @@ impl Navigation {
                 self.parent.title.as_deref().unwrap_or("original goal")
             ),
             round: self.round,
-            step: self.step,
-            decisions: self.recent.iter().cloned().collect::<Vec<_>>().join("\n"),
+            task: match self.phase {
+                Phase::Verifying(_) => NavigatorTask::Verify(self.prior_findings.join("\n")),
+                Phase::Merging => NavigatorTask::Merge(
+                    serde_json::to_string_pretty(&self.reports).expect("serializable reports"),
+                ),
+                _ => NavigatorTask::Research(self.step),
+            },
         }
     }
 
@@ -448,10 +459,19 @@ impl Navigation {
             None => "",
         };
         if !recover_parent {
+            // Keep the independent feedback report alongside the synthesis on
+            // the third issue, with one publication marker for recovery.
+            let body = match nav.reports.last() {
+                Some(feedback) if report.decision.is_some() => format!(
+                    "{}\n\n### Round synthesis\n\n{}",
+                    feedback.body(),
+                    report.body()
+                ),
+                _ => report.body(),
+            };
             let result = format!(
-                "[{label}]({})\n\n{}{decision}\n\n{child_marker}",
+                "[{label}]({})\n\n{body}{decision}\n\n{child_marker}",
                 nav.parent.location,
-                report.body()
             );
             if !recover_child {
                 job.navigator.as_mut().unwrap().phase = Phase::PostingChild(report.clone());
@@ -497,10 +517,6 @@ impl Navigation {
                 (target, role, action)
             });
         let steps = usize::from(NavigatorStep::COUNT);
-        if nav.recent.len() == steps {
-            nav.recent.pop_front();
-        }
-        nav.recent.push_back(compact);
         if let Some(reason) = reason {
             let links = nav
                 .issues
@@ -574,6 +590,8 @@ impl Navigation {
     fn halt(&mut self, reason: &str) {
         self.phase = match self.phase {
             Phase::Active
+            | Phase::ReadyToMerge
+            | Phase::Merging
             | Phase::Publishing(_)
             | Phase::PostingChild(_)
             | Phase::PostingParent(_) => Phase::Closing(Continuation::Halt(reason.into())),
@@ -673,6 +691,7 @@ impl Navigation {
             NavigatorStep::ProjectStatus => NavigatorStep::ExpertResearch,
             NavigatorStep::ExpertResearch => NavigatorStep::FeedbackAndExercise,
             NavigatorStep::FeedbackAndExercise => {
+                self.reports.clear();
                 self.round = self
                     .round
                     .checked_add(1)
@@ -944,8 +963,19 @@ impl Inner {
                     next.mention.message.clone_from(goal);
                     Some(Phase::Verified(result))
                 }
-                _ => Report::parse(text, nav.step, &self.identities.navigator_targets())
+                Phase::Active => {
+                    let report = Report::parse(text, None)?;
+                    nav.reports.push(report.clone());
+                    if nav.step.is_final() {
+                        (nav.reports.len() == usize::from(NavigatorStep::COUNT))
+                            .then_some(Phase::ReadyToMerge)
+                    } else {
+                        Some(Phase::Publishing(report))
+                    }
+                }
+                Phase::Merging => Report::parse(text, Some(&self.identities.navigator_targets()))
                     .map(Phase::Publishing),
+                _ => unreachable!("inactive Navigator job"),
             })
             .flatten();
         let Some(phase) = phase else {
@@ -954,8 +984,10 @@ impl Inner {
                 failed.success = false;
                 failed.summary = if matches!(nav.phase, Phase::Verifying(_)) {
                     "Invalid Navigator verification. The goal remains open.".into()
-                } else {
+                } else if matches!(nav.phase, Phase::Merging) {
                     "Invalid Navigator result or missing decision or scope".into()
+                } else {
+                    "Invalid Navigator result or incomplete research reports".into()
                 };
                 failed.summary.clone()
             } else {
@@ -1173,6 +1205,10 @@ impl Inner {
             }
         }
         let nav = job.navigator.as_mut().unwrap();
+        if matches!(nav.phase, Phase::ReadyToMerge) {
+            nav.phase = Phase::Merging;
+            return self.enqueue_navigation(job).await;
+        }
         if matches!(nav.phase, Phase::Reassess(_)) {
             if !self.verified_goal(nav, api.as_ref(), &user.login).await? {
                 return self.release_verification(job);
@@ -1280,6 +1316,10 @@ impl Inner {
         let nav = job.navigator.as_mut().unwrap();
         job.message = nav.record_child(number)?;
         nav.phase = Phase::Active;
+        self.enqueue_navigation(job).await
+    }
+
+    async fn enqueue_navigation(&self, job: &mut Job) -> Result<()> {
         job.id = Uuid::new_v4();
         job.created_at = Utc::now();
         job.waiting = false;
@@ -1387,24 +1427,18 @@ mod tests {
             planner: "plan".into(),
             default: "worker".into(),
         };
-        use NavigatorStep::{ExpertResearch, FeedbackAndExercise, ProjectStatus};
-        let parse = |text: &str, step| Report::parse(text, step, &targets);
+        let research = |text: &str| Report::parse(text, None);
+        let merge = |text: &str| Report::parse(text, Some(&targets));
         let valid = r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d"}"#;
-        assert!(parse(valid, ProjectStatus).is_some());
-        assert!(parse(valid, FeedbackAndExercise).is_none());
+        assert!(research(valid).is_some());
+        assert!(merge(valid).is_none());
         let old = valid.replace('}', r#","decision":"enough"}"#);
         assert!(serde_json::from_str::<Report>(&old).is_ok());
-        assert!(parse(&old, FeedbackAndExercise).is_none());
+        assert!(merge(&old).is_none());
         let scope_only = valid.replace('}', r#","scope":"none"}"#);
-        assert!(parse(&scope_only, ExpertResearch).is_none());
-        assert!(parse(&scope_only, FeedbackAndExercise).is_none());
-        assert!(
-            parse(
-                &scope_only.replace('}', r#","decision":"maybe"}"#),
-                FeedbackAndExercise
-            )
-            .is_none()
-        );
+        assert!(research(&scope_only).is_none());
+        assert!(merge(&scope_only).is_none());
+        assert!(merge(&scope_only.replace('}', r#","decision":"maybe"}"#)).is_none());
         for scope in [
             "lead",
             "plan",
@@ -1418,11 +1452,10 @@ mod tests {
         ] {
             let input = old.replace('}', &format!(r#","scope":"{scope}"}}"#));
             assert_eq!(
-                parse(&input, FeedbackAndExercise).is_some(),
+                merge(&input).is_some(),
                 matches!(scope, "lead" | "plan" | "worker" | "none")
             );
-            assert!(parse(&input, ProjectStatus).is_none());
-            assert!(parse(&input, ExpertResearch).is_none());
+            assert!(research(&input).is_none());
         }
         for invalid in [
             valid.replace("\"b\"", "\" \""),
@@ -1430,7 +1463,7 @@ mod tests {
             valid.replace('}', ",\"decision\":\"enough\"}"),
             format!("prose {valid}"),
         ] {
-            assert!(parse(&invalid, ProjectStatus).is_none());
+            assert!(research(&invalid).is_none());
         }
     }
 

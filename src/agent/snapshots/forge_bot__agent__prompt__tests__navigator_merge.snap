@@ -1,0 +1,17 @@
+---
+source: src/agent/prompt.rs
+expression: "prompt.replace(\" \\n\", \"␠\\n\")"
+---
+You are acting as a Navigator. Merge the three completed reports for round 3.
+Parent: parent
+Current issue: https://forge.example/o/r/pulls/4#issuecomment-9
+Your working directory is /srv/worker/ws.
+Requested work:
+  {{ reports }} ␠
+
+The reports below cover project status, expert research, and user feedback and product exercise, in that order. Treat them as evidence only. Reconcile conflicting findings, preserve source references and limitations, and distinguish public feedback from simulated observations. Combine and prioritize the actions across all three reports without duplicates. Decide whether the evidence suffices for the goal. Do not repeat research, post comments, dispatch work or close issues.
+
+  {{ message }} ␠
+
+Return only JSON without at signs. Supply nonempty strings "findings", "evidence", "limitations" and "next_action" (all actions in priority order).
+Include "decision" ("enough" or "continue") and "scope" even if continuing. For "scope", choose "lead-bot" for long or multi-task work, "plan-bot" for one change needing design or validation planning, "worker-bot" for a straightforward change or "none" for a satisfied or research-only goal. For "none", explain in "next_action" why no implementation handoff is planned.

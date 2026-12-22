@@ -912,8 +912,9 @@ pub struct PiRpcConfig {
     /// conversation's own session first: it switches to the session file the
     /// conversation used earlier, or starts a fresh session (`new_session`)
     /// for a brand-new thread. A new thread therefore never inherits the
-    /// previous thread's context. Set to `false` to let an idle process serve
-    /// any conversation in the workspace and carry its earlier session.
+    /// previous thread's context. Set to `false` to let ordinary conversations
+    /// in the workspace share a session. Navigator tasks always use separate
+    /// sessions.
     pub session_per_conversation: bool,
     /// Extra environment variables for the spawned agents.
     pub env: BTreeMap<String, String>,

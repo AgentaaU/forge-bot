@@ -4,7 +4,9 @@ use crate::config::UserRole;
 use crate::forge::{ReplyTarget, ReviewCommentTarget};
 use crate::location::ForgeKind;
 
-use super::{AgentContext, AgentRequest, ContextUsage, DependencyAction, NavigatorStep};
+use super::{
+    AgentContext, AgentRequest, ContextUsage, DependencyAction, NavigatorStep, NavigatorTask,
+};
 
 macro_rules! template {
     ($path:expr) => {
@@ -41,13 +43,14 @@ fn forge_cli(forge: Option<ForgeKind>) -> Option<&'static str> {
 // Choose one complete file. The macros expand only file paths at compile time.
 fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     if let Some(nav) = &context.navigator {
-        if context.dependency_action == Some(DependencyAction::Accept) {
-            return template!("navigator/verify");
-        }
-        return match nav.step {
-            NavigatorStep::ProjectStatus => template!("navigator/step-1"),
-            NavigatorStep::ExpertResearch => template!("navigator/step-2"),
-            NavigatorStep::FeedbackAndExercise => template!("navigator/step-3"),
+        return match nav.task {
+            NavigatorTask::Research(NavigatorStep::ProjectStatus) => template!("navigator/step-1"),
+            NavigatorTask::Research(NavigatorStep::ExpertResearch) => template!("navigator/step-2"),
+            NavigatorTask::Research(NavigatorStep::FeedbackAndExercise) => {
+                template!("navigator/step-3")
+            }
+            NavigatorTask::Merge(_) => template!("navigator/merge"),
+            NavigatorTask::Verify(_) => template!("navigator/verify"),
         };
     }
     if let Some(action) = context.dependency_action {
@@ -175,8 +178,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
             sequence_id: uuid::Uuid::nil(),
             parent: "{parent}".into(),
             round: 1,
-            step: NavigatorStep::ProjectStatus,
-            decisions: "{latest decisions}".into(),
+            task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
             targets: Default::default(),
         }),
         is_reviewer,
@@ -337,9 +339,19 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         "message" if context.navigator.is_some() => request.message.clone(),
         "message" => request.message.trim().into(),
         "parent" => navigator().parent.clone(),
-        "decisions" => navigator().decisions.clone(),
+        "reports" => match &navigator().task {
+            NavigatorTask::Merge(reports) => reports.clone(),
+            _ => unreachable!("merge template"),
+        },
+        "prior_findings" => match &navigator().task {
+            NavigatorTask::Verify(findings) => findings.clone(),
+            _ => unreachable!("verification template"),
+        },
         "round" => navigator().round.to_string(),
-        "step" => navigator().step.number().to_string(),
+        "step" => match navigator().task {
+            NavigatorTask::Research(step) => step.number().to_string(),
+            _ => unreachable!("research template"),
+        },
         "steps" => NavigatorStep::COUNT.to_string(),
         "orchestrator" => navigator().targets.orchestrator.clone(),
         "planner" => navigator().targets.planner.clone(),
@@ -455,13 +467,12 @@ mod tests {
             sequence_id: uuid::Uuid::nil(),
             parent: "parent".into(),
             round: 1,
-            step: NavigatorStep::ProjectStatus,
-            decisions: String::new(),
+            task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
             targets: Default::default(),
         });
-        assert_preset_tokens(&context, 147);
-        context.navigator.as_mut().unwrap().decisions = "決定 {{ parent }}".repeat(1024);
-        assert_preset_tokens(&context, 147);
+        assert_preset_tokens(&context, 163);
+        context.navigator.as_mut().unwrap().parent = "決定 {{ parent }}".repeat(1024);
+        assert_preset_tokens(&context, 163);
     }
 
     #[test]
@@ -1070,15 +1081,14 @@ mod tests {
     }
 
     #[test]
-    fn navigator_preserves_untrimmed_input_and_decisions_for_both_prompts() {
+    fn navigator_preserves_literal_inputs_and_only_merges_completed_reports() {
         let (mut request, mut context) = sample();
-        request.message = "  {decisions}  ".into();
+        request.message = "  {{ reports }}  ".into();
         context.navigator = Some(crate::agent::NavigatorContext {
             sequence_id: uuid::Uuid::nil(),
             parent: "parent".into(),
             round: 3,
-            step: NavigatorStep::ProjectStatus,
-            decisions: "{message}".into(),
+            task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
             targets: crate::identity::NavigatorTargets {
                 orchestrator: "lead-bot".into(),
                 planner: "plan-bot".into(),
@@ -1090,7 +1100,7 @@ mod tests {
             NavigatorStep::ExpertResearch,
             NavigatorStep::FeedbackAndExercise,
         ] {
-            context.navigator.as_mut().unwrap().step = step;
+            context.navigator.as_mut().unwrap().task = NavigatorTask::Research(step);
             let prompt = build_prompt(&request, &context);
             assert_eq!(prompt, build_follow_up_prompt(&request, &context));
             insta::assert_snapshot!(
@@ -1098,6 +1108,10 @@ mod tests {
                 prompt.replace(" \n", "␠\n")
             );
         }
+        context.navigator.as_mut().unwrap().task = NavigatorTask::Merge("  {{ message }}  ".into());
+        let prompt = build_prompt(&request, &context);
+        assert_eq!(prompt, build_follow_up_prompt(&request, &context));
+        insta::assert_snapshot!("navigator_merge", prompt.replace(" \n", "␠\n"));
     }
 
     fn sample() -> (AgentRequest, AgentContext) {

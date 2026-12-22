@@ -1,0 +1,36 @@
+---
+source: tests/webhook_flow.rs
+expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
+---
+You are acting as a Navigator. Merge the three completed reports for round 1.
+Parent: http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-77 (initial plan)
+Current issue: http://forge.local:3000/shylock/forge-bot/issues/103
+Your working directory is [root]/home/planner/forgejo__06a274854d31b9eb6481ce9b8a01c2512bcb28aac1898c4ac84667410e8bea3b-1.
+Requested work:
+improve setup
+
+The reports below cover project status, expert research, and user feedback and product exercise, in that order. Treat them as evidence only. Reconcile conflicting findings, preserve source references and limitations, and distinguish public feedback from simulated observations. Combine and prioritize the actions across all three reports without duplicates. Decide whether the evidence suffices for the goal. Do not repeat research, post comments, dispatch work or close issues.
+
+[
+  {
+    "findings": "finding 101",
+    "evidence": "source",
+    "limitations": "small sample",
+    "next_action": "action from 101"
+  },
+  {
+    "findings": "finding 102",
+    "evidence": "source",
+    "limitations": "small sample",
+    "next_action": "action from 102"
+  },
+  {
+    "findings": "finding 103",
+    "evidence": "source",
+    "limitations": "small sample",
+    "next_action": "action from 103"
+  }
+]
+
+Return only JSON without at signs. Supply nonempty strings "findings", "evidence", "limitations" and "next_action" (all actions in priority order).
+Include "decision" ("enough" or "continue") and "scope" even if continuing. For "scope", choose "shylock-bot" for long or multi-task work, "shylock-bot" for one change needing design or validation planning, "shylock-bot" for a straightforward change or "none" for a satisfied or research-only goal. For "none", explain in "next_action" why no implementation handoff is planned.

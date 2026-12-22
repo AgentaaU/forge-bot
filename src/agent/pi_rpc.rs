@@ -14,9 +14,9 @@
 //! it switches to the session file that conversation used earlier, or starts a
 //! fresh session (`new_session`) when it is a brand-new thread. This keeps a new
 //! thread from inheriting the previous thread's context while still allowing the
-//! process to be shared. `session_per_conversation = false` restores
-//! workspace-level reuse, where an idle process carries its earlier session into
-//! any conversation.
+//! process to be shared. `session_per_conversation = false` allows ordinary
+//! conversations to share a session within a workspace. Navigator tasks always
+//! use their own sessions.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -965,6 +965,8 @@ struct PoolState {
 struct PoolEntry {
     id: Uuid,
     key: String,
+    /// Whether the current session may carry over to another conversation.
+    share_session: bool,
     pid: Option<u32>,
     workspace: PathBuf,
     /// Linux account this process runs as, so a process spawned for one user
@@ -1082,15 +1084,16 @@ impl PoolInner {
     }
 
     /// Check out a client for `key`, spawning one if necessary.
-    async fn acquire(
-        self: &Arc<Self>,
-        key: &str,
-        workspace: &Path,
-        credentials: &[(String, String)],
-        executor: &crate::executor::Executor,
-        host_user: Option<&str>,
-        settings: LaunchSettings<'_>,
-    ) -> Result<PoolGuard> {
+    async fn acquire(self: &Arc<Self>, key: &str, context: &AgentContext) -> Result<PoolGuard> {
+        let workspace = context.workspace.as_path();
+        let host_user = context.host_user.as_deref();
+        let settings = LaunchSettings {
+            explicit_model: context.explicit_model,
+            explicit_effort: context.explicit_effort,
+            model: context.model.as_deref(),
+            effort: context.effort.as_deref(),
+        };
+        let share_session = !self.config.session_per_conversation && context.navigator.is_none();
         let deadline = (self.config.timeout_secs != 0)
             .then(|| Instant::now() + Duration::from_secs(self.config.timeout_secs));
         // The conversation's own persisted session, if it has run before. A
@@ -1119,13 +1122,12 @@ impl PoolInner {
                         && !entry.busy
                         && entry.client.is_some()
                 };
-                // A process may serve a different conversation only when the
-                // pool can point it at that conversation's own session first:
-                // either it has the session file, the conversation is brand
-                // new, or the operator opted out of per-conversation sessions.
+                // Check both sides so a Navigator task neither inherits another
+                // conversation's history nor leaves its own for the next one.
+                let needs_reset =
+                    |entry: &PoolEntry| entry.key != key && !(entry.share_session && share_session);
                 let can_switch = |entry: &PoolEntry| {
-                    entry.key == key
-                        || !self.config.session_per_conversation
+                    !needs_reset(entry)
                         || state.session_paths.contains_key(key)
                         || stored_session.is_none()
                 };
@@ -1140,8 +1142,9 @@ impl PoolInner {
                             .position(|entry| reusable(entry) && can_switch(entry))
                     });
                 if let Some(index) = idle {
-                    let previous_key = state.agents[index].key.clone();
                     let entry = &mut state.agents[index];
+                    let reset_session = needs_reset(entry);
+                    entry.share_session = share_session;
                     entry.busy = true;
                     entry.key = key.to_owned();
                     let id = entry.id;
@@ -1152,7 +1155,6 @@ impl PoolInner {
                     // back for the wrong session.
                     state.conversations.retain(|_, value| *value != id);
                     state.conversations.insert(key.to_owned(), id);
-                    let reset_session = self.config.session_per_conversation && previous_key != key;
                     tracing::debug!(
                         key,
                         pid = ?pid,
@@ -1198,9 +1200,9 @@ impl PoolInner {
                     let client = PiRpcClient::spawn(
                         &self.config,
                         workspace,
-                        credentials,
+                        &context.credentials,
                         session_id.as_deref(),
-                        executor,
+                        context.executor.as_ref(),
                         host_user,
                         settings,
                     )?;
@@ -1209,6 +1211,7 @@ impl PoolInner {
                     state.agents.push(PoolEntry {
                         id,
                         key: key.to_owned(),
+                        share_session,
                         pid,
                         workspace: workspace.to_path_buf(),
                         host_user: host_user.map(str::to_owned),
@@ -1397,32 +1400,11 @@ impl Agent for PiPoolAgent {
         let started = Instant::now();
         let key = conversation_key(context);
 
-        let mut guard = self
-            .inner
-            .acquire(
-                &key,
-                &context.workspace,
-                &context.credentials,
-                context.executor.as_ref(),
-                context.host_user.as_deref(),
-                LaunchSettings {
-                    explicit_model: context.explicit_model,
-                    explicit_effort: context.explicit_effort,
-                    model: context.model.as_deref(),
-                    effort: context.effort.as_deref(),
-                },
-            )
-            .await?;
+        let mut guard = self.inner.acquire(&key, context).await?;
         let prompt = build_prompt(request, context);
         let timeout = (self.inner.config.timeout_secs != 0)
             .then(|| Duration::from_secs(self.inner.config.timeout_secs));
 
-        // A process reused for a different conversation starts that
-        // conversation's own session: switch back to the file it used before,
-        // or start fresh for a brand-new thread. This is what keeps a new
-        // thread from inheriting the previous thread's context while still
-        // letting the pool share one process.
-        //
         // A conversation with a saved session must resume it; a failed switch
         // is not a reason to silently discard its history, so the error is
         // propagated (the guard then kills the process and the saved mapping
@@ -1747,6 +1729,7 @@ mod tests {
         state.agents.push(PoolEntry {
             id: Uuid::new_v4(),
             key: "dead".into(),
+            share_session: false,
             pid: None,
             workspace: PathBuf::from("/tmp"),
             host_user: None,
@@ -1762,6 +1745,7 @@ mod tests {
         state.agents.push(PoolEntry {
             id: Uuid::new_v4(),
             key: "busy".into(),
+            share_session: false,
             pid: None,
             workspace: PathBuf::from("/tmp"),
             host_user: None,
@@ -1787,6 +1771,7 @@ mod tests {
         state.agents.push(PoolEntry {
             id: kept,
             key: "live".into(),
+            share_session: false,
             pid: None,
             workspace: PathBuf::from("/tmp"),
             host_user: None,
@@ -1813,6 +1798,13 @@ mod tests {
     // another test is still writing the inode they are about to execute.
     fn fake_pi_command() -> String {
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_pi_rpc.py").into()
+    }
+
+    fn pool_context(workspace: &Path) -> AgentContext {
+        AgentContext {
+            workspace: workspace.to_owned(),
+            ..Default::default()
+        }
     }
 
     /// Return a checkout to the pool the way a finished run does.
@@ -1853,18 +1845,7 @@ mod tests {
         let scratch = PathBuf::from(&read_sessions(&log)[0]);
         let key = conversation_key(&context);
         let id = agent.conversation_binding(&key).unwrap();
-        let busy = agent
-            .inner
-            .acquire(
-                &key,
-                dir.path(),
-                &[],
-                &context.executor,
-                None,
-                LaunchSettings::default(),
-            )
-            .await
-            .unwrap();
+        let busy = agent.inner.acquire(&key, &context).await.unwrap();
         assert_eq!(busy.id, id);
         let pid = busy.client.as_ref().unwrap().pid().unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -1992,14 +1973,7 @@ mod tests {
         let workspace = dir.path();
         let first = agent
             .inner
-            .acquire(
-                "first",
-                workspace,
-                &[],
-                &crate::executor::Executor::direct(),
-                None,
-                LaunchSettings::default(),
-            )
+            .acquire("first", &pool_context(workspace))
             .await
             .unwrap();
         let first_id = first.id;
@@ -2009,14 +1983,7 @@ mod tests {
         let waiter = tokio::spawn(async move {
             waiting_agent
                 .inner
-                .acquire(
-                    "second",
-                    &waiting_workspace,
-                    &[],
-                    &crate::executor::Executor::direct(),
-                    None,
-                    LaunchSettings::default(),
-                )
+                .acquire("second", &pool_context(&waiting_workspace))
                 .await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2052,26 +2019,12 @@ mod tests {
         let workspace = dir.path();
         let bound = agent
             .inner
-            .acquire(
-                "thread",
-                workspace,
-                &[],
-                &crate::executor::Executor::direct(),
-                None,
-                LaunchSettings::default(),
-            )
+            .acquire("thread", &pool_context(workspace))
             .await
             .unwrap();
         let other = agent
             .inner
-            .acquire(
-                "other",
-                workspace,
-                &[],
-                &crate::executor::Executor::direct(),
-                None,
-                LaunchSettings::default(),
-            )
+            .acquire("other", &pool_context(workspace))
             .await
             .unwrap();
         let other_id = other.id;
@@ -2079,14 +2032,7 @@ mod tests {
 
         let reused = agent
             .inner
-            .acquire(
-                "thread",
-                workspace,
-                &[],
-                &crate::executor::Executor::direct(),
-                None,
-                LaunchSettings::default(),
-            )
+            .acquire("thread", &pool_context(workspace))
             .await
             .unwrap();
         assert_eq!(reused.id, other_id);
@@ -2294,6 +2240,81 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn navigator_tasks_use_distinct_pi_sessions_even_when_ordinary_threads_share() {
+        use crate::agent::{NavigatorContext, NavigatorStep, NavigatorTask};
+
+        for session_per_conversation in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("sessions.log");
+            let mut config = PiRpcConfig {
+                command: fake_pi_command(),
+                session_per_conversation,
+                ..Default::default()
+            };
+            config
+                .env
+                .insert("FAKE_PI_SESSION_LOG".into(), log.display().to_string());
+            let agent = PiPoolAgent::new(&config, store(), 1);
+            let request = AgentRequest {
+                location: "http://forge.local/o/r/issues/1".parse().unwrap(),
+                message: "assess setup".into(),
+            };
+            let mut context = AgentContext {
+                workspace: dir.path().to_owned(),
+                forge: Some(ForgeKind::Forgejo),
+                repository: "o/r".into(),
+                issue_number: Some(1),
+                ..Default::default()
+            };
+            assert!(agent.run(&request, &context).await.unwrap().success);
+            let worker = agent
+                .conversation_binding(&conversation_key(&context))
+                .unwrap();
+            let sequence_id = Uuid::new_v4();
+            for (issue, task) in [
+                (2, NavigatorTask::Research(NavigatorStep::ProjectStatus)),
+                (3, NavigatorTask::Research(NavigatorStep::ExpertResearch)),
+                (
+                    4,
+                    NavigatorTask::Research(NavigatorStep::FeedbackAndExercise),
+                ),
+                (4, NavigatorTask::Merge("reports".into())),
+            ] {
+                context.issue_number = Some(issue);
+                context.navigator = Some(NavigatorContext {
+                    sequence_id,
+                    parent: request.location.to_string(),
+                    round: 1,
+                    task,
+                    targets: Default::default(),
+                });
+                assert!(agent.run(&request, &context).await.unwrap().success);
+                assert_eq!(
+                    agent.conversation_binding(&conversation_key(&context)),
+                    Some(worker)
+                );
+            }
+            context.navigator = None;
+            for issue in [5, 6] {
+                context.issue_number = Some(issue);
+                assert!(agent.run(&request, &context).await.unwrap().success);
+            }
+
+            let sessions = read_sessions(&log);
+            assert_eq!(sessions.len(), 7);
+            let navigator: HashSet<_> = sessions[1..5].iter().collect();
+            assert_eq!(
+                navigator.len(),
+                4,
+                "session_per_conversation={session_per_conversation}: {sessions:?}"
+            );
+            assert!(!navigator.contains(&sessions[0]));
+            assert!(!navigator.contains(&sessions[5]));
+            assert_eq!(sessions[5] != sessions[6], session_per_conversation);
+        }
+    }
+
     /// Reviewer finding 1: a reused process whose `new_session` reset fails
     /// must not be returned to the pool under the new key, or a retry would
     /// prompt the previous conversation's session.
@@ -2477,14 +2498,7 @@ mod tests {
 
         let first = agent
             .inner
-            .acquire(
-                "thread",
-                workspace,
-                &[],
-                &crate::executor::Executor::direct(),
-                None,
-                LaunchSettings::default(),
-            )
+            .acquire("thread", &pool_context(workspace))
             .await
             .unwrap();
         let first_id = first.id;
@@ -2494,14 +2508,7 @@ mod tests {
         // session stays warm.
         let again = agent
             .inner
-            .acquire(
-                "thread",
-                workspace,
-                &[],
-                &crate::executor::Executor::direct(),
-                None,
-                LaunchSettings::default(),
-            )
+            .acquire("thread", &pool_context(workspace))
             .await
             .unwrap();
         assert_eq!(again.id, first_id);
@@ -2522,14 +2529,7 @@ mod tests {
         std::fs::create_dir(&second_workspace).unwrap();
         let first = agent
             .inner
-            .acquire(
-                "first",
-                first_workspace,
-                &[],
-                &crate::executor::Executor::direct(),
-                None,
-                LaunchSettings::default(),
-            )
+            .acquire("first", &pool_context(first_workspace))
             .await
             .unwrap();
         let first_id = first.id;
@@ -2537,14 +2537,7 @@ mod tests {
 
         let second = agent
             .inner
-            .acquire(
-                "second",
-                &second_workspace,
-                &[],
-                &crate::executor::Executor::direct(),
-                None,
-                LaunchSettings::default(),
-            )
+            .acquire("second", &pool_context(&second_workspace))
             .await
             .unwrap();
         assert_ne!(second.id, first_id);

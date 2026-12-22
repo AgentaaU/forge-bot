@@ -131,14 +131,20 @@ impl NavigatorStep {
     }
 }
 
-/// Goal and recent recommendations carried into a fresh feedback issue.
+/// Only synthesis and delivery verification receive earlier reports.
+#[derive(Clone, Debug)]
+pub enum NavigatorTask {
+    Research(NavigatorStep),
+    Merge(String),
+    Verify(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct NavigatorContext {
     pub sequence_id: uuid::Uuid,
     pub parent: String,
     pub round: u32,
-    pub step: NavigatorStep,
-    pub decisions: String,
+    pub task: NavigatorTask,
     pub targets: crate::identity::NavigatorTargets,
 }
 
@@ -335,8 +341,13 @@ impl AgentContext {
 pub fn conversation_key(context: &AgentContext) -> String {
     let base = if let Some(nav) = &context.navigator {
         let forge = context.forge.map(ForgeKind::as_str).unwrap_or_default();
+        let task = match &nav.task {
+            NavigatorTask::Research(step) => step.number().to_string(),
+            NavigatorTask::Merge(_) => "merge".into(),
+            NavigatorTask::Verify(_) => "verify".into(),
+        };
         format!(
-            "{forge}:{}:navigator:{}:{}",
+            "{forge}:{}:navigator:{}:{}:{task}",
             context.repository, nav.sequence_id, nav.round
         )
     } else if context.repository.is_empty() {
