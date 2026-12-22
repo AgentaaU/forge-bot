@@ -4,17 +4,17 @@ expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
 Agent invoked from a forge comment.
 Forge: forgejo
-Location: http://forge.local:3000/shylock/forge-bot/issues/105#issuecomment-78
+Location: http://forge.local:3000/shylock/forge-bot/issues/104#issuecomment-78
 Repository: shylock/forge-bot
 Title: initial plan
-Your working directory: [root]/home/planner/forgejo__845d22aa7e4363d990f9ed963621d4d7383081c506875c9a10cb4acc989549ae-105
+Your working directory: [root]/home/planner/forgejo__845d22aa7e4363d990f9ed963621d4d7383081c506875c9a10cb4acc989549ae-104
 Use fj to access forgejo.
 Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 Coordinate implementation through completion and validation using this issue’s prioritized list and the [original goal](http://forge.local:3000/shylock/forge-bot/pulls/1#issuecomment-77).
 
-<!-- forge-bot:navigator:247c4417-e77c-1158-f73d-241bfd463c44:1:4:handoff -->
+<!-- forge-bot:navigator:247c4417-e77c-1158-f73d-241bfd463c44:1:3:handoff -->
 
 You are acting as an orchestrator. Keep this parent assigned to you. Record the goal, plan, acceptance checks and checklist here. Create or reuse one child issue per distinct outcome. Use native dependencies so the parent depends on every child and each child depends on its prerequisites.
 Verify prerequisites and required merges.
@@ -23,5 +23,5 @@ Preserve existing handoffs. Choose one agent for each initially ready child.
 - @forgejo-event --ascension=+1 (planner) for medium tasks that need a plan and validation steps. The planner is responsible for completing the whole task.
 - @lead-bot --ascension=+1 (orchestrator) for large, long-running tasks that need subagents.
 Assign each initially ready child to the chosen agent and dispatch it once in a new top-level comment on that issue. Mention only the chosen agent at the start of the comment.
-Link this parent as #105 in each handoff.
+Link this parent as #104 in each handoff.
 Report failed links or assignments without mentions and leave blocked work open. End the turn after dispatch. The queue assigns and dispatches later children as they become ready. Do not poll or review individual results. Once all children close and required merges are verified, resume for one integrated check against the parent checklist.

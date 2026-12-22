@@ -111,13 +111,33 @@ pub struct AgentRequest {
     pub message: String,
 }
 
+/// Checkpoints store the topic by name. Prompts and forge markers use its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavigatorStep {
+    ProjectStatus = 1,
+    ExpertResearch,
+    FeedbackAndExercise,
+}
+
+impl NavigatorStep {
+    pub(crate) const COUNT: u8 = Self::FeedbackAndExercise as u8;
+
+    pub(crate) fn number(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) fn is_final(self) -> bool {
+        self == Self::FeedbackAndExercise
+    }
+}
+
 /// Goal and recent recommendations carried into a fresh feedback issue.
 #[derive(Clone, Debug)]
 pub struct NavigatorContext {
     pub sequence_id: uuid::Uuid,
     pub parent: String,
     pub round: u32,
-    pub step: u8,
+    pub step: NavigatorStep,
     pub decisions: String,
     pub targets: crate::identity::NavigatorTargets,
 }

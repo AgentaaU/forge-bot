@@ -114,6 +114,9 @@ close the issue again. Once the forge confirms a later closure, the old
 delivery no longer blocks dependent work. Check for an existing dispatch
 before posting another.
 
+Finish pending Navigator rounds and handoffs on the old instance. The
+three-step workflow cannot resume checkpoints or deliveries from older rounds.
+
 Old call files and waiting Navigator callbacks no longer advance work.
 Do not replay old return commands. For work missing a visible handoff,
 post a fresh assignment on the correct issue. Keep completed research
@@ -275,29 +278,35 @@ records the goal.
 @forge-navigator --max_round=1 Find where first-time users get stuck during setup.
 ```
 
-Forge-bot [schedules each round](src/session/queue/navigator.rs) as four
+Forge-bot [schedules each round](src/session/queue/navigator.rs) as three
 successive runs. Each step has its own linked issue, history and report.
-All four steps use the same checkout and resume the same backend conversation
-when supported. The next round starts fresh with the goal and up to four
+All three steps use the same checkout and resume the same backend conversation
+when supported. The next round starts fresh with the goal and up to three
 recent decision summaries.
 
 1. Compare project status, open issues, PRs and checks with the goal.
-2. Research public user feedback on comparable products and cite sources.
-3. Research relevant expert or academic work and cite sources.
-4. Ask a fresh agent to act as a user and try a safe, reproducible task
+2. Research relevant agent skills, expert or academic work and cite original
+   sources.
+3. Search for public user comments about the product and comparable products.
+   Cite the originals, summarize the feedback and split it into scenarios by
+   user goal or problem. Give each scenario and its summary to a separate
+   fresh subagent to act as that user. Each tries a safe, reproducible task
    through the product's normal interface. If the backend cannot delegate,
-   Navigator acts as the user. Compare expected and observed behavior and
-   decide whether the evidence is sufficient.
+   Navigator acts as each user. If no relevant comments turn up, record the
+   gap and use the parent goal to define a scenario.
 
-Navigator labels these observations as simulated user feedback and records
-what the agent could not assess. It assigns further user testing to agents
-unless the original requester explicitly requires human feedback.
+The third report compares expected and observed behavior, attempts and
+obstacles for each scenario. It separates simulated observations and their
+limitations from public feedback. Navigator weighs both sources to decide
+whether the evidence suffices and prioritize next actions. It assigns further
+testing to agents unless the requester explicitly requires human feedback.
 
 Navigator returns findings, evidence, limitations and a next action.
 Forge-bot publishes the full report on each child and links a summary on
 the parent. For actionable work, Navigator creates one work issue linking the
-goal, final reports and full prioritized list. The original issue or PR
-shows the research summary and a link to the waiting work issue.
+goal, the final round's three reports and the full prioritized list. The
+original issue or PR shows the research summary and a link to the waiting
+work issue.
 Navigator dispatches the work in a top-level comment on the work issue.
 It mentions one agent, choosing the first account in user ID order for
 the first available role in the appropriate row.
@@ -309,7 +318,9 @@ the first available role in the appropriate row.
 | Straightforward change | Default |
 | Goal satisfied or research only | No handoff |
 
-Forge-bot resolves these choices before sending the step-four prompt.
+Forge-bot resolves these choices before sending the third prompt. The first
+two reports omit `decision` and `scope`. The third must include both, even
+when continuing research.
 Navigator returns one of the listed logins without an at sign in `scope`,
 or `none` to skip the handoff. An account named `none` appears as `user:none`
 to keep that choice distinct.
@@ -333,9 +344,9 @@ the goal. A closed dependency or an unrelated commit alone cannot trigger
 another round.
 
 * **Verified changes.** The goal stays open. Navigator automatically runs
-  all four steps on a fresh checkout with the original request, the previous
+  all three steps on a fresh checkout with the original request, the previous
   round's findings and the verified changes. This repeats after each delivery
-  without a new mention. Step four's `enough` applies to the version studied.
+  without a new mention. Step three's `enough` applies to the version studied.
 * **Satisfied without changes.** Navigator closes the accepted goal. A
   research-only or satisfied round with `scope: none` can finish directly.
 * **Blocked or uncertain.** The goal stays open. Check the work issue,
@@ -360,11 +371,9 @@ waits. Once the dependencies are ready again, Navigator uses the original
 request and the evidence on the goal to start the pending round exactly once.
 The verified work itself must still have the same closure time.
 
-Handoffs from before this upgrade keep their existing acceptance workflow.
-
-Place round options before the request. Without a maximum, step four can
+Place round options before the request. Without a maximum, step three can
 stop with `enough` once `--min_round` is met (default one), or choose
-`continue`. Setting `--max_round=2` schedules exactly two rounds (eight
+`continue`. Setting `--max_round=2` schedules exactly two rounds (six
 runs), even after an early `enough`. The maximum also applies after delivery.
 If the limit prevents reassessment, Navigator reports it and leaves the goal
 open. Cancellation, failure, an invalid report or uncertain issue creation

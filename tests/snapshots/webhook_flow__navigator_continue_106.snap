@@ -8,13 +8,16 @@ Current issue: http://forge.local:3000/shylock/forge-bot/issues/106
 Requested work:
 improve setup
 
-Latest decisions: #102 — finding 102 → try 102
-#103 — finding 103 → try 103
-#104 — finding 104 → try 104
+Latest decisions: #103 — finding 103 → try 103
 
 Navigator recommends more research.
+#104 — finding 104 → try 104
 #105 — finding 105 → try 105
-Round 2, step 2 of 4. Research public user feedback on comparable products. Cite original sources.
+Round 2, step 3 of 3. Search for public user comments about this product and comparable products. Cite the original comments. Summarize the relevant feedback and split it into distinct scenarios by user goal or problem. Keep each scenario linked to its sources. If you find no relevant comments, report the gap and derive a scenario from the parent goal.
 
+Give each scenario and its feedback summary to a separate fresh subagent. Ask each subagent to act as that user and try a safe, reproducible task through the product's normal interface. Omit solution hints for discovery tasks. If delegation is unavailable, act as the user for each scenario yourself.
+
+Collect the results in one report. For each scenario, compare expected and observed behavior, attempts and obstacles. Label simulated observations and their limitations separately from public feedback. Explain what agents cannot assess. Weigh both sources to decide whether the evidence suffices and prioritize next actions. Use agents for further testing unless the requester explicitly requires humans.
 Use "$TMPDIR" for scratch files and the checkout for persistent work. Research only. Leave posting and issue closure to forge-bot.
 Return only JSON without at signs. Supply nonempty strings "findings", "evidence" (sources or reproduction), "limitations" (including missing evidence) and "next_action" (all actions in priority order).
+Include "decision" ("enough" or "continue") and "scope" even if continuing. For "scope", choose "shylock-bot" for long or multi-task work, "shylock-bot" for one change needing design or validation planning, "shylock-bot" for a straightforward change or "none" for a satisfied or research-only goal. For "none", explain in "next_action" why no implementation handoff is planned.

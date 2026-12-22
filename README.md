@@ -387,11 +387,16 @@ Use a Forgejo issue or PR as the goal record and mention
 Give this account read access to the repository, checks and public research
 sources. It needs permission to list, read and create issues, close research
 issues and the original goal issue, and read and post comments on issues and PRs.
-Each round uses four fresh issues in order for project
-status, user feedback on comparable products, expert research and a safe
-product exercise. On resumable backends, the four steps share one conversation
-and checkout. Each new round starts a fresh conversation with the original
-goal and up to four recent decision summaries. Forge-bot publishes findings
+Each round uses three fresh issues. Navigator compares project status with
+the goal, researches relevant expert work, then searches for public comments
+about the product and comparable products. It summarizes the comments by
+user goal or problem. Each fresh subagent receives one scenario and its
+summary to try a safe task as a user. When delegation is unavailable,
+Navigator acts as the user. The final report draws on both public evidence
+and simulated observations to prioritize actions and labels each separately.
+On resumable backends, the three steps share one conversation and checkout.
+Each new round starts a fresh conversation with the original goal and up to
+three recent decision summaries. Forge-bot publishes findings
 on each issue and links progress and recommendations on the parent.
 For actionable goals, Navigator links one new work issue from the original issue or PR and posts
 a single dispatch there. Long or multi-task work
@@ -403,7 +408,7 @@ requests and satisfied goals end with the summary.
 
 Navigator records the goal issue's dependency and assigns the work before
 dispatching. When work closes, Navigator verifies the delivery on the
-original goal issue. Each verified change starts [another four-step
+original goal issue. Each verified change starts [another three-step
 round](WORKFLOW.md#reassessing-a-delivery) on the updated project with the
 original goal, prior findings and verified changes. A satisfied goal can
 close without further work. Blocked or unverified goals stay open. A PR can
@@ -412,10 +417,10 @@ host research and receive a work link. Use an issue for automatic resumption.
 Only leading options count. Combine round bounds with `--agent`, `--model`,
 `--ascension` and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
 and may occur once. The minimum defaults to one and cannot exceed the maximum.
-With `--max_round=2` the scheduler runs exactly two full rounds (eight runs)
+With `--max_round=2` the scheduler runs exactly two full rounds (six runs)
 even if the Navigator recommends stopping early. Navigator reports when the
 maximum prevents reassessment and leaves the goal open. Without a maximum, step
-four must return `enough` after the minimum or explicitly choose `continue`.
+three must return `enough` after the minimum or explicitly choose `continue`.
 An early `enough` starts another round until the minimum is met. Cancellation,
 failed runs, malformed results and uncertain issue creation halt the sequence.
 With session recovery enabled, forge-bot checks the saved marker before

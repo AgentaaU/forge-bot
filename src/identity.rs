@@ -81,7 +81,7 @@ pub(crate) enum NavigationScope {
     None,
 }
 
-/// Step-four choices after applying role preferences and fallbacks.
+/// Final step choices after applying role preferences and fallbacks.
 #[derive(Debug, Clone, Default)]
 pub struct NavigatorTargets {
     pub orchestrator: String,

@@ -9,7 +9,7 @@ Requested work:
 improve setup
 
 Latest decisions: #101 — finding 101 → try 101
-Round 1, step 2 of 4. Research public user feedback on comparable products. Cite original sources.
+Round 1, step 2 of 3. Research relevant agent skill, expert or academic work. Cite original sources.
 
 Use "$TMPDIR" for scratch files and the checkout for persistent work. Research only. Leave posting and issue closure to forge-bot.
 Return only JSON without at signs. Supply nonempty strings "findings", "evidence" (sources or reproduction), "limitations" (including missing evidence) and "next_action" (all actions in priority order).

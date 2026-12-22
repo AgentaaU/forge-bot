@@ -223,7 +223,7 @@ for line in sys.stdin:
         mode = os.environ.get("FAKE_CODEX_NAVIGATOR")
         if mode:
             report = dict(findings="setup", evidence="test", limitations="local", next_action="document")
-            if "step 4 of 4" in params["input"][0]["text"]:
+            if 'Include "decision"' in params["input"][0]["text"]:
                 report["decision"] = "enough"
                 report["scope"] = "shylock-bot"
             answer = json.dumps(report)

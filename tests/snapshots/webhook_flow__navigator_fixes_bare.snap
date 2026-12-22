@@ -4,19 +4,19 @@ expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
 Agent invoked from a forge comment.
 Forge: forgejo
-Location: http://forge.local:3000/shylock/forge-bot/issues/105#issuecomment-78
+Location: http://forge.local:3000/shylock/forge-bot/issues/104#issuecomment-78
 Repository: shylock/forge-bot
 Title: initial plan
-Your working directory: [root]/home/agent/forgejo__1aedefa137389b5b1141a25fc9156612e38205ee47cc6101800f7114ac7c43ec-105
+Your working directory: [root]/home/agent/forgejo__1aedefa137389b5b1141a25fc9156612e38205ee47cc6101800f7114ac7c43ec-104
 Use fj to access forgejo.
 Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 Implement and validate the change using this issue’s prioritized list and the [original goal](http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-77).
 
-<!-- forge-bot:navigator:247c4417-e77c-1158-f73d-241bfd463c44:1:4:handoff -->
+<!-- forge-bot:navigator:247c4417-e77c-1158-f73d-241bfd463c44:1:3:handoff -->
 
 Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
 For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
-For a PR delivering your assigned issue, put `Closes #105` in the PR description. Qualify cross-repository references with owner/repo.
+For a PR delivering your assigned issue, put `Closes #104` in the PR description. Qualify cross-repository references with owner/repo.
 Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.

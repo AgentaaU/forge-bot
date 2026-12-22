@@ -5,7 +5,7 @@ Requested work:
 {{ message }}
 
 Latest decisions: {{ decisions }}
-Round {{ round }}, step {{ step }} of 4. Compare project status, issues, PRs and checks with the goal.
+Round {{ round }}, step {{ step }} of {{ steps }}. Compare project status, issues, PRs and checks with the goal.
 
 Use "$TMPDIR" for scratch files and the checkout for persistent work. Research only. Leave posting and issue closure to forge-bot.
 Return only JSON without at signs. Supply nonempty strings "findings", "evidence" (sources or reproduction), "limitations" (including missing evidence) and "next_action" (all actions in priority order).

@@ -67,9 +67,8 @@ Navigator prompts live in [`navigator/`](navigator/). The number in
 | File | When to use it |
 | --- | --- |
 | `step-1.txt` | Compare project status with the goal. |
-| `step-2.txt` | Research public user feedback on comparable products. |
-| `step-3.txt` | Research expert or academic work. |
-| `step-4.txt` | Test as a user and decide whether the evidence suffices. |
+| `step-2.txt` | Cite original sources for relevant agent skills, expert or academic work. |
+| `step-3.txt` | Search and cite public user comments, summarize them by scenario and give each summary to a fresh subagent acting as a user. Weigh public evidence and simulated observations separately in one report with `decision` and `scope`. |
 | `blocked.txt` | Check the work handoff for blockers without dispatching again. |
 | `verify.txt` | Verify a round’s delegated work and report changes, satisfaction or blockers. |
 | `resume.txt` | Resume acceptance for goals without a recorded round handoff. |

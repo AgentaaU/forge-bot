@@ -1007,10 +1007,10 @@ impl Workflow {
                             if verdict {
                                 match s["change_on_acceptance"].as_str() {
                                     Some("reassign") => s["issues"]["1"]["assignees"] = json!([{"login":"human"}]),
-                                    Some("reopen") => s["issues"]["105"]["state"] = json!("open"),
-                                    Some("reopen-sibling") if body["body"].as_str().unwrap().starts_with("Work #105 ") => {
-                                        s["issues"]["110"]["state"] = json!("open");
-                                        s["issues"]["110"]["closed_at"] = Value::Null;
+                                    Some("reopen") => s["issues"]["104"]["state"] = json!("open"),
+                                    Some("reopen-sibling") if body["body"].as_str().unwrap().starts_with("Work #104 ") => {
+                                        s["issues"]["108"]["state"] = json!("open");
+                                        s["issues"]["108"]["closed_at"] = Value::Null;
                                     }
                                     _ => {}
                                 }
@@ -9230,12 +9230,12 @@ fn navigator_harness(
                 result=$MODE
                 case $MODE in
                     shared*)
-                        if grep -q 'Delegated work #105' "$TRACE/$n"; then
-                            cp "$TRACE/$n" "$TRACE/verify-105"
+                        if grep -q 'Delegated work #104' "$TRACE/$n"; then
+                            cp "$TRACE/$n" "$TRACE/verify-104"
                             result=changed
                             if [ "$MODE" = shared-blocked ]; then result=blocked; fi
                         else
-                            cp "$TRACE/$n" "$TRACE/verify-110"
+                            cp "$TRACE/$n" "$TRACE/verify-108"
                             result=satisfied
                         fi;;
                 esac
@@ -9255,11 +9255,11 @@ fn navigator_harness(
             esac
             decision=''
             next_action="try $n"
-            if grep -q "step 4 of 4" "$TRACE/$n" && [ "$MODE" != missing ]; then
+            if grep -q 'Include "decision"' "$TRACE/$n" && [ "$MODE" != missing ]; then
                 scope=shylock-bot
                 case $MODE in
-                    changed) if [ "$n" -gt 104 ]; then scope=none; fi;;
-                    twice|shared*) if [ "$n" -gt 109 ]; then scope=none; fi;;
+                    changed) if [ "$n" -gt 103 ]; then scope=none; fi;;
+                    twice|shared*) if [ "$n" -gt 107 ]; then scope=none; fi;;
                     planner|fallback) scope=plan-bot;;
                     orchestrator) scope=lead-bot;;
                     none|invalid) scope=$MODE;;
@@ -9269,7 +9269,7 @@ fn navigator_harness(
                         next_action='1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller.';;
                 esac
                 decision=',"decision":"enough"'
-                if [ "$MODE" = continue ] && [ "$n" = 104 ]; then decision=',"decision":"continue"'; fi
+                if [ "$MODE" = continue ] && [ "$n" = 103 ]; then decision=',"decision":"continue"'; fi
                 decision=$decision',"scope":"'$scope'"'
             fi
             printf '{"findings":"finding %s","next_action":"%s","evidence":"source","limitations":"small sample"%s}' "$n" "$next_action" "$decision"
@@ -9347,36 +9347,36 @@ async fn verify_new_closure(first: &str) {
     navigator_request(&h, &db, 77, "Improve the game", "").await;
     {
         let mut s = db.0.lock().unwrap();
-        s["issues"]["105"]["state"] = json!("closed");
-        s["issues"]["105"]["closed_at"] = json!("2026-12-20T00:00:00Z");
+        s["issues"]["104"]["state"] = json!("closed");
+        s["issues"]["104"]["closed_at"] = json!("2026-12-20T00:00:00Z");
     }
     if first == "satisfied" {
-        lose_verdict_response(&h, &db, 105).await;
+        lose_verdict_response(&h, &db, 104).await;
     } else {
-        closed_event(&h, 105).await;
-        closed_event(&h, 105).await;
+        closed_event(&h, 104).await;
+        closed_event(&h, 104).await;
     }
     {
         let mut s = db.0.lock().unwrap();
         assert_eq!(s["issues"]["1"]["state"], "open");
-        s["issues"]["105"]["state"] = json!("open");
-        s["comments"]["105"]
+        s["issues"]["104"]["state"] = json!("open");
+        s["comments"]["104"]
             .as_array_mut()
             .unwrap()
             .push(json!({"user":{"login":"shylock-bot"},"body":"Added optional early combat"}));
-        s["issues"]["105"]["state"] = json!("closed");
-        s["issues"]["105"]["closed_at"] = json!("2026-12-21T00:00:00Z");
+        s["issues"]["104"]["state"] = json!("closed");
+        s["issues"]["104"]["closed_at"] = json!("2026-12-21T00:00:00Z");
     }
     let restarted = navigator_harness(dir.path(), workflow_api(&base), "changed");
     for _ in 0..2 {
-        closed_event(&restarted, 105).await;
+        closed_event(&restarted, 104).await;
     }
     let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-    assert_eq!(trace.lines().count(), 10, "{trace}");
+    assert_eq!(trace.lines().count(), 8, "{trace}");
     assert_eq!(trace.lines().filter(|l| l.starts_with("1 ")).count(), 2);
     let s = db.0.lock().unwrap();
     assert_eq!(s["closed"].as_array().unwrap().last(), Some(&json!("1")));
-    assert_eq!(s["issues"]["109"]["state"], "closed");
+    assert_eq!(s["issues"]["107"]["state"], "closed");
     server.abort();
 }
 
@@ -9404,18 +9404,18 @@ async fn navigator_rechecks_ownership_and_dependencies_after_posting_verdict() {
         navigator_request(&h, &db, 77, "Improve the game", "").await;
         {
             let mut s = db.0.lock().unwrap();
-            s["issues"]["105"]["state"] = json!("closed");
+            s["issues"]["104"]["state"] = json!("closed");
             s["change_on_acceptance"] = json!(change);
         }
-        closed_event(&h, 105).await;
+        closed_event(&h, 104).await;
         let s = db.0.lock().unwrap();
         if change == "reassign" {
             assert_eq!(s["issues"]["1"]["assignees"][0]["login"], "human");
         } else {
-            assert_eq!(s["issues"]["105"]["state"], "open");
+            assert_eq!(s["issues"]["104"]["state"], "open");
         }
         assert_eq!(s["issues"]["1"]["state"], "open");
-        assert!(s["issues"]["106"].is_null());
+        assert!(s["issues"]["105"].is_null());
         server.abort();
     }
 }
@@ -9430,32 +9430,32 @@ async fn navigator_verifies_both_handoffs_before_closing_shared_goal() {
         navigator_request(&h, &db, 78, "Improve the map", "").await;
         {
             let mut s = db.0.lock().unwrap();
-            assert_eq!(s["deps"]["1"], json!([105, 110]));
-            s["issues"]["105"]["state"] = json!("closed");
-            s["issues"]["110"]["state"] = json!("closed");
+            assert_eq!(s["deps"]["1"], json!([104, 108]));
+            s["issues"]["104"]["state"] = json!("closed");
+            s["issues"]["108"]["state"] = json!("closed");
         }
-        closed_event(&h, 110).await;
-        closed_event(&h, 105).await;
+        closed_event(&h, 108).await;
+        closed_event(&h, 104).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
         assert_eq!(
             trace.lines().filter(|l| l.starts_with("1 ")).count(),
             2,
             "{trace}"
         );
-        for (work, goal) in [(105, "Improve combat"), (110, "Improve the map")] {
+        for (work, goal) in [(104, "Improve combat"), (108, "Improve the map")] {
             let prompt =
                 std::fs::read_to_string(dir.path().join(format!("verify-{work}"))).unwrap();
             assert!(prompt.contains(goal));
         }
         let s = db.0.lock().unwrap();
         if mode == "shared" {
-            let prompt = std::fs::read_to_string(dir.path().join("111")).unwrap();
+            let prompt = std::fs::read_to_string(dir.path().join("109")).unwrap();
             assert!(prompt.contains("Improve combat") && prompt.contains("Round 2, step 1"));
             assert!(
                 s["closed"]
                     .as_array()
                     .unwrap()
-                    .ends_with(&[json!("114"), json!("1")])
+                    .ends_with(&[json!("111"), json!("1")])
             );
         } else {
             assert_eq!(s["issues"]["1"]["state"], "open");
@@ -9473,48 +9473,48 @@ async fn resume_after_sibling_reopens(lost_response: bool) {
     navigator_request(&h, &db, 78, "Improve the map", "").await;
     {
         let mut s = db.0.lock().unwrap();
-        for work in ["105", "110"] {
+        for work in ["104", "108"] {
             s["issues"][work]["state"] = json!("closed");
             s["issues"][work]["closed_at"] = json!("2026-12-20T00:00:00Z");
         }
         s["change_on_acceptance"] = json!("reopen-sibling");
     }
     let h = if lost_response {
-        lose_verdict_response(&h, &db, 105).await;
+        lose_verdict_response(&h, &db, 104).await;
         let restarted = start();
         assert_idle(&restarted).await;
         restarted
     } else {
-        closed_event(&h, 105).await;
+        closed_event(&h, 104).await;
         h
     };
-    closed_event(&h, 105).await;
+    closed_event(&h, 104).await;
     {
         let mut s = db.0.lock().unwrap();
-        assert_eq!(s["issues"]["110"]["state"], "open");
+        assert_eq!(s["issues"]["108"]["state"], "open");
         assert_eq!(s["issues"]["1"]["state"], "open");
-        assert!(s["issues"]["111"].is_null());
-        s["issues"]["110"]["state"] = json!("closed");
-        s["issues"]["110"]["closed_at"] = json!("2026-12-21T00:00:00Z");
+        assert!(s["issues"]["109"].is_null());
+        s["issues"]["108"]["state"] = json!("closed");
+        s["issues"]["108"]["closed_at"] = json!("2026-12-21T00:00:00Z");
     }
     // Deliver both events while the goal is eligible, then replay them
     // after the workers drain.
-    tokio::join!(closed_event(&h, 110), closed_event(&h, 105));
-    closed_event(&h, 110).await;
-    closed_event(&h, 105).await;
+    tokio::join!(closed_event(&h, 108), closed_event(&h, 104));
+    closed_event(&h, 108).await;
+    closed_event(&h, 104).await;
     let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
     assert_eq!(
         trace.lines().filter(|line| line.starts_with("1 ")).count(),
         2,
         "{trace}"
     );
-    assert_eq!(trace.lines().count(), 14, "{trace}");
-    let prompt = std::fs::read_to_string(dir.path().join("111")).unwrap();
+    assert_eq!(trace.lines().count(), 11, "{trace}");
+    let prompt = std::fs::read_to_string(dir.path().join("109")).unwrap();
     for expected in [
         "Round 2, step 1",
         "Improve combat",
-        "finding 104",
-        "Work #105",
+        "finding 103",
+        "Work #104",
         "tested shorter route and optional early combat",
     ] {
         assert!(prompt.contains(expected), "{prompt}");
@@ -9526,7 +9526,7 @@ async fn resume_after_sibling_reopens(lost_response: bool) {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|comment| comment["body"].as_str().unwrap().starts_with("Work #105 "))
+            .filter(|comment| comment["body"].as_str().unwrap().starts_with("Work #104 "))
             .count(),
         1
     );
@@ -9535,7 +9535,7 @@ async fn resume_after_sibling_reopens(lost_response: bool) {
         s["closed"]
             .as_array()
             .unwrap()
-            .ends_with(&[json!("114"), json!("1")])
+            .ends_with(&[json!("111"), json!("1")])
     );
     server.abort();
 }
@@ -9574,7 +9574,7 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
         navigator_request(&h, &db, 77, goal, options).await;
         let deliveries = if mode == "twice" { 2 } else { 1 };
         for i in 0..deliveries {
-            let work = 105 + i * 5;
+            let work = 104 + i * 4;
             let key = work.to_string();
             {
                 let mut s = db.0.lock().unwrap();
@@ -9594,7 +9594,7 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
                 // An unconfirmed dispatch cannot trigger verification.
                 db.0.lock().unwrap()["comments"][&key][0]["user"]["login"] = json!("stranger");
                 closed_event(&h, work as u64).await;
-                assert_eq!(h.sessions.list().len(), 4);
+                assert_eq!(h.sessions.list().len(), 3);
                 db.0.lock().unwrap()["comments"][&key][0]["user"]["login"] = json!("nav");
                 // Lose the response after the forge accepted the verdict.
                 lose_verdict_response(&h, &db, work as u64).await;
@@ -9610,7 +9610,7 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
             if i + 1 < rounds {
                 let prompt =
                     std::fs::read_to_string(dir.path().join((work + 1).to_string())).unwrap();
-                assert!(prompt.contains(&format!("Round {}, step 1 of 4", i + 2)));
+                assert!(prompt.contains(&format!("Round {}, step 1 of 3", i + 2)));
                 assert!(prompt.contains(goal) && prompt.contains(&format!("finding {}", work - 1)));
                 assert!(
                     prompt.contains(&format!("Work #{work}"))
@@ -9627,7 +9627,7 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
         assert_eq!(s["deps"]["1"].as_array().unwrap().len(), deliveries);
         assert_eq!(
             s["issues"].as_object().unwrap().len(),
-            3 + rounds * 4 + deliveries,
+            3 + rounds * 3 + deliveries,
             "{mode}"
         );
         assert_eq!(
@@ -9641,7 +9641,7 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
             "{mode}"
         );
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-        assert_eq!(trace.lines().count(), rounds * 4 + deliveries, "{mode}");
+        assert_eq!(trace.lines().count(), rounds * 3 + deliveries, "{mode}");
         assert!(trace.lines().all(|line| line.contains("--model chosen")));
         server.abort();
     }
@@ -9650,19 +9650,19 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
 #[tokio::test]
 async fn navigator_shares_each_round_across_independent_issues_until_the_bound_or_decision() {
     for (bounds, mode, count, stop) in [
-        ("--max_round=2", "enough", 8, "maximum rounds reached"),
+        ("--max_round=2", "enough", 6, "maximum rounds reached"),
         (
             "--min_round=2",
             "enough",
-            8,
+            6,
             "no further research recommended",
         ),
-        ("", "enough", 4, "no further research recommended"),
-        ("", "continue", 8, "no further research recommended"),
-        ("--max_round=1", "continue", 4, "maximum rounds reached"),
-        ("", "none", 4, "no further research recommended"),
-        ("", "invalid", 4, "Invalid Navigator result"),
-        ("", "missing", 4, "missing decision"),
+        ("", "enough", 3, "no further research recommended"),
+        ("", "continue", 6, "no further research recommended"),
+        ("--max_round=1", "continue", 3, "maximum rounds reached"),
+        ("", "none", 3, "no further research recommended"),
+        ("", "invalid", 3, "Invalid Navigator result"),
+        ("", "missing", 3, "missing decision"),
         ("", "fail", 1, "Agent failed"),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -9693,12 +9693,12 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             .lines()
             .map(|line| line.split_whitespace().last().unwrap())
             .collect();
-        if count == 8 {
-            assert_ne!(keys[0], keys[4]);
+        if count == 6 {
+            assert_ne!(keys[0], keys[3]);
         }
         for (i, (title, body)) in issues[..count].iter().enumerate() {
             let n = i + 101;
-            let key = keys[i / 4 * 4];
+            let key = keys[i / 3 * 3];
             assert!(key.starts_with("user:nav:forgejo:shylock/forge-bot:navigator:"));
             assert_eq!(
                 trace.lines().nth(i).unwrap(),
@@ -9707,11 +9707,16 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             assert!(body.contains("/issues/1#issuecomment-77"));
             assert!(body.contains("forge-bot:navigator:"));
             assert!(!body.contains('@'));
-            let step = format!("{}, step {}", i / 4 + 1, i % 4 + 1);
-            assert!(title.contains(&step));
+            let step = format!("{}, step {}", i / 3 + 1, i % 3 + 1);
+            let topic = [
+                "project status",
+                "expert research",
+                "user feedback and product exercise",
+            ][i % 3];
+            assert_eq!(title, &format!("Navigator round {step} · {topic}"));
             let prompt = std::fs::read_to_string(dir.path().join(n.to_string())).unwrap();
             // The second round includes the first round's decision.
-            let name = if i < 4 {
+            let name = if i < 3 {
                 format!("navigator_{n}")
             } else {
                 format!("navigator_{mode}_{n}")
@@ -9747,16 +9752,16 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
                 assert!(posts[1].0.path().ends_with("/issues/1"));
                 assert!(posts[1].1.contains(&format!("/issues/{})", 101 + i)));
             }
-            for (round, posts) in comments[..2 * count].as_chunks::<8>().0.iter().enumerate() {
+            for (round, posts) in comments[..2 * count].as_chunks::<6>().0.iter().enumerate() {
                 let recommendation = if mode == "continue" && round == 0 {
                     "Navigator recommends more research."
                 } else {
                     "Navigator has enough evidence to recommend the next action."
                 };
-                assert!(posts[6].1.contains(recommendation));
-                let summary = &posts[7].1;
+                assert!(posts[4].1.contains(recommendation));
+                let summary = &posts[5].1;
                 assert!(summary.contains(recommendation));
-                if (round + 1) * 4 < count {
+                if (round + 1) * 3 < count {
                     assert!(!summary.contains("Navigator finished"));
                     assert!(!summary.contains("hand off"));
                 }
@@ -9778,7 +9783,7 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
             let body = &issues[count].1;
             assert!(body.contains(&format!("try {}", 100 + count)));
             for i in 0..count {
-                assert_eq!(body.contains(&format!("#{}", 101 + i)), i >= count - 4);
+                assert_eq!(body.contains(&format!("#{}", 101 + i)), i >= count - 3);
             }
         }
         assert!(
@@ -9791,7 +9796,7 @@ async fn navigator_shares_each_round_across_independent_issues_until_the_bound_o
         assert_eq!(accepted(&restart.app, "issue_comment", &payload).await, 0);
         assert!(restart.sessions.pending_jobs().unwrap().is_empty());
         if bounds == "--max_round=2" {
-            for n in [101, 108] {
+            for n in [101, 106] {
                 let url = format!("http://forge.local:3000/shylock/forge-bot/issues/{n}");
                 let mut event: Value = serde_json::from_str(PAYLOAD).unwrap();
                 event["issue"]["number"] = json!(n);
@@ -9852,44 +9857,42 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         let payload = nav_payload("").replace("improve setup", goal);
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
         wait_for_jobs(&h.sessions).await;
-        let step_four = std::fs::read_to_string(dir.path().join("104")).unwrap();
-        assert!(step_four.contains(r#""next_action" (all actions in priority order)"#));
+        let step_three = std::fs::read_to_string(dir.path().join("103")).unwrap();
+        assert!(step_three.contains(r#""next_action" (all actions in priority order)"#));
         let lead = login.unwrap_or("shylock-bot");
         let planner = match mode {
             "orchestrator" => "forgejo-event",
             "fallback" => "plan-bot",
             _ => "shylock-bot",
         };
-        assert!(step_four.contains(&format!(r#""{lead}" for long or multi-task work"#)));
-        assert!(step_four.contains(&format!(r#""{planner}" for one change"#)));
-        assert!(step_four.contains(r#""shylock-bot" for a straightforward change"#));
+        assert!(step_three.contains(&format!(r#""{lead}" for long or multi-task work"#)));
+        assert!(step_three.contains(&format!(r#""{planner}" for one change"#)));
+        assert!(step_three.contains(r#""shylock-bot" for a straightforward change"#));
 
         let comments = api.comments();
-        assert_eq!(comments.len(), 8 + usize::from(login.is_some()));
-        let (parent, summary) = &comments[7];
+        assert_eq!(comments.len(), 6 + usize::from(login.is_some()));
+        let (parent, summary) = &comments[5];
         assert!(parent.path().ends_with("/issues/1"));
         assert_eq!(summary.contains("Navigator finished"), login.is_none());
-        assert!(comments[..8].iter().all(|(_, body)| !body.contains('@')));
+        assert!(comments[..6].iter().all(|(_, body)| !body.contains('@')));
         let Some(login) = login else {
-            assert_eq!(h.sessions.list().len(), 4);
+            assert_eq!(h.sessions.list().len(), 3);
             continue;
         };
-        let (url, body) = &comments[8];
-        assert!(url.path().ends_with("/issues/105"));
+        let (url, body) = &comments[6];
+        assert!(url.path().ends_with("/issues/104"));
         assert!(summary.contains("Waiting") && summary.contains(url.as_str()));
-        let work = &api.issues()[4].1;
+        let work = &api.issues()[3].1;
         assert!(!work.contains('@'));
-        assert!(
-            work.contains("/issues/1#issuecomment-77") && work.contains("#101, #102, #103, #104")
-        );
+        assert!(work.contains("/issues/1#issuecomment-77") && work.contains("#101, #102, #103"));
         assert!(work.contains(
             "1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller."
         ));
         assert!(body.starts_with(&format!("@{login} ")));
         assert_eq!(body.matches('@').count(), 1);
-        deliver_navigator_handoff_twice(&h, work_event(105), body).await;
+        deliver_navigator_handoff_twice(&h, work_event(104), body).await;
 
-        let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
+        let prompt = std::fs::read_to_string(dir.path().join("104")).unwrap();
         snapshot_prompt(&format!("navigator_fixes_{mode}"), &dir, &prompt);
         assert!(!body.contains("Fix NPC spacing"));
         assert_eq!(
@@ -9897,10 +9900,10 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
                 .unwrap()
                 .lines()
                 .count(),
-            5
+            4
         );
-        assert_eq!(api.issues().len(), 5);
-        assert_eq!(api.comments().len(), 9);
+        assert_eq!(api.issues().len(), 4);
+        assert_eq!(api.comments().len(), 7);
         assert!(!body.contains("resume ") && !body.contains("forge-bot:parent:"));
     }
 }
@@ -9927,39 +9930,39 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         );
         wait_for_jobs(&h.sessions).await;
         let comments = api.comments();
-        assert_eq!(comments.len(), 9);
-        assert!(comments[..8].iter().all(|(_, body)| !body.contains('@')));
+        assert_eq!(comments.len(), 7);
+        assert!(comments[..6].iter().all(|(_, body)| !body.contains('@')));
         let role = match id {
             "lead-bot" => "orchestrator",
             "plan-bot" => "planner",
             _ => "default agent",
         };
         assert!(
-            comments[7]
+            comments[5]
                 .1
                 .contains(&format!("Waiting for the {role} on"))
         );
-        assert!(!comments[7].1.contains(login));
-        let (url, body) = &comments[8];
-        assert!(url.path().ends_with("/issues/105"));
-        assert!(comments[7].0.path().ends_with("/pulls/1"));
-        let event = work_event(105);
-        assert_eq!(api.closed_issues(), [101, 102, 103, 104]);
-        let work = &api.issues()[4].1;
+        assert!(!comments[5].1.contains(login));
+        let (url, body) = &comments[6];
+        assert!(url.path().ends_with("/issues/104"));
+        assert!(comments[5].0.path().ends_with("/pulls/1"));
+        let event = work_event(104);
+        assert_eq!(api.closed_issues(), [101, 102, 103]);
+        let work = &api.issues()[3].1;
         assert!(work.contains("finished and validated"));
         assert!(body.starts_with(&format!("@{login} --ascension=+1 {action}")));
         assert_eq!(body.matches('@').count(), 1);
         assert!(body.contains("/pulls/1#issuecomment-77"));
-        assert!(work.contains("#101, #102, #103, #104"));
+        assert!(work.contains("#101, #102, #103"));
         deliver_navigator_handoff_twice(&h, event.clone(), body).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-        assert_eq!(trace.lines().count(), 5);
+        assert_eq!(trace.lines().count(), 4);
         let worker = trace.lines().last().unwrap();
         assert!(worker.contains(" --model recipient "), "{worker}");
         assert!(worker.contains(&format!("user:{id}:forgejo:")));
-        let prompt = std::fs::read_to_string(dir.path().join("105")).unwrap();
+        let prompt = std::fs::read_to_string(dir.path().join("104")).unwrap();
         snapshot_prompt(&format!("navigator_handoff_{mode}"), &dir, &prompt);
-        assert_eq!(api.issues().len(), 5);
+        assert_eq!(api.issues().len(), 4);
     }
 }
 
@@ -10435,20 +10438,20 @@ fn navigator_codex_resumes_each_round_across_restart() {
         let h = navigator_codex_harness(dir.path(), api.clone(), "items");
         wait_for_jobs(&h.sessions).await;
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
-        assert_eq!(h.sessions.list().len(), 8);
+        assert_eq!(h.sessions.list().len(), 6);
     });
-    assert_eq!(api.issues().len(), 9);
+    assert_eq!(api.issues().len(), 7);
     let posts = api.comments();
-    assert_eq!(posts.len(), 17);
+    assert_eq!(posts.len(), 13);
     for (i, pair) in posts.as_chunks::<2>().0.iter().enumerate() {
         assert!(pair[0].0.path().ends_with(&format!("/issues/{}", 101 + i)));
         assert!(
             pair[1]
                 .1
-                .contains(&format!(":{}:{}:parent -->", i / 4 + 1, i % 4 + 1))
+                .contains(&format!(":{}:{}:parent -->", i / 3 + 1, i % 3 + 1))
         );
     }
-    assert!(posts[16].1.contains(":2:4:handoff -->"));
+    assert!(posts[12].1.contains(":2:3:handoff -->"));
 
     let threads: Vec<String> =
         serde_json::from_slice(&std::fs::read(dir.path().join("threads.json")).unwrap()).unwrap();
@@ -10465,12 +10468,12 @@ fn navigator_codex_resumes_each_round_across_restart() {
             )
         })
         .collect();
-    assert_eq!(calls.len(), 16);
+    assert_eq!(calls.len(), 12);
     let (steps, _) = calls.as_chunks::<2>();
-    assert_ne!(steps[0][0]["params"]["cwd"], steps[4][0]["params"]["cwd"]);
+    assert_ne!(steps[0][0]["params"]["cwd"], steps[3][0]["params"]["cwd"]);
     for (i, [thread, turn]) in steps.iter().enumerate() {
-        let id = &threads[i / 4];
-        if i % 4 == 0 {
+        let id = &threads[i / 3];
+        if i % 3 == 0 {
             assert_eq!(thread["method"], "thread/start");
         } else {
             assert_eq!(thread["method"], "thread/resume");
@@ -10514,8 +10517,8 @@ impl NavigatorIssues {
         Router::new().route("/api/v1/repos/shylock/forge-bot/issues/1/dependencies",
             get(move || async move { Json(read_links.lock().unwrap().clone()) })
             .post(move |Json(body):Json<Value>| async move {
-                assert_eq!(body,json!({"owner":"shylock","repo":"forge-bot","index":105}));
-                links.lock().unwrap().push(json!({"number":105,"repository":{"full_name":"shylock/forge-bot"},"state":"open"}));
+                assert_eq!(body,json!({"owner":"shylock","repo":"forge-bot","index":104}));
+                links.lock().unwrap().push(json!({"number":104,"repository":{"full_name":"shylock/forge-bot"},"state":"open"}));
                 StatusCode::CREATED
             })
         ).route(
@@ -10569,7 +10572,7 @@ async fn navigator_resumes_only_pending_closure_after_denial_or_lost_response() 
     use forge_bot::forge_api::HttpForgeApi;
     use std::sync::Mutex;
 
-    for interrupted in [101, 104] {
+    for interrupted in [101, 103] {
         for accepted_close in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let reports = NavigatorIssues::default();
@@ -10642,17 +10645,17 @@ async fn navigator_resumes_only_pending_closure_after_denial_or_lost_response() 
             let restarted = navigator_harness(dir.path(), api, "enough");
             wait_for_jobs(&restarted.sessions).await;
             let runs = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-            assert_eq!(runs.lines().count(), 4);
+            assert_eq!(runs.lines().count(), 3);
             assert!(
                 reports
                     .0
                     .lock()
                     .unwrap()
                     .iter()
-                    .all(|(&n, issue)| issue["state"] == if n == 105 { "open" } else { "closed" })
+                    .all(|(&n, issue)| issue["state"] == if n == 104 { "open" } else { "closed" })
             );
             let posts = posts.lock().unwrap();
-            assert_eq!(posts.len(), 10);
+            assert_eq!(posts.len(), 8);
             assert_eq!(
                 posts.iter().filter(|(_, body)| body.contains('@')).count(),
                 1
@@ -10737,7 +10740,7 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
                 .unwrap()
                 .iter()
                 .all(|(&n, issue)| issue["state"]
-                    == if n == 105 || mode == "invalid" {
+                    == if n == 104 || mode == "invalid" {
                         "open"
                     } else {
                         "closed"
@@ -10754,21 +10757,21 @@ async fn navigator_codex_reports_stay_on_the_signed_forge_despite_the_public_hos
             );
             continue;
         }
-        assert_eq!(writes.len(), 14, "{mode}: {writes:?}");
+        assert_eq!(writes.len(), 11, "{mode}: {writes:?}");
         assert!(
-            writes[13].3["body"]
+            writes[10].3["body"]
                 .as_str()
                 .unwrap()
                 .starts_with("@shylock-bot ")
         );
-        assert!(writes[11].1.ends_with("/issues"));
-        assert!(writes[12].1.ends_with("/issues/1/comments"));
-        assert!(writes[13].1.ends_with("/issues/105/comments"));
-        for (i, group) in writes[..11].chunks(3).enumerate() {
+        assert!(writes[8].1.ends_with("/issues"));
+        assert!(writes[9].1.ends_with("/issues/1/comments"));
+        assert!(writes[10].1.ends_with("/issues/104/comments"));
+        for (i, group) in writes[..8].chunks(3).enumerate() {
             let issues = "/api/v1/repos/shylock/forge-bot/issues";
             assert_eq!(group[0].1, issues);
             assert_eq!(group[1].1, format!("{issues}/{}/comments", 101 + i));
-            if i < 3 {
+            if i < 2 {
                 assert_eq!(group[2].1, format!("{issues}/1/comments"));
             }
             assert!(
@@ -10880,11 +10883,11 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
     release.notify_one();
     assert_idle(&h).await;
     let original = posts.lock().unwrap().clone();
-    assert_eq!(original.len(), 9);
-    assert!(original[6].1.contains(":1:4:child -->"));
-    assert!(original[7].1.contains(":1:4:parent -->"));
-    assert!(original[8].1.contains(":1:4:handoff -->"));
-    for index in [6, 7, 8] {
+    assert_eq!(original.len(), 7);
+    assert!(original[4].1.contains(":1:3:child -->"));
+    assert!(original[5].1.contains(":1:3:parent -->"));
+    assert!(original[6].1.contains(":1:3:handoff -->"));
+    for index in [4, 5, 6] {
         *copied.lock().unwrap() = original[index].1.clone();
         for accepted_by_forge in [true, false] {
             let resume = tempfile::tempdir().unwrap();
@@ -10896,9 +10899,9 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
                 .unwrap();
             *posts.lock().unwrap() = original[..index + usize::from(accepted_by_forge)].to_vec();
             reads.store(0, Ordering::SeqCst);
-            if index == 6 {
-                next.store(105, Ordering::SeqCst);
-                reports.0.lock().unwrap().remove(&105);
+            if index == 4 {
+                next.store(104, Ordering::SeqCst);
+                reports.0.lock().unwrap().remove(&104);
             }
             let restarted = navigator_harness(resume.path(), api.clone(), "enough");
             tokio::time::timeout(Duration::from_secs(2), wait_for_jobs(&restarted.sessions))
@@ -10906,20 +10909,20 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
                 .expect("recovery stalled on an unpaginated comment list");
             assert_eq!(reads.load(Ordering::SeqCst), 1);
             assert!(restarted.sessions.list().is_empty());
-            assert_eq!(next.load(std::sync::atomic::Ordering::SeqCst), 106);
+            assert_eq!(next.load(std::sync::atomic::Ordering::SeqCst), 105);
             assert_eq!(
                 accepted(&restarted.app, "issue_comment", &nav_payload("")).await,
                 0
             );
             let actual = posts.lock().unwrap();
-            assert_eq!(actual.len(), 9);
+            assert_eq!(actual.len(), 7);
             for ((number, body, _), (expected, report, _)) in actual.iter().zip(&original) {
                 assert_eq!((number, body), (expected, report));
             }
         }
     }
     // A checkpoint from before scope was introduced cannot authorize a handoff.
-    let mut legacy = serde_json::to_value(&original[6].2).unwrap();
+    let mut legacy = serde_json::to_value(&original[4].2).unwrap();
     legacy["navigator"]["phase"] =
         json!({"PostingParent":legacy["navigator"]["phase"]["PostingChild"]});
     legacy["navigator"]["phase"]["PostingParent"]
@@ -10934,94 +10937,94 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
         .unwrap()
         .save_job(&serde_json::from_value(legacy).unwrap())
         .unwrap();
-    *posts.lock().unwrap() = original[..7].to_vec();
+    *posts.lock().unwrap() = original[..5].to_vec();
     let recovered = navigator_harness(resume.path(), api.clone(), "enough");
     wait_for_jobs(&recovered.sessions).await;
     {
         let actual = posts.lock().unwrap();
-        assert_eq!(actual.len(), 8);
-        assert!(actual[7].1.contains("No handoff decision was recorded."));
-        assert!(!actual[7].1.contains('@'));
+        assert_eq!(actual.len(), 6);
+        assert!(actual[5].1.contains("No handoff decision was recorded."));
+        assert!(!actual[5].1.contains('@'));
     }
 
     // The dispatch never reached the forge. The work marker has since
     // been removed, so a replay must retain the checkpoint without posting.
     let resume = tempfile::tempdir().unwrap();
     *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
-    current.lock().unwrap().save_job(&original[8].2).unwrap();
-    *posts.lock().unwrap() = original[..8].to_vec();
-    let work_body = reports.0.lock().unwrap().get_mut(&105).unwrap()["body"].take();
+    current.lock().unwrap().save_job(&original[6].2).unwrap();
+    *posts.lock().unwrap() = original[..6].to_vec();
+    let work_body = reports.0.lock().unwrap().get_mut(&104).unwrap()["body"].take();
     let failed = navigator_harness(resume.path(), api.clone(), "enough");
     tokio::time::timeout(Duration::from_secs(5), async {
-        while posts.lock().unwrap().len() < 9 {
+        while posts.lock().unwrap().len() < 7 {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
     assert!(
-        posts.lock().unwrap()[8]
+        posts.lock().unwrap()[6]
             .1
             .contains("Could not confirm Navigator handoff")
     );
     assert_eq!(failed.sessions.pending_jobs().unwrap().len(), 1);
-    reports.0.lock().unwrap().get_mut(&105).unwrap()["body"] = work_body;
+    reports.0.lock().unwrap().get_mut(&104).unwrap()["body"] = work_body;
     let recovered = navigator_harness(resume.path(), api.clone(), "enough");
     assert_idle(&recovered).await;
-    assert_eq!(posts.lock().unwrap()[9].1, original[8].1);
+    assert_eq!(posts.lock().unwrap()[7].1, original[6].1);
 
     // Reassignment after a lost handoff must block replay. Restore the
     // visible assignment and retry without repeating the research.
     let resume = tempfile::tempdir().unwrap();
     *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
-    current.lock().unwrap().save_job(&original[8].2).unwrap();
-    *posts.lock().unwrap() = original[..8].to_vec();
-    reports.0.lock().unwrap().get_mut(&105).unwrap()["assignees"] = json!([{"login":"other"}]);
+    current.lock().unwrap().save_job(&original[6].2).unwrap();
+    *posts.lock().unwrap() = original[..6].to_vec();
+    reports.0.lock().unwrap().get_mut(&104).unwrap()["assignees"] = json!([{"login":"other"}]);
     let failed = navigator_harness(resume.path(), api.clone(), "enough");
     tokio::time::timeout(Duration::from_secs(5), async {
-        while posts.lock().unwrap().len() < 9 {
+        while posts.lock().unwrap().len() < 7 {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    assert!(posts.lock().unwrap()[8].1.contains("assignment"));
+    assert!(posts.lock().unwrap()[6].1.contains("assignment"));
     assert_eq!(failed.sessions.pending_jobs().unwrap().len(), 1);
-    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "open");
-    reports.0.lock().unwrap().get_mut(&105).unwrap()["assignees"] =
+    assert_eq!(reports.0.lock().unwrap()[&104]["state"], "open");
+    reports.0.lock().unwrap().get_mut(&104).unwrap()["assignees"] =
         json!([{"login":"shylock-bot"}]);
     let recovered = navigator_harness(resume.path(), api.clone(), "enough");
     assert_idle(&recovered).await;
-    assert_eq!(posts.lock().unwrap()[9].1, original[8].1);
+    assert_eq!(posts.lock().unwrap()[7].1, original[6].1);
 
     // Simulate a proxy error after acceptance. The dispatcher must leave
     // the checkpoint intact and report the uncertainty without another POST.
     let resume = tempfile::tempdir().unwrap();
     *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
-    current.lock().unwrap().save_job(&original[8].2).unwrap();
-    *posts.lock().unwrap() = original[..8].to_vec();
+    current.lock().unwrap().save_job(&original[6].2).unwrap();
+    *posts.lock().unwrap() = original[..6].to_vec();
 
     fail_handoff.store(true, Ordering::SeqCst);
     let failed = navigator_harness(resume.path(), api.clone(), "enough");
     tokio::time::timeout(Duration::from_secs(3), async {
-        while posts.lock().unwrap().len() < 10 {
+        while posts.lock().unwrap().len() < 8 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
     assert!(
-        posts.lock().unwrap()[9]
+        posts.lock().unwrap()[7]
             .1
             .contains("Could not confirm Navigator handoff")
     );
     assert_eq!(failed.sessions.pending_jobs().unwrap().len(), 1);
-    assert_eq!(reports.0.lock().unwrap()[&105]["state"], "open");
+    assert_eq!(reports.0.lock().unwrap()[&104]["state"], "open");
     let restarted = navigator_harness(resume.path(), api, "enough");
     wait_for_jobs(&restarted.sessions).await;
-    assert_eq!(posts.lock().unwrap().len(), 10);
-    assert_eq!(reports.0.lock().unwrap()[&104]["state"], "closed");
-    assert_eq!(next.load(Ordering::SeqCst), 106);
+    assert_eq!(posts.lock().unwrap().len(), 8);
+    assert_eq!(reports.0.lock().unwrap()[&103]["state"], "closed");
+    assert_eq!(next.load(Ordering::SeqCst), 105);
     server.abort();
 }
 

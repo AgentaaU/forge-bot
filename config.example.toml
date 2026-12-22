@@ -85,7 +85,7 @@ bot_username = "forge-bot"
 # token = "change-me-orchestrator"
 #
 # Optional. Allow reading checks, creating/listing issues and commenting on issues/PRs.
-# @forge-navigator --max_round=2 assess onboarding runs eight linked issues.
+# @forge-navigator --max_round=2 assess onboarding runs six research issues.
 # Without a maximum, stop on "enough" after --min_round (default 1).
 # [users.forge-navigator]
 # role = "navigator"

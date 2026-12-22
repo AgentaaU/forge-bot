@@ -4,7 +4,7 @@ use crate::config::UserRole;
 use crate::forge::{ReplyTarget, ReviewCommentTarget};
 use crate::location::ForgeKind;
 
-use super::{AgentContext, AgentRequest, ContextUsage, DependencyAction};
+use super::{AgentContext, AgentRequest, ContextUsage, DependencyAction, NavigatorStep};
 
 macro_rules! template {
     ($path:expr) => {
@@ -45,11 +45,9 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             return template!("navigator/verify");
         }
         return match nav.step {
-            1 => template!("navigator/step-1"),
-            2 => template!("navigator/step-2"),
-            3 => template!("navigator/step-3"),
-            4 => template!("navigator/step-4"),
-            _ => unreachable!("invalid Navigator step"),
+            NavigatorStep::ProjectStatus => template!("navigator/step-1"),
+            NavigatorStep::ExpertResearch => template!("navigator/step-2"),
+            NavigatorStep::FeedbackAndExercise => template!("navigator/step-3"),
         };
     }
     if let Some(action) = context.dependency_action {
@@ -174,7 +172,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
             sequence_id: uuid::Uuid::nil(),
             parent: "{parent}".into(),
             round: 1,
-            step: 1,
+            step: NavigatorStep::ProjectStatus,
             decisions: "{latest decisions}".into(),
             targets: Default::default(),
         }),
@@ -338,7 +336,8 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         "parent" => navigator().parent.clone(),
         "decisions" => navigator().decisions.clone(),
         "round" => navigator().round.to_string(),
-        "step" => navigator().step.to_string(),
+        "step" => navigator().step.number().to_string(),
+        "steps" => NavigatorStep::COUNT.to_string(),
         "orchestrator" => navigator().targets.orchestrator.clone(),
         "planner" => navigator().targets.planner.clone(),
         "default" => navigator().targets.default.clone(),
@@ -453,7 +452,7 @@ mod tests {
             sequence_id: uuid::Uuid::nil(),
             parent: "parent".into(),
             round: 1,
-            step: 1,
+            step: NavigatorStep::ProjectStatus,
             decisions: String::new(),
             targets: Default::default(),
         });
@@ -1060,7 +1059,7 @@ mod tests {
             sequence_id: uuid::Uuid::nil(),
             parent: "parent".into(),
             round: 3,
-            step: 4,
+            step: NavigatorStep::ProjectStatus,
             decisions: "{message}".into(),
             targets: crate::identity::NavigatorTargets {
                 orchestrator: "lead-bot".into(),
@@ -1068,12 +1067,16 @@ mod tests {
                 default: "worker-bot".into(),
             },
         });
-        for step in 1..=4 {
+        for step in [
+            NavigatorStep::ProjectStatus,
+            NavigatorStep::ExpertResearch,
+            NavigatorStep::FeedbackAndExercise,
+        ] {
             context.navigator.as_mut().unwrap().step = step;
             let prompt = build_prompt(&request, &context);
             assert_eq!(prompt, build_follow_up_prompt(&request, &context));
             insta::assert_snapshot!(
-                format!("navigator_step_{step}"),
+                format!("navigator_step_{}", step.number()),
                 prompt.replace(" \n", "␠\n")
             );
         }

@@ -2,7 +2,7 @@
 //! cursor without a gap between removing one job and persisting the next.
 use super::issues::Closure;
 use super::*;
-use crate::agent::NavigatorContext;
+use crate::agent::{NavigatorContext, NavigatorStep};
 use crate::identity::{NavigationScope, NavigatorTargets};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ pub struct Navigation {
     min: u32,
     max: Option<u32>,
     round: u32,
-    step: u8,
+    step: NavigatorStep,
     issues: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     work: Option<u64>,
@@ -120,7 +120,7 @@ impl Handoff {
                     .strip_prefix("<!-- forge-bot:delivery ")?
                     .strip_suffix(" -->")?;
                 let handoff: Self = serde_json::from_str(data).ok()?;
-                (marker == handoff.marker(4, "parent")).then_some(handoff)
+                (marker == handoff.marker(NavigatorStep::COUNT, "parent")).then_some(handoff)
             })
             .collect()
     }
@@ -142,6 +142,7 @@ impl Handoff {
     // reassessment releases that delivery for final goal closure.
     fn all_resolved(comments: &[(String, String)], login: &str, closed: &[Closure]) -> bool {
         let handoffs = Self::all(comments, login);
+        let final_marker = format!(":{}:parent -->", NavigatorStep::COUNT);
         !handoffs.is_empty()
             && handoffs.iter().all(|handoff| {
                 let Some(closure) = closed.iter().find(|c| c.0 == handoff.work) else {
@@ -155,7 +156,7 @@ impl Handoff {
                         && lines.next().is_some_and(|line| {
                             line == receipt
                                 || (line.starts_with("<!-- forge-bot:navigator:")
-                                    && line.ends_with(":4:parent -->"))
+                                    && line.ends_with(&final_marker))
                         })
                         && lines.next() == Some(&resolved)
                 })
@@ -219,19 +220,20 @@ impl Handoff {
         }
         let mut nav = Navigation::new(self.sequence, parent.clone(), bounds);
         nav.round = self.round;
-        nav.step = 4;
+        nav.step = NavigatorStep::FeedbackAndExercise;
         nav.work = Some(self.work);
         let work = nav.issue(self.work);
+        let last = nav.step.number();
         if !api
-            .issue_closed(parent, &work, login, &self.marker(4, "work"))
+            .issue_closed(parent, &work, login, &self.marker(last, "work"))
             .await?
             || !api
-                .has_issue_comment(&work, login, &self.marker(4, "handoff"))
+                .has_issue_comment(&work, login, &self.marker(last, "handoff"))
                 .await?
         {
             return Err(BotError::ForgeApi("unconfirmed Navigator handoff".into()));
         }
-        for step in 1..=4 {
+        for step in 1..=last {
             let marker = self.marker(step, "parent");
             let (_, summary) = comments
                 .iter()
@@ -261,7 +263,7 @@ impl Handoff {
                 last.push_str(&format!("\nVerified changes from {summary}"));
             }
             nav.round = round;
-            nav.step = 1;
+            nav.step = NavigatorStep::ProjectStatus;
             nav.reassessing = nav.work.take();
             Phase::Reassess(goal)
         } else {
@@ -292,12 +294,13 @@ fn invalid_field(s: &str) -> bool {
 }
 
 impl Report {
-    fn parse(text: &str, step: u8, targets: &NavigatorTargets) -> Option<Self> {
+    fn parse(text: &str, step: NavigatorStep, targets: &NavigatorTargets) -> Option<Self> {
         // Live reports name a prompted account. Keep the role-based checkpoint
         // format so already published decisions resume with the same semantics.
         let report: Report<String> = serde_json::from_str(text).ok()?;
-        if report.decision.is_some() != (step == 4)
-            || report.scope.is_some() != (step == 4)
+        let final_step = step.is_final();
+        if report.decision.is_some() != final_step
+            || report.scope.is_some() != final_step
             || [
                 &report.findings,
                 &report.evidence,
@@ -343,7 +346,7 @@ impl Navigation {
             min: bounds.min.unwrap_or(1),
             max: bounds.max,
             round: 1,
-            step: 1,
+            step: NavigatorStep::ProjectStatus,
             issues: vec![],
             work: None,
             verified_dependencies: vec![],
@@ -407,7 +410,7 @@ impl Navigation {
     }
 
     fn stop_reason(&self, report: &Report) -> Option<&'static str> {
-        if self.step != 4 {
+        if !self.step.is_final() {
             return None;
         }
         match self.max {
@@ -493,7 +496,8 @@ impl Navigation {
                 };
                 (target, role, action)
             });
-        if nav.recent.len() == 4 {
+        let steps = usize::from(NavigatorStep::COUNT);
+        if nav.recent.len() == steps {
             nav.recent.pop_front();
         }
         nav.recent.push_back(compact);
@@ -502,7 +506,7 @@ impl Navigation {
                 .issues
                 .iter()
                 .rev()
-                .take(4)
+                .take(steps)
                 .rev()
                 .map(|n| format!("#{n}"))
                 .collect::<Vec<_>>()
@@ -665,15 +669,17 @@ impl Navigation {
             // The caller checkpoints creation immediately before the POST.
             return Ok(());
         }
-        if self.step == 4 {
-            self.round = self
-                .round
-                .checked_add(1)
-                .ok_or_else(|| BotError::InvalidPayload("round overflow".into()))?;
-            self.step = 1;
-        } else {
-            self.step += 1;
-        }
+        self.step = match self.step {
+            NavigatorStep::ProjectStatus => NavigatorStep::ExpertResearch,
+            NavigatorStep::ExpertResearch => NavigatorStep::FeedbackAndExercise,
+            NavigatorStep::FeedbackAndExercise => {
+                self.round = self
+                    .round
+                    .checked_add(1)
+                    .ok_or_else(|| BotError::InvalidPayload("round overflow".into()))?;
+                NavigatorStep::ProjectStatus
+            }
+        };
         self.phase = Phase::Prepare;
         Ok(())
     }
@@ -685,12 +691,13 @@ impl Navigation {
         login: &str,
     ) -> Result<bool> {
         // A verified delivery starts a fresh cursor at the next round.
-        let total = u64::from(self.round) * 4;
+        let steps = u64::from(NavigatorStep::COUNT);
+        let total = u64::from(self.round) * steps;
         let count = self.issues.len() as u64;
-        if self.step != 4
+        if !self.step.is_final()
             || count == 0
             || count > total
-            || !count.is_multiple_of(4)
+            || !count.is_multiple_of(steps)
             || (self.verified_dependencies.is_empty() && count != total)
         {
             return Ok(false);
@@ -699,14 +706,14 @@ impl Navigation {
             let i = total - count + i as u64;
             let marker = format!(
                 "<!-- forge-bot:navigator:{sequence}:{}:{} -->",
-                i / 4 + 1,
-                i % 4 + 1
+                i / steps + 1,
+                i % steps + 1
             );
             let child = self.issue(number);
             let report = format!(
                 "<!-- forge-bot:navigator:{sequence}:{}:{}:child -->",
-                i / 4 + 1,
-                i % 4 + 1
+                i / steps + 1,
+                i % steps + 1
             );
             if !api
                 .issue_closed(&self.parent, &child, login, &marker)
@@ -822,27 +829,31 @@ impl Navigation {
     fn report_marker(&self, destination: &str) -> String {
         format!(
             "<!-- forge-bot:navigator:{}:{}:{}:{destination} -->",
-            self.id, self.round, self.step
+            self.id,
+            self.round,
+            self.step.number()
         )
     }
 
     fn marker(&self) -> String {
         format!(
             "<!-- forge-bot:navigator:{}:{}:{} -->",
-            self.id, self.round, self.step
+            self.id,
+            self.round,
+            self.step.number()
         )
     }
 
     fn label(&self) -> String {
         let topic = match self.step {
-            1 => "project status",
-            2 => "user feedback",
-            3 => "expert research",
-            _ => "product exercise",
+            NavigatorStep::ProjectStatus => "project status",
+            NavigatorStep::ExpertResearch => "expert research",
+            NavigatorStep::FeedbackAndExercise => "user feedback and product exercise",
         };
         format!(
             "Navigator round {}, step {} · {topic}",
-            self.round, self.step
+            self.round,
+            self.step.number()
         )
     }
 }
@@ -1370,19 +1381,30 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unambiguous_report_can_advance() {
+    fn navigator_only_an_unambiguous_report_can_advance() {
         let targets = NavigatorTargets {
             orchestrator: "lead".into(),
             planner: "plan".into(),
             default: "worker".into(),
         };
+        use NavigatorStep::{ExpertResearch, FeedbackAndExercise, ProjectStatus};
         let parse = |text: &str, step| Report::parse(text, step, &targets);
         let valid = r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d"}"#;
-        assert!(parse(valid, 1).is_some());
-        assert!(parse(valid, 4).is_none());
+        assert!(parse(valid, ProjectStatus).is_some());
+        assert!(parse(valid, FeedbackAndExercise).is_none());
         let old = valid.replace('}', r#","decision":"enough"}"#);
         assert!(serde_json::from_str::<Report>(&old).is_ok());
-        assert!(parse(&old, 4).is_none());
+        assert!(parse(&old, FeedbackAndExercise).is_none());
+        let scope_only = valid.replace('}', r#","scope":"none"}"#);
+        assert!(parse(&scope_only, ExpertResearch).is_none());
+        assert!(parse(&scope_only, FeedbackAndExercise).is_none());
+        assert!(
+            parse(
+                &scope_only.replace('}', r#","decision":"maybe"}"#),
+                FeedbackAndExercise
+            )
+            .is_none()
+        );
         for scope in [
             "lead",
             "plan",
@@ -1396,10 +1418,11 @@ mod tests {
         ] {
             let input = old.replace('}', &format!(r#","scope":"{scope}"}}"#));
             assert_eq!(
-                parse(&input, 4).is_some(),
+                parse(&input, FeedbackAndExercise).is_some(),
                 matches!(scope, "lead" | "plan" | "worker" | "none")
             );
-            assert!(parse(&input, 3).is_none());
+            assert!(parse(&input, ProjectStatus).is_none());
+            assert!(parse(&input, ExpertResearch).is_none());
         }
         for invalid in [
             valid.replace("\"b\"", "\" \""),
@@ -1407,7 +1430,7 @@ mod tests {
             valid.replace('}', ",\"decision\":\"enough\"}"),
             format!("prose {valid}"),
         ] {
-            assert!(parse(&invalid, 1).is_none());
+            assert!(parse(&invalid, ProjectStatus).is_none());
         }
     }
 
