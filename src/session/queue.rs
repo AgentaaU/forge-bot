@@ -1733,6 +1733,7 @@ impl Inner {
         }
         context.issue_number = job.message.number;
         context.linked_issue.clone_from(&job.message.linked_issue);
+        context.reply_target.clone_from(&job.message.reply_target);
         context.automatic_event = is_auto_trigger(&job.message);
         context.requester = job.message.author.clone();
         context.requester_role = self.requester_role(&job.message);
@@ -9137,28 +9138,78 @@ echo finished
         }
     }
 
+    fn live_dispatcher(
+        mut config: Config,
+        release_after: usize,
+    ) -> (Arc<Dispatcher>, Arc<SteeringAgent>) {
+        config.policy.allow_all = true;
+        let config = Arc::new(config);
+        let steering = Arc::new(SteeringAgent {
+            release_after,
+            ..SteeringAgent::new()
+        });
+        let mut registry = crate::agent::fixtures::registry(&config);
+        registry.insert_for_test("steering", steering.clone());
+        let sessions = Arc::new(SessionStore::open(&config.session.dir).unwrap());
+        let dispatcher = Dispatcher::new(
+            config.clone(),
+            Arc::new(registry),
+            sessions,
+            Arc::new(NoopForgeApi),
+            Policy::new(&config.policy),
+        )
+        .unwrap();
+        (dispatcher, steering)
+    }
+
+    #[tokio::test]
+    async fn live_human_follow_ups_use_the_incoming_review_thread() {
+        use crate::forge::{ReplyTarget, ReviewCommentTarget};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = explicit_config(dir.path());
+        config.users.insert(
+            "alice".into(),
+            crate::config::UserConfig {
+                role: crate::config::UserRole::Human,
+                host_user: String::new(),
+                agent: None,
+                agent_model: None,
+                token: None,
+            },
+        );
+        let (dispatcher, steering) = live_dispatcher(config, 2);
+        for review_id in [Some(7), Some(9), None] {
+            let mut msg = message("o/r");
+            msg.is_pull_request = true;
+            msg.location = "http://forge.local/o/r/pulls/1".parse().unwrap();
+            msg.body = "@shylock-bot --agent=steering fix".into();
+            if let Some(review_id) = review_id {
+                msg.reply_target = ReplyTarget::ReviewComment(ReviewCommentTarget {
+                    review_id,
+                    path: "src/lib.rs".into(),
+                    line: -42,
+                    extra_lines_count: 0,
+                });
+            }
+            let (mention, agent) = dispatcher.route(&msg).unwrap().unwrap();
+            dispatcher.submit(msg, mention, &agent).await.unwrap();
+            wait_for_counter(&steering.runs, 1).await;
+        }
+        wait_for_drain(&dispatcher.inner.sessions).await;
+        let prompts = steering.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains("review id 9, file `src/lib.rs`, line -42"));
+        assert!(!prompts[1].contains("review id"));
+        assert!(prompts.iter().all(|prompt| prompt.contains("@alice")));
+    }
+
     #[tokio::test]
     async fn live_reviewer_follows_the_incoming_issue_or_linked_pr() {
         for pr_first in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let mut config = explicit_config(dir.path());
-            config.policy.allow_all = true;
-            let config = Arc::new(config);
-            let steering = Arc::new(SteeringAgent {
-                release_after: 4,
-                ..SteeringAgent::new()
-            });
-            let mut registry = crate::agent::fixtures::registry(&config);
-            registry.insert_for_test("steering", steering.clone());
-            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
-            let dispatcher = Dispatcher::new(
-                config.clone(),
-                Arc::new(registry),
-                sessions.clone(),
-                Arc::new(NoopForgeApi),
-                Policy::new(&config.policy),
-            )
-            .unwrap();
+            let (dispatcher, steering) = live_dispatcher(explicit_config(dir.path()), 4);
+            let sessions = dispatcher.inner.sessions.clone();
             for (is_pr, author) in [
                 (pr_first, "alice"),
                 (false, "alice"),

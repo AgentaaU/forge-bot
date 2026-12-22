@@ -111,6 +111,9 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         return match (context.issue_after_pr_review, human_reply) {
             (true, true) => template!("reviewer/follow-up-issue-human"),
             (true, false) => template!("reviewer/follow-up-issue"),
+            (false, true) if inline_target(context).is_some() => {
+                template!("follow-up-inline-human")
+            }
             (false, true) => template!("follow-up-human"),
             (false, false) => template!("follow-up"),
         };
@@ -503,6 +506,10 @@ mod tests {
     fn inline_templates_add_only_the_thread_instruction() {
         for (ordinary, inline) in [
             (
+                template!("follow-up-human"),
+                template!("follow-up-inline-human"),
+            ),
+            (
                 template!("default/initial-pr"),
                 template!("default/inline-pr"),
             ),
@@ -596,8 +603,14 @@ mod tests {
         let (request, mut context) = sample();
         let anchor = context.reply_target.clone();
         context.reply_target = ReplyTarget::Conversation;
+        insta::assert_snapshot!("pr_conversation", build_prompt(&request, &context));
+        context.humans.push(context.requester.clone());
         let ordinary = build_prompt(&request, &context);
-        insta::assert_snapshot!("pr_conversation", ordinary);
+        let follow_up = build_follow_up_prompt(&request, &context);
+        assert_eq!(
+            select_template(&context, true),
+            template!("follow-up-human")
+        );
         for (review_id, path, line) in [(7, "src/lib.rs", 0), (0, "src/lib.rs", 42), (7, "", 42)] {
             context.reply_target = ReplyTarget::ReviewComment(ReviewCommentTarget {
                 review_id,
@@ -606,6 +619,7 @@ mod tests {
                 extra_lines_count: 0,
             });
             assert_eq!(build_prompt(&request, &context), ordinary);
+            assert_eq!(build_follow_up_prompt(&request, &context), follow_up);
         }
         context.reply_target = anchor;
         context.is_pull_request = false;
@@ -853,6 +867,10 @@ mod tests {
                 context.follow_up = true;
                 assert_eq!(live, build_prompt(&request, &context));
                 assert_eq!(live.contains("@alice"), mention);
+                assert_eq!(
+                    live.contains("review id 7, file `src/lib.rs`, line 42"),
+                    mention && pr && !reviewer
+                );
                 if first {
                     assert!(live.contains("formally approve the final head without mentions"));
                 }

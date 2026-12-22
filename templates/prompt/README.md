@@ -14,9 +14,11 @@ until the conversation includes a PR review. See [reviewer routes](#reviewer-rou
 for the exceptions.
 
 For a follow-up comment from the first configured human, use
-`follow-up-human.txt` to mention that person in the reply. For PR reviews
-and assessments returning to an issue, use the corresponding reviewer
-`-human` template. Automatic events never use this route.
+`follow-up-human.txt` to mention that person in the reply. If that comment
+is anchored to a PR diff, use `follow-up-inline-human.txt` to keep discussion
+in its review thread and agent handoffs in top-level PR comments.
+For PR reviews and assessments returning to an issue, use the corresponding
+reviewer `-human` template. Automatic events never use this route.
 
 Navigator steps and dependency actions take precedence over ordinary follow-ups.
 The planner uses `resume-issue.txt` to dispatch newly ready work. The queue
@@ -36,7 +38,7 @@ in the prompt header come from the call context.
 Add an `inline-pr` counterpart only for an initial PR prompt that can receive
 an anchored comment. It differs from `initial-pr` only by the instruction to
 reply in the same review thread. Automatic events use the ordinary initial
-file when starting a conversation. Follow-ups never include thread guidance.
+file when starting a conversation.
 
 ## Reviewer routes
 
