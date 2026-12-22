@@ -1,4 +1,4 @@
-//! Token consumption rolled up per thread and per repository, split by model.
+//! Token consumption by model, agent user, repository and thread.
 //!
 //! The figures come from the run records the session store already persists:
 //! each finished run carries the model its agent reported and the prompt-cache
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::status::escape_html;
+use super::status::{escape_html, split_user_key};
 use super::store::{RunRecord, Session};
 
 /// Label for runs whose agent did not report a model.
@@ -67,24 +67,33 @@ pub struct Row {
 pub struct Statistics {
     /// Totals per model across every recorded run.
     pub models: Vec<(String, Usage)>,
+    /// Totals across models for each agent user. Legacy sessions have no user ID.
+    pub agent_users: Vec<(Option<String>, Usage)>,
     /// One row per repository and model.
     pub repositories: Vec<Row>,
     /// One row per thread and model.
     pub threads: Vec<Row>,
 }
 
-/// Aggregate sessions into per-model totals, repository rows and thread rows.
+/// Aggregate sessions into model and agent user totals, repository rows and thread rows.
 ///
 /// `location_of` maps a session's stored location to the URL shown to the
 /// operator, so public links match the status page.
 pub fn build(sessions: &[Session], location_of: impl Fn(&str) -> String) -> Statistics {
     let mut models: BTreeMap<String, Usage> = BTreeMap::new();
+    let mut agent_users: BTreeMap<Option<String>, Usage> = BTreeMap::new();
     let mut repos: BTreeMap<(String, String), Usage> = BTreeMap::new();
     let mut threads: BTreeMap<(String, String), (String, String, Usage)> = BTreeMap::new();
 
     for session in sessions {
+        if session.runs.is_empty() {
+            continue;
+        }
+        let user = split_user_key(&session.key).map(|(user, _)| user.to_owned());
+        let user_usage = agent_users.entry(user).or_default();
         let thread_location = location_of(&session.location);
         for run in &session.runs {
+            user_usage.add(run);
             let model = run
                 .model
                 .clone()
@@ -109,7 +118,8 @@ pub fn build(sessions: &[Session], location_of: impl Fn(&str) -> String) -> Stat
     }
 
     let mut statistics = Statistics {
-        models: models.into_iter().collect(),
+        models: sorted_totals(models),
+        agent_users: sorted_totals(agent_users),
         repositories: repos
             .into_iter()
             .map(|((repository, model), usage)| Row {
@@ -133,12 +143,14 @@ pub fn build(sessions: &[Session], location_of: impl Fn(&str) -> String) -> Stat
     };
     sort_rows(&mut statistics.repositories);
     sort_rows(&mut statistics.threads);
-    statistics.models.sort_by(|a, b| {
-        b.1.prompt_tokens
-            .cmp(&a.1.prompt_tokens)
-            .then(a.0.cmp(&b.0))
-    });
     statistics
+}
+
+fn sorted_totals<K>(totals: BTreeMap<K, Usage>) -> Vec<(K, Usage)> {
+    let mut rows: Vec<_> = totals.into_iter().collect();
+    // Stable sorting preserves the map's key order for equal token counts.
+    rows.sort_by_key(|(_, usage)| std::cmp::Reverse(usage.prompt_tokens));
+    rows
 }
 
 /// Heaviest consumers first; ties fall back to name so the order is stable.
@@ -183,15 +195,6 @@ pub fn render_html(stats: &Statistics) -> String {
         total.prompt_tokens += usage.prompt_tokens;
         total.cached_tokens += usage.cached_tokens;
     }
-    let models = if stats.models.is_empty() {
-        empty_row(6, "No runs recorded yet.")
-    } else {
-        stats
-            .models
-            .iter()
-            .map(|(model, usage)| format!("<tr>{}</tr>\n", usage_cells(model, usage)))
-            .collect()
-    };
     let repositories = if stats.repositories.is_empty() {
         empty_row(7, "No repositories yet.")
     } else {
@@ -231,22 +234,36 @@ pub fn render_html(stats: &Statistics) -> String {
         prompt = group_digits(total.prompt_tokens),
         cached = group_digits(total.cached_tokens),
         rate = format_hit_rate(&total),
-        models = models,
+        models = total_rows(&stats.models, String::as_str, "No runs recorded yet."),
+        agent_users = total_rows(
+            &stats.agent_users,
+            |user| user.as_deref().unwrap_or("—"),
+            "No agent users yet."
+        ),
         repositories = repositories,
         threads = threads,
     )
+}
+
+fn total_rows<K>(rows: &[(K, Usage)], label: impl Fn(&K) -> &str, empty: &str) -> String {
+    if rows.is_empty() {
+        return empty_row(6, empty);
+    }
+    rows.iter()
+        .map(|(key, usage)| format!("<tr>{}</tr>\n", usage_cells(label(key), usage)))
+        .collect()
 }
 
 fn empty_row(columns: usize, text: &str) -> String {
     format!("<tr class=\"empty\"><td colspan=\"{columns}\">{text}</td></tr>\n")
 }
 
-/// Model, run and token cells for one row. Callers wrap them in `<tr>` and add
+/// Label, run and token cells for one row. Callers wrap them in `<tr>` and add
 /// any leading thread or repository cells.
-fn usage_cells(model: &str, usage: &Usage) -> String {
+fn usage_cells(label: &str, usage: &Usage) -> String {
     format!(
-        "<td>{model}</td><td>{runs}</td><td>{reported}</td><td>{prompt}</td><td>{cached}</td><td>{rate}</td>",
-        model = escape_html(model),
+        "<td>{label}</td><td>{runs}</td><td>{reported}</td><td>{prompt}</td><td>{cached}</td><td>{rate}</td>",
+        label = escape_html(label),
         runs = group_digits(usage.runs),
         reported = group_digits(usage.reported_runs),
         prompt = group_digits(usage.prompt_tokens),
@@ -365,6 +382,36 @@ mod tests {
     }
 
     #[test]
+    fn agent_users_combine_models_and_repositories_but_keep_shared_threads_separate() {
+        let sessions = vec![
+            session(
+                "user:reviewer:forgejo:a/x:issue:1",
+                "a/x",
+                vec![run(Some("m1"), Some((100, 0)))],
+            ),
+            session(
+                "user:dev&ops:forgejo:a/x:issue:1",
+                "a/x",
+                vec![run(Some("m1"), Some((100, 50))), run(None, None)],
+            ),
+            session(
+                "user:dev&ops:github:b/y:pr:2",
+                "b/y",
+                vec![run(Some("m2"), Some((900, 800)))],
+            ),
+            session("user:idle:forgejo:a/x:issue:1", "a/x", vec![]),
+        ];
+        let stats = build(&sessions, str::to_owned);
+        assert_eq!(stats.agent_users.len(), 2);
+        assert_eq!(stats.agent_users[0].0.as_deref(), Some("dev&ops"));
+        assert_eq!(stats.agent_users[1].0.as_deref(), Some("reviewer"));
+        assert_eq!(stats.agent_users[1].1.prompt_tokens, 100);
+        assert!(render_html(&stats).contains(
+            "<td>dev&amp;ops</td><td>3</td><td>2</td><td>1,000</td><td>850</td><td>85.0%</td>"
+        ));
+    }
+
+    #[test]
     fn location_mapping_is_applied_to_threads() {
         let sessions = vec![session("k", "a/x", vec![run(Some("m"), Some((1, 0)))])];
         let stats = build(&sessions, |l| l.replace("forge.local", "public.example"));
@@ -378,6 +425,7 @@ mod tests {
     fn no_sessions_gives_empty_statistics() {
         let stats = build(&[], |l| l.to_owned());
         assert!(stats.models.is_empty());
+        assert!(stats.agent_users.is_empty());
         assert!(stats.repositories.is_empty());
         assert!(stats.threads.is_empty());
     }

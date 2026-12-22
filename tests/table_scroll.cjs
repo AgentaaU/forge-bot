@@ -6,7 +6,7 @@ const { chromium, firefox } = require('playwright');
 
 for (const [pageName, columns, offsets] of [
     ['status', { rows: 14 }, [500]],
-    ['statistics', { models: 6, repositories: 7, threads: 8 }, [150, 300, 500]],
+    ['statistics', { models: 6, agent_users: 6, repositories: 7, threads: 8 }, [150, 225, 300, 500]],
 ]) {
     for (const engine of [chromium, firefox]) {
         test(engine.name() + ' ' + pageName + ' retains each table offset on automatic refresh', async () => {

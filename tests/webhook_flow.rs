@@ -5700,7 +5700,7 @@ async fn status_page_renders_when_idle() {
 }
 
 #[tokio::test]
-async fn statistics_page_totals_tokens_by_model_thread_and_repository() {
+async fn statistics_page_totals_tokens_by_model_agent_user_repository_and_thread() {
     let dir = tempfile::tempdir().unwrap();
     let sessions_dir = dir.path().join("sessions");
     std::fs::create_dir_all(&sessions_dir).unwrap();
@@ -5752,7 +5752,7 @@ async fn statistics_page_totals_tokens_by_model_thread_and_repository() {
     std::fs::write(
         sessions_dir.join("two.json"),
         session(
-            "forgejo:shylock/forge-bot:pr:2",
+            "user:reviewer:forgejo:shylock/forge-bot:pr:2",
             2,
             vec![run(
                 "00000000-0000-4000-8000-000000000003",
@@ -5793,6 +5793,17 @@ async fn statistics_page_totals_tokens_by_model_thread_and_repository() {
     assert!(html.contains("1,000,000"), "{html}");
     assert!(html.contains("81.0%"), "{html}");
     assert!(html.contains("unknown"), "{html}");
+    let (_, after_models) = html.split_once("<h2>By model</h2>").unwrap();
+    let (_, after_users) = after_models.split_once("<h2>By agent user</h2>").unwrap();
+    let (users, _) = after_users.split_once("<h2>By repository</h2>").unwrap();
+    assert!(
+        users.contains("<td>—</td><td>2</td><td>1</td><td>1,234,567</td>"),
+        "{users}"
+    );
+    assert!(
+        users.contains("<td>reviewer</td><td>1</td><td>1</td><td>100</td>"),
+        "{users}"
+    );
     assert!(
         html.contains("href=\"http://forge.local:3000/shylock/forge-bot/issues/1\""),
         "{html}"
@@ -5813,6 +5824,10 @@ async fn statistics_page_totals_tokens_by_model_thread_and_repository() {
     let stats: Value = serde_json::from_str(&body_text(response).await).unwrap();
     assert_eq!(stats["models"][0][0], "model-<x>");
     assert_eq!(stats["models"][0][1]["prompt_tokens"], 1_234_667);
+    assert_eq!(stats["agent_users"][0][0], Value::Null);
+    assert_eq!(stats["agent_users"][0][1]["runs"], 2);
+    assert_eq!(stats["agent_users"][1][0], "reviewer");
+    assert_eq!(stats["agent_users"][1][1]["prompt_tokens"], 100);
     assert_eq!(stats["repositories"][0]["cached_tokens"], 1_000_000);
     assert_eq!(
         stats["threads"][0]["key"],
@@ -5839,6 +5854,7 @@ async fn statistics_page_renders_when_empty() {
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_text(response).await;
     assert!(html.contains("No runs recorded yet."), "{html}");
+    assert!(html.contains("No agent users yet."), "{html}");
     assert!(html.contains("<dt>Cache hit</dt><dd>—</dd>"), "{html}");
 }
 

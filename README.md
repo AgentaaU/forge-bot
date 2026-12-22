@@ -947,10 +947,15 @@ role descriptions are available at `GET /role.json` and in `M-x forge-bot-role`.
 `GET /statistics` counts prompt tokens billed by agent runs and the part served
 from the provider's prompt cache. The overview divides total cached tokens
 by total prompt tokens to show the overall cache hit rate. The tables break
-down usage by model, repository and thread. Like the status page, they cover
-only threads retained under `[session] retention_secs`. Runs whose agent
-reported no usage are counted as runs but add no tokens; runs without a recorded
-model appear as `unknown`. Output tokens are not recorded.
+down usage by model, agent user, repository and thread. Agent user totals
+combine all models and repositories. Sessions without a recorded agent user
+appear under `—`. In `GET /statistics.json`, the `agent_users` array contains
+`[user_id, usage]` pairs with `null` for a missing user ID.
+
+Like the status page, the tables cover only threads retained under
+`[session] retention_secs`. Runs without usage reports count as runs but add
+no tokens. Runs without a recorded model appear as `unknown`. Output tokens
+are not recorded.
 
 The [Emacs package](forge-bot.el/README.md) provides thread status and run
 history, token statistics, role templates, a notification inbox, and operator

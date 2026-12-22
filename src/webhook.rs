@@ -1286,7 +1286,7 @@ async fn role_page() -> Response {
     ))
 }
 
-/// Prompt-token consumption per thread and repository, split by model.
+/// Prompt-token consumption by model, agent user, repository and thread.
 async fn statistics_page(State(state): State<AppState>) -> Response {
     fresh_html(statistics::render_html(&statistics_snapshot(&state)))
 }

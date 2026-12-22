@@ -191,11 +191,7 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
     let queued = waiting.len().saturating_sub(usize::from(running.is_some()));
 
     ThreadStatus {
-        worker: session
-            .key
-            .strip_prefix("user:")
-            .and_then(|rest| rest.split_once(':'))
-            .map(|(user, _)| user.to_owned()),
+        worker: split_user_key(&session.key).map(|(user, _)| user.to_owned()),
         key: session.key,
         repository: session.repository,
         location: session.location,
@@ -226,10 +222,13 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
     }
 }
 
+/// Split a user-scoped session key into its agent user ID and conversation key.
+pub(super) fn split_user_key(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix("user:")?.split_once(':')
+}
+
 pub(crate) fn conversation_key(key: &str) -> &str {
-    key.strip_prefix("user:")
-        .and_then(|rest| rest.split_once(':').map(|(_, rest)| rest))
-        .unwrap_or(key)
+    split_user_key(key).map_or(key, |(_, rest)| rest)
 }
 
 /// Recover the issue/PR number and kind from a session key, which is the only
