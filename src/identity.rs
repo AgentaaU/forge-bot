@@ -103,6 +103,14 @@ impl NavigatorTargets {
     }
 }
 
+/// Effective logins an orchestrator can mention, one per available role.
+#[derive(Debug, Clone)]
+pub struct OrchestratorTargets {
+    pub default: String,
+    pub planner: Option<String>,
+    pub orchestrator: Option<String>,
+}
+
 /// The resolved identity set for a running bot.
 #[derive(Debug, Clone)]
 pub struct Identities {
@@ -159,11 +167,34 @@ impl Identities {
         )
     }
 
-    /// Select one reviewer in stable configuration order, excluding the submitter.
-    pub fn reviewer_for(&self, login: &str) -> Option<&Arc<UserRuntime>> {
+    fn peers(&self, role: UserRole, login: &str) -> impl Iterator<Item = &Arc<UserRuntime>> {
         self.users
             .iter()
-            .find(|user| user.role == UserRole::Reviewer && !user.login.eq_ignore_ascii_case(login))
+            .filter(move |user| user.role == role && !user.login.eq_ignore_ascii_case(login))
+    }
+
+    /// Select one reviewer in stable configuration order, excluding the submitter.
+    pub fn reviewer_for(&self, login: &str) -> Option<&Arc<UserRuntime>> {
+        self.peers(UserRole::Reviewer, login).next()
+    }
+
+    pub(crate) fn orchestrator_targets(
+        &self,
+        login: &str,
+        forgejo_issue: bool,
+    ) -> OrchestratorTargets {
+        // Forgejo checks the assignment with the recipient's own API client.
+        // Only the default account can inherit the global token.
+        let peer = |role| {
+            self.peers(role, login)
+                .find(|user| !forgejo_issue || user.token.is_some())
+                .map(|user| user.login.clone())
+        };
+        OrchestratorTargets {
+            default: self.default_user().login.clone(),
+            planner: peer(UserRole::Planner),
+            orchestrator: peer(UserRole::Orchestrator),
+        }
     }
 
     /// Every configured human recipient, in configuration order.

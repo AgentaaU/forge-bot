@@ -714,8 +714,11 @@ async fn github_issue_reviews_and_coordination_keep_direct_forge_replies() {
         });
         for (login, role) in [
             ("review-bot", UserRole::Reviewer),
+            ("plan-z", UserRole::Planner),
             ("plan-bot", UserRole::Planner),
             ("lead-bot", UserRole::Orchestrator),
+            ("lead-z", UserRole::Orchestrator),
+            ("lead-peer", UserRole::Orchestrator),
         ] {
             add_planner(config, login);
             config.users.get_mut(login).unwrap().role = role;
@@ -2071,6 +2074,332 @@ async fn workflow_planner_still_resumes_to_dispatch_ready_work() {
     server.abort();
 }
 
+fn workflow_poller(h: &Harness, dir: &std::path::Path, base: &str) -> forge_bot::poller::Poller {
+    let mut cfg = Config::default();
+    cfg.session.dir = dir.to_owned();
+    cfg.poller.repositories = vec!["shylock/forge-bot".into()];
+    cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
+        base_url: base.to_owned(),
+        ..Default::default()
+    });
+    forge_bot::poller::Poller::new(Arc::new(cfg), h.dispatcher.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn forgejo_issue_prompts_skip_specialists_without_tokens() {
+    for eligible in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, server) = mock_pr_api(pr_payload(true)).await;
+        let h = harness_with(dir.path(), |config| {
+            configure_ci(config, &url);
+            for (id, role) in [
+                ("lead", UserRole::Orchestrator),
+                ("planner-a", UserRole::Planner),
+                ("planner-z", UserRole::Planner),
+                ("peer-a", UserRole::Orchestrator),
+                ("peer-z", UserRole::Orchestrator),
+            ] {
+                add_planner(config, id);
+                let user = config.users.get_mut(id).unwrap();
+                user.role = role;
+                if id == "lead" || (eligible && id.ends_with("-z")) {
+                    user.token = Some(format!("{id}-token"));
+                }
+            }
+        });
+        for (n, kind, event) in [
+            (
+                3,
+                "issue",
+                review_event(93, 3, "shylock", "@lead coordinate"),
+            ),
+            (7, "pr", ci_comment(&url, 97, "shylock", "@lead coordinate")),
+        ] {
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+            assert_idle(&h).await;
+            let session = h
+                .sessions
+                .get(&format!("user:lead:forgejo:shylock/forge-bot:{kind}:{n}"))
+                .unwrap();
+            let prompt = session.runs[0].prompt.as_deref().unwrap();
+            assert!(prompt.contains("@shylock-bot"));
+            assert!(!prompt.contains("@lead"));
+            for prefix in ["planner", "peer"] {
+                assert_eq!(
+                    prompt.contains(&format!("@{prefix}-a")),
+                    kind == "pr",
+                    "{prompt}"
+                );
+                assert_eq!(
+                    prompt.contains(&format!("@{prefix}-z")),
+                    kind == "issue" && eligible,
+                    "{prompt}"
+                );
+            }
+        }
+        server.abort();
+    }
+}
+
+fn specialist_harness(dir: &std::path::Path, base: &str, role: UserRole) -> Harness {
+    harness_with_api(
+        dir,
+        |config| {
+            config.session.recover = false;
+            for (login, role) in [("lead-bot", UserRole::Orchestrator), ("specialist", role)] {
+                add_planner(config, login);
+                let user = config.users.get_mut(login).unwrap();
+                user.role = role;
+                user.token = Some(format!("{login}-token"));
+            }
+        },
+        workflow_api(base),
+    )
+}
+
+const SPECIALIST_KEY: &str = "user:specialist:forgejo:shylock/forge-bot:issue:3";
+const SPECIALIST_HANDOFF: &str = "@specialist handle #3 for #1";
+
+fn dependency_event(login: &str, number: u64) -> Value {
+    json!({"type":"add_dependency","user":{"login":login},"dependent_issue":{
+        "number":number,"repository":{"full_name":"shylock/forge-bot"}
+    }})
+}
+
+fn specialist_assignment(s: &mut Value) {
+    s["issues"]["2"]["state"] = json!("closed");
+    s["issues"]["3"]["assignees"] = json!([{"login":"specialist"}]);
+    let handoff = json!({"type":"comment","user":{"login":"lead-bot"},"body":SPECIALIST_HANDOFF});
+    s["comments"]["3"] = json!([handoff]);
+    s["timeline"]["3"] = json!([[
+        dependency_event("lead-bot", 2),
+        {"type":"assignees","user":{"login":"lead-bot"},"assignee":{"login":"specialist"},"removed_assignee":false},
+        handoff
+    ], []]);
+}
+
+fn add_workflow_issue(s: &mut Value, number: u64, dependencies: &[u64]) {
+    let n = number.to_string();
+    s["issues"][&n] = json!({"number":number,"repository":{"full_name":"shylock/forge-bot"},
+        "user":{"login":"shylock"},"body":"Reused task","state":"open","assignees":[]});
+    s["comments"][&n] = json!([]);
+    s["deps"][&n] = json!(dependencies);
+}
+
+#[tokio::test]
+async fn specialist_releases_reused_children_on_the_first_external_close() {
+    for role in [UserRole::Planner, UserRole::Orchestrator] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = specialist_harness(dir.path(), &base, role);
+        {
+            let mut s = db.0.lock().unwrap();
+            specialist_assignment(&mut s);
+            s["deps"]["1"] = json!([3]);
+            s["deps"]["3"] = json!([]);
+        }
+        let event = review_event(103, 3, "lead-bot", SPECIALIST_HANDOFF);
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+        {
+            let mut s = db.0.lock().unwrap();
+            add_workflow_issue(&mut s, 4, &[5]);
+            add_workflow_issue(&mut s, 5, &[]);
+            add_workflow_issue(&mut s, 6, &[4]);
+            s["deps"]["3"] = json!([4, 6]);
+            s["timeline"]["3"][1] = json!([
+                dependency_event("specialist", 4),
+                dependency_event("specialist", 6)
+            ]);
+        }
+        let poller = workflow_poller(&h, dir.path(), &base);
+        poller.tick().await.unwrap();
+        assert_idle(&h).await;
+        assert_eq!(h.sessions.get(SPECIALIST_KEY).unwrap().runs.len(), 1);
+        assert_eq!(db.0.lock().unwrap()["comments"]["4"], json!([]));
+
+        db.0.lock().unwrap()["issues"]["5"]["state"] = json!("closed");
+        closed_event(&h, 5).await;
+        for replay in [false, true] {
+            if replay {
+                poller.tick().await.unwrap();
+                assert_idle(&h).await;
+            }
+            let session = h.sessions.get(SPECIALIST_KEY).unwrap();
+            let s = db.0.lock().unwrap();
+            assert_eq!(s["comments"]["6"], json!([]));
+            assert_eq!(s["issues"]["6"]["assignees"], json!([]));
+            if role == UserRole::Planner {
+                assert_eq!(session.runs.len(), 2);
+                assert!(
+                    session.runs[1]
+                        .prompt
+                        .as_deref()
+                        .unwrap()
+                        .contains("Ready and unassigned [4]")
+                );
+            } else {
+                assert_eq!(session.runs.len(), 1);
+                assert_eq!(
+                    s["issues"]["4"]["assignees"],
+                    json!([{"login":"shylock-bot"}])
+                );
+                assert_eq!(s["comments"]["4"].as_array().unwrap().len(), 1);
+                assert!(
+                    s["comments"]["4"][0]["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("/issues/3)")
+                );
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn nested_acceptance_wakes_when_a_prerequisite_closes_last_without_polling() {
+    for role in [UserRole::Planner, UserRole::Orchestrator] {
+        for shared in [true, false] {
+            let (db, base, server) = Workflow::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let h = specialist_harness(dir.path(), &base, role);
+            {
+                let mut s = db.0.lock().unwrap();
+                specialist_assignment(&mut s);
+                if !shared {
+                    s["deps"]["1"] = json!([3]);
+                }
+            }
+            let event = review_event(103, 3, "lead-bot", SPECIALIST_HANDOFF);
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+            assert_idle(&h).await;
+            {
+                let mut s = db.0.lock().unwrap();
+                add_workflow_issue(&mut s, 4, &[]);
+                s["issues"]["4"]["user"]["login"] = json!("specialist");
+                s["deps"]["3"] = json!([2, 4]);
+                s["timeline"]["3"][1] = json!([dependency_event("specialist", 4)]);
+                s["issues"]["2"]["state"] = json!("open");
+                s["issues"]["2"]["assignees"] = json!([]);
+                s["issues"]["4"]["state"] = json!("closed");
+            }
+            closed_event(&h, 4).await;
+            assert_eq!(h.sessions.get(SPECIALIST_KEY).unwrap().runs.len(), 1);
+            {
+                let mut s = db.0.lock().unwrap();
+                assert_eq!(s["issues"]["2"]["assignees"], json!([]));
+                assert_eq!(s["comments"]["2"], json!([]));
+                s["issues"]["2"]["state"] = json!("closed");
+            }
+            closed_event(&h, 2).await;
+            closed_event(&h, 2).await;
+            let session = h.sessions.get(SPECIALIST_KEY).unwrap();
+            assert_eq!(session.runs.len(), 2, "{role:?}, shared={shared}");
+            let prompt = session.runs[1].prompt.as_deref().unwrap();
+            assert!(prompt.starts_with("Resume acceptance"));
+            assert!(prompt.contains("Closed dependencies [4]"));
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn workflow_specialist_prerequisites_do_not_start_acceptance() {
+    for (role, instruction) in [
+        (UserRole::Planner, "You are acting as a planner"),
+        (UserRole::Orchestrator, "You are acting as an orchestrator"),
+    ] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        specialist_assignment(&mut db.0.lock().unwrap());
+        let h = specialist_harness(dir.path(), &base, role);
+        let poller = workflow_poller(&h, dir.path(), &base);
+        let key = SPECIALIST_KEY;
+        closed_event(&h, 2).await;
+        closed_event(&h, 2).await;
+        assert!(h.sessions.list().is_empty(), "{role:?}");
+        // An external prerequisite can also close before the handoff arrives.
+        {
+            let mut s = db.0.lock().unwrap();
+            s["deps"]["1"] = json!([3]);
+            s["issues"]["2"]["user"]["login"] = json!("specialist");
+        }
+        closed_event(&h, 2).await;
+        poller.tick().await.unwrap();
+        assert_idle(&h).await;
+        assert!(h.sessions.list().is_empty(), "{role:?}");
+        {
+            let mut s = db.0.lock().unwrap();
+            s["issues"]["2"]["user"]["login"] = json!("shylock");
+            s["comments"]["2"] =
+                json!([{"user":{"login":"specialist"},"body":"@shylock-bot see #9"}]);
+        }
+        closed_event(&h, 2).await;
+        poller.tick().await.unwrap();
+        assert_idle(&h).await;
+        assert!(h.sessions.list().is_empty(), "{role:?}");
+
+        // A previous handoff on a sibling issue belongs to the outer plan.
+        {
+            let mut s = db.0.lock().unwrap();
+            s["deps"]["1"] = json!([2, 3]);
+            s["comments"]["2"] = json!([{"user":{"login":"specialist"},
+                "body":"@shylock-bot implement #2 for #1"}]);
+        }
+        poller.tick().await.unwrap();
+        assert_idle(&h).await;
+        assert!(h.sessions.list().is_empty(), "{role:?}");
+
+        let event = review_event(103, 3, "lead-bot", SPECIALIST_HANDOFF);
+        for expected in [1, 0] {
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, expected);
+            assert_idle(&h).await;
+        }
+        poller.tick().await.unwrap();
+        assert_idle(&h).await;
+        let session = h.sessions.get(key).unwrap();
+        assert_eq!(session.runs.len(), 1);
+        assert!(
+            session.runs[0]
+                .prompt
+                .as_ref()
+                .unwrap()
+                .contains(instruction)
+        );
+
+        // The specialist creates or reuses a child for its own implementation.
+        {
+            let mut s = db.0.lock().unwrap();
+            s["issues"]["4"] = s["issues"]["2"].clone();
+            s["issues"]["4"]["number"] = json!(4);
+            s["issues"]["4"]["state"] = json!("open");
+            if role == UserRole::Orchestrator {
+                s["issues"]["4"]["user"]["login"] = json!("specialist");
+            }
+            s["comments"]["4"] =
+                json!([{"user":{"login":"specialist"},"body":"@shylock-bot implement #4 for #3"}]);
+            s["deps"]["4"] = json!([]);
+            s["deps"]["3"] = json!([2, 4]);
+            s["timeline"]["3"][1] = json!([dependency_event("specialist", 4)]);
+        }
+        poller.tick().await.unwrap();
+        assert_idle(&h).await;
+        assert_eq!(h.sessions.get(key).unwrap().runs.len(), 1);
+        db.0.lock().unwrap()["issues"]["4"]["state"] = json!("closed");
+        closed_event(&h, 4).await;
+        assert_eq!(h.sessions.get(key).unwrap().runs.len(), 2);
+        poller.tick().await.unwrap();
+        assert_idle(&h).await;
+        let session = h.sessions.get(key).unwrap();
+        assert_eq!(session.runs.len(), 2);
+        let acceptance = session.runs[1].prompt.as_deref().unwrap();
+        assert!(acceptance.starts_with("Resume acceptance"));
+        assert!(acceptance.contains("Closed dependencies [4]"));
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn workflow_one_worker_releases_diamond_and_accepts_only_verified_completion() {
     let (db, base, server) = Workflow::start().await;
@@ -2088,16 +2417,7 @@ async fn workflow_one_worker_releases_diamond_and_accepts_only_verified_completi
             workflow_api(&base),
         )
     };
-    let mut cfg = Config::default();
-    cfg.session.dir = dir.path().to_owned();
-    cfg.poller.repositories = vec!["shylock/forge-bot".into()];
-    cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
-        base_url: base.clone(),
-        ..Default::default()
-    });
-    let cfg = Arc::new(cfg);
-    let poll =
-        |h: &Harness| forge_bot::poller::Poller::new(cfg.clone(), h.dispatcher.clone()).unwrap();
+    let poll = |h: &Harness| workflow_poller(h, dir.path(), &base);
     {
         let mut s = db.0.lock().unwrap();
         s["issues"]["1"]["body"] = json!("@lead-bot --model=parent --ascension=-2 coordinate");
@@ -2182,6 +2502,8 @@ async fn workflow_releases_only_authorized_linked_children_and_recovers_assignme
         "unlink_after_assignment",
         "ready",
         "manual",
+        "planner",
+        "orchestrator",
         "interrupted",
         "ambiguous",
         "failed",
@@ -2202,6 +2524,12 @@ async fn workflow_releases_only_authorized_linked_children_and_recovers_assignme
                     s["comments"]["3"] =
                         json!([{"user":{"login":"lead-bot"},"body":"@shylock-bot see #1"}])
                 }
+                "planner" | "orchestrator" => {
+                    let peer = format!("{case}-bot");
+                    s["issues"]["3"]["assignees"] = json!([{"login":peer}]);
+                    s["comments"]["3"] = json!([{"user":{"login":"lead-bot"},
+                        "body":format!("@{peer} see #1")}]);
+                }
                 "interrupted" | "ambiguous" => {
                     s["issues"]["3"]["assignees"] = json!([{"login":"shylock-bot"}]);
                     let actor = if case == "interrupted" {
@@ -2218,6 +2546,12 @@ async fn workflow_releases_only_authorized_linked_children_and_recovers_assignme
         }
         let h = pr_harness(dir.path(), &base, |config| {
             add_planner(config, "lead-bot");
+            add_planner(config, "planner-bot");
+            add_planner(config, "orchestrator-bot");
+            config.users.get_mut("orchestrator-bot").unwrap().role = UserRole::Orchestrator;
+            for login in ["planner-bot", "orchestrator-bot"] {
+                config.users.get_mut(login).unwrap().token = Some(format!("{login}-token"));
+            }
             let owner = config.users.get_mut("lead-bot").unwrap();
             owner.role = UserRole::Orchestrator;
             owner.token = Some("lead-token".into());
@@ -2235,10 +2569,18 @@ async fn workflow_releases_only_authorized_linked_children_and_recovers_assignme
         assert!(!s["comments"]["1"].to_string().contains('@'));
         assert_eq!(
             s["comments"]["3"].as_array().unwrap().len(),
-            usize::from(matches!(case, "manual" | "interrupted" | "ready")),
+            usize::from(matches!(
+                case,
+                "manual" | "planner" | "orchestrator" | "interrupted" | "ready"
+            )),
             "{case}"
         );
-        if matches!(
+        if matches!(case, "planner" | "orchestrator") {
+            assert_eq!(
+                s["issues"]["3"]["assignees"],
+                json!([{"login":format!("{case}-bot")}])
+            );
+        } else if matches!(
             case,
             "interrupted" | "ambiguous" | "ready" | "unlink_after_assignment"
         ) {

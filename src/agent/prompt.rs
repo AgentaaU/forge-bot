@@ -57,7 +57,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         return match (
             action,
             &context.planner_target,
-            &context.orchestrator_target,
+            &context.orchestrator_targets,
         ) {
             (Dispatch, Some(_), _) => template!("planner/resume-issue"),
             (Accept, Some(_), _) => template!("planner/accept-issue"),
@@ -120,7 +120,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     if context.is_reviewer {
         return template!("reviewer/initial-issue");
     }
-    if context.orchestrator_target.is_some() {
+    if context.orchestrator_targets.is_some() {
         return if context.is_pull_request {
             pr!("orchestrator", "")
         } else {
@@ -163,7 +163,13 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         reviewer: Some("{reviewer}".into()),
         humans: vec!["{human}".into()],
         planner_target: (role == UserRole::Planner).then(|| "{default}".into()),
-        orchestrator_target: (role == UserRole::Orchestrator).then(|| "{default}".into()),
+        orchestrator_targets: (role == UserRole::Orchestrator).then(|| {
+            crate::identity::OrchestratorTargets {
+                default: "{default}".into(),
+                planner: Some("{planner}".into()),
+                orchestrator: Some("{orchestrator}".into()),
+            }
+        }),
         navigator: (role == UserRole::Navigator).then(|| super::NavigatorContext {
             sequence_id: uuid::Uuid::nil(),
             parent: "{parent}".into(),
@@ -214,7 +220,16 @@ fn inline_target(context: &AgentContext) -> Option<&ReviewCommentTarget> {
 fn context_lines(template: &str, context: &AgentContext) -> String {
     let issue = context.is_issue() && context.issue_number.is_some_and(|n| n > 0);
     let reviewer = context.reviewer.is_some();
+    let targets = context.orchestrator_targets.as_ref();
     let optional = [
+        (
+            "{{ planner_login }}",
+            targets.is_some_and(|t| t.planner.is_some()),
+        ),
+        (
+            "{{ orchestrator_login }}",
+            targets.is_some_and(|t| t.orchestrator.is_some()),
+        ),
         ("{{ forge }}", context.forge.is_some()),
         ("{{ forge_cli }}", forge_cli(context.forge).is_some()),
         ("{{ repository }}", !context.repository.is_empty()),
@@ -288,6 +303,12 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         .and_then(|user| context.executor.account(user))
         .map(|account| account.home.as_path())
         .unwrap_or(context.workspace.as_path());
+    let targets = || {
+        context
+            .orchestrator_targets
+            .as_ref()
+            .expect("orchestrator template")
+    };
     let navigator = || context.navigator.as_ref().expect("navigator template");
     let review = || inline_target(context).expect("inline instruction");
     render(&template, |name| match name {
@@ -336,12 +357,13 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
             "comment"
         }
         .into(),
-        "target" => context
-            .orchestrator_target
-            .as_ref()
-            .or(context.planner_target.as_ref())
-            .expect("delegation template")
-            .clone(),
+        "target" => context.planner_target.clone().expect("planner template"),
+        "default_login" => targets().default.clone(),
+        "planner_login" => targets().planner.clone().expect("planner available"),
+        "orchestrator_login" => targets()
+            .orchestrator
+            .clone()
+            .expect("orchestrator available"),
         "login" => review_author(context)
             .expect("agent review template")
             .into(),
@@ -361,6 +383,7 @@ pub(crate) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::fixtures::orchestrator_targets;
 
     fn assert_preset_tokens(context: &AgentContext, tokens: u64) {
         assert_eq!(
@@ -560,8 +583,8 @@ mod tests {
             ] {
                 context.is_reviewer = role == UserRole::Reviewer;
                 context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
-                context.orchestrator_target =
-                    (role == UserRole::Orchestrator).then(|| "worker".into());
+                context.orchestrator_targets =
+                    (role == UserRole::Orchestrator).then(orchestrator_targets);
                 context.reply_target = ReplyTarget::Conversation;
                 let ordinary = build_prompt(&request, &context);
                 let follow_up = build_follow_up_prompt(&request, &context);
@@ -669,7 +692,8 @@ mod tests {
         ] {
             context.is_reviewer = role == UserRole::Reviewer;
             context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
-            context.orchestrator_target = (role == UserRole::Orchestrator).then(|| "worker".into());
+            context.orchestrator_targets =
+                (role == UserRole::Orchestrator).then(orchestrator_targets);
             for pr in [false, true] {
                 context.is_pull_request = pr;
                 for caller in [None, Some(UserRole::Default)] {
@@ -696,6 +720,23 @@ mod tests {
     }
 
     #[test]
+    fn peer_orchestrator_is_available_without_a_planner() {
+        let (mut request, mut context) = sample();
+        request.message = "Keep {{ planner_login }} and {{ orchestrator_login }} literal.".into();
+        let mut targets = orchestrator_targets();
+        targets.planner = None;
+        context.orchestrator_targets = Some(targets);
+        let prompt = build_prompt(&request, &context);
+        assert!(prompt.contains(&request.message));
+        assert!(prompt.contains("@worker"));
+        assert!(prompt.contains("@other-lead"));
+        assert!(!prompt.contains("@planner"));
+        let follow_up = build_follow_up_prompt(&request, &context);
+        context.orchestrator_targets = None;
+        assert_eq!(follow_up, build_follow_up_prompt(&request, &context));
+    }
+
+    #[test]
     fn worker_and_coordinator_prompts() {
         let (mut request, mut context) = sample();
         request.message = "  {{ context.title }} <test> & {% endif %}  ".into();
@@ -707,7 +748,7 @@ mod tests {
             context.planner_target = Some("worker".into());
             snapshot_conversation(&format!("{name}_planner"), request, &context);
             context.planner_target = None;
-            context.orchestrator_target = Some("worker".into());
+            context.orchestrator_targets = Some(orchestrator_targets());
             snapshot_conversation(&format!("{name}_orchestrator"), request, &context);
         };
 
@@ -858,7 +899,8 @@ mod tests {
             ("navigator", UserRole::Navigator),
         ] {
             context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
-            context.orchestrator_target = (role == UserRole::Orchestrator).then(|| "worker".into());
+            context.orchestrator_targets =
+                (role == UserRole::Orchestrator).then(orchestrator_targets);
             for (stage, action) in [
                 ("dispatch", DependencyAction::Dispatch),
                 ("accept", DependencyAction::Accept),
@@ -885,8 +927,8 @@ mod tests {
                 ("orchestrator", UserRole::Orchestrator),
             ] {
                 context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
-                context.orchestrator_target =
-                    (role == UserRole::Orchestrator).then(|| "worker".into());
+                context.orchestrator_targets =
+                    (role == UserRole::Orchestrator).then(orchestrator_targets);
                 context.reviewer = None;
                 let initial = build_prompt(&request, &context);
                 context.reviewer = Some("reviewer".into());

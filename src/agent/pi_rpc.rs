@@ -2129,7 +2129,7 @@ mod tests {
         let agent = PiPoolAgent::new(&config, sessions.clone(), 1);
         assert!(agent.run(&request, &context).await.unwrap().success);
         assert_eq!(sessions.pi_baseline(&id), None);
-        context.orchestrator_target = Some("worker".into());
+        context.orchestrator_targets = Some(crate::agent::fixtures::orchestrator_targets());
         assert!(agent.run(&request, &context).await.unwrap().success);
         assert_eq!(
             std::fs::read_to_string(log).unwrap(),

@@ -20,8 +20,8 @@ decision you need help with.
 
 The tree shows how a goal breaks down. **You choose where to start.**
 Navigator automatically hands off actionable recommendations. The
-orchestrator dispatches ready tasks directly to the
-default agent, even when a planner is configured.
+orchestrator can delegate a ready task to the default agent, a planner
+or another orchestrator, depending on its scope.
 
 The examples use the [sample account names](README.md#agent-users). Exactly
 one `default` is required. All other roles are optional. Use a new top-level
@@ -69,6 +69,15 @@ top-level handoff linking the parent. Normal comment delivery checks the
 assignment and prerequisites again. The queue skips existing handoffs
 and checks assignment history before resuming an interrupted handoff.
 Check the parent for blockers if ownership or delivery is uncertain.
+
+When an orchestrator delegates an issue to a planner or another orchestrator,
+the queue checks that issue’s timeline against its current dependencies.
+Links the specialist added during the assignment identify its own children,
+including reused issues that have yet to receive a handoff. Other dependencies
+are prerequisites. They must close and pass merge checks before the nested
+plan can proceed. Closing the last prerequisite wakes the plan even when
+polling is disabled. Only children can receive assignments or count toward
+acceptance.
 
 Enable Forgejo issue, PR and comment events. Give the participating accounts
 [issue write access](README.md#forgejo-issue-dependencies). The default
@@ -196,10 +205,21 @@ Use a parent issue to record the goal and acceptance checks.
 config first, then update the guide and test it from a clean checkout.
 ```
 
+For initial work and fixes found during acceptance, forge-bot lists one
+login per available role in the orchestrator prompt. It uses the first
+matching user by configuration key and skips the current orchestrator.
+For Forgejo issue handoffs, planners and peer orchestrators need their own
+tokens so the queue can verify their assignments. Forge-bot skips accounts
+without a token when choosing these specialists.
+
+Choose the default agent for direct work, a planner for medium tasks
+needing a plan and checks, or another orchestrator for large tasks
+requiring subagents. Use the default agent when no specialist fits.
+
 | Where | What happens |
 | --- | --- |
 | Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates or reuses linked child issues with scope, validation steps, prerequisite numbers and native dependencies. |
-| Ready child | The orchestrator assigns and dispatches the initially ready children. The queue dispatches later children as prerequisites and required merges are verified. |
+| Ready child | The orchestrator assigns and dispatches the initially ready children. The queue dispatches later children to the default agent as prerequisites and required merges are verified. |
 | Child's PR | The worker records validation on the PR and requests review on each new head when configured. |
 | Child result | The assignee posts checks and links. Verified closure unblocks the next task. |
 

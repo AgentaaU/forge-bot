@@ -76,7 +76,7 @@ bot_username = "forge-bot"
 # host_user = "forge-planner"
 # token = "change-me-planner"
 #
-# Optional. Coordinate dependent issues and dispatch ready work to the default agent.
+# Optional. Coordinate dependent issues and choose an agent by task size.
 # [users.forge-orchestrator]
 # role = "orchestrator"
 # host_user = "forge-orchestrator"

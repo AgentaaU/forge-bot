@@ -18,6 +18,14 @@ pub use prompt::{build_prompt, estimate_preset_context_percent};
 pub(crate) mod fixtures {
     use crate as forge_bot;
     include!("../../tests/support/agents.rs");
+
+    pub fn orchestrator_targets() -> crate::identity::OrchestratorTargets {
+        crate::identity::OrchestratorTargets {
+            default: "worker".into(),
+            planner: Some("planner".into()),
+            orchestrator: Some("other-lead".into()),
+        }
+    }
 }
 pub mod registry;
 pub mod session;
@@ -146,8 +154,8 @@ pub struct AgentContext {
     pub issue_after_pr_review: bool,
     /// Effective default login, present only for a planner run.
     pub planner_target: Option<String>,
-    /// Effective default login for dispatching orchestrated tasks.
-    pub orchestrator_target: Option<String>,
+    /// Available delegation roles, present only for an orchestrator run.
+    pub orchestrator_targets: Option<crate::identity::OrchestratorTargets>,
     pub navigator: Option<NavigatorContext>,
     /// Role of the current comment author, when configured.
     pub requester_role: Option<crate::config::UserRole>,
@@ -222,7 +230,7 @@ impl LiveOutput {
 
 impl AgentContext {
     pub(crate) fn effort_offset(&self) -> i8 {
-        if self.navigator.is_some() || self.orchestrator_target.is_some() {
+        if self.navigator.is_some() || self.orchestrator_targets.is_some() {
             0
         } else {
             self.ascension
@@ -534,7 +542,7 @@ mod tests {
             first_pr_review: false,
             issue_after_pr_review: false,
             planner_target: None,
-            orchestrator_target: None,
+            orchestrator_targets: None,
             navigator: None,
             requester_role: None,
             humans: Vec::new(),

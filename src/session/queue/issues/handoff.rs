@@ -2,6 +2,11 @@
 //! lock serializes close, poll and restart. The forge records each handoff.
 use super::*;
 
+pub(super) struct Plan {
+    pub children: Vec<Issue>,
+    pub prerequisites: Vec<Issue>,
+}
+
 impl Inner {
     pub(super) fn authorized_request(
         &self,
@@ -10,11 +15,18 @@ impl Inner {
         author: &str,
         body: &str,
     ) -> Option<Mention> {
+        let (target, mention) = self.authorized_mention(message, author, body)?;
+        (target.id == recipient.id).then_some(mention)
+    }
+
+    fn authorized_mention(
+        &self,
+        message: &mut ForgeMessage,
+        author: &str,
+        body: &str,
+    ) -> Option<(&UserRuntime, Mention)> {
         let (target, mention) = self.parse_recipient(body).ok()??;
-        if target.id != recipient.id
-            || author.is_empty()
-            || author.eq_ignore_ascii_case(&recipient.login)
-        {
+        if author.is_empty() || author.eq_ignore_ascii_case(&target.login) {
             return None;
         }
         message.author = author.to_owned();
@@ -23,7 +35,54 @@ impl Inner {
             .by_login(author)
             .is_some_and(|u| u.is_agent());
         self.policy.authorize_with_agent(message, agent).ok()?;
-        Some(mention)
+        Some((target, mention))
+    }
+
+    /// For a delegated issue, only links the specialist added to this plan
+    /// identify children. An issue's creator or prior dispatches say nothing
+    /// about its role here. Forgejo records link events in both directions.
+    pub(super) async fn ready_plan(
+        &self,
+        task: &ForgeMessage,
+        owner: &UserRuntime,
+        comments: &[(String, String)],
+        dependencies: Vec<Issue>,
+    ) -> Result<Option<Plan>> {
+        let mut message = task.clone();
+        let delegated = matches!(owner.role, UserRole::Planner | UserRole::Orchestrator)
+            && comments.iter().any(|(author, body)| {
+                self.identities
+                    .by_login(author)
+                    .is_some_and(|u| u.role == UserRole::Orchestrator)
+                    && self
+                        .authorized_request(&mut message, owner, author, body)
+                        .is_some()
+            });
+        if !delegated {
+            return Ok(Some(Plan {
+                children: dependencies,
+                prerequisites: vec![],
+            }));
+        }
+
+        let links = self
+            .api_for(Some(&owner.id))
+            .dependencies_added_by(task, &owner.login)
+            .await?;
+        let (children, prerequisites): (Vec<_>, Vec<_>) = dependencies
+            .into_iter()
+            .partition(|issue| links.contains(&issue.number));
+        if children.is_empty()
+            || !self
+                .prerequisites_met(&task.repository, &prerequisites)
+                .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Plan {
+            children,
+            prerequisites,
+        }))
     }
 
     pub(super) async fn release_children(
@@ -62,7 +121,7 @@ impl Inner {
     ) -> Result<()> {
         let worker = self.identities.default_user();
         let api = self.api_for(Some(&owner.id)).as_ref();
-        if self.already_dispatched(api, task).await? {
+        if self.already_dispatched(api, task, owner).await? {
             return Ok(());
         }
         // The orchestrator owns the initial assignments. An external
@@ -92,7 +151,7 @@ impl Inner {
         };
         if child.closed
             || self.ready_prerequisites(api, task).await?.is_none()
-            || self.already_dispatched(api, task).await?
+            || self.already_dispatched(api, task, owner).await?
         {
             return Ok(());
         }
@@ -123,12 +182,22 @@ impl Inner {
         Ok(())
     }
 
-    async fn already_dispatched(&self, api: &dyn ForgeApi, task: &ForgeMessage) -> Result<bool> {
+    async fn already_dispatched(
+        &self,
+        api: &dyn ForgeApi,
+        task: &ForgeMessage,
+        owner: &UserRuntime,
+    ) -> Result<bool> {
+        // The owner can delegate initial work and acceptance fixes to a peer.
+        // A separate request for planning from someone else is not that handoff.
         let mut message = task.clone();
-        let worker = self.identities.default_user();
         Ok(api.conversation(task).await?.iter().any(|(author, body)| {
-            self.authorized_request(&mut message, worker, author, body)
-                .is_some()
+            self.authorized_mention(&mut message, author, body)
+                .is_some_and(|(target, _)| {
+                    target.role == UserRole::Default
+                        || (author.eq_ignore_ascii_case(&owner.login)
+                            && matches!(target.role, UserRole::Planner | UserRole::Orchestrator))
+                })
         }))
     }
 
@@ -180,12 +249,20 @@ impl Inner {
                 offset = request.ascension.unwrap_or(offset);
             }
         }
-        if !authorized
-            || !api
-                .issues_for(parent, Issues::Dependencies)
-                .await?
-                .iter()
-                .any(|c| Some(c.number) == task.number && !c.closed)
+        if !authorized {
+            return Ok(None);
+        }
+        let dependencies = api.issues_for(parent, Issues::Dependencies).await?;
+        let Some(plan) = self
+            .ready_plan(parent, owner, &comments, dependencies)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !plan
+            .children
+            .iter()
+            .any(|c| Some(c.number) == task.number && !c.closed)
         {
             return Ok(None);
         }

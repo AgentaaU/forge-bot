@@ -682,11 +682,25 @@ impl Inner {
         }
         let api = self.api_for(Some(&owner.id));
         let dependencies = api.issues_for(&message, Issues::Dependencies).await?;
+        if dependencies.is_empty() {
+            return Ok(vec![]);
+        }
+        let comments = api.conversation(&message).await?;
+        let Some(plan) = self
+            .ready_plan(&message, owner, &comments, dependencies)
+            .await?
+        else {
+            return Ok(vec![]);
+        };
+        // Closing a prerequisite can unblock the entire nested plan. Recheck
+        // all children, without counting the prerequisite as completed work
+        // or changing the deduplication key for the same set of children.
+        let changed = changed.filter(|n| !plan.prerequisites.iter().any(|p| p.number == *n));
         // Only reconciliation releases children. Refreshing a queued job
         // (including a pre-upgrade dispatch) must never perform forge writes.
-        if owner.role == UserRole::Orchestrator && dependencies.iter().any(|d| !d.closed) {
+        if owner.role == UserRole::Orchestrator && plan.children.iter().any(|d| !d.closed) {
             if refresh.is_none() {
-                self.release_children(&message, owner, &dependencies, changed)
+                self.release_children(&message, owner, &plan.children, changed)
                     .await;
             }
             return Ok(vec![]);
@@ -695,7 +709,7 @@ impl Inner {
         let mut ready = Vec::new();
         let mut pending = Vec::new();
         let mut prerequisites = Vec::new();
-        for child in dependencies {
+        for child in plan.children {
             if child.closed {
                 // A failed review holds this branch and final acceptance.
                 // Independent children can still become ready.
@@ -729,9 +743,6 @@ impl Inner {
         if !actionable(&closed, &prerequisites, &ready, &pending, changed) {
             return Ok(vec![]);
         }
-        // Assignment alone is not authorization. Require a visible request
-        // from an allowed participant to this specific coordinator.
-        let comments = api.conversation(&message).await?;
         closed.sort_unstable();
         prerequisites.sort_unstable();
         ready.sort_unstable();
@@ -742,6 +753,8 @@ impl Inner {
             (DependencyAction::Dispatch, "dispatch")
         };
         message.title = parent.title;
+        // Assignment alone is not authorization. Require a visible request
+        // from an allowed participant to this specific coordinator.
         let request = (parent.author, parent.body);
         let authorized = |message: &mut ForgeMessage, handoff: Option<&navigator::Handoff>| {
             std::iter::once(&request)

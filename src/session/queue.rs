@@ -2048,8 +2048,13 @@ impl Inner {
                 .navigator
                 .as_deref()
                 .map(|nav| nav.context(self.identities.navigator_targets())),
-            orchestrator_target: (user.role == crate::config::UserRole::Orchestrator)
-                .then(|| self.identities.default_user().login.clone()),
+            orchestrator_targets: (user.role == UserRole::Orchestrator).then(|| {
+                self.identities.orchestrator_targets(
+                    &user.login,
+                    job.message.forge == crate::location::ForgeKind::Forgejo
+                        && !job.message.is_pull_request,
+                )
+            }),
             requester_role: self.requester_role(&job.message),
             humans: self
                 .identities

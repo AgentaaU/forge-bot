@@ -4,6 +4,7 @@
 //! also post comments themselves using the credentials exported into their
 //! environment.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -152,6 +153,15 @@ pub trait ForgeApi: Send + Sync {
     /// List repository issues or one direction of an issue dependency.
     async fn issues_for(&self, _message: &ForgeMessage, _relation: Issues) -> Result<Vec<Issue>> {
         Ok(vec![])
+    }
+    /// Issue numbers whose latest dependency link was added by this assignee.
+    /// The caller intersects these with the live, directed dependencies.
+    async fn dependencies_added_by(
+        &self,
+        _message: &ForgeMessage,
+        _login: &str,
+    ) -> Result<HashSet<u64>> {
+        Err(BotError::ForgeApi("dependency history unavailable".into()))
     }
     /// Fetch just one page for display. Workflow decisions must use the
     /// complete, strictly validated list from `issues_for`.
@@ -697,6 +707,13 @@ impl ForgeApi for HttpForgeApi {
     }
     async fn issues_for(&self, message: &ForgeMessage, relation: Issues) -> Result<Vec<Issue>> {
         self.read_issues(message, relation).await
+    }
+    async fn dependencies_added_by(
+        &self,
+        message: &ForgeMessage,
+        login: &str,
+    ) -> Result<HashSet<u64>> {
+        self.read_dependency_history(message, login).await
     }
     async fn graph_page(
         &self,

@@ -203,6 +203,18 @@ impl HttpForgeApi {
             .collect())
     }
 
+    pub(super) async fn read_dependency_history(
+        &self,
+        task: &ForgeMessage,
+        login: &str,
+    ) -> Result<HashSet<u64>> {
+        let number = dispatch_number(task)?;
+        let events = self
+            .pages(task, &format!("issues/{number}/timeline"))
+            .await?;
+        Ok(links_added_by(&task.repository, login, events))
+    }
+
     async fn last_assignment_by(
         &self,
         child: &ForgeMessage,
@@ -500,6 +512,45 @@ impl MergeTarget {
     }
 }
 
+// Timeline entries are chronological. A removal or a new link by a
+// different user supersedes any earlier link for that issue.
+fn links_added_by(repo: &str, login: &str, events: Vec<Value>) -> HashSet<u64> {
+    let mut links = HashSet::new();
+    for event in events {
+        let added = match event["type"].as_str() {
+            // A previous assignment on this same issue can have its own plan.
+            Some("assignees" | "assignee")
+                if event["assignee"]["login"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(login)) =>
+            {
+                links.clear();
+                continue;
+            }
+            Some("add_dependency") => true,
+            Some("remove_dependency") => false,
+            _ => continue,
+        };
+        let other = &event["dependent_issue"];
+        if !other["repository"]["full_name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+            || !other["pull_request"].is_null()
+        {
+            continue;
+        }
+        let Some(index) = other["number"].as_u64() else {
+            continue;
+        };
+        if added && authored_by(&event, login) {
+            links.insert(index);
+        } else {
+            links.remove(&index);
+        }
+    }
+    links
+}
+
 fn merge_target(pull: &Value, repo: &str, pr: u64) -> Result<Option<MergeTarget>> {
     if pull["merged"] == true || pull["state"] == "closed" || pull["draft"] == true {
         return Ok(None);
@@ -605,6 +656,32 @@ fn delivery_status(pull: &Value, timeline: &[Value]) -> Option<Delivery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependency_links_belong_to_the_current_assignment_and_repository() {
+        let link = |user: &str, n: u64| {
+            json!({
+                "type":"add_dependency", "user":{"login":user},
+                "dependent_issue":{"number":n, "repository":{"full_name":"A/B"}}
+            })
+        };
+        let mut removed = link("lead", 2);
+        removed["type"] = json!("remove_dependency");
+        let mut foreign = link("lead", 4);
+        foreign["dependent_issue"]["repository"]["full_name"] = json!("other/repo");
+        let events = vec![
+            link("lead", 1),
+            json!({"type":"assignees","assignee":{"login":"Lead"}}),
+            link("lead", 2),
+            removed,
+            link("lead", 3),
+            link("other", 3),
+            foreign,
+            link("other", 5),
+            link("LEAD", 5),
+        ];
+        assert_eq!(links_added_by("a/b", "lead", events), HashSet::from([5]));
+    }
 
     fn vote(id: u64, login: &str) -> Value {
         json!({"id":id, "user":{"login":login}, "state":"APPROVED", "official":true,
