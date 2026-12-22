@@ -355,13 +355,16 @@ Use separate Linux accounts when roles need different permissions or private
 files. Roles sharing an account can read each other's files and use the same
 CLI credentials stored in their home directory.
 
-Mention `@forge-planner` to get a plan and validation steps. The planner
-can assign the same implementation issue to the default agent, then link
-the plan in a separate top-level comment mentioning only that agent.
+Mention `@forge-planner` for a change that needs design or validation
+planning. The planner posts the plan, assigns ready implementation work
+to the default agent and links the plan in a single handoff per issue.
+
 For dependent tasks, mention `@forge-orchestrator` on a separate parent.
 The coordinator keeps that issue assigned to itself and makes it depend
-on the child issues. Each child depends on its prerequisites. Assign
-ready issues to one agent each, dispatch once on each and end the turn.
+on the child issues. Each child describes a complete outcome and its
+acceptance checks and depends on its prerequisites. The coordinator
+assigns each ready outcome to one agent, dispatches once and ends the turn.
+The assignee decides how to complete it.
 
 Agents post initial results and checks directly, without mentions. The assignee
 closes verified tasks without a PR. For tasks delivered by a PR, put

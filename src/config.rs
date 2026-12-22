@@ -430,7 +430,7 @@ pub enum UserRole {
     Default,
     /// Posts an implementation plan and hands it to the default account.
     Planner,
-    /// Coordinates dependent issues through the default account.
+    /// Delegates complete outcomes and verifies the integrated result.
     Orchestrator,
     /// Runs research rounds and waits for verified delivery on a separate work issue.
     Navigator,

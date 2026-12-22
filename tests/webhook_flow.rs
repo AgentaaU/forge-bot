@@ -794,13 +794,17 @@ struct Workflow(Arc<std::sync::Mutex<Value>>);
 
 impl Workflow {
     fn handoff_event(&self, n: u64) -> String {
+        self.child_handoff_event(1, n)
+    }
+
+    fn child_handoff_event(&self, parent: u64, n: u64) -> String {
         let s = self.0.lock().unwrap();
         let comments = s["comments"][n.to_string()].as_array().unwrap();
         assert_eq!(comments.len(), 1);
         let body = comments[0]["body"].as_str().unwrap();
         let author = comments[0]["user"]["login"].as_str().unwrap();
         assert_eq!(author, "lead-bot");
-        assert!(body.contains("/issues/1)"));
+        assert!(body.contains(&format!("/issues/{parent})")));
         assert_eq!(body.matches('@').count(), 1);
         assert_eq!(
             s["issues"][n.to_string()]["assignees"],
@@ -857,7 +861,7 @@ impl Workflow {
         use axum::extract::{Path, Query, State};
         type Params = Query<std::collections::HashMap<String, String>>;
         let mut state = json!({"issues":{}, "comments":{}, "timeline":{}, "deps":{"1":[2,3],"2":[],"3":[2]},
-            "closed":[], "fail":false, "reviews":[],
+            "closed":[], "assigned":[], "fail":false, "reviews":[],
             "pr":{"number":7,"user":{"login":"shylock-bot"},"body":"Implementation issue: #1",
                 "merged":false,"head":{"sha":"a".repeat(40)}, "base":{"repo":{"full_name":"shylock/forge-bot"}}}});
         for (n, user) in [("1", "lead-bot"), ("2", "shylock-bot"), ("3", "")] {
@@ -883,6 +887,7 @@ impl Workflow {
                 if s["check_owner"] == true {
                     assert_eq!(headers["authorization"], "token lead-token");
                 }
+                s["assigned"].as_array_mut().unwrap().push(json!(n));
                 s["issues"][&n]["assignees"] = json!([{"login":body["assignees"][0]}]);
                 if s["unlink_on_assign"] == true {
                     s["deps"]["1"] = json!([]);
@@ -1186,10 +1191,14 @@ case "$prompt" in *'Call ID '*|*'forge-bot:parent:'*|*'Return only JSON'*) exit 
 issue=$ISSUES/$FORGE_BOT_ISSUE_NUMBER
 write() { curl -fsS -o /dev/null -X "$1" -H 'Content-Type: application/json' --data "$3" "$2"; }
 case "$prompt" in
+  *'Plan the migration'*'assign this implementation issue to shylock-bot'*'mentioning only @shylock-bot'*)
+    write POST "$issue/comments" '{"user":{"login":"plan-bot"},"body":"Migration plan and validation steps."}'
+    write PATCH "$issue" '{"assignees":["shylock-bot"]}'
+    write POST "$issue/comments" '{"user":{"login":"plan-bot"},"body":"@shylock-bot implement plan #'"$FORGE_BOT_ISSUE_NUMBER"'"}';;
   *'Closed dependencies [2, 3]'*'close this parent only after acceptance'*)
     write POST "$issue/comments" '{"user":{"login":"lead-bot"},"body":"Integrated checks passed."}'
     write PATCH "$issue" '{"state":"closed"}';;
-  *'implement task 3'*|*'Implement and validate this issue using its scope and checks.'*)
+  *'implement task 3'*|*'implement plan #88'*|*'Implement and validate this issue using its scope and checks.'*)
     write POST "$issue/comments" '{"user":{"login":"shylock-bot"},"body":"Verified without a PR. Checks passed."}'
     write PATCH "$issue" '{"state":"closed"}';;
 esac
@@ -2326,6 +2335,92 @@ fn add_workflow_issue(s: &mut Value, number: u64, dependencies: &[u64]) {
         "user":{"login":"shylock"},"body":"Reused task","state":"open","assignees":[]});
     s["comments"][&n] = json!([]);
     s["deps"][&n] = json!(dependencies);
+}
+
+#[tokio::test]
+async fn planner_handoff_waits_for_implementation_before_releasing_a_shared_dependent() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let request = "@plan-bot Plan the migration for #86.";
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 86, &[87, 88, 89]);
+        add_workflow_issue(&mut s, 87, &[]);
+        add_workflow_issue(&mut s, 88, &[]);
+        add_workflow_issue(&mut s, 89, &[87, 88]);
+        s["issues"]["86"]["body"] = json!("@lead-bot coordinate the migration");
+        s["issues"]["86"]["assignees"] = json!([{"login":"lead-bot"}]);
+        s["issues"]["87"]["assignees"] = json!([{"login":"shylock-bot"}]);
+        s["issues"]["88"]["assignees"] = json!([{"login":"plan-bot"}]);
+        s["comments"]["88"] = json!([{"user":{"login":"lead-bot"},"body":request}]);
+    }
+    let h = workflow_harness(dir.path(), &base, false);
+    let event = review_event(188, 88, "lead-bot", request);
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    assert_idle(&h).await;
+    let session = h
+        .sessions
+        .get("user:plan-bot:forgejo:shylock/forge-bot:issue:88")
+        .unwrap();
+    assert_eq!(session.runs[0].success, Some(true));
+    let prompt = session.runs[0].prompt.as_deref().unwrap();
+    assert!(prompt.contains("Delegate only outstanding work that has not already been dispatched"));
+    assert!(prompt.contains("Dispatch each ready assignment once"));
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+
+    // The plan and handoff are visible, but even an early close event cannot release #89.
+    db.0.lock().unwrap()["issues"]["87"]["state"] = json!("closed");
+    closed_event(&h, 87).await;
+    closed_event(&h, 88).await;
+    let implementation = {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["88"]["state"], "open");
+        assert_eq!(s["assigned"], json!(["88"]));
+        assert_eq!(s["issues"]["89"]["assignees"], json!([]));
+        assert_eq!(s["comments"]["89"], json!([]));
+        assert_eq!(
+            s["issues"]["88"]["assignees"],
+            json!([{"login":"shylock-bot"}])
+        );
+        assert_eq!(s["comments"]["88"].as_array().unwrap().len(), 3);
+        assert_eq!(s["comments"]["88"][0]["body"], request);
+        assert_eq!(
+            s["comments"]["88"][1]["body"],
+            "Migration plan and validation steps."
+        );
+        let handoff = &s["comments"]["88"][2];
+        assert_eq!(handoff["user"]["login"], "plan-bot");
+        assert_eq!(handoff["body"], "@shylock-bot implement plan #88");
+        review_event(288, 88, "plan-bot", handoff["body"].as_str().unwrap())
+    };
+    for expected in [1, 0] {
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &implementation).await,
+            expected
+        );
+        assert_idle(&h).await;
+    }
+    assert_eq!(db.0.lock().unwrap()["closed"], json!(["88"]));
+    closed_event(&h, 88).await;
+    closed_event(&h, 88).await;
+    closed_event(&h, 87).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["assigned"], json!(["88", "89"]));
+        assert_eq!(s["issues"]["86"]["state"], "open");
+        assert_eq!(
+            s["issues"]["86"]["assignees"],
+            json!([{"login":"lead-bot"}])
+        );
+    }
+    let dispatch = db.child_handoff_event(86, 89);
+    assert!(dispatch.contains("@shylock-bot Implement"));
+    for expected in [1, 0] {
+        assert_eq!(accepted(&h.app, "issue_comment", &dispatch).await, expected);
+        assert_idle(&h).await;
+    }
+    assert_eq!(db.0.lock().unwrap()["closed"], json!(["88", "89"]));
+    server.abort();
 }
 
 #[tokio::test]
@@ -3568,12 +3663,18 @@ async fn planner_handoff_and_fresh_review_share_the_issue_via_closing_reference(
     {
         let mut s = db.0.lock().unwrap();
         s["deps"]["1"] = json!([]);
-        s["issues"]["1"]["assignees"] = json!([{"login":"shylock-bot"}]);
+        s["issues"]["1"]["assignees"] = json!([{"login":"plan-bot"}]);
         s["pr"]["body"] = json!("Closes #1");
     }
     let h = workflow_harness(dir.path(), &base, true);
     for (id, n, author, body, stage) in [
-        (80, 1, "shylock", "@plan-bot plan it", "plan"),
+        (
+            80,
+            1,
+            "shylock",
+            "@plan-bot Plan the migration and its tests.",
+            "plan",
+        ),
         (
             81,
             1,
@@ -3591,6 +3692,15 @@ async fn planner_handoff_and_fresh_review_share_the_issue_via_closing_reference(
         ),
         (84, 7, "shylock-bot", "@review-bot review b", "re_review"),
     ] {
+        if stage == "implement" {
+            let s = db.0.lock().unwrap();
+            assert_eq!(s["issues"]["1"]["state"], "open");
+            assert_eq!(
+                s["issues"]["1"]["assignees"],
+                json!([{"login":"shylock-bot"}])
+            );
+            assert_eq!(s["comments"]["1"][1]["body"], body);
+        }
         let event = review_event(id, n, author, body)
             .replace("Closes #1", "Addresses #2 in part.\\nCloses #1");
         assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
@@ -3605,9 +3715,14 @@ async fn planner_handoff_and_fresh_review_share_the_issue_via_closing_reference(
         snapshot_prompt(&format!("workflow_{stage}"), &dir, prompt);
         assert_eq!(run.success, Some(true));
         assert_eq!(run.summary.as_deref(), Some("Verified the current task."));
+        if stage == "plan" || stage == "implement" {
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+        }
     }
     assert_eq!(h.sessions.list().len(), 3);
-    assert_eq!(db.0.lock().unwrap()["comments"]["1"], json!([]));
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["issues"]["1"]["state"], "open");
+    assert_eq!(s["comments"]["1"].as_array().unwrap().len(), 2);
     server.abort();
 }
 

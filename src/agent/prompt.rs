@@ -708,6 +708,30 @@ mod tests {
     }
 
     #[test]
+    fn orchestrator_offers_the_same_roles_by_task_size_on_every_route() {
+        let (request, mut context) = sample();
+        context.orchestrator_targets = Some(orchestrator_targets());
+        let check = |prompt: String| {
+            assert!(prompt.contains("@worker (default) for simple, direct work"));
+            assert!(prompt.lines().any(|line| {
+                line.contains(
+                    "@planner (planner) for medium tasks that need a plan and validation steps",
+                ) && line.contains("responsible for completing the whole task")
+            }));
+            assert!(prompt.contains("@other-lead (orchestrator) for large, long-running tasks"));
+        };
+
+        check(build_prompt(&request, &context)); // Inline PR comment.
+        context.reply_target = ReplyTarget::Conversation;
+        check(build_prompt(&request, &context));
+        context.is_pull_request = false;
+        context.issue_number = Some(4);
+        check(build_prompt(&request, &context));
+        context.dependency_action = Some(DependencyAction::Accept);
+        check(build_follow_up_prompt(&request, &context));
+    }
+
+    #[test]
     fn delegation_fields_are_required_only_for_orchestrator_handoffs() {
         let (mut request, mut context) = sample();
         request.message = "Keep {{ planner_login }} and {{ orchestrator_login }} literal.".into();

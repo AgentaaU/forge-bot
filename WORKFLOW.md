@@ -93,9 +93,9 @@ The queue retains recent delivery receipts across restarts for human
 requests and agent handoffs. Before starting a queued dependency update,
 it checks the assignment, original authorization and graph again. A new
 ready task can trigger dispatch even after a previous acceptance check.
-An open issue blocks its dependents and final acceptance while
-independent tasks can proceed. Conversation choices still follow the
-agent user and its linked issue and PR.
+Even after a successful agent run, an open issue blocks its dependents
+and final acceptance. Independent tasks can proceed. Conversation choices
+still follow the agent user and its linked issue and PR.
 
 The [Lean model](lean/README.md) checks when work finishes, even with a
 single worker. It shows why a reviewed issue can stay open after the last
@@ -185,16 +185,19 @@ Use the optional planner when the outcome is clear but the approach or
 validation needs work.
 
 ```text
-@forge-planner Plan a quick-start test for a fresh account with no saved credentials.
+@forge-planner Add a quick-start test that passes on a fresh account with no saved credentials.
 ```
 
-The planner posts the plan and validation steps without mentions. For a
-single implementation, it assigns the same issue to the default agent,
-links the plan in a separate top-level dispatch and ends the turn. For
-separate acceptance, keep the planner on the parent and use child issues.
+**Every planner request includes an implementation handoff.** The planner
+posts a plan and validation steps without mentions and keeps the issue open.
+For one change, it assigns the same issue to the default agent. For
+distinct tasks, it stays assigned to the parent, records native
+dependencies and assigns ready children to the default agent. It preserves
+existing dispatches, links the plan in one new top-level comment on each
+newly assigned issue and ends the turn.
 
-**A planner request includes the handoff.** For a plan you want to inspect
-before implementation, ask the default agent to plan only and stop.
+For a plan you want to inspect before implementation, ask the default
+agent to plan only and stop.
 
 ## Orchestrator · coordinate dependent tasks
 
@@ -238,13 +241,20 @@ A retry can change the effort offset, including
 resetting it with `--ascension=+0`. PR handoffs stay on the same PR, so
 they still require a different agent.
 
-Choose the default agent for direct work, a planner for medium tasks
-needing a plan and checks, or an orchestrator for large tasks
-requiring subagents. Use the default agent when no specialist fits.
+Give one role the complete outcome, acceptance checks and dependencies.
+The assignee decides how to plan, implement, validate and hand off the work.
+For example, delegate the quick-start test above to the planner once.
+Do not create separate planning and implementation issues for that change.
+
+Choose the default agent for simple, direct work or when no specialist fits.
+Choose a planner for medium tasks that need a plan and validation steps.
+The planner is responsible for completing the whole task, including
+the implementation handoff.
+Choose an orchestrator for large, long-running tasks that need subagents.
 
 | Where | What happens |
 | --- | --- |
-| Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates or reuses linked child issues with scope, validation steps, prerequisite numbers and native dependencies. |
+| Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates or reuses one child issue per distinct outcome and records acceptance checks and native dependencies. |
 | Ready child | The orchestrator assigns and dispatches the initially ready children. The queue dispatches later children to the default agent as prerequisites and required merges are verified. |
 | Child's PR | The worker records validation on the PR and requests review on each new head when configured. |
 | Child result | The assignee posts checks and links. Verified closure unblocks the next task. |
