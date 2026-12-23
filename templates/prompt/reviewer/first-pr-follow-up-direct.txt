@@ -1,5 +1,5 @@
-A follow-up {{ event }} arrived. Apply it to the current task.
-Follow-up at {{ location }}:
+Apply this follow-up {{ event }} to the current task.
+From {{ location }}:
 {{ message }}
 
 Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.

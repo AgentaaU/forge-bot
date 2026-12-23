@@ -2,6 +2,6 @@
 source: tests/webhook_flow.rs
 expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-102:
+Apply this follow-up comment to the current task.
+From http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-102:
 revisit the proposal

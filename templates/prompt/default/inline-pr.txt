@@ -12,4 +12,4 @@ Post results or blockers once without mentions on this PR.
 On every PR update, request review of the current head in a new top-level PR conversation comment mentioning only @{{ reviewer }}{{ option }}. Include changes and validation results. End the turn after dispatch.
 For handoffs on this PR, put --ascension={{ ascension }} immediately after the recipient mention.
 For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.
-Do not mention @{{ human }} when reporting completion of the initial request. When replying to a follow-up from {{ human }}, mention @{{ human }}.
+Omit @{{ human }} on initial completion. On follow-ups from {{ human }}, mention @{{ human }} in reply.

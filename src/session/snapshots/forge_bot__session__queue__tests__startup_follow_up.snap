@@ -15,6 +15,6 @@ For implementation, ensure the task issue is assigned to you. Keep detailed vali
 For a PR delivering your assigned issue, put `Closes #1` in the PR description. Qualify cross-repository references with owner/repo.
 Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
 
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at http://forge.local/o/r/issues/1:
+Apply this follow-up comment to the current task.
+From http://forge.local/o/r/issues/1:
 second

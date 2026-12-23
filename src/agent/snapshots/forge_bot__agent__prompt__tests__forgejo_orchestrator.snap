@@ -20,9 +20,9 @@ Preserve existing handoffs. Choose one agent for each initially ready child.
 Assign each initially ready child to the chosen agent and dispatch it once in a new top-level comment on that issue. Mention only the chosen agent at the start of the comment.
 Link this parent as #4 in each handoff.
 Report failed links or assignments without mentions and leave blocked work open. End the turn after dispatch. The queue assigns and dispatches later children as they become ready. Do not poll or review individual results. Once all children close and required merges are verified, resume for one integrated check against the parent checklist.
-Do not mention @admin when reporting completion of the initial request. When replying to a follow-up from admin, mention @admin.
+Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
 
 --- Follow-up ---
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at https://forge.example/o/r/issues/4#issuecomment-9:
+Apply this follow-up comment to the current task.
+From https://forge.example/o/r/issues/4#issuecomment-9:
 {{ context.title }} <test> & {% endif %}

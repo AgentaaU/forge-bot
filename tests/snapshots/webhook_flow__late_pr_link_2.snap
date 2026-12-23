@@ -2,8 +2,8 @@
 source: tests/webhook_flow.rs
 expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at http://forge.local:3000/shylock/forge-bot/pulls/7#issuecomment-103:
+Apply this follow-up comment to the current task.
+From http://forge.local:3000/shylock/forge-bot/pulls/7#issuecomment-103:
 review after linking
 
 Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.

@@ -86,8 +86,8 @@ window size yields `None`. The helper never chooses a model.
 The estimate counts literal characters, including whitespace, after optional
 lines have been selected. Each field contributes zero characters, regardless
 of its name or value. Divide the count by four and round up to estimate tokens.
-For example, the shared follow-up has 68 fixed characters, about 17 tokens
-or 0.0133% of a 128,000-token window.
+For example, the shared follow-up has 51 fixed characters, about 13 tokens
+or 0.0102% of a 128,000-token window.
 
 Punctuation, non-English text and differences between tokenizers can change
 the actual token count. This percentage covers one prompt's fixed text only.

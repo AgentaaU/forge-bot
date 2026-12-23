@@ -2,26 +2,26 @@
 source: src/session/queue.rs
 expression: "run.follow_up_prompts.join(\"\\n\")"
 ---
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at http://forge.local/o/r/issues/3:
+Apply this follow-up comment to the current task.
+From http://forge.local/o/r/issues/3:
 assess
 
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at http://forge.local/o/r/pulls/4:
+Apply this follow-up comment to the current task.
+From http://forge.local/o/r/pulls/4:
 assess
 
 Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
 Post actionable findings in a new top-level PR comment. Mention only @shylock-bot and ask for fixes and a fresh review request.
 Leave the issue open for the merge.
 
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at http://forge.local/o/r/pulls/4:
+Apply this follow-up comment to the current task.
+From http://forge.local/o/r/pulls/4:
 assess
 
 Post actionable findings on a PR in a new top-level comment without mentions.
 
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at http://forge.local/o/r/issues/3:
+Apply this follow-up comment to the current task.
+From http://forge.local/o/r/issues/3:
 assess
 
 Update your assessment on the original issue without mentions.

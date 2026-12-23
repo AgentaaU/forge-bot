@@ -4323,9 +4323,9 @@ mod tests {
         assert_eq!(stored.runs.len(), 1);
         let run = &stored.runs[0];
         assert_eq!(run.follow_up_prompts.len(), 1);
-        assert_eq!(run.preset_tokens, Some(17));
+        assert_eq!(run.preset_tokens, Some(13));
         let reopened = status::snapshot(vec![stored.clone()], vec![]);
-        assert_eq!(reopened[0].preset_context_percent, Some(0.01328125));
+        assert_eq!(reopened[0].preset_context_percent, Some(0.01015625));
         assert_eq!(reopened[0].context_compressions, Some(1));
         let prompts = [run.prompt.as_deref().unwrap(), &run.follow_up_prompts[0]];
         insta::assert_snapshot!(

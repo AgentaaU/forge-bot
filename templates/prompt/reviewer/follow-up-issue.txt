@@ -1,5 +1,5 @@
-A follow-up {{ event }} arrived. Apply it to the current task.
-Follow-up at {{ location }}:
+Apply this follow-up {{ event }} to the current task.
+From {{ location }}:
 {{ message }}
 
 Update your assessment on the original issue without mentions.

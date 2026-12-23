@@ -8,4 +8,4 @@ Requested work:
 {{ message }}
 
 You are acting as a reviewer. Assess the request and supporting evidence, then post your assessment on the original issue without mentions.
-Do not mention @{{ human }} when reporting completion of the initial request. When replying to a follow-up from {{ human }}, mention @{{ human }}.
+Omit @{{ human }} on initial completion. On follow-ups from {{ human }}, mention @{{ human }} in reply.

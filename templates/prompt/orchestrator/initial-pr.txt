@@ -13,5 +13,5 @@ Preserve existing handoffs. Choose one agent for each ready group.
 - @{{ planner_login }}{{ option }} (planner) for medium tasks that need a plan and validation steps. The planner is responsible for completing the whole task.
 - @{{ orchestrator_login }}{{ option }} (orchestrator) for large, long-running tasks that need subagents.
 Delegate each group once in a new top-level PR comment linking the plan and mentioning only the chosen agent.
-Do not mention @{{ human }} when reporting completion of the initial request. When replying to a follow-up from {{ human }}, mention @{{ human }}.
+Omit @{{ human }} on initial completion. On follow-ups from {{ human }}, mention @{{ human }} in reply.
 After dispatching all ready work, end the turn to release the worker. When resumed, verify the integrated result against the acceptance checks and post results or blockers without mentions on this PR.

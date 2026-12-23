@@ -12,9 +12,9 @@ Requested work:
 Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}
 
 You are acting as a reviewer. Assess the request and supporting evidence, then post your assessment on the original issue without mentions.
-Do not mention @human when reporting completion of the initial request. When replying to a follow-up from human, mention @human.
+Omit @human on initial completion. On follow-ups from human, mention @human in reply.
 
 --- Follow-up ---
-A follow-up event arrived. Apply it to the current task.
-Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+Apply this follow-up event to the current task.
+From https://forge.example/o/r/pulls/4#issuecomment-9:
 Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}

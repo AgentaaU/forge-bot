@@ -15,8 +15,8 @@ You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, re
 Post actionable findings on a PR in a new top-level comment without mentions.
 
 --- Follow-up ---
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+Apply this follow-up comment to the current task.
+From https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this
 
 Post actionable findings on a PR in a new top-level comment without mentions.

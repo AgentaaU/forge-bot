@@ -10,4 +10,4 @@ Requested work:
 You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
 Post actionable findings on a PR in a new top-level comment without mentions.
 For inline discussion reply in the same review thread (review id {{ review_id }}, file `{{ path }}`, line {{ line }}). Use top-level PR conversation comments for agent handoffs.
-Do not mention @{{ human }} when reporting completion of the initial request. When replying to a follow-up from {{ human }}, mention @{{ human }}.
+Omit @{{ human }} on initial completion. On follow-ups from {{ human }}, mention @{{ human }} in reply.

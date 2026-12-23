@@ -2182,7 +2182,7 @@ async fn orchestrator_follow_up_needs_no_targets_but_acceptance_requires_them() 
             .prompt
             .as_deref()
             .unwrap()
-            .starts_with("A follow-up")
+            .starts_with("Apply this follow-up comment")
     );
     assert!(session.runs[2].prompt.is_none());
     assert_eq!(session.runs[2].success, Some(false));
@@ -9248,10 +9248,10 @@ fn navigator_harness(
                 printf '{"result":"%s","findings":"verified delivery","evidence":"tested shorter route and optional early combat"}' "$result"
                 exit
             fi
-            if ! grep -q 'acting as a Navigator' "$prompt"; then
-                echo "Checked the implementation."
-                exit
-            fi
+            case "$FIXTURE_CONVERSATION" in
+                *:navigator:*) ;;
+                *) echo "Checked the implementation."; exit;;
+            esac
             case $MODE in
                 cancel) exec sleep 30;;
                 fail) exit 1;;

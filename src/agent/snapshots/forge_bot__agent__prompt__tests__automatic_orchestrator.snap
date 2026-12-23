@@ -17,10 +17,10 @@ Preserve existing handoffs. Choose one agent for each ready group.
 - @planner (planner) for medium tasks that need a plan and validation steps. The planner is responsible for completing the whole task.
 - @other-lead (orchestrator) for large, long-running tasks that need subagents.
 Delegate each group once in a new top-level PR comment linking the plan and mentioning only the chosen agent.
-Do not mention @admin when reporting completion of the initial request. When replying to a follow-up from admin, mention @admin.
+Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
 After dispatching all ready work, end the turn to release the worker. When resumed, verify the integrated result against the acceptance checks and post results or blockers without mentions on this PR.
 
 --- Follow-up ---
-A follow-up event arrived. Apply it to the current task.
-Follow-up at https://forge.example/o/r/pulls/4:
+Apply this follow-up event to the current task.
+From https://forge.example/o/r/pulls/4:
 {{ context.title }} <test> & {% endif %}

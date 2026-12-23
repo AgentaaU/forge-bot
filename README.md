@@ -901,7 +901,7 @@ unknown.
 fixed text in the latest prompt. A live follow-up replaces the previous
 estimate. The [estimate](templates/prompt/README.md#estimating-preset-context)
 excludes substituted values and assumes four characters per token. For
-example, a shared follow-up uses about 0.0133% of a 128,000-token window.
+example, a shared follow-up uses about 0.0102% of a 128,000-token window.
 When the window size or saved estimate is unavailable, the page shows **—**
 and `/status.json` returns `null` for `preset_context_percent`.
 

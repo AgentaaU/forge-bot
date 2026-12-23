@@ -16,6 +16,6 @@ For inline discussion reply in the same review thread (review id 7, file `src/li
 After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this PR.
 
 --- Follow-up ---
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at https://forge.example/o/r/pulls/4#issuecomment-9:
+Apply this follow-up comment to the current task.
+From https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this

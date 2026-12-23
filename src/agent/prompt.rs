@@ -399,10 +399,10 @@ mod tests {
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,099 fixed characters.
+        // A reviewer replaces the standalone ascension line. 1,056 fixed characters.
         assert_eq!(
             estimate_preset_context_percent(&context, Some(128_000)),
-            Some(0.21484375)
+            Some(0.20625)
         );
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
@@ -411,7 +411,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 275);
+        assert_preset_tokens(&context, 264);
     }
 
     #[test]
@@ -420,12 +420,12 @@ mod tests {
         let live = build_follow_up_prompt(&request, &context);
         context.follow_up = true;
         assert_eq!(build_prompt(&request, &context), live);
-        // The shared follow-up has 68 fixed characters.
-        assert_preset_tokens(&context, 17);
+        // The shared follow-up has 51 fixed characters.
+        assert_preset_tokens(&context, 13);
         let estimate = |window| estimate_preset_context_percent(&context, window);
         assert_eq!(estimate(None), None);
         assert_eq!(estimate(Some(0)), None);
-        assert_eq!(estimate(Some(256_000)), Some(0.006640625));
+        assert_eq!(estimate(Some(256_000)), Some(0.005078125));
         assert!(estimate(Some(u64::MAX)).unwrap() > 0.0);
     }
 
@@ -434,16 +434,16 @@ mod tests {
         let (_, mut context) = sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 179);
+        assert_preset_tokens(&context, 168);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 179);
+        assert_preset_tokens(&context, 168);
         context.reply_target = ReplyTarget::Conversation;
-        assert_preset_tokens(&context, 143);
+        assert_preset_tokens(&context, 132);
         context.follow_up = true;
         context.first_pr_review = true;
-        assert_preset_tokens(&context, 107);
+        assert_preset_tokens(&context, 103);
         context.first_pr_review = false;
-        assert_preset_tokens(&context, 47);
+        assert_preset_tokens(&context, 43);
     }
 
     #[test]
@@ -462,9 +462,9 @@ mod tests {
             task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
             targets: Default::default(),
         });
-        assert_preset_tokens(&context, 146);
+        assert_preset_tokens(&context, 136);
         context.navigator.as_mut().unwrap().parent = "決定 {{ parent }}".repeat(1024);
-        assert_preset_tokens(&context, 146);
+        assert_preset_tokens(&context, 136);
     }
 
     #[test]

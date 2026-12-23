@@ -16,10 +16,10 @@ For a PR delivering your assigned issue, put `Closes #3` in the PR description. 
 On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @shylock-reviewer. Include changes and validation results. End the turn after dispatch.
 Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
 
-A follow-up comment arrived. Apply it to the current task.
-Follow-up at http://forge.local/o/r/pulls/4#issuecomment-9:
+Apply this follow-up comment to the current task.
+From http://forge.local/o/r/pulls/4#issuecomment-9:
 fix the test
 
-A follow-up event arrived. Apply it to the current task.
-Follow-up at http://forge.local/o/r/pulls/4:
+Apply this follow-up event to the current task.
+From http://forge.local/o/r/pulls/4:
 repair CI
