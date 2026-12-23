@@ -5,7 +5,6 @@ expression: "build_prompt(&request, &context)"
 Agent invoked from a forge comment.
 Location: https://forge.example/o/r/pulls/4#issuecomment-9
 Your working directory: /srv/worker/ws
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 {{ title }}

@@ -14,5 +14,5 @@ Round 3, step 3 of 3. Search for public user comments about this product and com
 Give each scenario and its feedback summary to a separate fresh subagent. Ask each subagent to act as that user and try a safe, reproducible task through the product's normal interface. Omit solution hints for discovery tasks. If delegation is unavailable, act as the user for each scenario yourself.
 
 Collect the results in one report. For each scenario, compare expected and observed behavior, attempts and obstacles. Label simulated observations and their limitations separately from public feedback. Explain what agents cannot assess. Use agents for further testing unless the requester explicitly requires humans.
-Use "$TMPDIR" for scratch files and the checkout for persistent work. Research only. Leave posting and issue closure to forge-bot.
+Research only. Leave posting and issue closure to forge-bot.
 Return only JSON without at signs. Supply nonempty strings "findings", "evidence" (sources or reproduction), "limitations" (including missing evidence) and "next_action" (all actions in priority order).

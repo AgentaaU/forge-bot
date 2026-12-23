@@ -397,9 +397,9 @@ mod tests {
     #[test]
     fn preset_estimate_counts_only_selected_issue_lines() {
         let mut context = AgentContext::default();
-        assert_preset_tokens(&context, 173);
+        assert_preset_tokens(&context, 155);
         context.ascension = 2;
-        assert_preset_tokens(&context, 195);
+        assert_preset_tokens(&context, 178);
 
         context.forge = Some(ForgeKind::Forgejo);
         context.repository = "o/r".into();
@@ -407,10 +407,10 @@ mod tests {
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,183 fixed characters.
+        // A reviewer replaces the standalone ascension line. 1,113 fixed characters.
         assert_eq!(
             estimate_preset_context_percent(&context, Some(128_000)),
-            Some(0.23125)
+            Some(0.21796875)
         );
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
@@ -419,7 +419,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 296);
+        assert_preset_tokens(&context, 279);
     }
 
     #[test]
@@ -442,11 +442,11 @@ mod tests {
         let (_, mut context) = sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 200);
+        assert_preset_tokens(&context, 182);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 200);
+        assert_preset_tokens(&context, 182);
         context.reply_target = ReplyTarget::Conversation;
-        assert_preset_tokens(&context, 164);
+        assert_preset_tokens(&context, 146);
         context.follow_up = true;
         context.first_pr_review = true;
         assert_preset_tokens(&context, 107);
@@ -470,9 +470,9 @@ mod tests {
             task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
             targets: Default::default(),
         });
-        assert_preset_tokens(&context, 163);
+        assert_preset_tokens(&context, 146);
         context.navigator.as_mut().unwrap().parent = "決定 {{ parent }}".repeat(1024);
-        assert_preset_tokens(&context, 163);
+        assert_preset_tokens(&context, 146);
     }
 
     #[test]

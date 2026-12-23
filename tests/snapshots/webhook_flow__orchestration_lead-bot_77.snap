@@ -8,7 +8,6 @@ Location: http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-77
 Repository: shylock/forge-bot
 Your working directory: [root]/home/planner/forgejo__845d22aa7e4363d990f9ed963621d4d7383081c506875c9a10cb4acc989549ae-1
 Use fj to access forgejo.
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 coordinate this

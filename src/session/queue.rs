@@ -4287,7 +4287,7 @@ mod tests {
         let live = dispatcher.threads().unwrap();
         assert_eq!(live[0].context_percent, Some(25.0));
         assert_eq!(live[0].context_compressions, Some(1));
-        assert_eq!(live[0].preset_context_percent, Some(0.16796875)); // 215 fixed tokens
+        assert_eq!(live[0].preset_context_percent, Some(0.1546875)); // 198 fixed tokens
         steering.ready.store(true, Ordering::SeqCst);
         if fallback {
             // Explicitly selecting the original adapter must not steer its fallback.

@@ -6,7 +6,6 @@ Agent invoked from a forge comment.
 Location: https://forge.example.com/o/r/issues/1
 Repository: o/r
 Your working directory: /srv/worker/ws
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 fix the bug

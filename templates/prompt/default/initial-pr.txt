@@ -5,7 +5,6 @@ Repository: {{ repository }}
 Title: {{ title }}
 Your working directory: {{ working_directory }}
 Use {{ forge_cli }} to access {{ forge }}.
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 {{ message }}

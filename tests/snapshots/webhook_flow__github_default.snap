@@ -8,7 +8,6 @@ Location: https://github.com/shylock/forge-bot/issues/1#issuecomment-77
 Repository: shylock/forge-bot
 Your working directory: [root]/home/agent/github__1aedefa137389b5b1141a25fc9156612e38205ee47cc6101800f7114ac7c43ec-1
 Use gh to access github.
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 Explain the failing test. Do not make changes.

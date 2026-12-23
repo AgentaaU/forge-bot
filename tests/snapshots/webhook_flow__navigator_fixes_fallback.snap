@@ -9,7 +9,6 @@ Repository: shylock/forge-bot
 Title: initial plan
 Your working directory: [root]/home/planner/forgejo__8e5e7252190929d1a90da183602a93eff760151771b318928eb626cc642fe821-104
 Use fj to access forgejo.
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 Plan the change and hand off implementation and validation using this issue’s prioritized list and the [original goal](http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-77).

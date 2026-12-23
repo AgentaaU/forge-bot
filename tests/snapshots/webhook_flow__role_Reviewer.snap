@@ -9,7 +9,6 @@ Repository: {repository}
 Title: {title}
 Your working directory: {working_directory}
 Use fj to access forgejo.
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 {message}

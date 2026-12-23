@@ -9,7 +9,6 @@ Repository: o/r
 Title: A < B & C
 Your working directory: /srv/worker/ws
 Use gh to access github.
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 {{ context.title }} <test> & {% endif %}

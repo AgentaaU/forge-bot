@@ -9,7 +9,6 @@ Repository: shylock/forge-bot
 Title: initial plan
 Your working directory: [root]/home/planner/github__845d22aa7e4363d990f9ed963621d4d7383081c506875c9a10cb4acc989549ae-1
 Use gh to access github.
-Use "$TMPDIR" for scratch files and the checkout for persistent work.
 
 Requested work:
 Coordinate the work
