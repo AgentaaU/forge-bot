@@ -2,10 +2,8 @@
 source: tests/webhook_flow.rs
 expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
-Agent invoked from a forge comment.
-Forge: forgejo
+Agent invoked from a forgejo comment
 Location: http://forge.local/shylock/forge-bot/pulls/32#issuecomment-21044
-Repository: shylock/forge-bot
 Your working directory: [root]/home/reviewer/forgejo__1aedefa137389b5b1141a25fc9156612e38205ee47cc6101800f7114ac7c43ec-32
 Use fj to access forgejo.
 

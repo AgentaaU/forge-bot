@@ -160,7 +160,6 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
     };
     let context = AgentContext {
         forge: request.location.host_str().map(ForgeKind::from_host),
-        repository: "{repository}".into(),
         title: Some("{title}".into()),
         workspace: "{working_directory}".into(),
         requester: "{caller}".into(),
@@ -224,9 +223,7 @@ fn context_lines(template: &str, context: &AgentContext) -> String {
     let issue = context.is_issue() && context.issue_number.is_some_and(|n| n > 0);
     let reviewer = context.reviewer.is_some();
     let optional = [
-        ("{{ forge }}", context.forge.is_some()),
         ("{{ forge_cli }}", forge_cli(context.forge).is_some()),
-        ("{{ repository }}", !context.repository.is_empty()),
         ("{{ title }}", context.title.is_some()),
         ("{{ human }}", !context.humans.is_empty()),
         ("{{ reviewer }}", reviewer),
@@ -306,13 +303,6 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
     let navigator = || context.navigator.as_ref().expect("navigator template");
     let review = || inline_target(context).expect("inline instruction");
     render(&template, |name| match name {
-        "origin" => if context.automatic_event {
-            "by an automatic forge event"
-        } else {
-            "from a forge comment"
-        }
-        .into(),
-        "repository" => context.repository.clone(),
         "title" => context.title.clone().expect("title header"),
         "source" => if context.automatic_event {
             "the PR submitter's login"
@@ -320,7 +310,10 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
             "the invoking comment author's login at the linked comment"
         }
         .into(),
-        "forge" => context.forge.expect("forge header").to_string(),
+        "forge" => match context.forge {
+            Some(ForgeKind::Unknown) | None => "forge".into(),
+            Some(forge) => forge.to_string(),
+        },
         "forge_cli" => forge_cli(context.forge).expect("CLI instruction").into(),
         "working_directory" => working_directory.display().to_string(),
         "issue_number" => context
@@ -397,20 +390,19 @@ mod tests {
     #[test]
     fn preset_estimate_counts_only_selected_issue_lines() {
         let mut context = AgentContext::default();
-        assert_preset_tokens(&context, 155);
+        assert_preset_tokens(&context, 157);
         context.ascension = 2;
-        assert_preset_tokens(&context, 178);
+        assert_preset_tokens(&context, 180);
 
         context.forge = Some(ForgeKind::Forgejo);
-        context.repository = "o/r".into();
         context.title = Some("Title".into());
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,113 fixed characters.
+        // A reviewer replaces the standalone ascension line. 1,099 fixed characters.
         assert_eq!(
             estimate_preset_context_percent(&context, Some(128_000)),
-            Some(0.21796875)
+            Some(0.21484375)
         );
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
@@ -419,7 +411,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 279);
+        assert_preset_tokens(&context, 275);
     }
 
     #[test]
@@ -442,11 +434,11 @@ mod tests {
         let (_, mut context) = sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 182);
+        assert_preset_tokens(&context, 179);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 182);
+        assert_preset_tokens(&context, 179);
         context.reply_target = ReplyTarget::Conversation;
-        assert_preset_tokens(&context, 146);
+        assert_preset_tokens(&context, 143);
         context.follow_up = true;
         context.first_pr_review = true;
         assert_preset_tokens(&context, 107);

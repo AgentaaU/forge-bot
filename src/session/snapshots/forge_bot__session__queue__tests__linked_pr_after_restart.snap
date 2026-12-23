@@ -2,10 +2,8 @@
 source: src/session/queue.rs
 expression: "inputs.join(\"\\n\").replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
-Agent invoked from a forge comment.
-Forge: forgejo
+Agent invoked from a forgejo comment
 Location: http://forge.local/o/r/issues/3
-Repository: o/r
 Your working directory: [root]/home/agent/forgejo__964584196b5c2751f5deecfe6eb010bf6313f91bb9750ffb52830a9973f811e8-3
 Use fj to access forgejo.
 

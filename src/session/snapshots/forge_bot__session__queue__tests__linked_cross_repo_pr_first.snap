@@ -2,10 +2,8 @@
 source: src/session/queue.rs
 expression: "prompts.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
-Agent invoked from a forge comment.
-Forge: forgejo
+Agent invoked from a forgejo comment
 Location: http://forge.local/other/repo/pulls/4#issuecomment-9
-Repository: other/repo
 Your working directory: [root]/home/agent/forgejo__a811ea4cf87cd4d875445fc35c0faa82cdf9ba890e9621379fb0c8a9d6a38aa4-4
 Use fj to access forgejo.
 

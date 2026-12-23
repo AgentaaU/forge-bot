@@ -2,10 +2,8 @@
 source: src/agent/prompt.rs
 expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
 ---
-Agent invoked from a forge comment.
-Forge: forgejo
+Agent invoked from a forgejo comment
 Location: https://forge.example/o/r/pulls/4#issuecomment-9
-Repository: o/r
 Title: {message}
 Your working directory: /srv/worker/ws
 Use fj to access forgejo.

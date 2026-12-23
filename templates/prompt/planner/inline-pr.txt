@@ -1,7 +1,5 @@
-Agent invoked {{ origin }}.
-Forge: {{ forge }}
+Agent invoked from a {{ forge }} {{ event }}
 Location: {{ location }}
-Repository: {{ repository }}
 Title: {{ title }}
 Your working directory: {{ working_directory }}
 Use {{ forge_cli }} to access {{ forge }}.

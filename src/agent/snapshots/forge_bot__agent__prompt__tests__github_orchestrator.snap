@@ -2,10 +2,8 @@
 source: src/agent/prompt.rs
 expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
 ---
-Agent invoked from a forge comment.
-Forge: github
+Agent invoked from a github comment
 Location: https://github.com/o/r/issues/4#issuecomment-9
-Repository: o/r
 Title: A < B & C
 Your working directory: /srv/worker/ws
 Use gh to access github.

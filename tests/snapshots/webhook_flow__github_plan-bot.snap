@@ -2,10 +2,8 @@
 source: tests/webhook_flow.rs
 expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
-Agent invoked from a forge comment.
-Forge: github
+Agent invoked from a github comment
 Location: https://github.com/shylock/forge-bot/issues/1#issuecomment-78
-Repository: shylock/forge-bot
 Title: initial plan
 Your working directory: [root]/home/planner/github__8e5e7252190929d1a90da183602a93eff760151771b318928eb626cc642fe821-1
 Use gh to access github.

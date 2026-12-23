@@ -2,7 +2,7 @@
 source: src/agent/prompt.rs
 expression: "build_prompt(&request, &context)"
 ---
-Agent invoked from a forge comment.
+Agent invoked from a forge comment
 Location: https://forge.example/o/r/pulls/4#issuecomment-9
 Your working directory: /srv/worker/ws
 
