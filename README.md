@@ -879,6 +879,10 @@ their most recent result. Each row names the agent. `GET /status.json`
 returns the same snapshot as JSON for dashboards or scripts, and `GET /`
 reports the enabled forges and agents.
 
+**Duration** shows elapsed time from thread creation to the end of the latest
+run, including time between runs. Running and queued threads show **—**, as
+do threads without a recorded finish.
+
 **Context** shows the percentage of the model’s context window occupied at
 the latest reported call in the active run, or in the last finished run when
 idle or queued. Codex app-server and Pi RPC report token counts and window

@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const { chromium, firefox } = require('playwright');
 
 for (const [pageName, columns, offsets] of [
-    ['status', { rows: 14 }, [500]],
+    ['status', { rows: 15 }, [500]],
     ['statistics', { models: 6, agent_users: 6, repositories: 7, threads: 8 }, [150, 225, 300, 500]],
 ]) {
     for (const engine of [chromium, firefox]) {

@@ -450,6 +450,26 @@ fn context_cell(thread: &ThreadStatus) -> String {
     }
 }
 
+fn duration_cell(thread: &ThreadStatus) -> String {
+    let Some(end) = thread.last_finished_at else {
+        return "—".to_owned();
+    };
+    if thread.state != ThreadState::Idle || end < thread.created_at {
+        return "—".to_owned();
+    }
+    let seconds = (end - thread.created_at).num_seconds();
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "{}h {}m {}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+    }
+}
+
 fn thread_query(thread: &ThreadStatus) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .append_pair("key", &thread.key)
@@ -532,6 +552,7 @@ fn render_row(thread: &ThreadStatus, now: DateTime<Utc>) -> String {
             .unwrap_or_else(|| "—".to_owned()),
         queued = thread.queued,
         runs = thread.runs,
+        duration = duration_cell(thread),
         updated = escape_html(&humanize_age(now, thread.updated_at)),
     )
 }
@@ -841,6 +862,37 @@ mod tests {
     }
 
     #[test]
+    fn duration_spans_the_thread_until_its_last_finish() {
+        let key = "forgejo:owner/repo:issue:1";
+        let mut first = finished(true);
+        let last = finished(false);
+        let start = last.finished_at.unwrap() - chrono::Duration::seconds(3723);
+        first.started_at = start;
+        first.finished_at = Some(start + chrono::Duration::seconds(10));
+        let mut thread = session(key, vec![first, last]);
+        thread.created_at = start;
+        let threads = snapshot(vec![thread], vec![]);
+        let html = render_html(&threads, None);
+        assert!(html.contains("<th>Runs</th><th>Duration</th><th>Updated</th>"));
+        assert!(html.contains("<td>2</td><td>1h 2m 3s</td>"));
+    }
+
+    #[test]
+    fn duration_requires_an_idle_thread_with_a_valid_finish() {
+        let key = "forgejo:owner/repo:issue:1";
+        let mut thread = from_session(session(key, vec![]), vec![]);
+        assert_eq!(duration_cell(&thread), "—");
+        for (seconds, expected) in [(-1, "—"), (0, "0s"), (59, "59s"), (90, "1m 30s")] {
+            thread.last_finished_at = Some(thread.created_at + chrono::Duration::seconds(seconds));
+            assert_eq!(duration_cell(&thread), expected);
+        }
+        for state in [ThreadState::Running, ThreadState::Queued] {
+            thread.state = state;
+            assert_eq!(duration_cell(&thread), "—");
+        }
+    }
+
+    #[test]
     fn context_matches_in_html_and_json() {
         let key = "forgejo:owner/repo:issue:1";
         let queued = || vec![job(1, false, "codex")];
@@ -1055,7 +1107,7 @@ mod tests {
         let html = render_html(&legacy, None);
         assert!(html.contains("<th>Worker</th>"));
         assert!(html.contains("<td>—</td>"));
-        assert!(render_html(&[], None).contains("colspan=\"14\""));
+        assert!(render_html(&[], None).contains("colspan=\"15\""));
     }
 
     #[test]
@@ -1365,7 +1417,7 @@ mod tests {
         let threads = snapshot(vec![], vec![job(12, false, "codex")]);
         let html = render_html(&threads, Some("https://forge/owner/repo/issues/999"));
         assert!(html.contains("No thread matches"), "{html}");
-        assert!(html.contains(r#"colspan="14""#));
+        assert!(html.contains(r#"colspan="15""#));
         assert!(html.contains("<dt>Matches</dt><dd>0 of 1</dd>"), "{html}");
     }
 
