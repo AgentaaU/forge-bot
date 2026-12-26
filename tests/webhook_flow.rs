@@ -887,6 +887,10 @@ impl Workflow {
                 if s["check_owner"] == true {
                     assert_eq!(headers["authorization"], "token lead-token");
                 }
+                if n == "104" && s["fail_assignment"] == true {
+                    s["fail_assignment"] = json!(false);
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
                 s["assigned"].as_array_mut().unwrap().push(json!(n));
                 s["issues"][&n]["assignees"] = json!([{"login":body["assignees"][0]}]);
                 if s["unlink_on_assign"] == true {
@@ -939,6 +943,11 @@ impl Workflow {
                         issue["repository"] = json!({"full_name":"shylock/forge-bot"});
                         issue["user"] = json!({"login":"nav"});
                         issue["state"] = json!("open");
+                        if s["reopen_on_creation"]["creating"] == n {
+                            let work = s["reopen_on_creation"]["work"].to_string();
+                            s["issues"][&work]["state"] = json!("open");
+                            s["issues"][&work]["closed_at"] = Value::Null;
+                        }
                         s["issues"][n.to_string()] = issue.clone();
                         s["comments"][n.to_string()] = json!([]);
                         s["deps"][n.to_string()] = json!([]);
@@ -987,6 +996,26 @@ impl Workflow {
                             if s["check_owner"] == true {
                                 assert_eq!(headers["authorization"], "token lead-token");
                             }
+                            let link = n == "1" && body["body"].as_str().unwrap().contains("work issue #104");
+                            let fail_link = link && s["fail_link"].is_string();
+                            if fail_link {
+                                let save = s["fail_link"] == "save";
+                                s["fail_link"] = Value::Null;
+                                if !save {
+                                    return StatusCode::BAD_GATEWAY;
+                                }
+                            }
+                            let reopen = n == "1" && s["reopen_on_decision"].as_str().is_some_and(|needle| body["body"].as_str().unwrap().contains(needle));
+                            if reopen {
+                                s["reopen_on_decision"] = Value::Null;
+                            }
+                            if reopen || (s["reopen_on_report"] == true && n == "103")
+                                || (s["reopen_on_final"] == true && n == "105")
+                                || (s["reopen_on_assignment"] == true && link)
+                            {
+                                s["issues"]["102"]["state"] = json!("open");
+                                s["issues"]["102"]["closed_at"] = Value::Null;
+                            }
                             if s["navigator"] == true {
                                 body["user"] = json!({"login":"nav"});
                             }
@@ -1016,7 +1045,7 @@ impl Workflow {
                                 }
                             }
                             s["comments"][n].as_array_mut().unwrap().push(body);
-                            if lost {
+                            if lost || fail_link {
                                 s["lose_acceptance"] = json!(false);
                                 return StatusCode::BAD_GATEWAY;
                             }
@@ -10067,9 +10096,6 @@ fn navigator_harness(
             set -eu
             n=$FORGE_BOT_ISSUE_NUMBER
             prompt="$TRACE/$n"
-            case "$FIXTURE_CONVERSATION" in
-                *:merge) prompt="$TRACE/merge-$n";;
-            esac
             cat > "$prompt"
             echo "$n ${FORGEJO_TOKEN:-no-token} $* $FIXTURE_HOST_USER $FIXTURE_CONVERSATION" >> "$TRACE/sequence"
             if [ "$MODE" = long ]; then
@@ -10078,6 +10104,14 @@ fn navigator_harness(
             if grep -q '^Verify the delivery for round' "$prompt"; then
                 result=$MODE
                 case $MODE in
+                    steps|three-actions|early-change|early-block|early-satisfied|final-continue)
+                        result=satisfied
+                        if [ -e "$TRACE/change-102" ] && grep -q 'Delegated work #102' "$prompt"; then result=changed; fi
+                        if [ -e "$TRACE/change-104" ] && grep -q 'Delegated work #104' "$prompt"; then result=changed; fi
+                        if [ -e "$TRACE/block-102" ] && grep -q 'Delegated work #102' "$prompt"; then result=blocked; fi
+                        if [ "$MODE" = early-change ]; then result=changed; fi
+                        if [ "$MODE" = early-block ]; then result=blocked; fi
+                        ;;
                     shared*)
                         if grep -q 'Delegated work #104' "$prompt"; then
                             cp "$prompt" "$TRACE/verify-104"
@@ -10111,12 +10145,18 @@ fn navigator_harness(
                 retry) if [ "$n" = 101 ]; then exit 1; fi; MODE=none;;
             esac
             decision=''
+            if grep -q 'For "scope"' "$prompt"; then decision=',"scope":"none"'; fi
             next_action="action from $n"
+            case $MODE:$n in
+                steps:101|steps:103|three-actions:*|early-*:101)
+                    decision=',"scope":"shylock-bot"';;
+            esac
             if grep -q 'Include "decision"' "$prompt" && [ "$MODE" != missing ]; then
-                next_action="combined actions for $n"
                 scope=shylock-bot
                 case $MODE in
-                    changed) if [ "$n" -gt 103 ]; then scope=none; fi;;
+                    changed|final-continue) if [ "$n" -gt 103 ]; then scope=none; fi;;
+                    two-rounds|continue-twice) if [ "$n" = 103 ]; then scope=none; fi;;
+                    steps|early-*) scope=none;;
                     twice|shared*) if [ "$n" -gt 107 ]; then scope=none; fi;;
                     planner|fallback) scope=plan-bot;;
                     orchestrator) scope=lead-bot;;
@@ -10127,7 +10167,9 @@ fn navigator_harness(
                         next_action='1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller.';;
                 esac
                 decision=',"decision":"enough"'
-                if [ "$MODE" = continue ] && [ "$n" = 103 ]; then decision=',"decision":"continue"'; fi
+                case $MODE:$n in
+                    continue:103|continue-twice:103|final-continue:103) decision=',"decision":"continue"';;
+                esac
                 decision=$decision',"scope":"'$scope'"'
             fi
             if [ "$MODE" = long ]; then
@@ -10149,14 +10191,22 @@ fn nav_payload(options: &str) -> String {
 }
 
 async fn navigator_request(h: &Harness, db: &Workflow, id: u64, goal: &str, options: &str) {
-    let mut event: Value = serde_json::from_str(&nav_payload(options)).unwrap();
+    navigator_command(
+        h,
+        db,
+        id,
+        &format!("@nav --model=chosen {options} --agent=custom {goal}"),
+    )
+    .await;
+}
+
+async fn navigator_command(h: &Harness, db: &Workflow, id: u64, body: &str) {
+    let mut event: Value = serde_json::from_str(&nav_payload("")).unwrap();
     event["comment"]["id"] = json!(id);
     event["comment"]["html_url"] = json!(format!(
         "http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-{id}"
     ));
-    event["comment"]["body"] = json!(format!(
-        "@nav --model=chosen {options} --agent=custom {goal}"
-    ));
+    event["comment"]["body"] = json!(body);
     {
         let mut s = db.0.lock().unwrap();
         if s["navigator"] != true {
@@ -10202,6 +10252,1062 @@ async fn lose_verdict_response(h: &Harness, db: &Workflow, work: u64) {
     .expect("expected only the lost verdict checkpoint after the queue drained");
 }
 
+#[tokio::test]
+async fn navigator_waits_for_each_step_and_resumes_once_without_prior_context() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "steps");
+    let h = start();
+    let goal = "Improve onboarding";
+    navigator_request(&h, &db, 77, goal, "--ascension=-2").await;
+    for (step, work) in [(1, 102), (2, 104)] {
+        {
+            let mut s = db.0.lock().unwrap();
+            let report = (work - 1).to_string();
+            let key = work.to_string();
+            assert_eq!(s["issues"]["1"]["state"], "open");
+            assert_eq!(s["issues"]["1"]["assignees"], json!([{"login":"nav"}]));
+            assert_eq!(s["issues"][&report]["state"], "closed");
+            assert_eq!(s["issues"][&key]["state"], "open");
+            assert_eq!(
+                s["issues"][&key]["assignees"],
+                json!([{"login":"shylock-bot"}])
+            );
+            assert_eq!(s["deps"]["1"], json!(&[102, 104][..step]));
+            assert!(s["issues"][(work + 1).to_string()].is_null());
+            let body = s["issues"][&key]["body"].as_str().unwrap();
+            assert!(body.contains(&format!("step report #{report}")));
+            assert!(body.contains(&format!("action from {report}")));
+            assert_eq!(body.contains("#101"), step == 1);
+            let posts = s["comments"][&key].as_array().unwrap();
+            assert_eq!(posts.len(), 1);
+            assert!(
+                posts[0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("@shylock-bot --ascension=-2 ")
+            );
+            s["issues"][&key]["state"] = json!("closed");
+            s["issues"][&key]["closed_at"] = json!("2026-12-20T00:00:00Z");
+        }
+        // Simulate losing the first response after the verdict was published.
+        if step == 1 {
+            lose_verdict_response(&h, &db, work).await;
+        }
+        let restarted = start();
+        assert_idle(&restarted).await;
+        closed_event(&restarted, work).await;
+        closed_event(&restarted, work).await;
+        let verify = std::fs::read_to_string(dir.path().join("1")).unwrap();
+        assert!(verify.contains(&format!("round 1, step {step}")));
+        assert!(verify.contains(&format!("finding {}", work - 1)));
+        assert_eq!(verify.contains("finding 101"), step == 1);
+        let n = (work + 1).to_string();
+        let prompt = std::fs::read_to_string(dir.path().join(&n)).unwrap();
+        assert!(prompt.contains(goal) && prompt.contains(&format!("Round 1, step {}", step + 1)));
+        let s = db.0.lock().unwrap();
+        for text in [prompt.as_str(), s["issues"][&n]["body"].as_str().unwrap()] {
+            for prior in [
+                "finding ",
+                "action from ",
+                "Delegated work",
+                "verified delivery",
+                "optional early combat",
+                "#101",
+                "#102",
+            ] {
+                assert!(!text.contains(prior), "{text}");
+            }
+        }
+    }
+    let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+    assert_eq!(
+        trace
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().0)
+            .collect::<Vec<_>>(),
+        ["101", "1", "103", "1", "105"]
+    );
+    assert!(trace.lines().all(|line| line.contains("--model chosen")));
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["issues"]["1"]["state"], "closed");
+    assert_eq!(s["deps"]["1"], json!([102, 104]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_respects_blockers_and_round_bounds_across_step_handoffs() {
+    for (mode, options, work, last, closed) in [
+        ("early-block", "", 102, 102, false),
+        ("early-change", "--max_round=1", 102, 104, false),
+        ("early-change", "", 102, 107, true),
+        ("early-satisfied", "--max_round=1", 102, 104, true),
+        ("final-continue", "", 104, 107, true),
+        ("final-continue", "--max_round=1", 104, 104, true),
+    ] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = navigator_harness(dir.path(), workflow_api(&base), mode);
+        navigator_request(&h, &db, 77, "Check setup", options).await;
+        {
+            let mut s = db.0.lock().unwrap();
+            assert_eq!(s["deps"]["1"], json!([work]));
+            assert!(s["issues"][(work + 1).to_string()].is_null());
+            s["issues"][work.to_string()]["state"] = json!("closed");
+        }
+        closed_event(&h, work).await;
+        closed_event(&h, work).await;
+        let s = db.0.lock().unwrap();
+        assert_eq!(
+            s["issues"]["1"]["state"],
+            if closed { "closed" } else { "open" },
+            "{mode} {options}"
+        );
+        assert_eq!(s["issues"][last.to_string()]["state"], "closed", "{mode}");
+        assert!(s["issues"][(last + 1).to_string()].is_null());
+        if !closed {
+            let notice = if mode == "early-block" {
+                "Acceptance is blocked"
+            } else {
+                "limit prevents reassessment"
+            };
+            assert!(
+                s["comments"]["1"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["body"].as_str().unwrap().contains(notice))
+            );
+        }
+        server.abort();
+    }
+}
+
+fn set_navigator_work(db: &Workflow, work: u64, day: Option<u8>) {
+    let mut s = db.0.lock().unwrap();
+    let issue = &mut s["issues"][work.to_string()];
+    issue["state"] = json!(if day.is_some() { "closed" } else { "open" });
+    issue["closed_at"] = json!(day.map(|d| format!("2026-12-{d:02}T00:00:00Z")));
+}
+
+async fn reclose_navigator_predecessor(blocked: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "three-actions");
+    let h = start();
+    navigator_request(&h, &db, 77, "Improve onboarding", "").await;
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    assert_eq!(db.0.lock().unwrap()["deps"]["1"], json!([102, 104]));
+    set_navigator_work(&db, 102, None);
+    if blocked {
+        std::fs::write(dir.path().join("block-102"), "").unwrap();
+    }
+    set_navigator_work(&db, 102, Some(21));
+    closed_event(&h, 102).await;
+    set_navigator_work(&db, 104, Some(22));
+    closed_event(&h, 104).await;
+    closed_event(&h, 102).await;
+    {
+        let s = db.0.lock().unwrap();
+        let verdicts = s["comments"]["1"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["body"].as_str())
+            .filter(|body| body.starts_with("Work #102 "))
+            .collect::<Vec<_>>();
+        assert_eq!(verdicts.len(), 2);
+        assert_eq!(verdicts[1].contains("Acceptance is blocked"), blocked);
+        assert_eq!(
+            s["issues"]["105"].is_null(),
+            blocked,
+            "unexpected step three"
+        );
+    }
+    if blocked {
+        std::fs::remove_file(dir.path().join("block-102")).unwrap();
+        set_navigator_work(&db, 102, None);
+        set_navigator_work(&db, 102, Some(23));
+        closed_event(&h, 102).await;
+    }
+    let restarted = start();
+    closed_event(&restarted, 104).await;
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["deps"]["1"], json!([102, 104, 106]));
+    assert!(
+        s["issues"]["105"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("step 3")
+    );
+    assert_eq!(s["comments"]["106"].as_array().unwrap().len(), 1);
+    assert!(s["issues"]["107"].is_null());
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_reclosed_predecessor_blocks_later_delivery() {
+    reclose_navigator_predecessor(true).await;
+}
+
+#[tokio::test]
+async fn navigator_reclosed_predecessor_cannot_duplicate_a_later_step() {
+    reclose_navigator_predecessor(false).await;
+}
+
+#[tokio::test]
+async fn navigator_identical_requests_on_one_goal_advance_independently() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "three-actions");
+    for id in [77, 78] {
+        navigator_request(&h, &db, id, "Improve onboarding", "").await;
+    }
+    std::fs::write(dir.path().join("block-102"), "").unwrap();
+    set_navigator_work(&db, 102, Some(20));
+    set_navigator_work(&db, 104, Some(20));
+    closed_event(&h, 104).await;
+    closed_event(&h, 102).await;
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["deps"]["1"], json!([102, 104, 106]));
+    assert!(
+        s["issues"]["105"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("step 2")
+    );
+    let goal = s["comments"]["1"].as_array().unwrap();
+    let summaries = goal
+        .iter()
+        .filter_map(|c| c["body"].as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        summaries
+            .iter()
+            .any(|body| body.starts_with("Work #102 ") && body.contains("Acceptance is blocked"))
+    );
+    assert!(
+        summaries
+            .iter()
+            .any(|body| body.contains("work issue #106") && body.contains(r#""previous":104"#))
+    );
+    assert_eq!(s["issues"]["1"]["state"], "open");
+    server.abort();
+}
+
+async fn changed_navigator_predecessor(capped: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "steps");
+    let options = if capped { "--max_round=1" } else { "" };
+    navigator_request(&h, &db, 77, "Improve onboarding", options).await;
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    set_navigator_work(&db, 102, None);
+    std::fs::write(dir.path().join("change-102"), "").unwrap();
+    set_navigator_work(&db, 102, Some(21));
+    closed_event(&h, 102).await;
+    set_navigator_work(&db, 104, Some(22));
+    closed_event(&h, 104).await;
+    closed_event(&h, 102).await;
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["deps"]["1"], json!([102, 104]));
+    assert_eq!(s["issues"]["105"]["state"], "closed");
+    if capped {
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        assert!(s["issues"]["106"].is_null());
+        assert!(s["comments"]["1"].as_array().unwrap().iter().any(|c| {
+            c["body"]
+                .as_str()
+                .unwrap()
+                .contains("limit prevents reassessment")
+        }));
+    } else {
+        assert_eq!(s["issues"]["108"]["state"], "closed");
+        assert!(
+            s["issues"]["108"]["title"]
+                .as_str()
+                .unwrap()
+                .contains("round 2")
+        );
+        assert!(s["issues"]["109"].is_null());
+        assert_eq!(s["issues"]["1"]["state"], "closed");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_changed_predecessor_requires_another_round() {
+    changed_navigator_predecessor(false).await;
+}
+
+#[tokio::test]
+async fn navigator_changed_predecessor_respects_round_limit() {
+    changed_navigator_predecessor(true).await;
+}
+
+async fn changed_after_blocked_final_step(capped: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "three-actions");
+    let options = if capped { "--max_round=1" } else { "" };
+    navigator_request(&h, &db, 77, "Improve onboarding", options).await;
+    for work in [102, 104] {
+        set_navigator_work(&db, work, Some(20));
+        closed_event(&h, work).await;
+    }
+    set_navigator_work(&db, 102, None);
+    let block = dir.path().join("block-102");
+    std::fs::write(&block, "").unwrap();
+    set_navigator_work(&db, 102, Some(21));
+    set_navigator_work(&db, 106, Some(22));
+    closed_event(&h, 106).await;
+    closed_event(&h, 102).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        assert!(s["issues"]["107"].is_null());
+        let comments = s["comments"]["1"].to_string();
+        assert!(comments.contains("Acceptance is blocked"));
+        assert!(!comments.contains("Goal satisfied"));
+    }
+    std::fs::remove_file(block).unwrap();
+    std::fs::write(dir.path().join("change-102"), "").unwrap();
+    set_navigator_work(&db, 102, None);
+    set_navigator_work(&db, 102, Some(23));
+    closed_event(&h, 102).await;
+    closed_event(&h, 106).await;
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["issues"]["1"]["state"], "open");
+    if capped {
+        assert!(s["issues"]["107"].is_null());
+        assert_eq!(
+            s["comments"]["1"]
+                .to_string()
+                .matches("limit (1) prevents reassessment")
+                .count(),
+            1
+        );
+    } else {
+        assert!(
+            s["issues"]["107"]["title"]
+                .as_str()
+                .unwrap()
+                .contains("round 2, step 1")
+        );
+        assert_eq!(s["comments"]["108"].as_array().unwrap().len(), 1);
+        assert!(s["issues"]["109"].is_null());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_defers_final_decision_until_changed_predecessor_passes() {
+    changed_after_blocked_final_step(false).await;
+}
+
+#[tokio::test]
+async fn navigator_defers_final_decision_with_round_limit() {
+    changed_after_blocked_final_step(true).await;
+}
+
+async fn reopen_during_final_report(changed: bool, capped: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "steps");
+    let options = if capped { "--max_round=1" } else { "" };
+    navigator_request(&h, &db, 77, "Improve onboarding", options).await;
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    db.0.lock().unwrap()["reopen_on_final"] = json!(true);
+    set_navigator_work(&db, 104, Some(21));
+    closed_event(&h, 104).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["102"]["state"], "open");
+        assert_eq!(s["issues"]["105"]["state"], "closed");
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        let comments = s["comments"]["1"].to_string();
+        assert!(!comments.contains("Navigator finished"));
+        assert!(comments.contains("paused after report #105"));
+        assert!(comments.contains("finding 105"));
+        assert!(s["issues"]["106"].is_null());
+    }
+    let fresh = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(fresh.path(), workflow_api(&base), "steps");
+    if changed {
+        std::fs::write(fresh.path().join("change-102"), "").unwrap();
+    }
+    let restarted = start();
+    set_navigator_work(&db, 102, Some(22));
+    closed_event(&restarted, 102).await;
+    let replay = start();
+    closed_event(&replay, 102).await;
+    closed_event(&replay, 104).await;
+    let s = db.0.lock().unwrap();
+    let comments = s["comments"]["1"].to_string();
+    assert_eq!(s["comments"]["105"].as_array().unwrap().len(), 1);
+    if capped {
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        assert_eq!(comments.matches("limit prevents reassessment").count(), 1);
+    } else {
+        assert_eq!(s["issues"]["1"]["state"], "closed");
+        assert_eq!(
+            s["closed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|id| **id == "1")
+                .count(),
+            1
+        );
+    }
+    if changed && !capped {
+        assert!(
+            s["issues"]["106"]["title"]
+                .as_str()
+                .unwrap()
+                .contains("round 2, step 1")
+        );
+        assert_eq!(s["issues"]["108"]["state"], "closed");
+        assert!(s["issues"]["109"].is_null());
+    } else {
+        assert!(s["issues"]["106"].is_null());
+    }
+    assert_eq!(comments.matches("Navigator finished").count(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_pending_final_report_closes_after_reverification() {
+    reopen_during_final_report(false, false).await;
+}
+
+#[tokio::test]
+async fn navigator_pending_final_report_starts_one_reassessment() {
+    reopen_during_final_report(true, false).await;
+}
+
+#[tokio::test]
+async fn navigator_pending_final_report_respects_limit() {
+    reopen_during_final_report(true, true).await;
+}
+
+async fn publish_interrupted_decision(
+    h: &Harness,
+    db: &Workflow,
+    mode: &str,
+    options: &str,
+) -> (u64, &'static str) {
+    navigator_request(h, db, 77, "Improve onboarding", options).await;
+    let work = mode == "three-actions";
+    let decision = if work {
+        "Goal satisfied"
+    } else {
+        "Navigator finished"
+    };
+    db.0.lock().unwrap()["reopen_on_decision"] = json!(decision);
+    let last = if work { 106 } else { 104 };
+    for n in (102..=last).step_by(2) {
+        set_navigator_work(db, n, Some(20));
+        closed_event(h, n).await;
+    }
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["102"]["state"], "open");
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        assert_eq!(s["comments"]["1"].to_string().matches(decision).count(), 1);
+    }
+    (last, decision)
+}
+
+async fn reopen_during_final_decision(mode: &str, changed: bool, capped: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), mode);
+    let options = if capped { "--max_round=1" } else { "" };
+    let (last, decision) = publish_interrupted_decision(&h, &db, mode, options).await;
+    let work = mode == "three-actions";
+    if changed {
+        std::fs::write(dir.path().join("change-102"), "").unwrap();
+    }
+    set_navigator_work(&db, 102, Some(21));
+    closed_event(&h, 102).await;
+    closed_event(&h, last).await;
+    let fresh = tempfile::tempdir().unwrap();
+    let replay = navigator_harness(fresh.path(), workflow_api(&base), mode);
+    closed_event(&replay, 102).await;
+    closed_event(&replay, last).await;
+    let s = db.0.lock().unwrap();
+    let comments = s["comments"]["1"].to_string();
+    assert_eq!(comments.matches(&format!("Work #{last} —")).count(), 1);
+    assert_eq!(comments.matches("Work #102 —").count(), 2);
+    assert_eq!(s["comments"]["105"].as_array().unwrap().len(), 1);
+    if capped {
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        assert_eq!(comments.matches("prevents reassessment").count(), 1);
+        assert!(s["issues"]["107"].is_null());
+    } else if changed {
+        let first = if work { "107" } else { "106" };
+        assert!(
+            s["issues"][first]["title"]
+                .as_str()
+                .unwrap()
+                .contains("round 2, step 1")
+        );
+        if work {
+            assert_eq!(s["comments"]["108"].as_array().unwrap().len(), 1);
+            assert_eq!(s["issues"]["1"]["state"], "open");
+        } else {
+            assert_eq!(s["issues"]["108"]["state"], "closed");
+            assert_eq!(s["issues"]["1"]["state"], "closed");
+        }
+        assert!(s["issues"]["109"].is_null());
+    } else {
+        assert_eq!(s["issues"]["1"]["state"], "closed");
+        assert_eq!(comments.matches(decision).count(), 1);
+        assert!(s["issues"]["107"].is_null());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_rechecks_published_work_satisfaction() {
+    reopen_during_final_decision("three-actions", false, false).await;
+}
+
+#[tokio::test]
+async fn navigator_reassesses_published_work_satisfaction() {
+    reopen_during_final_decision("three-actions", true, false).await;
+}
+
+#[tokio::test]
+async fn navigator_caps_reassessment_after_published_work_satisfaction() {
+    reopen_during_final_decision("three-actions", true, true).await;
+}
+
+#[tokio::test]
+async fn navigator_rechecks_published_research_conclusion() {
+    reopen_during_final_decision("steps", false, false).await;
+}
+
+#[tokio::test]
+async fn navigator_reassesses_published_research_conclusion() {
+    reopen_during_final_decision("steps", true, false).await;
+}
+
+async fn pause_revised_round(actionable: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "three-actions");
+    publish_interrupted_decision(&h, &db, "three-actions", "").await;
+    drop(h);
+
+    let (mode, creating) = if actionable {
+        ("three-actions", 108)
+    } else {
+        ("steps", 107)
+    };
+    let h = navigator_harness(dir.path(), workflow_api(&base), mode);
+    db.0.lock().unwrap()["reopen_on_creation"] = json!({"creating":creating,"work":104});
+    std::fs::write(dir.path().join("change-102"), "").unwrap();
+    set_navigator_work(&db, 102, Some(21));
+    closed_event(&h, 102).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["104"]["state"], "open");
+        assert_eq!(s["issues"]["107"]["state"], "closed");
+        let notes = s["comments"]["1"].to_string();
+        assert_eq!(
+            notes.matches("Navigator paused after report #107").count(),
+            1
+        );
+        if actionable {
+            assert!(notes.contains("Work issue #108 awaits assignment"));
+            assert!(s["issues"]["108"]["assignees"][0].is_null());
+            assert!(s["comments"]["108"][0].is_null());
+        } else {
+            assert!(s["issues"]["108"].is_null());
+        }
+    }
+    drop(h);
+
+    set_navigator_work(&db, 104, Some(22));
+    for _ in 0..2 {
+        let fresh = tempfile::tempdir().unwrap();
+        let replay = navigator_harness(fresh.path(), workflow_api(&base), mode);
+        for n in [104, 106, 102, 104] {
+            closed_event(&replay, n).await;
+        }
+    }
+    let s = db.0.lock().unwrap();
+    let notes = s["comments"]["1"].to_string();
+    assert_eq!(notes.matches("Work #104 —").count(), 2);
+    assert_eq!(notes.matches("Work #106 —").count(), 1);
+    assert_eq!(s["comments"]["107"].as_array().unwrap().len(), 1);
+    if actionable {
+        assert_eq!(s["deps"]["1"], json!([102, 104, 106, 108]));
+        let assigned = s["assigned"].as_array().unwrap();
+        assert_eq!(assigned.iter().filter(|n| **n == "108").count(), 1);
+        assert_eq!(
+            s["issues"]["108"]["assignees"],
+            json!([{"login":"shylock-bot"}])
+        );
+        assert_eq!(s["comments"]["108"].as_array().unwrap().len(), 1);
+        assert!(s["issues"]["109"].is_null());
+        assert_eq!(s["issues"]["1"]["state"], "open");
+    } else {
+        for (n, step) in [("108", 2), ("109", 3)] {
+            assert!(
+                s["issues"][n]["title"]
+                    .as_str()
+                    .is_some_and(|title| title.contains(&format!("round 2, step {step}")))
+            );
+            assert_eq!(s["issues"][n]["state"], "closed");
+        }
+        assert!(s["issues"]["110"].is_null());
+        assert_eq!(s["issues"]["1"]["state"], "closed");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_resumes_revised_round_with_existing_assignment_target() {
+    pause_revised_round(true).await;
+}
+
+#[tokio::test]
+async fn navigator_resumes_revised_round_after_completed_research() {
+    pause_revised_round(false).await;
+}
+
+#[tokio::test]
+async fn navigator_shared_goal_requires_current_final_decisions() {
+    for changed in [false, true] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = navigator_harness(dir.path(), workflow_api(&base), "three-actions");
+        navigator_request(&h, &db, 77, "Improve onboarding", "").await;
+        navigator_request(&h, &db, 78, "Improve combat", "--max_round=1").await;
+        let block = dir.path().join("block-102");
+        std::fs::write(&block, "").unwrap();
+        set_navigator_work(&db, 102, Some(20));
+        for n in [104, 106, 108] {
+            set_navigator_work(&db, n, Some(20));
+            closed_event(&h, n).await;
+        }
+        assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "open");
+        if changed {
+            std::fs::write(dir.path().join("change-104"), "").unwrap();
+            set_navigator_work(&db, 104, None);
+            set_navigator_work(&db, 104, Some(21));
+            closed_event(&h, 104).await;
+            assert!(
+                db.0.lock().unwrap()["comments"]["1"]
+                    .to_string()
+                    .contains(":changed -->")
+            );
+        }
+        std::fs::remove_file(block).unwrap();
+        set_navigator_work(&db, 102, None);
+        for n in [102, 110, 112] {
+            set_navigator_work(&db, n, Some(22));
+            closed_event(&h, n).await;
+        }
+        closed_event(&h, 104).await;
+        let s = db.0.lock().unwrap();
+        assert_eq!(
+            s["issues"]["1"]["state"],
+            if changed { "open" } else { "closed" }
+        );
+        assert_eq!(
+            s["comments"]["1"]
+                .to_string()
+                .matches("prevents reassessment")
+                .count(),
+            usize::from(changed)
+        );
+        assert!(s["issues"]["113"].is_null());
+        server.abort();
+    }
+}
+
+async fn interrupt_navigator_link(failure: &str, reopen: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "steps");
+    let h = start();
+    navigator_request(&h, &db, 77, "Improve onboarding", "").await;
+    let assignment = failure == "assignment";
+    if assignment {
+        db.0.lock().unwrap()["fail_assignment"] = json!(true);
+    } else {
+        db.0.lock().unwrap()["fail_link"] = json!(failure);
+    }
+    set_navigator_work(&db, 102, Some(20));
+    let event = json!({"action":"closed","issue":{"number":102},"repository":{"full_name":"shylock/forge-bot"}});
+    accepted(&h.app, "issues", &event.to_string()).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let failed = if assignment {
+                db.0.lock().unwrap()["fail_assignment"] == false
+            } else {
+                db.0.lock().unwrap()["fail_link"].is_null()
+            };
+            if failed && h.dispatcher.capacity().busy == 0 {
+                let pending = h.sessions.pending_jobs().unwrap();
+                assert_eq!(pending.len(), 1);
+                let nav = serde_json::to_value(&pending[0].navigator).unwrap();
+                assert!(nav["phase"]["PostingResearch"].is_object());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(h);
+    if reopen {
+        set_navigator_work(&db, 102, None);
+    }
+    let restarted = start();
+    assert_idle(&restarted).await;
+    if reopen {
+        {
+            let s = db.0.lock().unwrap();
+            assert!(s["comments"]["104"][0].is_null());
+            let comments = s["comments"]["1"].to_string();
+            assert_eq!(s["deps"]["1"], json!([102, 104]));
+            assert_eq!(
+                comments.contains("Dispatch of work #104 paused"),
+                !assignment
+            );
+            assert_eq!(comments.contains("awaits assignment"), assignment);
+        }
+        set_navigator_work(&db, 102, Some(21));
+        if assignment {
+            // A number alone cannot authorize the exception. Restore the
+            // work marker and replay the same closure after checking this.
+            let body = db.0.lock().unwrap()["issues"]["104"]["body"].take();
+            closed_event(&restarted, 102).await;
+            let mut s = db.0.lock().unwrap();
+            assert!(s["comments"]["104"][0].is_null());
+            assert!(s["issues"]["104"]["assignees"][0].is_null());
+            assert_eq!(
+                s["comments"]["1"]
+                    .to_string()
+                    .matches("Work #102 —")
+                    .count(),
+                1
+            );
+            s["issues"]["104"]["body"] = body;
+        }
+        closed_event(&restarted, 102).await;
+    }
+    let replay = start();
+    closed_event(&replay, 102).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["deps"]["1"], json!([102, 104]));
+        assert_eq!(
+            s["issues"]["104"]["assignees"],
+            json!([{"login":"shylock-bot"}])
+        );
+        assert_eq!(
+            s["assigned"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| **n == "104")
+                .count(),
+            1
+        );
+        assert_eq!(s["comments"]["104"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            s["comments"]["1"]
+                .to_string()
+                .matches("work issue #104")
+                .count(),
+            1
+        );
+        assert!(s["issues"]["105"].is_null());
+    }
+    set_navigator_work(&db, 104, Some(22));
+    closed_event(&replay, 104).await;
+    assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "closed");
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_recovers_linked_unassigned_work() {
+    interrupt_navigator_link("assignment", false).await;
+    interrupt_navigator_link("assignment", true).await;
+}
+
+#[tokio::test]
+async fn navigator_recovers_saved_link_after_assignment() {
+    interrupt_navigator_link("save", false).await;
+    interrupt_navigator_link("save", true).await;
+}
+
+#[tokio::test]
+async fn navigator_recovers_rejected_link_after_assignment() {
+    interrupt_navigator_link("reject", false).await;
+    interrupt_navigator_link("reject", true).await;
+}
+
+#[tokio::test]
+async fn navigator_replay_preserves_model_when_naming_active_adapter() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "steps");
+    navigator_command(&h, &db, 77, "@nav --model=chosen Improve combat").await;
+    navigator_command(&h, &db, 78, "@nav --agent=custom Improve onboarding").await;
+    let check = |path: &std::path::Path, count| {
+        let trace = std::fs::read_to_string(path.join("sequence")).unwrap();
+        assert_eq!(trace.lines().count(), count, "{trace}");
+        assert!(
+            trace.lines().all(|line| line.contains("--model chosen ")),
+            "{trace}"
+        );
+    };
+    check(dir.path(), 2);
+    let fresh = tempfile::tempdir().unwrap();
+    let restarted = navigator_harness(fresh.path(), workflow_api(&base), "steps");
+    set_navigator_work(&db, 102, Some(20));
+    set_navigator_work(&db, 104, Some(20));
+    closed_event(&restarted, 104).await;
+    closed_event(&restarted, 102).await;
+    check(fresh.path(), 6);
+    server.abort();
+}
+
+async fn reopen_during_navigator_handoff(trigger: &str, blocked: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "steps");
+    navigator_request(&h, &db, 77, "Improve onboarding", "--ascension=-2").await;
+    db.0.lock().unwrap()[trigger] = if trigger == "reopen_on_creation" {
+        json!({"creating":104,"work":102})
+    } else {
+        json!(true)
+    };
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["102"]["state"], "open");
+        assert_eq!(s["issues"]["103"]["state"], "closed");
+        assert_eq!(s["issues"]["104"]["state"], "open");
+        if trigger == "reopen_on_creation" {
+            assert_eq!(s["deps"]["1"], json!([102]));
+            assert!(s["issues"]["104"]["assignees"][0].is_null());
+            assert!(s["comments"]["1"].as_array().unwrap().iter().any(|c| {
+                let note = c["body"].as_str().unwrap();
+                note.contains("#103") && note.contains("#104")
+            }));
+        } else {
+            assert_eq!(s["deps"]["1"], json!([102, 104]));
+            assert_eq!(
+                s["issues"]["104"]["assignees"],
+                json!([{"login":"shylock-bot"}])
+            );
+        }
+        assert!(s["comments"]["104"][0].is_null());
+    }
+    let fresh = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(fresh.path(), workflow_api(&base), "steps");
+    let restarted = start();
+    let block = fresh.path().join("block-102");
+    if blocked {
+        std::fs::write(&block, "").unwrap();
+    }
+    set_navigator_work(&db, 102, Some(21));
+    closed_event(&restarted, 102).await;
+    closed_event(&restarted, 102).await;
+    if blocked {
+        {
+            let s = db.0.lock().unwrap();
+            assert!(s["comments"]["104"][0].is_null());
+            assert!(s["comments"]["1"].as_array().unwrap().iter().any(|c| {
+                c["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Acceptance is blocked")
+            }));
+        }
+        std::fs::remove_file(block).unwrap();
+        set_navigator_work(&db, 102, None);
+        set_navigator_work(&db, 102, Some(22));
+        closed_event(&restarted, 102).await;
+    }
+    let replayed = start();
+    closed_event(&replayed, 102).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(
+            s["issues"]["104"]["assignees"],
+            json!([{"login":"shylock-bot"}])
+        );
+        assert_eq!(s["comments"]["103"].as_array().unwrap().len(), 1);
+        let comments = s["comments"]["104"].as_array().unwrap();
+        assert_eq!(comments.len(), 1);
+        assert!(
+            comments[0]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("@shylock-bot --ascension=-2 ")
+        );
+        assert_eq!(s["deps"]["1"], json!([102, 104]));
+        assert!(s["issues"]["105"].is_null());
+    }
+    set_navigator_work(&db, 104, Some(23));
+    closed_event(&replayed, 104).await;
+    assert_eq!(db.0.lock().unwrap()["issues"]["1"]["state"], "closed");
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_resumes_assignment_after_predecessor_reverified() {
+    reopen_during_navigator_handoff("reopen_on_assignment", false).await;
+}
+
+#[tokio::test]
+async fn navigator_reuses_created_work_before_assignment() {
+    reopen_during_navigator_handoff("reopen_on_creation", false).await;
+    reopen_during_navigator_handoff("reopen_on_creation", true).await;
+}
+
+#[tokio::test]
+async fn navigator_pauses_assignment_until_predecessor_passes() {
+    reopen_during_navigator_handoff("reopen_on_assignment", true).await;
+}
+
+async fn reopen_during_navigator_report(
+    actionable: bool,
+    replace_model: bool,
+    ignored: Option<&str>,
+) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = if actionable {
+        "steps"
+    } else {
+        "early-satisfied"
+    };
+    let h = navigator_harness(dir.path(), workflow_api(&base), mode);
+    navigator_request(&h, &db, 77, "Improve onboarding", "").await;
+    db.0.lock().unwrap()["reopen_on_report"] = json!(true);
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["102"]["state"], "open");
+        assert_eq!(s["deps"]["1"], json!([102]));
+        assert!(s["issues"]["104"].is_null());
+    }
+    if replace_model {
+        let mut s = db.0.lock().unwrap();
+        let mut replacement = s["comments"]["1"][0].clone();
+        replacement["id"] = json!(98);
+        replacement["body"] = json!("@nav --model=later Check progress");
+        let mut unauthorized = replacement.clone();
+        unauthorized["id"] = json!(100);
+        unauthorized["user"]["login"] = json!("outsider");
+        unauthorized["body"] = json!("@nav --model=ignored Check progress");
+        s["comments"]["1"]
+            .as_array_mut()
+            .unwrap()
+            .extend([replacement, unauthorized]);
+    }
+    if let Some(body) = ignored {
+        let event = review_event(101, 1, "shylock", body);
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+        let event: Value = serde_json::from_str(&event).unwrap();
+        db.0.lock().unwrap()["comments"]["1"]
+            .as_array_mut()
+            .unwrap()
+            .push(event["comment"].clone());
+    }
+    // All continuation information must survive on the forge.
+    let fresh = tempfile::tempdir().unwrap();
+    let restarted = navigator_harness(fresh.path(), workflow_api(&base), mode);
+    set_navigator_work(&db, 102, Some(21));
+    closed_event(&restarted, 102).await;
+    closed_event(&restarted, 102).await;
+    if actionable {
+        {
+            let s = db.0.lock().unwrap();
+            assert_eq!(s["deps"]["1"], json!([102, 104]));
+            assert_eq!(s["comments"]["104"].as_array().unwrap().len(), 1);
+            assert!(
+                s["issues"]["104"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("action from 103")
+            );
+        }
+        set_navigator_work(&db, 104, Some(22));
+        closed_event(&restarted, 104).await;
+    }
+    let s = db.0.lock().unwrap();
+    let sequence = std::fs::read_to_string(fresh.path().join("sequence")).unwrap();
+    let expected = if replace_model { "later" } else { "chosen" };
+    assert_eq!(sequence.lines().count(), if actionable { 3 } else { 2 });
+    assert!(
+        sequence
+            .lines()
+            .all(|run| run.contains(&format!("--model {expected} "))),
+        "{sequence}"
+    );
+    let last = if actionable { "105" } else { "104" };
+    assert!(
+        s["issues"][last]["title"]
+            .as_str()
+            .unwrap()
+            .contains("step 3")
+    );
+    assert_eq!(s["issues"]["1"]["state"], "closed");
+    assert_eq!(s["comments"]["103"].as_array().unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_rechecks_before_advancing_after_report() {
+    reopen_during_navigator_report(false, false, None).await;
+}
+
+#[tokio::test]
+async fn navigator_recovers_later_explicit_model_after_report() {
+    reopen_during_navigator_report(false, true, None).await;
+}
+
+#[tokio::test]
+async fn navigator_recovery_ignores_example_mention() {
+    reopen_during_navigator_report(
+        false,
+        false,
+        Some("Example syntax is @nav --model=sample Check progress"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn navigator_recovery_ignores_rejected_adapter() {
+    reopen_during_navigator_report(
+        false,
+        false,
+        Some("@nav --agent=missing --model=sample Check progress"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn navigator_rechecks_before_delegating_after_report() {
+    reopen_during_navigator_report(true, false, None).await;
+}
+
 async fn verify_new_closure(first: &str) {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -10234,7 +11340,7 @@ async fn verify_new_closure(first: &str) {
         closed_event(&restarted, 104).await;
     }
     let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-    assert_eq!(trace.lines().count(), 10, "{trace}");
+    assert_eq!(trace.lines().count(), 8, "{trace}");
     assert_eq!(trace.lines().filter(|l| l.starts_with("1 ")).count(), 2);
     let s = db.0.lock().unwrap();
     assert_eq!(s["closed"].as_array().unwrap().last(), Some(&json!("1")));
@@ -10252,14 +11358,7 @@ async fn navigator_retries_blocked_work_only_after_reclosure() {
     verify_new_closure("blocked").await;
 }
 
-fn legacy_summary(base: &str, body: &str) -> String {
-    let (_, stop) = body.split_once("\n\nResearch stopped").unwrap();
-    format!(
-        "[Navigator round 1, step 3 · user feedback and product exercise]({base}/issues/103) complete. #103 — Legacy finding → Legacy action…\n\nNavigator has enough evidence to recommend the next action.\n\nResearch stopped{stop}"
-    )
-}
-
-async fn replay_legacy_navigator_delivery(verdict: &str) {
+async fn replay_legacy_navigator_delivery(verdict: &str, fresh_session: bool) {
     use sha2::{Digest, Sha256};
 
     let (db, base, server) = Workflow::start().await;
@@ -10298,11 +11397,20 @@ async fn replay_legacy_navigator_delivery(verdict: &str) {
             .iter_mut()
             .find(|c| c["body"].as_str().unwrap().contains(&old_hash))
             .unwrap();
-        let legacy = legacy_summary(&base, summary["body"].as_str().unwrap());
-        summary["body"] = json!(legacy.replace(&old_hash, &digest(&original)));
+        summary["body"] = json!(
+            summary["body"]
+                .as_str()
+                .unwrap()
+                .replace(&old_hash, &digest(&original))
+        );
         comments[0]["body"] = json!(format!("{original} edited"));
         s["issues"]["104"]["state"] = json!("open");
         original
+    };
+    let dir = if fresh_session {
+        tempfile::tempdir().unwrap()
+    } else {
+        dir
     };
     let restarted = navigator_harness(dir.path(), workflow_api(&base), verdict);
     let fresh = review_event(78, 1, "shylock", &original);
@@ -10314,27 +11422,30 @@ async fn replay_legacy_navigator_delivery(verdict: &str) {
     }
     let verifications = || {
         std::fs::read_to_string(dir.path().join("sequence"))
-            .unwrap()
+            .unwrap_or_default()
             .lines()
             .filter(|l| l.starts_with("1 "))
             .count()
     };
+    let initial = usize::from(!fresh_session);
     closed_event(&restarted, 104).await;
-    assert_eq!(verifications(), 1, "edited request");
+    assert_eq!(verifications(), initial, "edited request");
     {
         let mut s = db.0.lock().unwrap();
         s["comments"]["1"][0]["body"] = json!(original);
         s["comments"]["1"][0]["user"]["login"] = json!("stranger");
     }
     closed_event(&restarted, 104).await;
-    assert_eq!(verifications(), 1, "unauthorized author");
+    assert_eq!(verifications(), initial, "unauthorized author");
     db.0.lock().unwrap()["comments"]["1"][0]["user"]["login"] = json!("shylock");
     closed_event(&restarted, 104).await;
     closed_event(&restarted, 104).await;
-    assert_eq!(verifications(), 2);
+    assert_eq!(verifications(), initial + 1);
+    let sequence = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+    assert!(sequence.lines().last().unwrap().contains("--model chosen "));
     let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
     assert!(prompt.contains("Original request\nImprove the game"));
-    assert!(prompt.contains("Legacy finding → Legacy action…"));
+    assert!(prompt.contains("finding 103 → action from 103"));
     assert!(!prompt.contains("--max_round"));
     let s = db.0.lock().unwrap();
     if verdict == "satisfied" {
@@ -10355,8 +11466,13 @@ async fn replay_legacy_navigator_delivery(verdict: &str) {
 
 #[tokio::test]
 async fn navigator_upgrade_rechecks_a_recorded_request_after_reclosure() {
-    replay_legacy_navigator_delivery("satisfied").await;
-    replay_legacy_navigator_delivery("changed").await;
+    replay_legacy_navigator_delivery("satisfied", false).await;
+    replay_legacy_navigator_delivery("changed", false).await;
+}
+
+#[tokio::test]
+async fn navigator_restores_nonleading_choice_from_matching_handoff() {
+    replay_legacy_navigator_delivery("satisfied", true).await;
 }
 
 #[tokio::test]
@@ -10477,7 +11593,7 @@ async fn resume_after_sibling_reopens(lost_response: bool) {
         2,
         "{trace}"
     );
-    assert_eq!(trace.lines().count(), 14, "{trace}");
+    assert_eq!(trace.lines().count(), 11, "{trace}");
     let prompt = std::fs::read_to_string(dir.path().join("109")).unwrap();
     assert!(prompt.contains("Round 2, step 1") && prompt.contains("Improve combat"));
     assert!(!prompt.contains("Work #104") && !prompt.contains("optional early combat"));
@@ -10518,68 +11634,59 @@ async fn navigator_recovers_lost_verdict_after_sibling_reopens() {
 }
 
 #[tokio::test]
-async fn navigator_recovers_old_and_new_parent_summaries_with_full_reports() {
-    for legacy in [false, true] {
-        let (db, base, server) = Workflow::start().await;
-        let dir = tempfile::tempdir().unwrap();
-        let start = || navigator_harness(dir.path(), workflow_api(&base), "long");
-        let h = start();
-        navigator_request(&h, &db, 77, "Check setup", "").await;
-        let detail = format!("@shylock-bot --agent=custom {:07000} end of evidence", 1);
-        {
-            let mut s = db.0.lock().unwrap();
-            for child in ["101", "102", "103"] {
-                let report = s["comments"][child][0]["body"].as_str().unwrap();
-                assert!(report.contains(&detail));
-                assert!(h.dispatcher.identities().matching_users(report).is_empty());
-            }
-            assert!(
-                s["issues"]["104"]["body"]
-                    .as_str()
-                    .unwrap()
-                    .contains(&detail)
-            );
-            assert_eq!(s["comments"]["104"].as_array().unwrap().len(), 1);
-            let summaries = s["comments"]["1"].as_array_mut().unwrap();
-            let mut count = 0;
-            for comment in summaries {
-                let body = comment["body"].as_str().unwrap();
-                if !body.contains(" complete. ") {
-                    continue;
-                }
-                count += 1;
-                assert!(body.contains("Outcome verified.") && body.contains("Check setup."));
-                assert!(!body.contains("@shylock-bot") && !body.contains('…'));
-                if legacy && body.contains("· synthesis #103") {
-                    comment["body"] = json!(legacy_summary(&base, body));
-                }
-            }
-            assert_eq!(count, 3);
-            s["issues"]["104"]["state"] = json!("closed");
+async fn navigator_recovers_parent_summaries_with_full_reports() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "long");
+    let h = start();
+    navigator_request(&h, &db, 77, "Check setup", "").await;
+    let detail = format!("@shylock-bot --agent=custom {:07000} end of evidence", 1);
+    {
+        let mut s = db.0.lock().unwrap();
+        for child in ["101", "102", "103"] {
+            let report = s["comments"][child][0]["body"].as_str().unwrap();
+            assert!(report.contains(&detail));
+            assert!(h.dispatcher.identities().matching_users(report).is_empty());
         }
-        drop(h);
-        let restarted = start();
-        closed_event(&restarted, 104).await;
-        closed_event(&restarted, 104).await;
-        let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
-        assert!(prompt.contains(if legacy {
-            "Legacy finding → Legacy action…"
-        } else {
-            "Outcome verified.\n\nCheck setup."
-        }));
-        assert!(!prompt.contains("Research stopped") && !prompt.contains("forge-bot:delivery"));
-        let s = db.0.lock().unwrap();
-        assert_eq!(s["issues"]["1"]["state"], "closed");
-        let comments = s["comments"]["1"].as_array().unwrap();
-        assert_eq!(
-            comments
-                .iter()
-                .filter(|c| c["body"].as_str().unwrap().contains(&detail))
-                .count(),
-            1
+        assert!(
+            s["issues"]["104"]["body"]
+                .as_str()
+                .unwrap()
+                .contains(&detail)
         );
-        server.abort();
+        assert_eq!(s["comments"]["104"].as_array().unwrap().len(), 1);
+        let summaries = s["comments"]["1"].as_array_mut().unwrap();
+        let mut count = 0;
+        for comment in summaries {
+            let body = comment["body"].as_str().unwrap();
+            if !body.contains(" complete. ") {
+                continue;
+            }
+            count += 1;
+            assert!(body.contains("Outcome verified.") && body.contains("Check setup."));
+            assert!(!body.contains("@shylock-bot") && !body.contains('…'));
+        }
+        assert_eq!(count, 3);
+        s["issues"]["104"]["state"] = json!("closed");
     }
+    drop(h);
+    let restarted = start();
+    closed_event(&restarted, 104).await;
+    closed_event(&restarted, 104).await;
+    let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
+    assert!(prompt.contains("Outcome verified. → Check setup."));
+    assert!(!prompt.contains("Research stopped") && !prompt.contains("forge-bot:delivery"));
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["issues"]["1"]["state"], "closed");
+    let comments = s["comments"]["1"].as_array().unwrap();
+    assert_eq!(
+        comments
+            .iter()
+            .filter(|c| c["body"].as_str().unwrap().contains(&detail))
+            .count(),
+        1
+    );
+    server.abort();
 }
 
 #[tokio::test]
@@ -10642,6 +11749,7 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
             assert!(acceptance.contains(goal) && acceptance.contains("unrelated commits"));
             if i + 1 < rounds {
                 assert!(acceptance.contains(&format!("finding {}", work - 1)));
+                assert!(!acceptance.contains(&format!("finding {}", work - 2)));
                 for step in 1..=3 {
                     let prompt =
                         std::fs::read_to_string(dir.path().join((work + step).to_string()))
@@ -10683,24 +11791,24 @@ async fn navigator_reassesses_fanren_only_after_verified_changes() {
             "{mode}"
         );
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-        assert_eq!(trace.lines().count(), rounds * 4 + deliveries, "{mode}");
+        assert_eq!(trace.lines().count(), rounds * 3 + deliveries, "{mode}");
         assert!(trace.lines().all(|line| line.contains("--model chosen")));
         server.abort();
     }
 }
 
 #[tokio::test]
-async fn navigator_isolates_research_and_merges_only_complete_rounds() {
+async fn navigator_isolates_steps_and_applies_round_bounds() {
     for (bounds, mode, count, stop) in [
-        ("--max_round=2", "enough", 6, "maximum rounds reached"),
+        ("--max_round=2", "two-rounds", 6, "maximum rounds reached"),
         (
             "--min_round=2",
-            "enough",
+            "two-rounds",
             6,
             "no further research recommended",
         ),
         ("", "enough", 3, "no further research recommended"),
-        ("", "continue", 6, "no further research recommended"),
+        ("", "continue-twice", 6, "no further research recommended"),
         ("--max_round=1", "continue", 3, "maximum rounds reached"),
         ("", "none", 3, "no further research recommended"),
         ("", "invalid", 3, "scope must be a prompted login or none"),
@@ -10715,7 +11823,10 @@ async fn navigator_isolates_research_and_merges_only_complete_rounds() {
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
         wait_for_jobs(&h.sessions).await;
         let issues = api.issues();
-        let dispatch = matches!(mode, "enough" | "continue");
+        let dispatch = matches!(
+            mode,
+            "enough" | "continue" | "continue-twice" | "two-rounds"
+        );
         assert_eq!(
             issues.len(),
             count + usize::from(dispatch),
@@ -10730,7 +11841,7 @@ async fn navigator_isolates_research_and_merges_only_complete_rounds() {
         );
         assert_eq!(h.sessions.list().len(), count);
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-        let runs = count + count / 3;
+        let runs = count;
         assert_eq!(trace.lines().count(), runs, "{trace}");
         let keys: std::collections::HashSet<_> = trace
             .lines()
@@ -10758,30 +11869,14 @@ async fn navigator_isolates_research_and_merges_only_complete_rounds() {
             assert_eq!(title, &format!("Navigator round {step} · {topic}"));
             let prompt = std::fs::read_to_string(dir.path().join(n.to_string())).unwrap();
             assert!(!prompt.contains("finding ") && !prompt.contains("action from "));
-            assert!(!prompt.contains("decision") && !prompt.contains("combined actions"));
+            assert_eq!(prompt.contains("decision"), i % 3 == 2);
+            assert!(prompt.contains("scope"));
             snapshot_prompt(&format!("navigator_{n}"), &dir, &prompt);
-            let final_step = i % 3 == 2;
-            if final_step {
-                let call = calls.next().unwrap();
-                assert!(call.starts_with(&prefix) && call.ends_with(":merge"));
-                let merge = std::fs::read_to_string(dir.path().join(format!("merge-{n}"))).unwrap();
-                for child in 101..=n {
-                    assert_eq!(merge.contains(&format!("finding {child}")), child >= n - 2);
-                    assert_eq!(
-                        merge.contains(&format!("action from {child}")),
-                        child >= n - 2
-                    );
-                }
-                assert_eq!(merge.matches("small sample").count(), 3);
-                assert_eq!(merge.matches("source\"").count(), 3);
-                assert!(!merge.contains("combined actions"));
-                snapshot_prompt(&format!("navigator_merge_{n}"), &dir, &merge);
-            }
             let session = h
                 .sessions
                 .get(&format!("user:nav:forgejo:shylock/forge-bot:issue:{n}"))
                 .unwrap();
-            assert_eq!(session.runs.len(), 1 + usize::from(final_step));
+            assert_eq!(session.runs.len(), 1);
             assert_eq!(
                 session.runs.last().unwrap().success,
                 Some(i + 1 != count || !matches!(mode, "fail" | "missing" | "invalid"))
@@ -10808,26 +11903,24 @@ async fn navigator_isolates_research_and_merges_only_complete_rounds() {
                 assert!(posts[1].1.contains(&format!("/issues/{})", 101 + i)));
             }
             for (round, posts) in comments[..2 * count].as_chunks::<6>().0.iter().enumerate() {
-                let recommendation = if mode == "continue" && round == 0 {
+                let recommendation = if mode.starts_with("continue") && round == 0 {
                     "Navigator recommends more research."
                 } else {
                     "Navigator has enough evidence to recommend the next action."
                 };
                 assert!(posts[4].1.contains(recommendation));
-                assert!(posts[4].1.contains("### Round synthesis"));
+                assert!(!posts[4].1.contains("synthesis"));
                 assert!(
                     posts[4]
                         .1
                         .contains(&format!("action from {}", 103 + round * 3))
                 );
-                assert!(
-                    posts[4]
-                        .1
-                        .contains(&format!("combined actions for {}", 103 + round * 3))
-                );
                 let summary = &posts[5].1;
-                assert!(summary.contains("· synthesis #"));
-                assert!(summary.contains(&format!(" complete. finding {}", 103 + round * 3)));
+                assert!(summary.contains(&format!(
+                    " complete. #{} — finding {}",
+                    103 + round * 3,
+                    103 + round * 3
+                )));
                 assert!(summary.contains(recommendation));
                 if (round + 1) * 3 < count {
                     assert!(!summary.contains("Navigator finished"));
@@ -10849,9 +11942,9 @@ async fn navigator_isolates_research_and_merges_only_complete_rounds() {
             assert!(body.starts_with("@shylock-bot --ascension=-2 Implement"));
             assert!(body.contains("prioritized list"));
             let body = &issues[count].1;
-            assert!(body.contains(&format!("combined actions for {}", 100 + count)));
+            assert!(body.contains(&format!("action from {}", 100 + count)));
             for i in 0..count {
-                assert_eq!(body.contains(&format!("#{}", 101 + i)), i >= count - 3);
+                assert_eq!(body.contains(&format!("#{}", 101 + i)), i == count - 1);
             }
         }
         assert!(
@@ -10925,9 +12018,9 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         let payload = nav_payload("").replace("improve setup", goal);
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
         wait_for_jobs(&h.sessions).await;
-        let merge = std::fs::read_to_string(dir.path().join("merge-103")).unwrap();
+        let step = std::fs::read_to_string(dir.path().join("103")).unwrap();
         assert!(
-            merge.contains(
+            step.contains(
                 r#"only required changes and checks in "next_action", in priority order"#
             )
         );
@@ -10937,9 +12030,9 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
             "fallback" => "plan-bot",
             _ => "shylock-bot",
         };
-        assert!(merge.contains(&format!(r#""{lead}" for long or multi-task work"#)));
-        assert!(merge.contains(&format!(r#""{planner}" for one change"#)));
-        assert!(merge.contains(r#""shylock-bot" for a straightforward change"#));
+        assert!(step.contains(&format!(r#""{lead}" for long or multi-task work"#)));
+        assert!(step.contains(&format!(r#""{planner}" for one change"#)));
+        assert!(step.contains(r#""shylock-bot" for a straightforward change"#));
 
         let comments = api.comments();
         assert_eq!(comments.len(), 6 + usize::from(login.is_some()));
@@ -10956,7 +12049,7 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
         assert!(summary.contains("Waiting") && summary.contains(url.as_str()));
         let work = &api.issues()[3].1;
         assert!(!work.contains('@'));
-        assert!(work.contains("/issues/1#issuecomment-77") && work.contains("#101, #102, #103"));
+        assert!(work.contains("/issues/1#issuecomment-77") && work.contains("step report #103"));
         assert!(work.contains(
             "1. Keep the companion visible during reversals. 2. Fix NPC spacing near the seller."
         ));
@@ -10972,7 +12065,7 @@ async fn navigator_preserves_prioritized_fixes_in_one_issue_handoff() {
                 .unwrap()
                 .lines()
                 .count(),
-            5
+            4
         );
         assert_eq!(api.issues().len(), 4);
         assert_eq!(api.comments().len(), 7);
@@ -11025,10 +12118,10 @@ async fn navigator_handoff_routes_once_on_the_work_issue_with_recipient_settings
         assert!(body.starts_with(&format!("@{login} --ascension=+1 {action}")));
         assert_eq!(body.matches('@').count(), 1);
         assert!(body.contains("/pulls/1#issuecomment-77"));
-        assert!(work.contains("#101, #102, #103"));
+        assert!(work.contains("step report #103"));
         deliver_navigator_handoff_twice(&h, event.clone(), body).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-        assert_eq!(trace.lines().count(), 5);
+        assert_eq!(trace.lines().count(), 4);
         let worker = trace.lines().last().unwrap();
         assert!(worker.contains(" --model recipient "), "{worker}");
         assert!(worker.contains(&format!("user:{id}:forgejo:")));
@@ -11448,7 +12541,7 @@ async fn navigator_reports_codex_policy_stop_on_parent_and_child() {
 }
 
 #[test]
-fn navigator_codex_isolates_steps_and_merges_across_restart() {
+fn navigator_codex_isolates_steps_across_restart() {
     use forge_bot::error::Result;
     use forge_bot::forge::ForgeMessage;
     use forge_bot::forge_api::{ForgeApi, RecordingForgeApi};
@@ -11495,7 +12588,8 @@ fn navigator_codex_isolates_steps_and_merges_across_restart() {
             .unwrap()
     };
     runtime().block_on(async {
-        let h = navigator_codex_harness(dir.path(), Arc::new(Interrupted(api.clone())), "items");
+        let h =
+            navigator_codex_harness(dir.path(), Arc::new(Interrupted(api.clone())), "two-rounds");
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
         tokio::time::timeout(Duration::from_secs(5), async {
             while api.issues().len() < 3 {
@@ -11507,7 +12601,7 @@ fn navigator_codex_isolates_steps_and_merges_across_restart() {
         assert_eq!(api.comments().len(), 4);
     });
     runtime().block_on(async {
-        let h = navigator_codex_harness(dir.path(), api.clone(), "items");
+        let h = navigator_codex_harness(dir.path(), api.clone(), "two-rounds");
         wait_for_jobs(&h.sessions).await;
         assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 0);
         assert_eq!(h.sessions.list().len(), 6);
@@ -11527,13 +12621,13 @@ fn navigator_codex_isolates_steps_and_merges_across_restart() {
 
     let threads: Vec<String> =
         serde_json::from_slice(&std::fs::read(dir.path().join("threads.json")).unwrap()).unwrap();
-    assert_eq!(threads.len(), 8);
+    assert_eq!(threads.len(), 6);
     assert_eq!(
         threads
             .iter()
             .collect::<std::collections::HashSet<_>>()
             .len(),
-        8
+        6
     );
     let calls: Vec<Value> = std::fs::read_to_string(dir.path().join("rpc.log"))
         .unwrap()
@@ -11546,16 +12640,13 @@ fn navigator_codex_isolates_steps_and_merges_across_restart() {
             )
         })
         .collect();
-    assert_eq!(calls.len(), 16);
+    assert_eq!(calls.len(), 12);
     let (steps, _) = calls.as_chunks::<2>();
-    assert_ne!(steps[0][0]["params"]["cwd"], steps[4][0]["params"]["cwd"]);
+    let mut checkouts = std::collections::HashSet::new();
     for (i, [thread, turn]) in steps.iter().enumerate() {
         let id = &threads[i];
         assert_eq!(thread["method"], "thread/start");
-        assert_eq!(
-            thread["params"]["cwd"],
-            steps[i / 4 * 4][0]["params"]["cwd"]
-        );
+        assert!(checkouts.insert(thread["params"]["cwd"].as_str().unwrap()));
         assert_eq!(turn["method"], "turn/start");
         assert_eq!(turn["params"]["threadId"], *id);
     }
@@ -11721,7 +12812,7 @@ async fn navigator_resumes_only_pending_closure_after_denial_or_lost_response() 
             let restarted = navigator_harness(dir.path(), api, "enough");
             wait_for_jobs(&restarted.sessions).await;
             let runs = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
-            assert_eq!(runs.lines().count(), 4);
+            assert_eq!(runs.lines().count(), 3);
             assert!(
                 reports
                     .0
@@ -11963,36 +13054,6 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
     assert!(original[4].1.contains(":1:3:child -->"));
     assert!(original[5].1.contains(":1:3:parent -->"));
     assert!(original[6].1.contains(":1:3:handoff -->"));
-    // Restore the cursor on either side of enqueueing the merge. The saved
-    // reports must suffice even when the backend has no prior sessions.
-    for phase in ["ReadyToMerge", "Merging"] {
-        let resume = tempfile::tempdir().unwrap();
-        let mut checkpoint = serde_json::to_value(&original[4].2).unwrap();
-        checkpoint["navigator"]["phase"] = json!(phase);
-        *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
-        current
-            .lock()
-            .unwrap()
-            .save_job(&serde_json::from_value(checkpoint).unwrap())
-            .unwrap();
-        *posts.lock().unwrap() = original[..4].to_vec();
-        next.store(104, Ordering::SeqCst);
-        reports.0.lock().unwrap().remove(&104);
-        reports.0.lock().unwrap().get_mut(&103).unwrap()["state"] = json!("open");
-        let restarted = navigator_harness(resume.path(), api.clone(), "enough");
-        assert_idle(&restarted).await;
-        let trace = std::fs::read_to_string(resume.path().join("sequence")).unwrap();
-        assert_eq!(trace.lines().count(), 1, "{trace}");
-        assert!(trace.trim_end().ends_with(":merge"));
-        let prompt = std::fs::read_to_string(resume.path().join("merge-103")).unwrap();
-        for n in 101..=103 {
-            assert!(prompt.contains(&format!("action from {n}")));
-        }
-        let actual = posts.lock().unwrap();
-        assert_eq!(actual.len(), 7);
-        assert_eq!(actual[4].1, original[4].1);
-        assert_eq!(actual[6].1, original[6].1);
-    }
     for index in [4, 5, 6] {
         *copied.lock().unwrap() = original[index].1.clone();
         for accepted_by_forge in [true, false] {
@@ -12027,32 +13088,6 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
             }
         }
     }
-    // A checkpoint from before scope was introduced cannot authorize a handoff.
-    let mut legacy = serde_json::to_value(&original[4].2).unwrap();
-    legacy["navigator"]["phase"] =
-        json!({"PostingParent":legacy["navigator"]["phase"]["PostingChild"]});
-    legacy["navigator"]["phase"]["PostingParent"]
-        .as_object_mut()
-        .unwrap()
-        .remove("scope")
-        .unwrap();
-    let resume = tempfile::tempdir().unwrap();
-    *current.lock().unwrap() = SessionStore::open(resume.path()).unwrap();
-    current
-        .lock()
-        .unwrap()
-        .save_job(&serde_json::from_value(legacy).unwrap())
-        .unwrap();
-    *posts.lock().unwrap() = original[..5].to_vec();
-    let recovered = navigator_harness(resume.path(), api.clone(), "enough");
-    wait_for_jobs(&recovered.sessions).await;
-    {
-        let actual = posts.lock().unwrap();
-        assert_eq!(actual.len(), 6);
-        assert!(actual[5].1.contains("No handoff decision was recorded."));
-        assert!(!actual[5].1.contains('@'));
-    }
-
     // The dispatch never reached the forge. The work marker has since
     // been removed, so a replay must retain the checkpoint without posting.
     let resume = tempfile::tempdir().unwrap();

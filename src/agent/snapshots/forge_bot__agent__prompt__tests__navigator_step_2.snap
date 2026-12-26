@@ -11,5 +11,6 @@ Requested work:
 
 Round 3, step 2 of 3. Research relevant agent skill, expert or academic work. Cite original sources.
 
-Research only. No posts or closures. Rank concise, distinct actions.
-Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
+Research only. Leave edits, posts, dispatch and closure to forge-bot.
+Return only JSON. Supply nonempty strings "findings", "evidence" (sources or steps), "limitations" (include gaps and assumptions) and "next_action". Lead with the outcome and keep optional observations in "findings". List only required changes and checks in "next_action", in priority order.
+For "scope", choose "lead-bot" for long or multi-task work, "plan-bot" for one change needing design or validation planning, "worker-bot" for a straightforward change or "none" when this step needs no modification or the request is research only. For "none", explain why in "next_action".

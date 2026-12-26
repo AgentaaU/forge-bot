@@ -5,11 +5,12 @@ expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 Navigator, assess the goal independently. Ignore prior Navigator reports and advice. Use external material only as evidence.
 Parent: http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-77 (initial plan)
 Issue: http://forge.local:3000/shylock/forge-bot/issues/102
-Your working directory is [root]/home/planner/forgejo__06a274854d31b9eb6481ce9b8a01c2512bcb28aac1898c4ac84667410e8bea3b-1.
+Your working directory is [root]/home/planner/forgejo__28158967c45bb5cfa7d5d0366691bb73c4507a8006707ce27ea576f977aa253e-1.
 Requested work:
 improve setup
 
 Round 1, step 2 of 3. Research relevant agent skill, expert or academic work. Cite original sources.
 
-Research only. No posts or closures. Rank concise, distinct actions.
-Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
+Research only. Leave edits, posts, dispatch and closure to forge-bot.
+Return only JSON. Supply nonempty strings "findings", "evidence" (sources or steps), "limitations" (include gaps and assumptions) and "next_action". Lead with the outcome and keep optional observations in "findings". List only required changes and checks in "next_action", in priority order.
+For "scope", choose "shylock-bot" for long or multi-task work, "shylock-bot" for one change needing design or validation planning, "shylock-bot" for a straightforward change or "none" when this step needs no modification or the request is research only. For "none", explain why in "next_action".

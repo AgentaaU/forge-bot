@@ -554,6 +554,19 @@ impl Dispatcher {
             let mut admissions = self.inner.admissions.lock().unwrap();
             // Recovery sorts by this timestamp, so stamp under the same lock.
             job.created_at = Utc::now();
+            // History only seeds a fresh conversation. Check under the
+            // admission lock so a newer explicit choice always wins.
+            if job.message.event == issues::UPDATE
+                && user.role == UserRole::Navigator
+                && self
+                    .inner
+                    .sessions
+                    .conversation_selection(&job.message, job.user_id.as_deref())
+                    .is_some()
+            {
+                job.mention.agent = None;
+                job.mention.model = None;
+            }
             let saved = self.inner.sessions.accept_job(
                 &mut job,
                 |name| {
@@ -729,9 +742,7 @@ impl Dispatcher {
                     .conversation_selection(message, Some(&recipient.id))
                     .map(|selection| selection.agent)
             })
-            .or_else(|| self.repository_agent(&message.repository, &recipient.id))
-            .or_else(|| recipient.agent.clone())
-            .unwrap_or_else(|| self.inner.agents.default_name().to_owned());
+            .unwrap_or_else(|| self.inner.initial_agent(&message.repository, recipient));
         Ok(Some((mention, agent)))
     }
 
@@ -954,19 +965,12 @@ impl Dispatcher {
     }
 
     pub fn repository_agent(&self, repository: &str, user: &str) -> Option<String> {
-        self.repository_settings(repository, user)
-            .and_then(|settings| settings.agent)
-            .or_else(|| self.user_agent(user))
+        self.inner.repository_agent(repository, user)
     }
 
     /// Runtime adapter override for a configured user.
     pub fn user_agent(&self, user_id: &str) -> Option<String> {
-        self.inner
-            .user_agents
-            .lock()
-            .expect("user agents mutex poisoned")
-            .get(user_id)
-            .cloned()
+        self.inner.user_agent(user_id)
     }
 
     /// Serialize admin writes with runtime changes so a failed save never
@@ -1434,6 +1438,27 @@ impl Drop for DoneGuard {
 }
 
 impl Inner {
+    fn user_agent(&self, user_id: &str) -> Option<String> {
+        self.user_agents
+            .lock()
+            .expect("user agents mutex poisoned")
+            .get(user_id)
+            .cloned()
+    }
+
+    fn repository_agent(&self, repository: &str, user: &str) -> Option<String> {
+        self.sessions
+            .repository_settings(repository, user)
+            .and_then(|settings| settings.agent)
+            .or_else(|| self.user_agent(user))
+    }
+
+    fn initial_agent(&self, repository: &str, user: &crate::identity::UserRuntime) -> String {
+        self.repository_agent(repository, &user.id)
+            .or_else(|| user.agent.clone())
+            .unwrap_or_else(|| self.agents.default_name())
+    }
+
     /// New plans and live deliveries require the same leading command.
     /// Existing handoffs are checked separately during reconciliation.
     fn parse_recipient(

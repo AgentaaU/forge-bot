@@ -139,8 +139,8 @@ close the issue again. Once the forge confirms a later closure, the old
 delivery no longer blocks dependent work. Check for an existing dispatch
 before posting another.
 
-Finish pending Navigator rounds and handoffs on the old instance. The
-three-step workflow cannot resume checkpoints or deliveries from older rounds.
+Finish pending Navigator rounds and handoffs on the old instance before
+switching from round synthesis to per-step handoffs.
 
 Old call files and waiting Navigator callbacks no longer advance work.
 Do not replay old return commands. For work missing a visible handoff,
@@ -304,10 +304,9 @@ records the goal.
 ```
 
 Forge-bot [schedules each round](src/session/queue/navigator.rs) as three
-research steps followed by a merge. Each step has its own linked issue,
-conversation and report. The steps share a checkout and the original goal.
-Research prompts omit findings and recommendations from other steps and
-earlier rounds.
+sequential steps. Each starts in a fresh checkout and conversation with
+its own issue and the original goal. Research prompts and issue bodies omit
+earlier findings, recommendations, handoffs and verification evidence.
 
 1. Compare project status, open issues, PRs and checks with the goal.
    For competitive product analysis, compare how this project and competing
@@ -332,26 +331,27 @@ Separate public comments on the product, feedback on comparable products
 and simulated observations with their limitations. Navigator assigns further
 testing to agents unless the requester explicitly requires human feedback.
 
-Each step returns findings, evidence, limitations and proposed actions.
-Only after all three reports pass validation does Navigator start a fresh
-conversation to merge them. It reconciles conflicting evidence, combines
-and prioritizes the actions, and decides whether more research is needed.
-Forge-bot publishes the full reports on their issues, with the synthesis
-alongside the third report, and links summaries on the parent. Each preview
-of findings or next actions uses up to 500 characters and ends at a sentence
-boundary when possible. Full reports and verification evidence can include
-handles and long text. Blank fields and malformed output halt the sequence.
+Each step returns findings, evidence, limitations, a prioritized next
+action and a `scope`. Lead with the outcome. Record assumptions in
+`limitations` when the goal is underspecified and keep optional observations
+in `findings`. Include only required work and acceptance checks in an
+actionable `next_action`. Blank fields, unknown recipients and malformed
+output halt the sequence.
 
-The synthesis opens with the outcome. It records assumptions in
-`limitations` when the goal is underspecified and keeps optional observations
-in `findings`. Only required work and acceptance checks go into an actionable
-`next_action`. With `scope: none`, explain why no handoff is needed.
+Forge-bot publishes each report on its own issue, closes that issue and
+links a summary on the goal. Each preview of findings or next actions uses
+up to 500 characters and ends at a sentence boundary when possible.
+Full reports and verification evidence can include handles and long text.
 
-For actionable work, Navigator creates one work issue linking the
-goal, the final round's three reports and the full prioritized list. The
-original issue or PR shows the research summary and a link to the waiting
-work issue.
-Navigator dispatches the work in a top-level comment on the work issue.
+* When the step needs no modification, return `none` and explain why in
+  `next_action`. Navigator moves directly to the next step or evaluates the
+  round bounds after step three.
+* When the step requires action, Navigator creates a work issue linking the
+  goal and this step's report, with the full prioritized list. The original
+  issue or PR shows the summary and a link to the waiting work issue.
+  Research pauses until Navigator verifies the delivery.
+
+Navigator dispatches each assignment in a top-level comment on the work issue.
 It mentions one agent, choosing the first account in user ID order for
 the first available role in the appropriate row.
 
@@ -362,17 +362,17 @@ the first available role in the appropriate row.
 | Straightforward change | Default |
 | Goal satisfied or research only | No handoff |
 
-Forge-bot resolves these choices before sending the merge prompt. All
-three research reports omit `decision` and `scope`. The merged report
-must include both, even when continuing research.
-Navigator returns one of the listed logins without an at sign in `scope`,
-or `none` to skip the handoff. An account named `none` appears as `user:none`
-to keep that choice distinct.
+Forge-bot resolves these choices before sending each research prompt.
+Navigator returns a listed login without an at sign in `scope`, or `none`
+to skip the handoff. An account named `none` appears as `user:none` to keep
+that choice distinct. Only step three also returns `decision`, either
+`enough` or `continue`. This controls further rounds. Any work for step
+three still runs first.
 
-For example, with `forge-bot` as the default login, Navigator can reproduce
-a broken setup link and report `decision: enough` with `scope: forge-bot`.
-Research stops once the round bounds allow it. The default agent still
-needs to fix the link and verify the setup instructions.
+For example, step one can reproduce a broken setup link and select the
+default agent to fix and verify it. Step two starts after acceptance and
+researches expert guidance against the updated project. It receives the
+original setup goal in a fresh prompt.
 
 The recipient uses its own agent and model settings and inherits the signed
 effort offset. Navigator assigns the work issue and records the goal
@@ -383,43 +383,82 @@ acceptance and reassessment. A PR can receive research and a work link.
 
 When the delegated work closes, forge-bot checks the goal assignment,
 original request, dependencies and Navigator's handoff. Navigator verifies
-the integrated result against that round's work and cites the evidence on
-the goal. A closed dependency or an unrelated commit alone cannot trigger
-another round.
+the integrated result against the current step's work and cites the
+evidence on the goal. A closed dependency or an unrelated commit alone
+cannot advance the sequence.
 
-* **Verified changes.** The goal stays open. Navigator automatically runs
-  a new round with the original request. Step one checks the updated project
-  on a fresh checkout. The verification findings and evidence stay on the
-  goal issue. This repeats after each delivery without a new mention.
-  The merged report’s `enough` applies to the version studied.
-* **Satisfied without changes.** Navigator closes the accepted goal. A
-  research-only or satisfied round with `scope: none` can finish directly.
-* **Blocked or uncertain.** The goal stays open. Check the work issue,
-  merge evidence and verification report before continuing.
-
-For example, shortening a game's story route and making early combat optional
-changes what players experience. After verifying those changes, Navigator
-starts round two to assess whether the updated game is more fun. If round two
-finds the goal satisfied, it closes the goal without another handoff.
+* **Verified changes.** Navigator continues with the next step in the same
+  round. After step three, it starts a new round to reassess the updated
+  project if any step delivered changes, subject to the round limit.
+* **Satisfied without changes.** Navigator continues with the next step.
+  After step three it can close the goal if all deliveries are accepted,
+  the round had no changes and no further round is due.
+* **Blocked or uncertain.** The goal stays open and no further step starts.
+  Check the work issue, merge evidence and verification report.
 
 Forge-bot identifies a delivery by the work issue and its Forgejo closure
 time. Duplicate events and restarts reuse that delivery. Reopening and
 closing the work again with a later closure time triggers fresh verification,
-even after a blocker. An earlier verdict cannot accept the new delivery.
+even after a blocker. Each handoff links back to its preceding work issue.
+Rechecking earlier work can release an existing assignment. Only the last
+handoff in that chain can start the next step, and every preceding delivery
+must have passed verification for its current closure. A change found on
+reverification counts toward reassessment for that round. Navigator defers
+the final verdict until every predecessor passes, so a blocker cannot hide
+a change that requires another round.
+
+A published final decision records which closures it relied on. While
+the goal stays open, reopening and closing earlier work invalidates that
+decision. Navigator verifies the new closure and reuses the last delivery’s
+evidence and completed report to decide whether to close, reassess or
+report a round limit. Other requests on the goal cannot close it while
+that decision is pending.
+
+After publishing a report, Navigator checks the goal and dependencies
+again before starting another step or creating work. If a dependency
+reopens during research, the goal records the pending action. After
+verification, Navigator resumes from the completed report without repeating
+the research. This includes the final report when no handoff is needed.
+Navigator applies the report’s decision to the latest verified changes
+before closing the goal, starting another round or reporting a round limit.
+
+The queue also checks dependencies before assignment and dispatch,
+including when recovering an interrupted handoff. If earlier work
+reopens between creation and assignment, Navigator records the completed
+report and the unassigned work issue on the goal. If the dependency link
+already exists, Navigator checks the original issue marker and the pause
+on the goal before letting the predecessors proceed. It then assigns and
+dispatches the same work issue after verification.
+
+If earlier work reopens after assignment, Navigator records the pause
+on the goal. It can then verify the earlier work while
+the assigned issue remains open and dispatch that same issue once
+verification passes. If publishing the work link was interrupted, Navigator
+checks the dependency, assignee and issue markers, restores a missing link
+and resumes the existing assignment.
+
+When rebuilding a missing conversation from the goal, forge-bot restores
+the agent and model from authorized Navigator requests in order. A newer
+explicit choice replaces the earlier one. Naming the active adapter keeps
+its explicit model. Switching adapters clears the previous model. An
+existing conversation keeps its saved selection. Examples in prose and
+commands selecting an unknown adapter cannot replace a valid choice. A
+legacy request with a non-leading handle requires a delivery receipt or a
+matching Navigator handoff.
 
 When several Navigator requests share a goal, each handoff keeps its own
 request and verification. The goal stays open until all deliveries and their
 required reassessments are complete. After posting the verdict, forge-bot
-checks ownership and the closed dependencies again before starting a round
-or closing the goal. If a sibling reopens during publication, reassessment
+checks ownership and the closed dependencies again before starting a step
+or closing the goal. If a sibling reopens during publication, progress
 waits. Once the dependencies are ready again, Navigator uses the original
-request and the evidence on the goal to start the pending round exactly once.
+request and the evidence on the goal to start the pending step exactly once.
 The verified work itself must still have the same closure time.
 
-Place round options before the request. Without a maximum, the merge can
+Place round options before the request. Without a maximum, step three can
 stop with `enough` once `--min_round` is met (default one), or choose
 `continue`. Setting `--max_round=2` schedules exactly two rounds (six
-research runs and two merges), even after an early `enough`. The maximum also
+research runs plus any delivery checks), even after an early `enough`. The maximum also
 applies after delivery.
 If the limit prevents reassessment, Navigator reports it and leaves the goal
 open. Cancellation, failure, an invalid report or uncertain issue creation
@@ -427,10 +466,10 @@ can halt the sequence.
 
 Give the Navigator account permission to list, read and create issues, close
 research and original goal issues, and read and post comments on issues and
-PRs. Each research issue closes after its report is confirmed. The final
-research issue closes before the handoff. With `scope: none`, Navigator
-verifies all published reports and closed research issues, posts the final
-summary and closes the goal issue without creating work.
+PRs. Each research issue closes after its report is confirmed, before the
+next step or handoff. At the end of a research-only sequence, Navigator
+verifies the published reports and closed research issues, posts the final
+summary and closes the goal issue.
 
 When a run fails, returns invalid output or is cancelled, Navigator records
 the halt on the parent and the known child. Unfinished issues stay open.
@@ -452,7 +491,7 @@ retains the checkpoint for another recovery attempt.
 Completed Navigator runs stay archived. Upgrading does not replay them.
 To act on an earlier report, check the original issue or PR for existing
 work, then post a new top-level comment there. Mention one agent from the
-table above, link the final report and list the remaining tasks in priority
+table above, link the relevant report and list the remaining tasks in priority
 order. For two fixes, a request to the orchestrator might look like this.
 Replace `REPORT_URL` with the link to the original report.
 

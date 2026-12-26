@@ -137,9 +137,28 @@ impl Inner {
             .is_seen(&delivery_receipt(&delivery_key(&comment), agent))
     }
 
+    pub(super) fn delivered_request(&self, task: &ForgeMessage, comment: &IssueComment) -> bool {
+        let agent = self.is_agent_author(&comment.author);
+        if let Some(id) = comment.id {
+            return self.delivered_comment(task, id, agent);
+        }
+        self.delivered_description(task, &comment.body, agent)
+    }
+
+    // Description keys include the original event, author and body hash.
+    fn delivered_description(&self, task: &ForgeMessage, body: &str, agent: bool) -> bool {
+        let mut source = task.clone();
+        source.event = "issues".into();
+        source.body = body.to_owned();
+        source.comment_id = None;
+        source.review_id = None;
+        self.auto
+            .is_seen(&delivery_receipt(&delivery_key(&source), agent))
+    }
+
     // An edit can change the recipient while keeping the same receipt ID.
     // Only unchanged comments may use the legacy non-leading syntax.
-    fn recorded_comment(
+    pub(super) fn recorded_comment(
         &self,
         message: &mut ForgeMessage,
         comment: &IssueComment,
@@ -172,16 +191,7 @@ impl Inner {
         }
         let delivered = match comment {
             Some(c) => self.delivered_comment(message, c.id?, false),
-            None => {
-                // Description keys include the original event, author and body hash.
-                let mut source = message.clone();
-                source.event = "issues".into();
-                source.body.clone_from(&issue.body);
-                source.comment_id = None;
-                source.review_id = None;
-                self.auto
-                    .is_seen(&delivery_receipt(&delivery_key(&source), false))
-            }
+            None => self.delivered_description(message, &issue.body, false),
         };
         delivered.then_some(request.mention)
     }

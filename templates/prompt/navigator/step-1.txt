@@ -9,5 +9,6 @@ Round {{ round }}, step {{ step }} of {{ steps }}. Compare project status, issue
 
 Include competitive product analysis. Compare the features and workflows this project and competing products offer for the same goal. Cite primary sources for each comparison. Explain strengths, gaps and trade-offs, and flag missing evidence.
 
-Research only. No posts or closures. Rank concise, distinct actions.
-Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
+Research only. Leave edits, posts, dispatch and closure to forge-bot.
+Return only JSON. Supply nonempty strings "findings", "evidence" (sources or steps), "limitations" (include gaps and assumptions) and "next_action". Lead with the outcome and keep optional observations in "findings". List only required changes and checks in "next_action", in priority order.
+For "scope", choose "{{ orchestrator }}" for long or multi-task work, "{{ planner }}" for one change needing design or validation planning, "{{ default }}" for a straightforward change or "none" when this step needs no modification or the request is research only. For "none", explain why in "next_action".

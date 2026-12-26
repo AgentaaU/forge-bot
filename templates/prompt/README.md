@@ -64,17 +64,18 @@ without mentions, except for replies using `reviewer/follow-up-issue-human.txt`.
 ## Navigator
 
 Navigator prompts live in [`navigator/`](navigator/). The number in
-`step-<n>.txt` identifies the step within each research round.
+`step-<n>.txt` identifies the step within each research round. Each step chooses a
+recipient or `none` and runs independently of earlier reports. Only step
+three decides whether more research is needed.
 
 | File | When to use it |
 | --- | --- |
 | `step-1.txt` | Assess project status against the goal and conduct competitive product analysis using primary sources. |
 | `step-2.txt` | Cite original sources for relevant agent skills, expert or academic work. |
 | `step-3.txt` | Search and cite public user comments, summarize them by scenario and give each summary to a fresh subagent acting as a user. Separate public evidence from simulated observations. |
-| `merge.txt` | After all three independent reports are complete, combine the current round’s evidence and prioritized actions and return `decision` and `scope`. |
 | `blocked.txt` | Check the work handoff for blockers without dispatching again. |
-| `verify.txt` | Verify a round’s delegated work and report changes, satisfaction or blockers. |
-| `resume.txt` | Resume acceptance for goals without a recorded round handoff. |
+| `verify.txt` | Verify the current step’s delegated work and report changes, satisfaction or blockers. |
+| `resume.txt` | Resume acceptance for goals without a recorded handoff. |
 
 ## Estimating preset context
 

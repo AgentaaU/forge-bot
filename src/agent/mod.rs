@@ -131,12 +131,11 @@ impl NavigatorStep {
     }
 }
 
-/// Only synthesis and delivery verification receive earlier reports.
+/// New research steps never receive other steps’ reports.
 #[derive(Clone, Debug)]
 pub enum NavigatorTask {
     Research(NavigatorStep),
-    Merge(String),
-    Verify(String),
+    Verify(NavigatorStep, String),
 }
 
 #[derive(Clone, Debug)]
@@ -343,8 +342,7 @@ pub fn conversation_key(context: &AgentContext) -> String {
         let forge = context.forge.map(ForgeKind::as_str).unwrap_or_default();
         let task = match &nav.task {
             NavigatorTask::Research(step) => step.number().to_string(),
-            NavigatorTask::Merge(_) => "merge".into(),
-            NavigatorTask::Verify(_) => "verify".into(),
+            NavigatorTask::Verify(..) => "verify".into(),
         };
         format!(
             "{forge}:{}:navigator:{}:{}:{task}",

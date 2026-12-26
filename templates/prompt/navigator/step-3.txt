@@ -10,5 +10,7 @@ Round {{ round }}, step {{ step }} of {{ steps }}. Search for public user commen
 Give each scenario and its feedback summary to a separate fresh subagent. Ask each subagent to act as that user and try a safe, reproducible task through the product's normal interface. Choose distinct routes where relevant. Omit solution hints for discovery tasks. If delegation is unavailable, act as the user for each scenario yourself.
 
 Report the revision, environment and whether runs used independent subagents or the fallback. Include reproducible inputs or durable evidence links. Scratch paths alone are insufficient. For each scenario, compare expected and observed behavior, attempts and obstacles. Separate feedback on this product, comparable-product comments and simulated observations with their limitations. Explain what agents cannot assess. Use agents for further testing unless the requester explicitly requires humans.
-Research only. No posts or closures. Rank concise, distinct actions.
-Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
+Research only. Leave edits, posts, dispatch and closure to forge-bot.
+Return only JSON. Supply nonempty strings "findings", "evidence" (sources or steps), "limitations" (include gaps and assumptions) and "next_action". Lead with the outcome and keep optional observations in "findings". List only required changes and checks in "next_action", in priority order.
+For "scope", choose "{{ orchestrator }}" for long or multi-task work, "{{ planner }}" for one change needing design or validation planning, "{{ default }}" for a straightforward change or "none" when this step needs no modification or the request is research only. For "none", explain why in "next_action".
+Include "decision" ("enough" or "continue") to indicate whether the goal needs another round of research.

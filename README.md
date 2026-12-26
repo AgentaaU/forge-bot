@@ -396,49 +396,47 @@ scenario and its summary to try a safe task as a user. When delegation is
 unavailable, Navigator acts as the user. The third report distinguishes
 public evidence from simulated observations.
 
-The three steps share a checkout. Each starts a fresh conversation with
-the original goal, without recommendations from other steps or rounds.
-Pi RPC keeps Navigator sessions separate even with
-`session_per_conversation = false`.
-Once all three reports are ready, Navigator merges them in a separate
-conversation on the third issue. It weighs the evidence, prioritizes the
-combined actions and decides whether to continue research. Forge-bot
-publishes full reports on their issues. The parent gets short previews of
-the findings and next actions, with the outcome of the synthesis first.
+Each step starts with the original goal in a fresh conversation and
+checkout. Earlier findings, actions and verification evidence stay on the
+forge. Pi RPC keeps Navigator sessions separate even with
+`session_per_conversation = false`. Forge-bot publishes the full report on
+the step issue and previews the findings and next actions on the goal.
 Navigator accepts long reports and embedded `@` characters. Only previews
 use a 500-character budget per field. The forge's own posting limits apply.
-For actionable goals, Navigator links one new work issue from the original issue or PR and posts
-a single dispatch there. Long or multi-task work
-goes to the orchestrator, a change needing design or validation planning
-goes to the planner, and a straightforward change goes to the default agent.
-Missing roles fall back from orchestrator to planner to default, with the
-first user ID in the selected role receiving the request. Research-only
-requests and satisfied goals end with the summary.
+
+When a step needs no modification, Navigator advances immediately after
+closing the report issue. Otherwise it creates a work issue with this
+step’s report and prioritized actions. Long or multi-task work goes to the
+orchestrator, a change needing design or validation planning goes to the
+planner, and a straightforward change goes to the default agent. Missing
+roles fall back from orchestrator to planner to default, with the first
+user ID in the selected role receiving the request.
 
 Navigator records the goal issue's dependency and assigns the work before
-dispatching. When work closes, Navigator verifies the delivery on the
-original goal issue. Each verified change starts [another three-step
-round](WORKFLOW.md#reassessing-a-delivery) on the updated project with the
-original goal. The verification evidence stays on the goal issue. A satisfied
-goal can close without further work. Blocked or unverified goals stay open. A PR can
-host research and receive a work link. Use an issue for automatic resumption.
+posting a single dispatch. It waits for closure and [verifies the
+delivery](WORKFLOW.md#reassessing-a-delivery) before starting the next step
+on the updated project. Blocked or unverified work stops progress.
+After step three, a round with verified changes requires reassessment.
+A satisfied or research-only goal can close after the required rounds.
+A PR can host research and receive a work link. Use an issue for automatic
+resumption after a handoff.
 
 Only leading options count. Combine round bounds with `--agent`, `--model`,
 `--ascension` and `--effort` in any order. Each bound is a positive 32-bit unsigned integer
 and may occur once. The minimum defaults to one and cannot exceed the maximum.
 With `--max_round=2` the scheduler runs exactly two full rounds
-(six research runs and two merges)
+(six research runs, plus any delivery checks)
 even if the Navigator recommends stopping early. Navigator reports when the
 maximum prevents reassessment and leaves the goal open. Without a maximum, the
-merge must return `enough` after the minimum or explicitly choose `continue`.
+third step must return `enough` after the minimum or explicitly choose `continue`.
 An early `enough` starts another round until the minimum is met. Cancellation,
 failed runs, malformed results and uncertain issue creation halt the sequence.
 With session recovery enabled, forge-bot checks the saved marker before
 resuming an interrupted creation or handoff. If a handoff cannot be
 confirmed, recovery checks Navigator’s own comments before retrying.
 
-Navigator closes each research issue after publishing its report. The final
-research issue closes before the work issue opens. A failed, invalid or cancelled run
+Navigator closes each research issue after publishing its report. This happens
+before opening any work issue for that step. A failed, invalid or cancelled run
 gets a halt note on its verified child. Unfinished issues stay open, including
 after restart. If closure cannot be confirmed, check the child linked in the
 parent diagnostic and restore issue access. With session recovery enabled,

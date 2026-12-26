@@ -17,16 +17,21 @@ pub struct Navigation {
     round: u32,
     step: NavigatorStep,
     issues: Vec<u64>,
+    #[serde(default)]
+    round_changed: bool,
+    #[serde(default)]
+    more_rounds: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     work: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     verified_dependencies: Vec<Closure>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    chain_stamp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reassessing: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    reports: Vec<Report>,
-    #[serde(default, alias = "recent", skip_serializing_if = "Vec::is_empty")]
-    prior_findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) paused_successor: Option<u64>,
+    step_summary: String,
     phase: Phase,
 }
 
@@ -38,19 +43,19 @@ enum Phase {
     // A quarantined creation can only recover a child for cleanup.
     RecoveringHalt,
     Active,
-    ReadyToMerge,
-    Merging,
     Verifying(String),
     Verified(Verification),
-    Reassess(String),
+    Reassess(String, Option<Delivery>),
+    Deliver(Delivery),
     CreatingWork(Delivery),
     PostingResearch(Delivery),
-    Concluding(String),
+    Concluding(FinalReport, String),
+    Recheck(FinalDecision),
     Publishing(Report),
     // Write-ahead checkpoints. On recovery only this destination is uncertain.
     PostingChild(Report),
     PostingParent(Report),
-    PostingHandoff { body: String },
+    PostingHandoff(Handoff),
     Closing(Continuation),
     Stopped(String),
 }
@@ -59,18 +64,102 @@ enum Phase {
 enum Continuation {
     Advance,
     Deliver(Delivery),
-    Conclude(String),
+    Conclude(FinalReport, String),
     Halt(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Delivery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<CreatedWork>,
     progress: String,
     instructions: String,
-    dispatch: String,
+    scope: NavigationScope,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+// The job ID changes on re-verification, but the marker on an already
+// created issue must still match the sequence that created it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct CreatedWork {
+    number: u64,
+    sequence: Uuid,
+}
+
+// The report remains on its original issue. Reapply its decision to
+// the current verdicts before publishing the outcome on the goal.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct FinalReport {
+    sequence: Uuid,
+    decision: Decision,
+}
+
+// A work verdict belongs to one closure. A final decision also depends
+// on the closures of every preceding handoff in this request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FinalDecision {
+    stamp: String,
+    round: u32,
+    report: Option<(FinalReport, u64)>,
+}
+
+enum HandoffProgress {
+    Waiting(WaitingStep, Option<Delivery>),
+    Started,
+    Passed,
+    Changed,
+    Final(FinalDecision),
+}
+
+pub(super) struct DeliverySnapshot<'a> {
+    pub(super) stamp: String,
+    closed: &'a [Closure],
+}
+
+// The goal records the next action if a dependency changes after research.
+// Keep the instructions readable and never deserialize a dispatch command.
+#[derive(Debug, Serialize, Deserialize)]
+struct WaitingStep {
+    work: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<CreatedWork>,
+    report: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_report: Option<FinalReport>,
+    round: u32,
+    step: NavigatorStep,
+    round_changed: bool,
+    more_rounds: bool,
+    scope: Option<NavigationScope>,
+}
+
+impl WaitingStep {
+    fn read(body: &str, work: u64) -> Option<(Self, Option<Delivery>)> {
+        let (note, marker) = body.rsplit_once("\n\n<!-- forge-bot:waiting ")?;
+        let waiting: Self = serde_json::from_str(marker.strip_suffix(" -->")?).ok()?;
+        if waiting.work != work {
+            return None;
+        }
+        let delivery = if let Some(scope) = waiting.scope {
+            let (_, instructions) = note.split_once("\n\nImplementation ")?;
+            Some(Delivery {
+                created: waiting.created,
+                progress: format!(
+                    "Navigator round {}, step {} complete. See report #{}.\n\nResearch stopped for this step. Waiting on",
+                    waiting.round,
+                    waiting.step.number(),
+                    waiting.report
+                ),
+                instructions: instructions.to_owned(),
+                scope,
+            })
+        } else {
+            None
+        };
+        Some((waiting, delivery))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Decision {
     Enough,
@@ -86,27 +175,37 @@ struct Report<S = NavigationScope> {
     next_action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<Decision>,
-    // Older checkpoints have no scope and must not dispatch work.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scope: Option<S>,
+    scope: S,
 }
 
 // Published alongside the work link. Match the original authorized request
 // (including its bounds) without copying arbitrary instructions into a marker.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Handoff {
     sequence: Uuid,
     round: u32,
     pub(super) work: u64,
     request: String,
+    step: NavigatorStep,
+    previous: Option<u64>,
+    scope: NavigationScope,
+    #[serde(default)]
+    round_changed: bool,
+    #[serde(default)]
+    more_rounds: bool,
+}
+
+fn step_marker(sequence: Uuid, round: u32, step: u8, destination: &str) -> String {
+    format!("<!-- forge-bot:navigator:{sequence}:{round}:{step}:{destination} -->")
 }
 
 impl Handoff {
+    fn parent_marker(line: &str) -> bool {
+        line.starts_with("<!-- forge-bot:navigator:") && line.ends_with(":parent -->")
+    }
+
     fn marker(&self, step: u8, destination: &str) -> String {
-        format!(
-            "<!-- forge-bot:navigator:{}:{}:{step}:{destination} -->",
-            self.sequence, self.round
-        )
+        step_marker(self.sequence, self.round, step, destination)
     }
 
     pub(super) fn all(comments: &[IssueComment], login: &str) -> Vec<Self> {
@@ -128,7 +227,7 @@ impl Handoff {
                     .strip_prefix("<!-- forge-bot:delivery ")?
                     .strip_suffix(" -->")?;
                 let handoff: Self = serde_json::from_str(data).ok()?;
-                (marker == handoff.marker(NavigatorStep::COUNT, "parent")).then_some(handoff)
+                (marker == handoff.marker(handoff.step.number(), "parent")).then_some(handoff)
             })
             .collect()
     }
@@ -146,29 +245,211 @@ impl Handoff {
         Self::closure_marker(closure, "acceptance")
     }
 
-    // A verdict consumes one delivery. Only satisfaction or a completed
-    // reassessment releases that delivery for final goal closure.
+    fn progress(
+        &self,
+        comments: &[IssueComment],
+        login: &str,
+        closed: &[Closure],
+    ) -> Option<HandoffProgress> {
+        let closure = closed.iter().find(|c| c.0 == self.work)?;
+        let receipt = Self::receipt(closure);
+        let resolved = Self::closure_marker(closure, "resolved");
+        let changed = Self::closure_marker(closure, "changed");
+        let started = Self::closure_marker(closure, "started");
+        // A revised decision can start another round without changing the
+        // original receipt. A pause in that round supersedes the decision
+        // until later progress on this handoff consumes the pause.
+        for comment in comments
+            .iter()
+            .rev()
+            .filter(|c| c.author.eq_ignore_ascii_case(login))
+        {
+            if let Some((pending, delivery)) = WaitingStep::read(&comment.body, self.work) {
+                return Some(HandoffProgress::Waiting(pending, delivery));
+            }
+            let mut lines = comment.body.lines().rev();
+            let (Some(marker), Some(action)) = (lines.next(), lines.next()) else {
+                continue;
+            };
+            if marker == receipt && action == changed {
+                return Some(HandoffProgress::Changed);
+            }
+            if marker != receipt
+                && !Self::parent_marker(marker)
+                && !marker.ends_with(":halt-parent -->")
+            {
+                continue;
+            }
+            if action == started {
+                return Some(HandoffProgress::Started);
+            }
+            if action == resolved {
+                if let Some(data) = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix("<!-- forge-bot:decision "))
+                {
+                    let decision = serde_json::from_str(data.strip_suffix(" -->")?).ok()?;
+                    return Some(HandoffProgress::Final(decision));
+                }
+                return Some(HandoffProgress::Passed);
+            }
+        }
+        None
+    }
+
+    // A sibling on the same goal can change independently. Only this
+    // request's work and its predecessors invalidate its final decision.
+    pub(super) fn snapshot<'a>(
+        &self,
+        handoffs: &[Self],
+        closed: &'a [Closure],
+    ) -> Option<DeliverySnapshot<'a>> {
+        let mut digest = Sha256::new();
+        for h in std::iter::once(self).chain(self.predecessors(handoffs)?) {
+            let closure = closed.iter().find(|c| c.0 == h.work)?;
+            digest.update(Self::receipt(closure));
+        }
+        Some(DeliverySnapshot {
+            stamp: hex::encode(digest.finalize()),
+            closed,
+        })
+    }
+
+    // Follow explicit work links, not request text: two independent mentions
+    // on a shared goal can have identical bodies.
+    pub(super) fn predecessors<'a>(&self, handoffs: &'a [Self]) -> Option<Vec<&'a Self>> {
+        let mut chain = Vec::new();
+        let mut current = self;
+        while let Some(work) = current.previous {
+            let previous = handoffs.iter().find(|h| h.work == work)?;
+            if previous.request != self.request
+                || (previous.round, previous.step.number())
+                    >= (current.round, current.step.number())
+            {
+                return None;
+            }
+            chain.push(previous);
+            current = previous;
+        }
+        Some(chain)
+    }
+
+    pub(super) fn superseded(work: u64, handoffs: &[Self]) -> bool {
+        handoffs.iter().any(|h| h.previous == Some(work))
+    }
+
+    pub(super) fn reconcile(
+        &mut self,
+        handoffs: &[Self],
+        comments: &[IssueComment],
+        login: &str,
+        closed: &[Closure],
+    ) -> bool {
+        let Some(chain) = self.predecessors(handoffs) else {
+            return false;
+        };
+        for previous in chain {
+            match previous.progress(comments, login, closed) {
+                Some(HandoffProgress::Changed) if previous.round == self.round => {
+                    self.round_changed = true
+                }
+                Some(HandoffProgress::Waiting(..) | HandoffProgress::Started) | None => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    // Assignment can fail after Forgejo has linked the dependency. Only
+    // the issue named by the latest pause on this chain may be set aside.
+    pub(super) async fn awaiting_assignment(
+        &self,
+        api: &dyn ForgeApi,
+        parent: &ForgeMessage,
+        work: &ForgeMessage,
+        login: &str,
+        comments: &[IssueComment],
+    ) -> Result<bool> {
+        let Some((waiting, Some(_))) = comments
+            .iter()
+            .rev()
+            .filter(|c| c.author.eq_ignore_ascii_case(login))
+            .find_map(|c| WaitingStep::read(&c.body, self.work))
+        else {
+            return Ok(false);
+        };
+        let Some(created) = waiting.created.filter(|c| Some(c.number) == work.number) else {
+            return Ok(false);
+        };
+        let marker = |purpose| {
+            step_marker(
+                created.sequence,
+                waiting.round,
+                waiting.step.number(),
+                purpose,
+            )
+        };
+        Ok(!api
+            .issue_closed(parent, work, login, &marker("work"))
+            .await?
+            && !api
+                .has_issue_comment(work, login, &marker("handoff"))
+                .await?)
+    }
+
+    pub(super) async fn paused(
+        &self,
+        api: &dyn ForgeApi,
+        work: &ForgeMessage,
+        login: &str,
+        comments: &[IssueComment],
+    ) -> Result<bool> {
+        let step = self.step.number();
+        let pause = self.marker(step, "paused");
+        Ok(self.previous.is_some()
+            && comments.iter().any(|c| {
+                c.author.eq_ignore_ascii_case(login) && c.body.lines().last() == Some(&pause)
+            })
+            && !api
+                .has_issue_comment(work, login, &self.marker(step, "handoff"))
+                .await?)
+    }
+
+    pub(super) fn resume_dispatch(
+        self,
+        parent: ForgeMessage,
+        bounds: RoundOptions,
+        closed: Vec<Closure>,
+    ) -> Option<Navigation> {
+        if !bounds.valid() || self.round == 0 || bounds.max.is_some_and(|max| max < self.round) {
+            return None;
+        }
+        let mut nav = Navigation::new(self.sequence, parent, bounds);
+        nav.round = self.round;
+        nav.step = self.step;
+        nav.verified_dependencies = closed;
+        nav.reassessing = self.previous;
+        nav.work = Some(self.work);
+        nav.phase = Phase::PostingHandoff(self);
+        Some(nav)
+    }
+
     fn all_resolved(comments: &[IssueComment], login: &str, closed: &[Closure]) -> bool {
         let handoffs = Self::all(comments, login);
-        let final_marker = format!(":{}:parent -->", NavigatorStep::COUNT);
         !handoffs.is_empty()
-            && handoffs.iter().all(|handoff| {
-                let Some(closure) = closed.iter().find(|c| c.0 == handoff.work) else {
-                    return false;
-                };
-                let receipt = Self::receipt(closure);
-                let resolved = Self::closure_marker(closure, "resolved");
-                comments.iter().any(|IssueComment { author, body, .. }| {
-                    let mut lines = body.lines().rev();
-                    author.eq_ignore_ascii_case(login)
-                        && lines.next().is_some_and(|line| {
-                            line == receipt
-                                || (line.starts_with("<!-- forge-bot:navigator:")
-                                    && line.ends_with(&final_marker))
-                        })
-                        && lines.next() == Some(&resolved)
+            && handoffs
+                .iter()
+                .all(|h| match h.progress(comments, login, closed) {
+                    Some(HandoffProgress::Final(decision)) => h
+                        .snapshot(&handoffs, closed)
+                        .is_some_and(|snapshot| snapshot.stamp == decision.stamp),
+                    Some(HandoffProgress::Passed | HandoffProgress::Changed) => {
+                        Self::superseded(h.work, &handoffs)
+                    }
+                    Some(HandoffProgress::Waiting(..) | HandoffProgress::Started) | None => false,
                 })
-            })
     }
 
     pub(super) async fn verification(
@@ -177,40 +458,37 @@ impl Handoff {
         login: &str,
         parent: &ForgeMessage,
         comments: &[IssueComment],
-        dependencies: Vec<Closure>,
+        snapshot: DeliverySnapshot<'_>,
         request: RecordedMention<'_>,
     ) -> Result<Option<Navigation>> {
+        let DeliverySnapshot {
+            closed: dependencies,
+            stamp,
+        } = snapshot;
         let closure = dependencies
             .iter()
             .find(|c| c.0 == self.work)
             .ok_or_else(|| BotError::InvalidPayload("missing Navigator work closure".into()))?;
         let receipt = Self::receipt(closure);
-        let authored = || {
-            comments
-                .iter()
-                .filter(|IssueComment { author, .. }| author.eq_ignore_ascii_case(login))
-        };
-        // A sibling can reopen between publication and step one. Only a
-        // changed verdict with a pending round can resume from its receipt.
-        let verdict =
-            authored().find(|IssueComment { body, .. }| body.lines().last() == Some(&receipt));
+        let verdict = comments.iter().find(|c| {
+            c.author.eq_ignore_ascii_case(login) && c.body.lines().last() == Some(&receipt)
+        });
+        let mut changed = self.round_changed;
+        let progress = verdict.and_then(|_| self.progress(comments, login, dependencies));
         if let Some(IssueComment { body, .. }) = verdict {
-            let reassess = Self::closure_marker(closure, "reassess");
-            let started = Self::closure_marker(closure, "started");
-            if body.lines().rev().nth(1) != Some(&reassess)
-                || authored().any(|IssueComment { body, .. }| {
-                    let mut lines = body.lines().rev();
-                    lines.next().is_some_and(|line| {
-                        line.starts_with("<!-- forge-bot:navigator:")
-                            && (line.ends_with(":1:parent -->")
-                                || line.ends_with(":halt-parent -->"))
-                    }) && lines.next() == Some(&started)
-                })
-            {
+            let action = body.lines().rev().nth(1);
+            let resolved = action == Some(&Self::closure_marker(closure, "resolved"));
+            if action == Some(&Self::closure_marker(closure, "reassess")) {
+                changed = true;
+            } else if !resolved && action != Some(&Self::closure_marker(closure, "advance")) {
                 return Ok(None);
             }
-            // Require evidence before the action and markers, but leave it
-            // on the goal issue so reassessment starts independently.
+            match &progress {
+                Some(HandoffProgress::Waiting(..)) => {}
+                Some(HandoffProgress::Final(decision)) if decision.stamp != stamp => {}
+                None if !resolved => {}
+                _ => return Ok(None),
+            }
             if !body.contains("\n\n") && !body.contains("\r\n\r\n") {
                 return Err(BotError::ForgeApi("missing Navigator evidence".into()));
             }
@@ -221,7 +499,9 @@ impl Handoff {
         }
         let mut nav = Navigation::new(self.sequence, parent.clone(), bounds);
         nav.round = self.round;
-        nav.step = NavigatorStep::FeedbackAndExercise;
+        nav.step = self.step;
+        nav.round_changed = changed;
+        nav.more_rounds = self.more_rounds;
         nav.work = Some(self.work);
         let work = nav.issue(self.work);
         let last = nav.step.number();
@@ -234,8 +514,8 @@ impl Handoff {
         {
             return Err(BotError::ForgeApi("unconfirmed Navigator handoff".into()));
         }
-        for step in 1..=last {
-            let marker = self.marker(step, "parent");
+        if verdict.is_none() {
+            let marker = self.marker(last, "parent");
             let IssueComment { body: summary, .. } = comments
                 .iter()
                 .find(|IssueComment { author, body, .. }| {
@@ -246,27 +526,75 @@ impl Handoff {
                 .split_once(" complete. ")
                 .ok_or_else(|| BotError::ForgeApi("invalid Navigator summary".into()))?
                 .1;
-            if verdict.is_some() {
-                continue;
-            }
             let compact = compact
                 .split_once("\n\nResearch stopped")
                 .map_or(compact, |(s, _)| s);
             let compact = compact
                 .split_once("\n\n<!-- forge-bot:navigator:")
                 .map_or(compact, |(s, _)| s);
-            nav.prior_findings.push(truncate(compact.trim_end(), 1100));
+            nav.step_summary = truncate(compact.trim_end(), 1100);
         }
-        nav.verified_dependencies = dependencies;
+        nav.verified_dependencies = dependencies.to_vec();
+        nav.chain_stamp = stamp;
         let goal = request.mention.message_or_default().to_owned();
-        nav.phase = if verdict.is_some() {
-            let Some(round) = nav.next_round() else {
-                return Ok(None);
-            };
-            nav.round = round;
-            nav.step = NavigatorStep::ProjectStatus;
+        nav.phase = if let Some(HandoffProgress::Final(decision)) = progress {
+            // The last delivery itself has already passed. Reuse its evidence
+            // and any final report, applying changes only to their own round.
             nav.reassessing = nav.work.take();
-            Phase::Reassess(goal)
+            nav.step = NavigatorStep::FeedbackAndExercise;
+            nav.round = decision.round;
+            nav.round_changed = changed && self.round == decision.round;
+            if let Some((report, number)) = decision.report {
+                nav.issues.push(number);
+                if !nav.reports_closed(report.sequence, api, login).await? {
+                    return Err(BotError::ForgeApi(
+                        "unconfirmed final Navigator report".into(),
+                    ));
+                }
+                nav.issues.clear();
+            }
+            if nav.round_changed && nav.advance_step() {
+                Phase::Reassess(goal, None)
+            } else {
+                Phase::Recheck(decision)
+            }
+        } else if verdict.is_some() {
+            nav.reassessing = nav.work.take();
+            if let Some(HandoffProgress::Waiting(pending, delivery)) = progress {
+                nav.step = pending.step;
+                nav.round = pending.round;
+                nav.round_changed = pending.round_changed || (changed && nav.round == self.round);
+                nav.more_rounds = pending.more_rounds;
+                if let Some(report) = pending.final_report {
+                    nav.issues.push(pending.report);
+                    if nav.stop_reason(Some(report.decision)).is_some() {
+                        let progress =
+                            format!("{} complete. See report #{}.", nav.label(), pending.report);
+                        Phase::Concluding(report, progress)
+                    } else {
+                        if !nav.reports_closed(report.sequence, api, login).await? {
+                            return Err(BotError::ForgeApi(
+                                "unconfirmed final Navigator report".into(),
+                            ));
+                        }
+                        if !nav.advance_step() {
+                            return Ok(None);
+                        }
+                        nav.issues.clear();
+                        Phase::Reassess(goal, None)
+                    }
+                } else {
+                    if delivery.is_some() {
+                        nav.issues.push(pending.report);
+                    }
+                    Phase::Reassess(goal, delivery)
+                }
+            } else {
+                if !nav.advance_step() {
+                    return Ok(None);
+                }
+                Phase::Reassess(goal, None)
+            }
         } else {
             Phase::Verifying(goal)
         };
@@ -394,9 +722,11 @@ impl Verification {
 }
 
 impl Report {
-    fn parse(text: &str, targets: Option<&NavigatorTargets>) -> std::result::Result<Self, String> {
-        // Live reports name a prompted account. Keep the role-based checkpoint
-        // format so already published decisions resume with the same semantics.
+    fn parse(
+        text: &str,
+        targets: &NavigatorTargets,
+        last: bool,
+    ) -> std::result::Result<Self, String> {
         let report: Report<String> = parse_output(text)?;
         require_text(&[
             ("findings", &report.findings),
@@ -404,23 +734,14 @@ impl Report {
             ("limitations", &report.limitations),
             ("next_action", &report.next_action),
         ])?;
-        let scope = if let Some(targets) = targets {
+        if last {
             report.decision.as_ref().ok_or("missing decision")?;
-            let choice = report.scope.as_deref().ok_or("missing scope")?;
-            Some(
-                targets
-                    .scope_for(choice)
-                    .ok_or("scope must be a prompted login or none")?,
-            )
-        } else {
-            if report.decision.is_some() {
-                return Err("decision is only allowed in synthesis".into());
-            }
-            if report.scope.is_some() {
-                return Err("scope is only allowed in synthesis".into());
-            }
-            None
-        };
+        } else if report.decision.is_some() {
+            return Err("decision is only allowed at the end of a round".into());
+        }
+        let scope = targets
+            .scope_for(&report.scope)
+            .ok_or("scope must be a prompted login or none")?;
         Ok(Self {
             findings: report.findings,
             evidence: report.evidence,
@@ -454,39 +775,57 @@ impl Navigation {
             round: 1,
             step: NavigatorStep::ProjectStatus,
             issues: vec![],
+            round_changed: false,
+            more_rounds: false,
             work: None,
             verified_dependencies: vec![],
+            chain_stamp: String::new(),
             reassessing: None,
-            reports: Vec::new(),
-            prior_findings: Vec::new(),
+            paused_successor: None,
+            step_summary: String::new(),
             phase: Phase::Prepare,
         }
     }
 
     // Keep the original request out of the synthetic mention used for routing.
-    // The acceptance job becomes the new round's cursor on the first save.
+    // The acceptance job becomes the next step's cursor on the first save.
     pub(super) fn attach_verification(mut self: Box<Self>, job: &mut Job) {
         match &self.phase {
             Phase::Verifying(goal) => job
                 .mention
                 .message
                 .push_str(&format!("\n\nOriginal request\n{goal}")),
-            Phase::Reassess(goal) => job.mention.message.clone_from(goal),
+            Phase::Reassess(goal, _) => job.mention.message.clone_from(goal),
+            Phase::PostingHandoff(_) | Phase::Concluding(..) | Phase::Recheck(_) => {}
             _ => unreachable!("expected a Navigator delivery"),
         }
         self.id = job.id;
         job.navigator = Some(self);
     }
 
-    pub(super) fn active(&self) -> bool {
+    pub(super) fn resuming(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Active | Phase::Merging | Phase::Verifying(_)
+            Phase::Reassess(..)
+                | Phase::PostingHandoff(_)
+                | Phase::Concluding(..)
+                | Phase::Recheck(_)
         )
     }
 
+    pub(super) fn active(&self) -> bool {
+        matches!(self.phase, Phase::Active | Phase::Verifying(_))
+    }
+
     pub(super) fn workspace_round(&self) -> (Uuid, u32) {
-        (self.id, self.round)
+        // Adapters can resume by cwd. Keep each step separate even when no
+        // handoff intervenes, and never reuse the verification checkout.
+        let id = if !matches!(self.phase, Phase::Verifying(_)) {
+            Self::sequence_id(&self.id.to_string(), &self.step.number().to_string())
+        } else {
+            self.id
+        };
+        (id, self.round)
     }
 
     pub(super) fn context(&self, targets: NavigatorTargets) -> NavigatorContext {
@@ -500,10 +839,7 @@ impl Navigation {
             ),
             round: self.round,
             task: match self.phase {
-                Phase::Verifying(_) => NavigatorTask::Verify(self.prior_findings.join("\n")),
-                Phase::Merging => NavigatorTask::Merge(
-                    serde_json::to_string_pretty(&self.reports).expect("serializable reports"),
-                ),
+                Phase::Verifying(_) => NavigatorTask::Verify(self.step, self.step_summary.clone()),
                 _ => NavigatorTask::Research(self.step),
             },
         }
@@ -515,6 +851,23 @@ impl Navigation {
             .filter(|&round| self.max.is_none_or(|max| round <= max))
     }
 
+    fn advance_step(&mut self) -> bool {
+        self.step = match self.step {
+            NavigatorStep::ProjectStatus => NavigatorStep::ExpertResearch,
+            NavigatorStep::ExpertResearch => NavigatorStep::FeedbackAndExercise,
+            NavigatorStep::FeedbackAndExercise => {
+                let Some(round) = self.next_round() else {
+                    return false;
+                };
+                self.round = round;
+                self.round_changed = false;
+                self.more_rounds = false;
+                NavigatorStep::ProjectStatus
+            }
+        };
+        true
+    }
+
     fn progress_marker(&self, marker: String, purpose: &str) -> String {
         if let Some(work) = self.reassessing
             && let Some(closure) = self.verified_dependencies.iter().find(|c| c.0 == work)
@@ -524,17 +877,62 @@ impl Navigation {
         marker
     }
 
-    fn stop_reason(&self, report: &Report) -> Option<&'static str> {
+    fn stop_reason(&self, decision: Option<Decision>) -> Option<&'static str> {
         if !self.step.is_final() {
             return None;
         }
         match self.max {
             Some(max) if self.round == max => Some("maximum rounds reached"),
-            None if self.round >= self.min && report.decision == Some(Decision::Enough) => {
+            None if !self.round_changed
+                && self.round >= self.min
+                && decision == Some(Decision::Enough) =>
+            {
                 Some("minimum rounds completed and no further research recommended")
             }
             _ => None,
         }
+    }
+
+    fn decision_marker(&self, report: Option<(FinalReport, u64)>) -> Result<String> {
+        let decision = FinalDecision {
+            stamp: self.chain_stamp.clone(),
+            round: self.round,
+            report,
+        };
+        Ok(format!(
+            "<!-- forge-bot:decision {} -->",
+            serde_json::to_string(&decision)?
+        ))
+    }
+
+    fn conclusion(&self, report: FinalReport, progress: &str, reason: &str) -> Result<String> {
+        // A capped round that delivered changes still owes reassessment.
+        // A sibling's acceptance must not close this goal on its behalf.
+        let (note, purpose) = if self.round_changed {
+            (
+                "The round limit prevents reassessment of verified changes. The goal remains open.",
+                "started",
+            )
+        } else {
+            ("No implementation handoff is planned.", "resolved")
+        };
+        let marker = step_marker(report.sequence, self.round, self.step.number(), "parent");
+        let mut marker = self.progress_marker(marker, purpose);
+        if !self.round_changed && self.reassessing.is_some() {
+            let number = self
+                .issues
+                .last()
+                .copied()
+                .ok_or_else(|| BotError::InvalidPayload("missing final report".into()))?;
+            marker = format!(
+                "{}\n{marker}",
+                self.decision_marker(Some((report, number)))?
+            );
+        }
+        Ok(format!(
+            "{progress}\n\nNavigator finished after {} round(s). Stop reason — {reason}.\n\n{note}\n\n{marker}",
+            self.round
+        ))
     }
 
     async fn publish(
@@ -552,7 +950,7 @@ impl Navigation {
             _ => return Ok(()),
         };
         let label = nav.label();
-        let reason = nav.stop_reason(&report);
+        let reason = nav.stop_reason(report.decision);
         let child_marker = nav.report_marker("child");
         let parent_marker = nav.report_marker("parent");
         let decision = match report.decision {
@@ -563,16 +961,7 @@ impl Navigation {
             None => "",
         };
         if !recover_parent {
-            // Keep the independent feedback report alongside the synthesis on
-            // the third issue, with one publication marker for recovery.
-            let body = match nav.reports.last() {
-                Some(feedback) if report.decision.is_some() => format!(
-                    "{}\n\n### Round synthesis\n\n{}",
-                    feedback.body(),
-                    report.body()
-                ),
-                _ => report.body(),
-            };
+            let body = report.body();
             let result = format!(
                 "[{label}]({})\n\n{body}{decision}\n\n{child_marker}",
                 nav.parent.location,
@@ -598,87 +987,47 @@ impl Navigation {
             .ok_or_else(|| BotError::InvalidPayload("missing Navigator child number".into()))?;
         let findings = preview(&report.findings);
         let actions = preview(&report.next_action);
-        let mut progress = if nav.step.is_final() {
-            format!(
-                "[Navigator round {} · synthesis #{number}]({}) complete. {findings}\n\n{actions}{decision}",
-                nav.round, child.location
-            )
-        } else {
-            format!(
-                "[{label}]({}) complete. #{number} — {findings} → {actions}",
-                child.location
-            )
-        };
-        let handoff = reason
-            .and(report.scope)
-            .and_then(|scope| identities.navigator_target(scope))
-            .map(|target| {
-                let (role, action) = match target.role {
-                    UserRole::Orchestrator => (
-                        "orchestrator",
-                        "Coordinate implementation through completion and validation",
-                    ),
-                    UserRole::Planner => (
-                        "planner",
-                        "Plan the change and hand off implementation and validation",
-                    ),
-                    UserRole::Default => ("default agent", "Implement and validate the change"),
-                    _ => unreachable!("invalid Navigator target"),
-                };
-                (target, role, action)
-            });
-        let steps = usize::from(NavigatorStep::COUNT);
-        if let Some(reason) = reason {
-            let links = nav
-                .issues
-                .iter()
-                .rev()
-                .take(steps)
-                .rev()
-                .map(|n| format!("#{n}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let details = format!(
-                "after {} round(s). Stop reason — {reason}. Final round reports {links}.",
-                nav.round
+        let mut progress = format!(
+            "[{label}]({}) complete. #{number} — {findings} → {actions}{decision}",
+            child.location
+        );
+        if let Some(target) = identities.navigator_target(report.scope) {
+            let role = match target.role {
+                UserRole::Orchestrator => "orchestrator",
+                UserRole::Planner => "planner",
+                UserRole::Default => "default agent",
+                _ => unreachable!("invalid Navigator target"),
+            };
+            nav.more_rounds = nav.step.is_final() && reason.is_none();
+            let instructions = format!(
+                "for the [original goal]({}). Ensure the work linked in the step report #{number} is finished and validated.\n\nNext action: {}",
+                nav.parent.location.as_str().replace('@', "%40"),
+                report.next_action
             );
-            if let Some((target, role, action)) = handoff {
-                let offset = job
-                    .mention
-                    .ascension
-                    .map(|n| format!(" --ascension={n:+}"))
-                    .unwrap_or_default();
-                let instructions = format!(
-                    "for the [original goal]({}). Ensure the work linked in the final round reports {links} is finished and validated.\n\nNext action: {}",
-                    nav.parent.location.as_str().replace('@', "%40"),
-                    report.next_action
-                );
-                let dispatch = format!(
-                    "{}{offset} {action} using this issue’s prioritized list and the [original goal]({}).\n\n{}",
-                    target.trigger(),
-                    nav.parent.location.as_str().replace('@', "%40"),
-                    nav.report_marker("handoff")
-                );
+            progress.push_str("\n\nResearch stopped");
+            if let Some(reason) = reason {
                 progress.push_str(&format!(
-                    "\n\nResearch stopped {details} Waiting for the {role} on"
+                    " after {} round(s). Stop reason — {reason}",
+                    nav.round
                 ));
-                nav.phase = Phase::Closing(Continuation::Deliver(Delivery {
-                    progress,
-                    instructions,
-                    dispatch,
-                }));
             } else {
-                let note = if report.scope.is_some() {
-                    "No implementation handoff is planned."
-                } else {
-                    "No handoff decision was recorded."
-                };
-                let parent_marker = nav.progress_marker(parent_marker, "resolved");
-                progress.push_str(&format!(
-                    "\n\nNavigator finished {details}\n\n{note}\n\n{parent_marker}"
-                ));
-                nav.phase = Phase::Closing(Continuation::Conclude(progress));
+                progress.push_str(" for this step");
             }
+            progress.push_str(&format!(". Waiting for the {role} on"));
+            nav.phase = Phase::Closing(Continuation::Deliver(Delivery {
+                created: None,
+                progress,
+                instructions,
+                scope: report.scope,
+            }));
+        } else if reason.is_some() {
+            let final_report = FinalReport {
+                sequence: nav.id,
+                decision: report
+                    .decision
+                    .ok_or_else(|| BotError::InvalidPayload("missing final decision".into()))?,
+            };
+            nav.phase = Phase::Closing(Continuation::Conclude(final_report, progress));
         } else {
             if !recover_parent
                 || !api
@@ -701,8 +1050,6 @@ impl Navigation {
     fn halt(&mut self, reason: &str) {
         self.phase = match self.phase {
             Phase::Active
-            | Phase::ReadyToMerge
-            | Phase::Merging
             | Phase::Publishing(_)
             | Phase::PostingChild(_)
             | Phase::PostingParent(_) => Phase::Closing(Continuation::Halt(reason.into())),
@@ -790,27 +1137,71 @@ impl Navigation {
             self.phase = Phase::Stopped(reason.clone());
             return Ok(());
         }
-        if let Continuation::Conclude(body) = continuation {
-            self.phase = Phase::Concluding(body.clone());
+        if let Continuation::Conclude(report, progress) = continuation {
+            self.phase = Phase::Concluding(*report, progress.clone());
             return Ok(());
         }
-        if matches!(continuation, Continuation::Deliver(_)) {
-            // The caller checkpoints creation immediately before the POST.
+        if let Continuation::Deliver(delivery) = continuation {
+            self.phase = Phase::Deliver(delivery.clone());
             return Ok(());
         }
-        self.step = match self.step {
-            NavigatorStep::ProjectStatus => NavigatorStep::ExpertResearch,
-            NavigatorStep::ExpertResearch => NavigatorStep::FeedbackAndExercise,
-            NavigatorStep::FeedbackAndExercise => {
-                self.reports.clear();
-                self.round = self
-                    .round
-                    .checked_add(1)
-                    .ok_or_else(|| BotError::InvalidPayload("round overflow".into()))?;
-                NavigatorStep::ProjectStatus
-            }
-        };
+        if !self.advance_step() {
+            return Err(BotError::InvalidPayload("round overflow".into()));
+        }
         self.phase = Phase::Prepare;
+        Ok(())
+    }
+
+    // Once the report closes, remember the action it authorized on the
+    // goal. Re-verification may run with an entirely empty session directory.
+    async fn record_wait(
+        &self,
+        work: u64,
+        report: u64,
+        api: &dyn ForgeApi,
+        login: &str,
+    ) -> Result<()> {
+        let mut note = format!(
+            "Navigator paused after report #{report}. Waiting for the goal assignment and verified dependencies."
+        );
+        let (scope, created) = match &self.phase {
+            Phase::Deliver(delivery) | Phase::PostingResearch(delivery) => {
+                if let Some(created) = delivery.created {
+                    note.push_str(&format!(
+                        " Work issue #{} awaits assignment.",
+                        created.number
+                    ));
+                }
+                note.push_str(&format!("\n\nImplementation {}", delivery.instructions));
+                (Some(delivery.scope), delivery.created)
+            }
+            _ => (None, None),
+        };
+        let final_report = if let Phase::Concluding(report, progress) = &self.phase {
+            note.push_str(&format!("\n\n{progress}"));
+            Some(*report)
+        } else {
+            None
+        };
+        let pending = WaitingStep {
+            work,
+            created,
+            report,
+            final_report,
+            round: self.round,
+            step: self.step,
+            round_changed: self.round_changed,
+            more_rounds: self.more_rounds,
+            scope,
+        };
+        let marker = format!(
+            "<!-- forge-bot:waiting {} -->",
+            serde_json::to_string(&pending)?
+        );
+        if !api.has_issue_comment(&self.parent, login, &marker).await? {
+            api.post_issue_comment(&self.parent, &format!("{note}\n\n{marker}"))
+                .await?;
+        }
         Ok(())
     }
 
@@ -820,14 +1211,13 @@ impl Navigation {
         api: &dyn ForgeApi,
         login: &str,
     ) -> Result<bool> {
-        // A verified delivery starts a fresh cursor at the next round.
+        // A verified delivery starts a fresh cursor at the next step.
         let steps = u64::from(NavigatorStep::COUNT);
         let total = u64::from(self.round) * steps;
         let count = self.issues.len() as u64;
         if !self.step.is_final()
             || count == 0
             || count > total
-            || !count.is_multiple_of(steps)
             || (self.verified_dependencies.is_empty() && count != total)
         {
             return Ok(false);
@@ -856,21 +1246,18 @@ impl Navigation {
         Ok(true)
     }
 
-    async fn deliver(
-        job: &mut Job,
-        store: &SessionStore,
-        api: &dyn ForgeApi,
-        login: &str,
-        identities: &Identities,
-    ) -> Result<()> {
+    async fn deliver(job: &mut Job, inner: &Inner, api: &dyn ForgeApi, login: &str) -> Result<()> {
+        let store = &inner.sessions;
+        let identities = &inner.identities;
         let nav = job.navigator.as_mut().unwrap();
         let mut recovering = true;
-        if let Phase::Closing(Continuation::Deliver(delivery)) | Phase::CreatingWork(delivery) =
-            &nav.phase
-        {
-            let marker = nav.report_marker("work");
-            let delivery = delivery.clone();
-            let number = if matches!(nav.phase, Phase::CreatingWork(_)) {
+        if let Phase::Deliver(delivery) | Phase::CreatingWork(delivery) = &nav.phase {
+            let mut delivery = delivery.clone();
+            let sequence = delivery.created.map_or(nav.id, |created| created.sequence);
+            let marker = step_marker(sequence, nav.round, nav.step.number(), "work");
+            let number = if let Some(created) = delivery.created {
+                created.number
+            } else if matches!(nav.phase, Phase::CreatingWork(_)) {
                 api.recover_issue(&nav.parent, login, &marker).await?
             } else {
                 let title = format!(
@@ -888,81 +1275,175 @@ impl Navigation {
             if number == 0 || Some(number) == nav.parent.number || nav.issues.contains(&number) {
                 return Err(BotError::ForgeApi("expected a new work issue".into()));
             }
+            recovering = delivery.created.is_some();
+            delivery.created = Some(CreatedWork { number, sequence });
             nav.work = Some(number);
             job.message = nav.issue(number);
             job.message.body = marker;
             nav.phase = Phase::PostingResearch(delivery);
             store.save_job(job)?;
-            recovering = false;
         }
         let nav = job.navigator.as_mut().unwrap();
         if let Phase::PostingResearch(delivery) = &nav.phase {
-            // Verify the work destination before pointing anyone at it.
-            api.issue_closed(&nav.parent, &job.message, login, &nav.report_marker("work"))
-                .await?;
-            let recipient = identities.recipient(&delivery.dispatch)?;
-            api.assign_work(&nav.parent, &job.message, login, &recipient.login)
-                .await?;
-            let marker = nav.report_marker("parent");
+            let created = delivery
+                .created
+                .ok_or_else(|| BotError::InvalidPayload("missing created work issue".into()))?;
+            if Some(created.number) != job.message.number || nav.work != job.message.number {
+                return Err(BotError::InvalidPayload(
+                    "unexpected Navigator work issue".into(),
+                ));
+            }
+            let handoff = Handoff {
+                sequence: created.sequence,
+                round: nav.round,
+                work: created.number,
+                request: hex::encode(Sha256::digest(&nav.parent.body)),
+                step: nav.step,
+                previous: nav.reassessing,
+                round_changed: nav.round_changed,
+                more_rounds: nav.more_rounds,
+                scope: delivery.scope,
+            };
+            // Verify the original destination before assigning a recovered issue.
+            if api
+                .issue_closed(
+                    &nav.parent,
+                    &job.message,
+                    login,
+                    &handoff.marker(nav.step.number(), "work"),
+                )
+                .await?
+            {
+                return Err(BotError::ForgeApi(
+                    "Navigator work closed before assignment".into(),
+                ));
+            }
+            let recipient = identities
+                .navigator_target(delivery.scope)
+                .ok_or_else(|| BotError::InvalidPayload("missing Navigator recipient".into()))?;
+            // A failed summary POST can leave both the dependency and the
+            // assignment intact. Reconcile that handoff before deciding
+            // whether we need to pause assignment or only dispatch.
+            let assigned = recovering
+                && nav.reassessing.is_some()
+                && api
+                    .issues_for(&nav.parent, crate::forge_api::Issues::Dependencies)
+                    .await?
+                    .iter()
+                    .any(|issue| {
+                        issue.number == created.number
+                            && !issue.closed
+                            && issue.assigned_to(&recipient.login)
+                    });
+            if assigned {
+                if !api
+                    .issue(&nav.parent)
+                    .await?
+                    .is_some_and(|goal| !goal.closed && goal.assigned_to(login))
+                {
+                    return Err(BotError::ForgeApi(
+                        "Navigator goal assignment changed".into(),
+                    ));
+                }
+            } else {
+                if let Some(work) = nav.reassessing
+                    && !inner.verified_goal(nav, api, login).await?
+                {
+                    let report = nav.issues.last().copied().ok_or_else(|| {
+                        BotError::InvalidPayload("missing Navigator report".into())
+                    })?;
+                    nav.record_wait(work, report, api, login).await?;
+                    return inner.release_verification(job);
+                }
+                api.assign_work(&nav.parent, &job.message, login, &recipient.login)
+                    .await?;
+            }
+            let marker = handoff.marker(nav.step.number(), "parent");
             if !recovering || !api.has_issue_comment(&nav.parent, login, &marker).await? {
-                let handoff = serde_json::to_string(&Handoff {
-                    sequence: nav.id,
-                    round: nav.round,
-                    work: nav.work.unwrap(),
-                    request: hex::encode(Sha256::digest(&nav.parent.body)),
-                })?;
+                let handoff = serde_json::to_string(&handoff)?;
                 let marker = nav.progress_marker(marker, "resolved");
                 let progress = format!(
                     "{} [work issue #{}]({}).\n\n<!-- forge-bot:delivery {handoff} -->\n{marker}",
-                    delivery.progress,
-                    nav.work.unwrap(),
-                    job.message.location
+                    delivery.progress, created.number, job.message.location
                 );
                 api.post_issue_comment(&nav.parent, &progress).await?;
             }
-            nav.phase = Phase::PostingHandoff {
-                body: delivery.dispatch.clone(),
-            };
+            nav.phase = Phase::PostingHandoff(handoff);
             store.save_job(job)?;
-            recovering = false;
+            recovering = assigned;
         }
         let nav = job.navigator.as_mut().unwrap();
-        if let Phase::PostingHandoff { body } = &nav.phase {
-            if nav.work.is_none() || nav.work != job.message.number {
+        if let Phase::PostingHandoff(handoff) = &nav.phase {
+            if nav.work != Some(handoff.work) {
                 return Err(BotError::ForgeApi("missing work issue".into()));
             }
-            if !recovering
-                || !api
-                    .has_issue_comment(&job.message, login, &nav.report_marker("handoff"))
+            // A resumed dispatch runs on the goal queue. Keep its session
+            // key there and address only the dispatch to the work issue.
+            let work = nav.issue(handoff.work);
+            let step = handoff.step.number();
+            let recipient = identities
+                .navigator_target(handoff.scope)
+                .ok_or_else(|| BotError::InvalidPayload("missing Navigator recipient".into()))?;
+            if recovering {
+                // Recovery uses the original work markers even though the
+                // verification queue gives the retry its own job ID.
+                if api
+                    .has_issue_comment(&work, login, &handoff.marker(step, "handoff"))
                     .await?
-            {
-                if recovering {
-                    // A missing dispatch may be retried long after the issue
-                    // was created. Reconfirm the destination and assignment.
-                    if api
-                        .issue_closed(&nav.parent, &job.message, login, &nav.report_marker("work"))
+                    || api
+                        .issue_closed(&nav.parent, &work, login, &handoff.marker(step, "work"))
                         .await?
-                    {
-                        return store.archive_navigation(nav.id);
-                    }
-                    let recipient = identities.recipient(body)?;
-                    api.assign_work(&nav.parent, &job.message, login, &recipient.login)
-                        .await?;
+                {
+                    return store.archive_navigation(nav.id);
                 }
-                api.post_issue_comment(&job.message, body).await?;
+                if !api
+                    .issue(&work)
+                    .await?
+                    .is_some_and(|issue| issue.assigned_to(&recipient.login))
+                {
+                    return Err(BotError::ForgeApi("Navigator assignment changed".into()));
+                }
             }
+            if nav.reassessing.is_some() && !inner.verified_goal(nav, api, login).await? {
+                // The new work is already linked. Leave a recoverable pause
+                // on the goal instead of retrying a stale closure snapshot.
+                let marker = handoff.marker(step, "paused");
+                if !api.has_issue_comment(&nav.parent, login, &marker).await? {
+                    let note = format!(
+                        "Dispatch of work #{} paused until dependencies are verified again.\n\n{marker}",
+                        handoff.work
+                    );
+                    api.post_issue_comment(&nav.parent, &note).await?;
+                }
+                return inner.release_verification(job);
+            }
+            let action = match recipient.role {
+                UserRole::Orchestrator => {
+                    "Coordinate implementation through completion and validation"
+                }
+                UserRole::Planner => "Plan the change and hand off implementation and validation",
+                UserRole::Default => "Implement and validate the change",
+                _ => unreachable!("invalid Navigator target"),
+            };
+            let offset = job
+                .mention
+                .ascension
+                .map(|n| format!(" --ascension={n:+}"))
+                .unwrap_or_default();
+            let dispatch = format!(
+                "{}{offset} {action} using this issue’s prioritized list and the [original goal]({}).\n\n{}",
+                recipient.trigger(),
+                nav.parent.location.as_str().replace('@', "%40"),
+                handoff.marker(step, "handoff")
+            );
+            api.post_issue_comment(&work, &dispatch).await?;
             return store.archive_navigation(nav.id);
         }
         Ok(())
     }
 
     fn report_marker(&self, destination: &str) -> String {
-        format!(
-            "<!-- forge-bot:navigator:{}:{}:{}:{destination} -->",
-            self.id,
-            self.round,
-            self.step.number()
-        )
+        step_marker(self.id, self.round, self.step.number(), destination)
     }
 
     fn marker(&self) -> String {
@@ -1076,21 +1557,13 @@ impl Inner {
                     .map_err(|reason| {
                         format!("Invalid Navigator verification — {reason}. The goal remains open")
                     }),
-                Phase::Active => Report::parse(text, None)
-                    .and_then(|report| {
-                        nav.reports.push(report.clone());
-                        if nav.step.is_final() {
-                            (nav.reports.len() == usize::from(NavigatorStep::COUNT))
-                                .then_some(Phase::ReadyToMerge)
-                                .ok_or_else(|| "incomplete research reports".into())
-                        } else {
-                            Ok(Phase::Publishing(report))
-                        }
-                    })
-                    .map_err(|reason| format!("Invalid Navigator result — {reason}")),
-                Phase::Merging => Report::parse(text, Some(&self.identities.navigator_targets()))
-                    .map(Phase::Publishing)
-                    .map_err(|reason| format!("Invalid Navigator result — {reason}")),
+                Phase::Active => Report::parse(
+                    text,
+                    &self.identities.navigator_targets(),
+                    nav.step.is_final(),
+                )
+                .map(Phase::Publishing)
+                .map_err(|reason| format!("Invalid Navigator result — {reason}")),
                 _ => unreachable!("inactive Navigator job"),
             }
         };
@@ -1132,8 +1605,13 @@ impl Inner {
             }
             if matches!(
                 nav.phase,
-                Phase::Concluding(_) | Phase::Verified(_) | Phase::Reassess(_)
-            ) {
+                Phase::Concluding(..)
+                    | Phase::Recheck(_)
+                    | Phase::Verified(_)
+                    | Phase::Reassess(..)
+                    | Phase::Deliver(_)
+            ) || (matches!(nav.phase, Phase::Prepare) && nav.reassessing.is_some())
+            {
                 self.reply(
                     &nav.parent,
                     "Could not confirm Navigator results or goal closure. Check issue access before recovery.",
@@ -1152,7 +1630,7 @@ impl Inner {
             }
             if matches!(
                 nav.phase,
-                Phase::PostingHandoff { .. } | Phase::CreatingWork(_) | Phase::PostingResearch(_)
+                Phase::PostingHandoff(_) | Phase::CreatingWork(_) | Phase::PostingResearch(_)
             ) {
                 // Preserve the checkpoint for author-verified recovery on restart.
                 self.reply(
@@ -1190,6 +1668,23 @@ impl Inner {
         let mut dependencies = api
             .issues_for(&nav.parent, crate::forge_api::Issues::Dependencies)
             .await?;
+        // Only the linked work awaiting dispatch is exempt from the
+        // closure snapshot, including while its predecessor is reverified.
+        let awaiting_dispatch = match &nav.phase {
+            Phase::PostingHandoff(handoff) => Some(handoff.work),
+            _ => nav.paused_successor,
+        };
+        if let Some(work) = awaiting_dispatch {
+            if !dependencies
+                .iter()
+                .any(|issue| issue.number == work && !issue.closed)
+            {
+                return Ok(false);
+            }
+            dependencies.retain(|issue| issue.number != work);
+        } else if matches!(nav.phase, Phase::PostingResearch(_)) {
+            dependencies.retain(|issue| Some(issue.number) != nav.work);
+        }
         dependencies.sort_unstable_by_key(|issue| issue.number);
         Ok(dependencies
             .iter()
@@ -1244,28 +1739,52 @@ impl Inner {
             .find(|c| c.0 == work)
             .ok_or_else(|| BotError::InvalidPayload("missing Navigator work closure".into()))?;
         let marker = Handoff::receipt(closure);
-        let published = api.has_issue_comment(&nav.parent, login, &marker).await?;
+        let comments = api.issue_comments(&nav.parent).await?;
+        let published = comments.iter().any(|c| {
+            c.author.eq_ignore_ascii_case(login) && c.body.lines().last() == Some(&marker)
+        });
+        // A later assignment already consumed this step. A new closure still
+        // needs verification, but can only release that successor.
+        let superseded = Handoff::superseded(work, &Handoff::all(&comments, login));
         if !published && !self.verified_goal(nav, api, login).await? {
             return self.release_verification(job);
         }
-        let next = nav.next_round();
+        let changed = matches!(result.result, ResultKind::Changed);
+        let blocked = matches!(result.result, ResultKind::Blocked);
+        let resume = !blocked
+            && !superseded
+            && (!nav.step.is_final() || changed || nav.round_changed || nav.more_rounds);
+        let limited = resume && nav.step.is_final() && nav.next_round().is_none();
         if !published {
-            let action = match result.result {
-                ResultKind::Blocked => "Acceptance is blocked. The goal remains open.".into(),
-                ResultKind::Satisfied => format!(
-                    "Goal satisfied without changes this round.\n{}",
+            let action = if blocked {
+                "Acceptance is blocked. The goal remains open.".into()
+            } else if superseded {
+                format!(
+                    "Earlier delivery verified. Continuing with the existing assignment.\n{}",
+                    Handoff::closure_marker(closure, if changed { "changed" } else { "resolved" })
+                )
+            } else if limited {
+                format!(
+                    "The round limit ({}) prevents reassessment. The goal remains open.",
+                    nav.round
+                )
+            } else if resume {
+                let next = if nav.step.is_final() {
+                    format!("round {}", nav.next_round().unwrap())
+                } else {
+                    format!("step {} of round {}", nav.step.number() + 1, nav.round)
+                };
+                let purpose = if changed { "reassess" } else { "advance" };
+                format!(
+                    "Starting {next} once all dependencies are verified.\n{}",
+                    Handoff::closure_marker(closure, purpose)
+                )
+            } else {
+                format!(
+                    "Goal satisfied without changes this round.\n{}\n{}",
+                    nav.decision_marker(None)?,
                     Handoff::closure_marker(closure, "resolved")
-                ),
-                ResultKind::Changed => match next {
-                    Some(round) => format!(
-                        "Starting round {round} once all dependencies are verified.\n{}",
-                        Handoff::closure_marker(closure, "reassess")
-                    ),
-                    None => format!(
-                        "The round limit ({}) prevents reassessment. The goal remains open.",
-                        nav.round
-                    ),
-                },
+                )
             };
             let body = format!(
                 "Work #{work} — {}\n\n**Evidence** {}\n\n{action}\n{marker}",
@@ -1273,20 +1792,18 @@ impl Inner {
             );
             api.post_issue_comment(&nav.parent, &body).await?;
         }
-        if matches!(result.result, ResultKind::Changed) && next.is_some() {
+        if resume && !limited {
             // Rebuild from the published evidence and the live graph, just
-            // like a later closure event. The key pins this work's closure
+            // like a later closure event. The key pins this chain's closures
             // but lets a sibling finish with a different timestamp.
             if self.refresh_update(job).await?.is_some()
-                && matches!(job.navigator.as_ref().unwrap().phase, Phase::Reassess(_))
+                && job.navigator.as_ref().unwrap().resuming()
             {
                 return Ok(());
             }
             return self.release_verification(job);
         }
-        if matches!(result.result, ResultKind::Satisfied)
-            && self.can_close_goal(nav, api, login).await?
-        {
+        if !superseded && !blocked && !limited && self.can_close_goal(nav, api, login).await? {
             api.close_dispatch(&nav.parent, None).await?;
         }
         self.sessions.archive_navigation(nav.id)
@@ -1302,26 +1819,59 @@ impl Inner {
             .archive_navigation(job.navigator.as_ref().unwrap().id)
     }
 
+    async fn recheck_decision(
+        &self,
+        job: &Job,
+        decision: &FinalDecision,
+        api: &dyn ForgeApi,
+        login: &str,
+    ) -> Result<()> {
+        let nav = job.navigator.as_ref().unwrap();
+        if !self.verified_goal(nav, api, login).await? {
+            return self.release_verification(job);
+        }
+        self.sessions.save_job(job)?;
+        let marker = nav.report_marker("parent");
+        if !api.has_issue_comment(&nav.parent, login, &marker).await? {
+            let body = if nav.round_changed {
+                let marker = nav.progress_marker(marker, "started");
+                format!(
+                    "The round limit ({}) prevents reassessment. The goal remains open.\n\n{marker}",
+                    nav.round
+                )
+            } else {
+                let marker = nav.progress_marker(marker, "resolved");
+                format!(
+                    "Earlier deliveries verified. The final decision still applies.\n\n{}\n{marker}",
+                    nav.decision_marker(decision.report)?
+                )
+            };
+            api.post_issue_comment(&nav.parent, &body).await?;
+        }
+        if !nav.round_changed && self.can_close_goal(nav, api, login).await? {
+            api.close_dispatch(&nav.parent, None).await?;
+        }
+        self.sessions.archive_navigation(nav.id)
+    }
+
     async fn advance_navigation(&self, job: &mut Job) -> Result<()> {
         let user = self.user_for(job.user_id.as_deref())?;
         let api = self.api_for(job.user_id.as_deref());
         if matches!(job.navigator.as_ref().unwrap().phase, Phase::Verified(_)) {
             self.apply_verification(job, api.as_ref(), &user.login)
                 .await?;
-            if !matches!(job.navigator.as_ref().unwrap().phase, Phase::Reassess(_)) {
+            if !job.navigator.as_ref().unwrap().resuming() {
                 return Ok(());
             }
         }
-        let nav = job.navigator.as_mut().unwrap();
-        if matches!(nav.phase, Phase::ReadyToMerge) {
-            nav.phase = Phase::Merging;
-            return self.enqueue_navigation(job).await;
+        if let Phase::Recheck(decision) = &job.navigator.as_ref().unwrap().phase {
+            return self
+                .recheck_decision(job, decision, api.as_ref(), &user.login)
+                .await;
         }
-        if matches!(nav.phase, Phase::Reassess(_)) {
-            if !self.verified_goal(nav, api.as_ref(), &user.login).await? {
-                return self.release_verification(job);
-            }
-            nav.phase = Phase::Prepare;
+        let nav = job.navigator.as_mut().unwrap();
+        if let Phase::Reassess(_, delivery) = &mut nav.phase {
+            nav.phase = delivery.take().map_or(Phase::Prepare, Phase::Deliver);
         }
         Navigation::publish(
             job,
@@ -1358,26 +1908,32 @@ impl Inner {
                 .await?;
         }
         let nav = job.navigator.as_ref().unwrap();
+        if let Some(work) = nav.reassessing
+            && matches!(
+                nav.phase,
+                Phase::Prepare | Phase::Deliver(_) | Phase::Concluding(..)
+            )
+            && !self.verified_goal(nav, api.as_ref(), &user.login).await?
+        {
+            if let Some(&report) = nav.issues.last() {
+                nav.record_wait(work, report, api.as_ref(), &user.login)
+                    .await?;
+            }
+            return self.release_verification(job);
+        }
         if matches!(
             nav.phase,
-            Phase::Closing(Continuation::Deliver(_))
+            Phase::Deliver(_)
                 | Phase::CreatingWork(_)
                 | Phase::PostingResearch(_)
-                | Phase::PostingHandoff { .. }
+                | Phase::PostingHandoff(_)
         ) {
-            return Navigation::deliver(
-                job,
-                &self.sessions,
-                api.as_ref(),
-                &user.login,
-                &self.identities,
-            )
-            .await;
+            return Navigation::deliver(job, self, api.as_ref(), &user.login).await;
         }
-        if let Phase::Concluding(body) = &nav.phase {
+        if let Phase::Concluding(report, progress) = &nav.phase {
             self.sessions.save_job(job)?;
             if !nav
-                .reports_closed(nav.id, api.as_ref(), &user.login)
+                .reports_closed(report.sequence, api.as_ref(), &user.login)
                 .await?
             {
                 return Err(BotError::ForgeApi(
@@ -1385,14 +1941,23 @@ impl Inner {
                 ));
             }
             if !api
-                .has_issue_comment(&nav.parent, &user.login, &nav.report_marker("parent"))
+                .has_issue_comment(
+                    &nav.parent,
+                    &user.login,
+                    &step_marker(report.sequence, nav.round, nav.step.number(), "parent"),
+                )
                 .await?
             {
-                api.post_issue_comment(&nav.parent, body).await?;
+                let reason = nav.stop_reason(Some(report.decision)).ok_or_else(|| {
+                    BotError::InvalidPayload("Navigator still requires reassessment".into())
+                })?;
+                let body = nav.conclusion(*report, progress, reason)?;
+                api.post_issue_comment(&nav.parent, &body).await?;
             }
             // A research-only request can also arrive on an existing
             // coordination parent. Do not accept someone else's work.
             if !nav.parent.is_pull_request
+                && !nav.round_changed
                 && self.can_close_goal(nav, api.as_ref(), &user.login).await?
             {
                 api.close_dispatch(&nav.parent, None).await?;
@@ -1567,14 +2132,15 @@ mod tests {
             format!("@agent --model=sample {}", "語".repeat(8000)),
         ] {
             let mut data = serde_json::json!({
-                "findings": value, "evidence": value, "limitations": value, "next_action": value
+                "findings": value, "evidence": value, "limitations": value, "next_action": value, "scope":"none"
             });
-            let report = Report::parse(&data.to_string(), None).unwrap();
+            let report =
+                Report::parse(&data.to_string(), &NavigatorTargets::default(), false).unwrap();
             assert_eq!(report.body().matches(&value).count(), 4);
             data["decision"] = "enough".into();
             data["scope"] = "none".into();
-            let synthesis = Report::parse(&data.to_string(), Some(&targets)).unwrap();
-            assert_eq!(synthesis.body(), report.body());
+            let final_report = Report::parse(&data.to_string(), &targets, true).unwrap();
+            assert_eq!(final_report.body(), report.body());
             let verification =
                 serde_json::json!({"result":"changed", "findings":value, "evidence":value});
             let verified = Verification::parse(&verification.to_string()).unwrap();
@@ -1586,7 +2152,7 @@ mod tests {
     #[test]
     fn navigator_identifies_invalid_fields_without_echoing_values() {
         let mut data = serde_json::json!({
-            "findings":"ok", "evidence":"ok", "limitations":"ok", "next_action":"ok"
+            "findings":"ok", "evidence":"ok", "limitations":"ok", "next_action":"ok","scope":"none"
         });
         for field in ["findings", "evidence", "limitations", "next_action"] {
             for (value, reason) in [
@@ -1595,7 +2161,8 @@ mod tests {
             ] {
                 data[field] = value;
                 assert_eq!(
-                    Report::parse(&data.to_string(), None).unwrap_err(),
+                    Report::parse(&data.to_string(), &NavigatorTargets::default(), false)
+                        .unwrap_err(),
                     format!("{field} {reason}")
                 );
             }
@@ -1603,7 +2170,7 @@ mod tests {
         }
         data["decision"] = "@secret".into();
         assert_eq!(
-            Report::parse(&data.to_string(), Some(&NavigatorTargets::default())).unwrap_err(),
+            Report::parse(&data.to_string(), &NavigatorTargets::default(), true).unwrap_err(),
             "decision must be enough or continue"
         );
         let verification = |s| Verification::parse(s).unwrap_err();
@@ -1640,18 +2207,17 @@ mod tests {
             planner: "plan".into(),
             default: "worker".into(),
         };
-        let research = |text: &str| Report::parse(text, None);
-        let merge = |text: &str| Report::parse(text, Some(&targets));
+        let step = |text: &str| Report::parse(text, &targets, false);
+        let final_step = |text: &str| Report::parse(text, &targets, true);
         let valid = r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d"}"#;
-        assert!(research(valid).is_ok());
-        assert!(merge(valid).is_err());
+        assert_eq!(step(valid).unwrap_err(), "missing scope");
+        assert!(final_step(valid).is_err());
         let old = valid.replace('}', r#","decision":"enough"}"#);
-        assert!(serde_json::from_str::<Report>(&old).is_ok());
-        assert!(merge(&old).is_err());
+        assert!(final_step(&old).is_err());
         let scope_only = valid.replace('}', r#","scope":"none"}"#);
-        assert!(research(&scope_only).is_err());
-        assert!(merge(&scope_only).is_err());
-        assert!(merge(&scope_only.replace('}', r#","decision":"maybe"}"#)).is_err());
+        assert!(step(&scope_only).is_ok());
+        assert!(final_step(&scope_only).is_err());
+        assert!(final_step(&scope_only.replace('}', r#","decision":"maybe"}"#)).is_err());
         for scope in [
             "lead",
             "plan",
@@ -1664,11 +2230,10 @@ mod tests {
             "default",
         ] {
             let input = old.replace('}', &format!(r#","scope":"{scope}"}}"#));
-            assert_eq!(
-                merge(&input).is_ok(),
-                matches!(scope, "lead" | "plan" | "worker" | "none")
-            );
-            assert!(research(&input).is_err());
+            let allowed = matches!(scope, "lead" | "plan" | "worker" | "none");
+            assert_eq!(final_step(&input).is_ok(), allowed);
+            assert!(step(&input).is_err());
+            assert_eq!(step(&scope_only.replace("none", scope)).is_ok(), allowed);
         }
         for invalid in [
             valid.replace("\"b\"", "\" \""),
@@ -1676,7 +2241,7 @@ mod tests {
             valid.replace('}', ",\"decision\":\"enough\"}"),
             format!("prose {valid}"),
         ] {
-            assert!(research(&invalid).is_err());
+            assert!(step(&invalid).is_err());
         }
     }
 

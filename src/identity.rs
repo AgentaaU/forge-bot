@@ -71,7 +71,7 @@ impl UserRuntime {
     }
 }
 
-/// Work left after a Navigator round.
+/// Work left after a Navigator step.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum NavigationScope {
@@ -81,7 +81,7 @@ pub(crate) enum NavigationScope {
     None,
 }
 
-/// Final step choices after applying role preferences and fallbacks.
+/// Step choices after applying role preferences and fallbacks.
 #[derive(Debug, Clone, Default)]
 pub struct NavigatorTargets {
     pub orchestrator: String,

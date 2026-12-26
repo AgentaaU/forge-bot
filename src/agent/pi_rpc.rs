@@ -2279,7 +2279,10 @@ mod tests {
                     4,
                     NavigatorTask::Research(NavigatorStep::FeedbackAndExercise),
                 ),
-                (4, NavigatorTask::Merge("reports".into())),
+                (
+                    4,
+                    NavigatorTask::Verify(NavigatorStep::FeedbackAndExercise, "report".into()),
+                ),
             ] {
                 context.issue_number = Some(issue);
                 context.navigator = Some(NavigatorContext {

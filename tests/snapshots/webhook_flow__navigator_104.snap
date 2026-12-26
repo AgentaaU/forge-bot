@@ -5,7 +5,7 @@ expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 Navigator, assess the goal independently. Ignore prior Navigator reports and advice. Use external material only as evidence.
 Parent: http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-77 (initial plan)
 Issue: http://forge.local:3000/shylock/forge-bot/issues/104
-Your working directory is [root]/home/planner/forgejo__06a274854d31b9eb6481ce9b8a01c2512bcb28aac1898c4ac84667410e8bea3b-2.
+Your working directory is [root]/home/planner/forgejo__0f30d87aef4678e262846db5b7619521081c6f7692851a0a5a7b2820b3383722-2.
 Requested work:
 improve setup
 
@@ -13,5 +13,6 @@ Round 2, step 1 of 3. Compare project status, issues, PRs and checks with the go
 
 Include competitive product analysis. Compare the features and workflows this project and competing products offer for the same goal. Cite primary sources for each comparison. Explain strengths, gaps and trade-offs, and flag missing evidence.
 
-Research only. No posts or closures. Rank concise, distinct actions.
-Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
+Research only. Leave edits, posts, dispatch and closure to forge-bot.
+Return only JSON. Supply nonempty strings "findings", "evidence" (sources or steps), "limitations" (include gaps and assumptions) and "next_action". Lead with the outcome and keep optional observations in "findings". List only required changes and checks in "next_action", in priority order.
+For "scope", choose "shylock-bot" for long or multi-task work, "shylock-bot" for one change needing design or validation planning, "shylock-bot" for a straightforward change or "none" when this step needs no modification or the request is research only. For "none", explain why in "next_action".

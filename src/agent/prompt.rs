@@ -49,8 +49,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             NavigatorTask::Research(NavigatorStep::FeedbackAndExercise) => {
                 template!("navigator/step-3")
             }
-            NavigatorTask::Merge(_) => template!("navigator/merge"),
-            NavigatorTask::Verify(_) => template!("navigator/verify"),
+            NavigatorTask::Verify(..) => template!("navigator/verify"),
         };
     }
     if let Some(action) = context.dependency_action {
@@ -178,7 +177,11 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
             parent: "{parent}".into(),
             round: 1,
             task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
-            targets: Default::default(),
+            targets: crate::identity::NavigatorTargets {
+                default: "{default}".into(),
+                planner: "{planner}".into(),
+                orchestrator: "{orchestrator}".into(),
+            },
         }),
         is_reviewer,
         issue_number: Some(1),
@@ -332,18 +335,15 @@ fn prompt(request: &AgentRequest, context: &AgentContext, follow_up: bool) -> St
         "message" if context.navigator.is_some() => request.message.clone(),
         "message" => request.message.trim().into(),
         "parent" => navigator().parent.clone(),
-        "reports" => match &navigator().task {
-            NavigatorTask::Merge(reports) => reports.clone(),
-            _ => unreachable!("merge template"),
-        },
         "prior_findings" => match &navigator().task {
-            NavigatorTask::Verify(findings) => findings.clone(),
+            NavigatorTask::Verify(_, findings) => findings.clone(),
             _ => unreachable!("verification template"),
         },
         "round" => navigator().round.to_string(),
         "step" => match navigator().task {
-            NavigatorTask::Research(step) => step.number().to_string(),
-            _ => unreachable!("research template"),
+            NavigatorTask::Research(step) | NavigatorTask::Verify(step, _) => {
+                step.number().to_string()
+            }
         },
         "steps" => NavigatorStep::COUNT.to_string(),
         "orchestrator" => navigator().targets.orchestrator.clone(),
@@ -462,9 +462,9 @@ mod tests {
             task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
             targets: Default::default(),
         });
-        assert_preset_tokens(&context, 186);
+        assert_preset_tokens(&context, 285);
         context.navigator.as_mut().unwrap().parent = "決定 {{ parent }}".repeat(1024);
-        assert_preset_tokens(&context, 186);
+        assert_preset_tokens(&context, 285);
     }
 
     #[test]
@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn navigator_preserves_literal_inputs_and_only_merges_completed_reports() {
+    fn navigator_preserves_literal_inputs_for_each_step() {
         let (mut request, mut context) = sample();
         request.message = "  {{ reports }}  ".into();
         context.navigator = Some(crate::agent::NavigatorContext {
@@ -1100,10 +1100,6 @@ mod tests {
                 prompt.replace(" \n", "␠\n")
             );
         }
-        context.navigator.as_mut().unwrap().task = NavigatorTask::Merge("  {{ message }}  ".into());
-        let prompt = build_prompt(&request, &context);
-        assert_eq!(prompt, build_follow_up_prompt(&request, &context));
-        insta::assert_snapshot!("navigator_merge", prompt.replace(" \n", "␠\n"));
     }
 
     fn sample() -> (AgentRequest, AgentContext) {

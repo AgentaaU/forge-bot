@@ -288,8 +288,10 @@ impl Dispatcher {
     ) -> Result<()> {
         for update in self.inner.parent_updates(message, changed, None).await? {
             if !self.inner.auto.is_seen(&update.key)
-                && let Some((mention, agent)) = self.route(&update.message)?
+                && let Some((mut mention, agent)) = self.route(&update.message)?
             {
+                mention.agent = update.selection.agent;
+                mention.model = update.selection.model;
                 self.enqueue(update.message, mention, &agent, None, Some(update.key))
                     .await?;
             }
@@ -626,6 +628,12 @@ pub(super) struct RecordedMention<'a> {
     pub(super) bounds: RoundOptions,
 }
 
+#[derive(Clone, Default)]
+struct NavigatorSelection {
+    agent: Option<String>,
+    model: Option<String>,
+}
+
 struct ParentUpdate {
     action: DependencyAction,
     ascension: Option<i8>,
@@ -634,6 +642,7 @@ struct ParentUpdate {
     key: String,
     owner: String,
     verification: Option<Box<Navigation>>,
+    selection: NavigatorSelection,
 }
 
 impl Inner {
@@ -647,6 +656,54 @@ impl Inner {
             .prerequisites_met(&task.repository, &blockers)
             .await?
             .then_some(blockers))
+    }
+
+    // Replay only authorized, explicit selections. Changing adapters
+    // clears the previous adapter's model, just as live admission does.
+    fn navigator_selection(
+        &self,
+        message: &ForgeMessage,
+        owner: &UserRuntime,
+        request: &IssueComment,
+        comments: &[IssueComment],
+        handoffs: &[navigator::Handoff],
+    ) -> NavigatorSelection {
+        // The first request can select a model without naming its adapter.
+        // Compare subsequent explicit choices against that effective adapter.
+        let initial = self.initial_agent(&message.repository, owner);
+        let mut selection = NavigatorSelection::default();
+        let mut source = message.clone();
+        for comment in std::iter::once(request).chain(comments) {
+            let Some(recorded) = self.recorded_comment(&mut source, comment) else {
+                continue;
+            };
+            if recorded.target.id != owner.id || !recorded.bounds.valid() {
+                continue;
+            }
+            // A legacy mention needs a receipt or an authored handoff
+            // for this exact request. Examples in prose are not commands.
+            if !recorded.leading
+                && !handoffs.iter().any(|h| h.matches_request(&comment.body))
+                && !self.delivered_request(&source, comment)
+            {
+                continue;
+            }
+            if let Some(agent) = recorded.mention.agent {
+                // Admission rejects the entire request for an unknown adapter,
+                // including any accompanying model selection.
+                if self.agents.get(&agent).is_err() {
+                    continue;
+                }
+                if selection.agent.as_ref().unwrap_or(&initial) != &agent {
+                    selection.model = None;
+                }
+                selection.agent = Some(agent);
+            }
+            if let Some(model) = recorded.mention.model {
+                selection.model = Some(model);
+            }
+        }
+        selection
     }
 
     async fn parent_updates(
@@ -735,6 +792,8 @@ impl Inner {
         let mut ready = Vec::new();
         let mut pending = Vec::new();
         let mut prerequisites = Vec::new();
+        let mut paused = None;
+        let mut awaiting_assignment = None;
         for child in plan.children {
             if child.closed {
                 // A failed review holds this branch and final acceptance.
@@ -749,9 +808,35 @@ impl Inner {
                     }
                     Ok(false) => {}
                 }
+            } else if let Some(handoff) = handoffs.iter().find(|h| h.work == child.number)
+                && let Some(work) = self.issue_message(&message.repository, child.number)
+                && handoff
+                    .paused(api.as_ref(), &work, login, &comments)
+                    .await?
+            {
+                // The assigned successor cannot close until its dispatch.
+                // Only its own predecessors may verify through this pause.
+                if paused.replace(handoff).is_some() {
+                    return Ok(vec![]);
+                }
+                continue;
             } else if child.assignees.is_empty()
                 && let Some(task) = self.issue_message(&message.repository, child.number)
             {
+                for h in &handoffs {
+                    if !navigator::Handoff::superseded(h.work, &handoffs)
+                        && h.awaiting_assignment(api.as_ref(), &message, &task, login, &comments)
+                            .await?
+                    {
+                        if awaiting_assignment.replace((h, child.number)).is_some() {
+                            return Ok(vec![]);
+                        }
+                        break;
+                    }
+                }
+                if awaiting_assignment.is_some_and(|(_, work)| work == child.number) {
+                    continue;
+                }
                 match self.ready_prerequisites(api.as_ref(), &task).await {
                     Ok(Some(blockers)) => {
                         prerequisites.extend(blockers.into_iter().map(|d| (d.number, d.closed_at)));
@@ -791,6 +876,7 @@ impl Inner {
                 key,
                 owner: owner.id.clone(),
                 verification,
+                selection: NavigatorSelection::default(),
             }
         };
         if !handoffs.is_empty() {
@@ -806,19 +892,47 @@ impl Inner {
             if !ready.is_empty() {
                 return Ok(updates);
             }
-            for handoff in handoffs {
+            let selection = if refresh.is_none()
+                && self
+                    .sessions
+                    .conversation_selection(&message, Some(&owner.id))
+                    .is_none()
+            {
+                self.navigator_selection(&message, owner, &request, &comments, &handoffs)
+            } else {
+                NavigatorSelection::default()
+            };
+            let (pending_work, chain) = match (paused, awaiting_assignment) {
+                (Some(_), Some(_)) => return Ok(updates),
+                (Some(h), None) => (Some(h.work), h.predecessors(&handoffs).unwrap_or_default()),
+                (None, Some((h, number))) => {
+                    let mut chain = h.predecessors(&handoffs).unwrap_or_default();
+                    chain.push(h);
+                    (Some(number), chain)
+                }
+                (None, None) => (None, vec![]),
+            };
+            for mut handoff in handoffs.iter().cloned() {
                 let work = handoff.work;
-                let Some(closure) = closed.iter().find(|c| c.0 == work) else {
+                let dispatch = paused.is_some_and(|h| h.work == work);
+                let snapshot = handoff.snapshot(&handoffs, &closed);
+                let delivery = if dispatch {
+                    format!("dispatch:{work}:{closed:?}")
+                } else if let Some(snapshot) = &snapshot
+                    && (pending_work.is_none() || chain.iter().any(|h| h.work == work))
+                {
+                    format!("{work}:{}", snapshot.stamp)
+                } else {
                     continue;
                 };
                 let key = format!(
-                    "navigator:{}:{}:{}:{closure:?}",
+                    "navigator:{}:{}:{}:{delivery}",
                     message.repository.to_lowercase(),
                     parent.number,
                     owner.id
                 );
-                // A queued verification can only run for its own delivery.
-                // Leave siblings and later closures to their own jobs.
+                // A queued check can only run for the same chain of closures.
+                // Leave siblings and newer closures to their own jobs.
                 if refresh.is_some_and(|expected| expected != key) {
                     continue;
                 }
@@ -834,27 +948,45 @@ impl Inner {
                 };
                 message.body.clone_from(body);
                 let offset = recorded.mention.ascension;
-                let nav = match handoff
-                    .verification(
-                        api.as_ref(),
-                        login,
-                        &message,
-                        &comments,
-                        closed.clone(),
-                        recorded,
-                    )
-                    .await
-                {
-                    Ok(Some(nav)) => nav,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        tracing::warn!(%error, work, "cannot verify Navigator handoff");
+                // Refresh runs in handoff order on the parent queue. Defer
+                // even the verdict until all predecessors pass, since a
+                // satisfied final step can otherwise close a changed round.
+                if refresh.is_some() && !handoff.reconcile(&handoffs, &comments, login, &closed) {
+                    continue;
+                }
+                let superseded = navigator::Handoff::superseded(work, &handoffs);
+                let nav = if dispatch {
+                    let Some(nav) =
+                        handoff.resume_dispatch(message.clone(), recorded.bounds, closed.clone())
+                    else {
                         continue;
+                    };
+                    nav
+                } else if let Some(snapshot) = snapshot {
+                    match handoff
+                        .verification(api.as_ref(), login, &message, &comments, snapshot, recorded)
+                        .await
+                    {
+                        Ok(Some(mut nav)) => {
+                            nav.paused_successor = pending_work;
+                            nav
+                        }
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::warn!(%error, work, "cannot verify Navigator handoff");
+                            continue;
+                        }
                     }
+                } else {
+                    continue;
                 };
+                if nav.resuming() && superseded {
+                    continue;
+                }
                 let snapshot = format!("Delegated work #{work}. Closed dependencies {done:?}.");
                 let mut delivery = update(message.clone(), key, snapshot, Some(Box::new(nav)));
                 delivery.ascension = delivery.ascension.or(offset);
+                delivery.selection = selection.clone();
                 updates.push(delivery);
             }
             return Ok(updates);
