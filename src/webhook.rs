@@ -1118,12 +1118,18 @@ async fn status_dependencies(
     State(state): State<AppState>,
     Query(query): Query<DetailsQuery>,
 ) -> Response {
-    let thread = match status_thread(&state, &query.key) {
+    let threads = match state.dispatcher.threads() {
+        Ok(threads) => threads,
+        Err(error) => return fresh(thread_status_error(error)),
+    };
+    // Keep only the selected thread and active labels during the Forgejo reads.
+    let running = status::dependencies::running_agents(&threads);
+    let thread = match status_thread(threads, &query.key) {
         Ok(thread) => thread,
         Err(error) => return fresh(error),
     };
     let graph = state.dispatcher.dependency_graph(&thread).await;
-    fresh_html(status::dependencies::render(&thread, graph))
+    fresh_html(status::dependencies::render(&thread, graph, &running))
 }
 
 async fn status_details_json(
@@ -1147,20 +1153,18 @@ type ThreadDetails = (
 );
 
 fn status_thread(
-    state: &AppState,
+    threads: Vec<status::ThreadStatus>,
     key: &str,
 ) -> Result<status::ThreadStatus, (StatusCode, String)> {
-    state
-        .dispatcher
-        .threads()
-        .map_err(thread_status_error)?
+    threads
         .into_iter()
         .find(|thread| thread.key == key)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "thread not found\n".to_owned()))
 }
 
 fn thread_details(state: &AppState, key: &str) -> Result<ThreadDetails, (StatusCode, String)> {
-    let thread = status_thread(state, key)?;
+    let threads = state.dispatcher.threads().map_err(thread_status_error)?;
+    let thread = status_thread(threads, key)?;
     let session = state.dispatcher.session(key);
     let live_output = session
         .as_ref()

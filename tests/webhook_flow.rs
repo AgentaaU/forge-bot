@@ -7991,7 +7991,9 @@ async fn graph_harness(
         token: Some("test".into()),
         ..Default::default()
     });
-    let app = Router::new().nest("/api/v1/repos/shylock/forge-bot", mock);
+    let app = Router::new()
+        .nest("/api/v1/repos/shylock/forge-bot", mock.clone())
+        .nest("/api/v1/repos/Shylock/Forge-Bot", mock);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let h = harness_with_api(
         dir,
@@ -8003,6 +8005,134 @@ async fn graph_harness(
         Arc::new(forge_bot::forge_api::HttpForgeApi::new(cfg).unwrap()),
     );
     (h, server)
+}
+
+async fn two_issue_graph(dir: &std::path::Path) -> (Harness, tokio::task::JoinHandle<()>) {
+    let issue = |number: u64| {
+        json!({
+            "number": number, "repository": {"full_name": "shylock/forge-bot"}, "state": "open"
+        })
+    };
+    let mock = Router::new()
+        .route("/issues/1", get(move || async move { Json(issue(1)) }))
+        .route("/issues/2", get(move || async move { Json(issue(2)) }))
+        .route(
+            "/issues/2/blocks",
+            get(move || async move { Json(vec![issue(1)]) }),
+        )
+        .route(
+            "/issues/1/dependencies",
+            get(move || async move { Json(vec![issue(2)]) }),
+        )
+        .fallback(get(|| async { Json(Vec::<Value>::new()) }));
+    graph_harness(dir, mock).await
+}
+
+fn graph_job(user: &str, agent: &str, number: u64) -> forge_bot::session::Job {
+    serde_json::from_value(json!({
+        "id": uuid::Uuid::new_v4(), "created_at": chrono::Utc::now(),
+        "user_id": user, "agent": agent, "mention": {"message": "work"},
+        "message": {
+            "forge": "forgejo", "repository": "shylock/forge-bot", "number": number,
+            "location": format!("https://forge.test/shylock/forge-bot/issues/{number}"),
+            "is_pull_request": false, "event": "issue_comment", "body": "work", "author": "shylock"
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dependency_graph_matches_cross_repo_reviews_with_mixed_case_issue_links() {
+    use forge_bot::forge::{ForgeAdapter, forgejo::ForgejoAdapter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, server) = two_issue_graph(dir.path()).await;
+    h.sessions.begin(&graph_job("default", "codex", 1)).unwrap();
+
+    let event = review_event(100, 7, "shylock", "@reviewer review")
+        .replace("shylock/forge-bot", "another/project")
+        .replace("Closes #1", "Closes Shylock/Forge-Bot#2");
+    let request = signed_request("issue_comment", &event);
+    let mut review = graph_job("reviewer", "pi-rpc", 7);
+    review.message = ForgejoAdapter::new(&Default::default())
+        .parse(request.headers(), event.as_bytes())
+        .unwrap()
+        .remove(0);
+    let session = h.sessions.begin(&review).unwrap();
+    assert_eq!(
+        session.key,
+        "user:reviewer:forgejo:Shylock/Forge-Bot:issue:2"
+    );
+
+    // Open from each end so both the session and the graph need case folding.
+    for query in [
+        "key=user%3Adefault%3Aforgejo%3Ashylock%2Fforge-bot%3Aissue%3A1",
+        "key=user%3Areviewer%3Aforgejo%3AShylock%2FForge-Bot%3Aissue%3A2",
+    ] {
+        let html = status_get(&h, &format!("/status/dependencies?{query}"), StatusCode::OK).await;
+        assert!(html.contains(&format!("/status/details?{query}")));
+        let (parent, child) = html.split_once("id=\"issue-2\"").unwrap();
+        assert!(parent.contains("@shylock-bot (codex)"), "{query}");
+        assert!(child.contains("@reviewer (pi-rpc)"), "{query}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn dependency_graph_shows_only_running_agents_on_their_own_issue() {
+    use forge_bot::agent::AgentOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (h, server) = two_issue_graph(dir.path()).await;
+    let root = graph_job("default", "codex", 1);
+    h.sessions.begin(&root).unwrap();
+    h.sessions
+        .begin(&graph_job("worker&one", "pi<rpc>", 2))
+        .unwrap();
+    let mut review = graph_job("reviewer", "codex", 7);
+    review.message.is_pull_request = true;
+    review.message.linked_issue = Some(forge_bot::forge::IssueRef {
+        repository: None,
+        number: 2,
+    });
+    h.sessions.begin(&review).unwrap();
+    h.sessions
+        .save_job(&graph_job("queued", "excluded", 2))
+        .unwrap();
+    let mut other = graph_job("other", "excluded", 2);
+    other.message.repository = "other/repo".into();
+    h.sessions.begin(&other).unwrap();
+    let mut pr = graph_job("unlinked", "excluded", 2);
+    pr.message.is_pull_request = true;
+    h.sessions.begin(&pr).unwrap();
+    let mut github = graph_job("github", "excluded", 2);
+    github.message.forge = forge_bot::location::ForgeKind::GitHub;
+    h.sessions.begin(&github).unwrap();
+
+    let uri = "/status/dependencies?key=user%3Adefault%3Aforgejo%3Ashylock%2Fforge-bot%3Aissue%3A1";
+    let html = status_get(&h, uri, StatusCode::OK).await;
+    let (parent, child) = html.split_once("id=\"issue-2\"").unwrap();
+    assert!(
+        parent.contains("Running · @shylock-bot (codex)"),
+        "{parent}"
+    );
+    assert!(child.contains("@worker&amp;one (pi&lt;rpc&gt;)"));
+    assert!(child.contains("@reviewer (codex)"));
+    assert!(!html.contains("excluded"));
+    assert_eq!(html.matches("(codex)").count(), 2);
+
+    h.sessions
+        .finish(
+            &root.session_key(),
+            root.id,
+            "codex",
+            &AgentOutcome::success("done", Duration::ZERO),
+        )
+        .unwrap();
+    let html = status_get(&h, uri, StatusCode::OK).await;
+    assert!(!html.contains("@shylock-bot"));
+    assert_eq!(html.matches("Running ·").count(), 1);
+    server.abort();
 }
 
 #[tokio::test]

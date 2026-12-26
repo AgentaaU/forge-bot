@@ -991,6 +991,8 @@ On the details page, **Dependency graph** opens
 `/status/dependencies?key=...` for the thread’s issue. A linked pull request
 uses its issue’s graph. **A → B** means A depends on B. Each issue links to
 Forgejo and lists its prerequisites in text. The selected issue is highlighted.
+Each card shows the agents running on that issue when you open the graph,
+including their Forgejo accounts when known. Reload to see changes.
 Use **Back to details** to return to the same run history.
 
 Opening the graph reads native dependencies and dependents in the permitted

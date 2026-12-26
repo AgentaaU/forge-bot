@@ -75,7 +75,7 @@ impl Dispatcher {
         let Ok(Some(issue)) = api.issue(&root).await else {
             return;
         };
-        graph.add_issue(issue, &root.location);
+        graph.add_issue(issue, &root);
         let mut pages_left = MAX_GRAPH_PAGES;
         let mut queue = VecDeque::from([root]);
         while let Some(message) = queue.pop_front() {
@@ -117,7 +117,7 @@ impl Dispatcher {
                                 graph.incomplete = true;
                                 continue;
                             };
-                            graph.add_issue(issue, &next.location);
+                            graph.add_issue(issue, &next);
                             queue.push_back(next);
                         }
                         let edge = if matches!(relation, Issues::Dependencies) {

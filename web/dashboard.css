@@ -422,4 +422,5 @@ summary { cursor: pointer; font-weight: 600; color: var(--accent); }
 .dependency-node strong { color: var(--accent); margin-right: .3rem; }
 .dependency-node .open { --dot: #2aac78; }
 .dependency-node .closed { --dot: #93a19b; }
-.dependency-node small { margin-top: auto; }
+.dependency-node .agents { color: var(--accent); font-weight: 600; }
+.dependency-node small:last-child { margin-top: auto; }

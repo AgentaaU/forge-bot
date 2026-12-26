@@ -6,8 +6,9 @@ const { chromium, firefox } = require('playwright');
 
 const asset = name => fs.readFileSync('web/' + name, 'utf8');
 
-const node = (number, targets, title) => asset('dependency-node.html')
+const node = (number, targets, title, agents = '') => asset('dependency-node.html')
     .replaceAll('{number}', number).replace('{targets}', targets)
+    .replace('{agents}', agents)
     .replace('{depends}', targets && 'Depends on ' + targets.replace(' ', ', '))
     .replaceAll('{state}', number === 4 ? 'closed' : 'open')
     .replace('{title}', title).replace('{location}', 'https://forge.test/o/r/issues/' + number)
@@ -69,8 +70,9 @@ for (const engine of [chromium, firefox]) {
             const query = 'key=user%3Adefault%3Aforgejo%3Ao%2Fr%3Aissue%3A2';
             const details = '/status/details?' + query;
             const graph = '/status/dependencies?' + query;
+            const agents = 'Running · @' + 'worker'.repeat(10) + ' (codex), @reviewer (pi-rpc)';
             const cards = row(node(1, '#2 #3', 'Ship the dashboard')) +
-                row(node(2, '#4', 'Test ' + 'LongTitle'.repeat(10)), node(3, '#4', 'Update docs')) +
+                row(node(2, '#4', 'Test ' + 'LongTitle'.repeat(10), agents), node(3, '#4', 'Update docs')) +
                 row(node(4, '', 'Prepare data'));
             const pages = {
                 '/status': asset('status.html').replace('{rows}', asset('status-row.html')
@@ -98,6 +100,8 @@ for (const engine of [chromium, firefox]) {
                     await page.waitForSelector('svg g path', { state: 'attached' });
                     assert.deepEqual(await page.locator('.dependency-node .state').allTextContents(),
                         ['open', 'open', 'open', 'closed']);
+                    assert.deepEqual(await page.locator('.dependency-node .agents:visible').allTextContents(),
+                        [agents]);
                     const edges = await page.locator('svg g path').evaluateAll(paths => {
                         const nodes = [...document.querySelectorAll('.dependency-node')];
                         return paths.map(path => {

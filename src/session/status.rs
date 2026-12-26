@@ -1190,6 +1190,13 @@ mod tests {
     }
 
     #[test]
+    fn dependency_graph_keeps_the_running_agent_when_the_account_is_unknown() {
+        let key = "forgejo:owner/repo:issue:1";
+        let threads = snapshot(vec![session(key, vec![running()])], vec![]);
+        assert_eq!(dependencies::running_agents(&threads)[key], ["pi-rpc"]);
+    }
+
+    #[test]
     fn dependency_links_preserve_the_exact_user_key_on_live_details() {
         let stored = session("user:a+b&c:forgejo:owner/repo:issue:1", vec![running()]);
         let threads = snapshot(vec![stored.clone()], vec![]);
@@ -1198,7 +1205,11 @@ mod tests {
         let details = render_details(thread, Some(&stored), None);
         assert!(details.contains(&format!("/status/dependencies?{query}")));
         assert!(details.contains("http-equiv=\"refresh\""));
-        let html = dependencies::render(thread, Err(dependencies::Unavailable::Lookup));
+        let html = dependencies::render(
+            thread,
+            Err(dependencies::Unavailable::Lookup),
+            &dependencies::running_agents(&threads),
+        );
         assert!(html.contains(&format!("/status/details?{query}")));
         assert!(!html.contains("http-equiv=\"refresh\""));
     }
