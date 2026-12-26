@@ -55,6 +55,16 @@
 <p id="pi-login-result" role="status"></p>
 </section>
 <section>
+<h2>Install a Pi extension</h2>
+<p>Install a package for every configured agent user across all repositories. Only install packages you trust. Extensions can run code with each account’s permissions.</p>
+<form id="pi-install" method="post">
+  <label>Package source <input name="source" required maxlength="512" spellcheck="false" placeholder="npm:@example/pi-tools@1.0.0"{install_disabled}></label>
+  <button{install_disabled}>Install for all agents</button>
+</form>
+<p>Use an npm package or an HTTPS Git repository, such as <code>git:github.com/example/pi-tools@v1</code>. Pin a version or commit for consistent installs.</p>
+<p id="pi-install-result" role="status">{install_error}</p>
+</section>
+<section>
 <h2>Agent models and effort</h2>
 <p>Choose a repository or leave the field empty for bot-wide settings. Explicit mention options take precedence.</p>
 <form method="get" action="/admin">
@@ -111,6 +121,45 @@ piLogin.addEventListener('submit', async event => {{
         result.textContent = 'Could not confirm Pi login. Check agent credentials before retrying.';
     }} finally {{
         button.disabled = false;
+    }}
+}});
+
+const piInstall = document.getElementById('pi-install');
+piInstall.addEventListener('submit', async event => {{
+    event.preventDefault();
+    const result = document.getElementById('pi-install-result');
+    const button = piInstall.querySelector('button');
+    const input = piInstall.elements.source;
+    const source = input.value.trim();
+    if (!source) {{
+        result.textContent = 'Enter a package source.';
+        return;
+    }}
+    if (!confirm(`Install ${{source}} for all agent users across all repositories? This package can run code as each user.`)) {{
+        result.textContent = 'Installation canceled.';
+        return;
+    }}
+    button.disabled = input.disabled = true;
+    result.textContent = 'Installing ' + source + '…';
+    try {{
+        const response = await fetch('/admin/pi-install', {{
+            method: 'POST', headers: {{'Content-Type': 'application/json'}},
+            body: JSON.stringify({{source}})
+        }});
+        if ([400, 403, 409].includes(response.status)) {{
+            result.textContent = await response.text();
+            return;
+        }}
+        const {{updated, failed}} = await response.json();
+        const installed = updated.length ? 'Installed ' + source + ' for ' + updated.join(', ') + '. ' : '';
+        result.textContent = installed + (failed.length
+            ? 'Failed for ' + failed.join(', ') + '. Check Pi, package access, Python 3 and each affected account’s Pi settings before retrying.'
+            : 'New Pi processes will load the package.');
+        if (!failed.length) piInstall.reset();
+    }} catch {{
+        result.textContent = 'Could not confirm installation. Check pi list for each account before retrying.';
+    }} finally {{
+        button.disabled = input.disabled = false;
     }}
 }});
 

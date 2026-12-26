@@ -24,7 +24,7 @@ use crate::session::statistics;
 use crate::session::status;
 use crate::session::{Dispatcher, ThreadState, UserAgentSettings};
 
-mod pi_login;
+mod pi_admin;
 mod provision;
 
 type ModelCatalogCache = std::collections::HashMap<
@@ -44,7 +44,7 @@ pub struct AppState {
     /// see, so the page uploads its self-test here for the operator to read.
     diagnostics: Arc<Mutex<Option<serde_json::Value>>>,
     model_catalogs: Arc<Mutex<ModelCatalogCache>>,
-    pi_login: Arc<tokio::sync::Mutex<()>>,
+    pi_admin: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -61,7 +61,7 @@ impl AppState {
             dispatcher,
             diagnostics: Arc::new(Mutex::new(None)),
             model_catalogs: Arc::new(Mutex::new(ModelCatalogCache::new())),
-            pi_login: Arc::default(),
+            pi_admin: Arc::default(),
         }
     }
 }
@@ -80,7 +80,8 @@ pub fn router(state: AppState) -> Router {
             post(clear_repository_settings),
         )
         .route("/admin/users", post(provision::create))
-        .route("/admin/pi-login", post(pi_login::login))
+        .route("/admin/pi-login", post(pi_admin::login))
+        .route("/admin/pi-install", post(pi_admin::install))
         .route("/admin/agent-models", post(agent_models))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -418,6 +419,12 @@ async fn admin_page(
         rows = rows,
         provisioning_error =
             status::escape_html(provision::setup_error(&state.config).unwrap_or_default()),
+        install_disabled = if state.config.auth { "" } else { " disabled" },
+        install_error = if state.config.auth {
+            ""
+        } else {
+            pi_admin::AUTH_REQUIRED
+        },
         user_rows = user_rows,
         repository = status::escape_html(repository),
         thread_rows = thread_rows

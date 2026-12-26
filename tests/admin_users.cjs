@@ -6,6 +6,7 @@ const { chromium } = require('playwright');
 
 function adminPage(error = '') {
     return fs.readFileSync('web/admin.html', 'utf8')
+        .replaceAll('{install_disabled}', '').replace('{install_error}', '')
         .replace('{provisioning_error}', error).replaceAll('{repository}', 'owner/repo')
         .replaceAll('{{', '{').replaceAll('}}', '}');
 }
@@ -133,6 +134,46 @@ test('Pi login confirms the global change, clears the key and reports partial fa
         assert.deepEqual(requests, [{ api_key: 'sk-test' }, { api_key: 'sk-test-2' }]);
         assert.equal(await input.inputValue(), '');
         assert.ok(!(await page.content()).includes('sk-test'));
+    } finally {
+        await browser.close();
+    }
+});
+
+test('Pi installation confirms the package and global scope, then allows retrying failures', async () => {
+    const browser = await chromium.launch();
+    try {
+        const page = await browser.newPage();
+        await page.route('**/admin', route => route.fulfill({ contentType: 'text/html', body: adminPage() }));
+        const requests = [];
+        await page.route('**/admin/pi-install', route => {
+            const request = route.request();
+            assert.equal(request.method(), 'POST');
+            assert.equal(request.headers()['content-type'], 'application/json');
+            requests.push(request.postDataJSON());
+            return route.fulfill(requests.length === 1
+                ? { status: 500, json: { updated: ['worker'], failed: ['reviewer'] } }
+                : { json: { updated: ['worker', 'reviewer'], failed: [] } });
+        });
+        await page.goto('http://admin.test/admin');
+        const input = page.getByLabel('Package source');
+        const submit = page.getByRole('button', { name: 'Install for all agents' });
+        const source = 'npm:@example/pi-tools@1.0.0';
+        await input.fill(' ' + source + ' ');
+        page.once('dialog', dialog => {
+            assert.ok(dialog.message().includes(source + ' for all agent users across all repositories'));
+            return dialog.dismiss();
+        });
+        await submit.click();
+        await page.getByText('Installation canceled.').waitFor();
+        assert.deepEqual(requests, []);
+        page.on('dialog', dialog => dialog.accept());
+        await submit.click();
+        await page.getByText(/Installed .* for worker\. Failed for reviewer/).waitFor();
+        assert.equal((await input.inputValue()).trim(), source);
+        await submit.click();
+        await page.getByText(/Installed .* for worker, reviewer/).waitFor();
+        assert.deepEqual(requests, [{ source }, { source }]);
+        assert.equal(await input.inputValue(), '');
     } finally {
         await browser.close();
     }
