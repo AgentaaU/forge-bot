@@ -192,6 +192,14 @@ impl Job {
     }
 }
 
+fn delivery_receipt(key: &str, author_is_agent: bool) -> String {
+    if author_is_agent {
+        format!("handoff:{key}")
+    } else {
+        format!("delivery:{key}")
+    }
+}
+
 impl Dispatcher {
     /// Create the dispatcher and start its worker pool.
     pub fn new(
@@ -401,13 +409,8 @@ impl Dispatcher {
             }
         }
         let key = delivery_key(&message);
-        let durable = (message.forge == crate::location::ForgeKind::Forgejo).then(|| {
-            if author_is_agent {
-                format!("handoff:{key}")
-            } else {
-                format!("delivery:{key}")
-            }
-        });
+        let durable = (message.forge == crate::location::ForgeKind::Forgejo)
+            .then(|| delivery_receipt(&key, author_is_agent));
         self.enqueue(message, mention, agent_name, Some(key), durable)
             .await
     }
@@ -1431,7 +1434,8 @@ impl Drop for DoneGuard {
 }
 
 impl Inner {
-    /// Reconciliation must recognize exactly the mentions that route accepts.
+    /// New plans and live deliveries require the same leading command.
+    /// Existing handoffs are checked separately during reconciliation.
     fn parse_recipient(
         &self,
         body: &str,

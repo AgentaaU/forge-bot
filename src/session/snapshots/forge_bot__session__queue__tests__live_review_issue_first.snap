@@ -11,7 +11,7 @@ From http://forge.local/o/r/pulls/4:
 assess
 
 Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
-Post actionable findings in a new top-level PR comment. Mention only @shylock-bot and ask for fixes and a fresh review request.
+Post actionable findings in a new top-level PR comment. Start with @shylock-bot only and ask for fixes and a fresh review request.
 Leave the issue open for the merge.
 
 Apply this follow-up comment to the current task.

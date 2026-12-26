@@ -1,8 +1,9 @@
 //! A Navigator delivery owns one pending file. Replacing it advances the
 //! cursor without a gap between removing one job and persisting the next.
-use super::issues::Closure;
+use super::issues::{Closure, RecordedMention};
 use super::*;
 use crate::agent::{NavigatorContext, NavigatorStep, NavigatorTask};
+use crate::forge_api::IssueComment;
 use crate::identity::{NavigationScope, NavigatorTargets};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -108,10 +109,10 @@ impl Handoff {
         )
     }
 
-    pub(super) fn all(comments: &[(String, String)], login: &str) -> Vec<Self> {
+    pub(super) fn all(comments: &[IssueComment], login: &str) -> Vec<Self> {
         comments
             .iter()
-            .filter_map(|(author, body)| {
+            .filter_map(|IssueComment { author, body, .. }| {
                 if !author.eq_ignore_ascii_case(login) {
                     return None;
                 }
@@ -147,7 +148,7 @@ impl Handoff {
 
     // A verdict consumes one delivery. Only satisfaction or a completed
     // reassessment releases that delivery for final goal closure.
-    fn all_resolved(comments: &[(String, String)], login: &str, closed: &[Closure]) -> bool {
+    fn all_resolved(comments: &[IssueComment], login: &str, closed: &[Closure]) -> bool {
         let handoffs = Self::all(comments, login);
         let final_marker = format!(":{}:parent -->", NavigatorStep::COUNT);
         !handoffs.is_empty()
@@ -157,7 +158,7 @@ impl Handoff {
                 };
                 let receipt = Self::receipt(closure);
                 let resolved = Self::closure_marker(closure, "resolved");
-                comments.iter().any(|(author, body)| {
+                comments.iter().any(|IssueComment { author, body, .. }| {
                     let mut lines = body.lines().rev();
                     author.eq_ignore_ascii_case(login)
                         && lines.next().is_some_and(|line| {
@@ -175,8 +176,9 @@ impl Handoff {
         api: &dyn ForgeApi,
         login: &str,
         parent: &ForgeMessage,
-        comments: &[(String, String)],
+        comments: &[IssueComment],
         dependencies: Vec<Closure>,
+        request: RecordedMention<'_>,
     ) -> Result<Option<Navigation>> {
         let closure = dependencies
             .iter()
@@ -186,16 +188,17 @@ impl Handoff {
         let authored = || {
             comments
                 .iter()
-                .filter(|(author, _)| author.eq_ignore_ascii_case(login))
+                .filter(|IssueComment { author, .. }| author.eq_ignore_ascii_case(login))
         };
         // A sibling can reopen between publication and step one. Only a
         // changed verdict with a pending round can resume from its receipt.
-        let verdict = authored().find(|(_, body)| body.lines().last() == Some(&receipt));
-        if let Some((_, body)) = verdict {
+        let verdict =
+            authored().find(|IssueComment { body, .. }| body.lines().last() == Some(&receipt));
+        if let Some(IssueComment { body, .. }) = verdict {
             let reassess = Self::closure_marker(closure, "reassess");
             let started = Self::closure_marker(closure, "started");
             if body.lines().rev().nth(1) != Some(&reassess)
-                || authored().any(|(_, body)| {
+                || authored().any(|IssueComment { body, .. }| {
                     let mut lines = body.lines().rev();
                     lines.next().is_some_and(|line| {
                         line.starts_with("<!-- forge-bot:navigator:")
@@ -212,11 +215,7 @@ impl Handoff {
                 return Err(BotError::ForgeApi("missing Navigator evidence".into()));
             }
         }
-        let range = crate::mention::find_user_mention(&parent.body, login)
-            .ok_or_else(|| BotError::InvalidPayload("missing Navigator request".into()))?;
-        let mut bounds = RoundOptions::default();
-        let request = parse_options(&parent.body, range, Some(&mut bounds))
-            .ok_or_else(|| BotError::InvalidPayload("invalid Navigator request".into()))?;
+        let bounds = request.bounds;
         if !bounds.valid() || self.round == 0 || bounds.max.is_some_and(|max| max < self.round) {
             return Err(BotError::InvalidPayload("invalid Navigator round".into()));
         }
@@ -237,9 +236,9 @@ impl Handoff {
         }
         for step in 1..=last {
             let marker = self.marker(step, "parent");
-            let (_, summary) = comments
+            let IssueComment { body: summary, .. } = comments
                 .iter()
-                .find(|(author, body)| {
+                .find(|IssueComment { author, body, .. }| {
                     author.eq_ignore_ascii_case(login) && body.lines().last() == Some(&marker)
                 })
                 .ok_or_else(|| BotError::ForgeApi("missing Navigator summary".into()))?;
@@ -259,7 +258,7 @@ impl Handoff {
             nav.prior_findings.push(truncate(compact.trim_end(), 1100));
         }
         nav.verified_dependencies = dependencies;
-        let goal = request.message_or_default().to_owned();
+        let goal = request.mention.message_or_default().to_owned();
         nav.phase = if verdict.is_some() {
             let Some(round) = nav.next_round() else {
                 return Ok(None);
@@ -291,39 +290,144 @@ enum ResultKind {
     Blocked,
 }
 
-fn invalid_field(s: &str) -> bool {
-    s.trim().is_empty() || s.contains('@') || s.len() > 6000
+// Only the parent preview is bounded. Keep the full report and work list.
+fn preview(text: &str) -> String {
+    const LIMIT: usize = 500;
+    let text = text.trim();
+    let Some((end, _)) = text.char_indices().nth(LIMIT) else {
+        return text.to_owned();
+    };
+    for (i, ch) in text[..end].char_indices().rev() {
+        let after = i + ch.len_utf8();
+        // Don't end the preview on a list marker such as "2. Recheck".
+        if ch == '.' {
+            let before = text[..i].trim_end_matches(|c: char| c.is_ascii_digit());
+            if before.len() < i
+                && (before.is_empty()
+                    || before
+                        .trim_end_matches([' ', '\t'])
+                        .ends_with(['.', '!', '?', '\n']))
+            {
+                continue;
+            }
+        }
+        if matches!(ch, '。' | '！' | '？')
+            || (matches!(ch, '.' | '!' | '?') && text[after..].starts_with(char::is_whitespace))
+        {
+            return text[..after].to_owned();
+        }
+    }
+    let mut prefix = text[..end].chars();
+    prefix.next_back();
+    format!("{}…", prefix.as_str().trim_end())
+}
+
+// Only publish known field names and expected values. Serde's raw error can
+// contain arbitrary agent output, including private evidence.
+fn parse_output<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Result<T, String> {
+    if !text.trim_start().starts_with('{') {
+        return Err("expected a JSON object".into());
+    }
+    let mut json = serde_json::Deserializer::from_str(text);
+    let output = serde_path_to_error::deserialize(&mut json).map_err(|e| {
+        let error = e.inner();
+        if !error.is_data() {
+            return format!(
+                "invalid JSON at line {}, column {}",
+                error.line(),
+                error.column()
+            );
+        }
+        let path = e.path().to_string();
+        let message = error.to_string();
+        for field in [
+            "findings",
+            "evidence",
+            "limitations",
+            "next_action",
+            "decision",
+            "scope",
+            "result",
+        ] {
+            if message.starts_with(&format!("missing field `{field}`")) {
+                return format!("missing {field}");
+            }
+            if message.starts_with(&format!("duplicate field `{field}`")) {
+                return format!("duplicate {field}");
+            }
+            if message.starts_with(&format!("unknown field `{field}`")) {
+                return format!("unexpected {field}");
+            }
+            if path == field {
+                let expected = match field {
+                    "decision" => "enough or continue",
+                    "result" => "changed, satisfied or blocked",
+                    _ => "a string",
+                };
+                return format!("{field} must be {expected}");
+            }
+        }
+        "expected a JSON object with only the requested fields".into()
+    })?;
+    json.end().map_err(|_| "unexpected text after JSON")?;
+    Ok(output)
+}
+
+fn require_text(fields: &[(&str, &str)]) -> std::result::Result<(), String> {
+    for (name, value) in fields {
+        if value.trim().is_empty() {
+            return Err(format!("{name} must not be blank"));
+        }
+    }
+    Ok(())
+}
+
+impl Verification {
+    fn parse(text: &str) -> std::result::Result<Self, String> {
+        let result: Self = parse_output(text)?;
+        require_text(&[
+            ("findings", &result.findings),
+            ("evidence", &result.evidence),
+        ])?;
+        Ok(result)
+    }
 }
 
 impl Report {
-    fn parse(text: &str, targets: Option<&NavigatorTargets>) -> Option<Self> {
+    fn parse(text: &str, targets: Option<&NavigatorTargets>) -> std::result::Result<Self, String> {
         // Live reports name a prompted account. Keep the role-based checkpoint
         // format so already published decisions resume with the same semantics.
-        let report: Report<String> = serde_json::from_str(text).ok()?;
-        let merging = targets.is_some();
-        if report.decision.is_some() != merging
-            || report.scope.is_some() != merging
-            || [
-                &report.findings,
-                &report.evidence,
-                &report.limitations,
-                &report.next_action,
-            ]
-            .iter()
-            .any(|s| invalid_field(s))
-        {
-            return None;
-        }
-        Some(Self {
+        let report: Report<String> = parse_output(text)?;
+        require_text(&[
+            ("findings", &report.findings),
+            ("evidence", &report.evidence),
+            ("limitations", &report.limitations),
+            ("next_action", &report.next_action),
+        ])?;
+        let scope = if let Some(targets) = targets {
+            report.decision.as_ref().ok_or("missing decision")?;
+            let choice = report.scope.as_deref().ok_or("missing scope")?;
+            Some(
+                targets
+                    .scope_for(choice)
+                    .ok_or("scope must be a prompted login or none")?,
+            )
+        } else {
+            if report.decision.is_some() {
+                return Err("decision is only allowed in synthesis".into());
+            }
+            if report.scope.is_some() {
+                return Err("scope is only allowed in synthesis".into());
+            }
+            None
+        };
+        Ok(Self {
             findings: report.findings,
             evidence: report.evidence,
             limitations: report.limitations,
             next_action: report.next_action,
             decision: report.decision,
-            scope: match report.scope {
-                Some(choice) => Some(targets?.scope_for(&choice)?),
-                None => None,
-            },
+            scope,
         })
     }
 
@@ -489,15 +593,22 @@ impl Navigation {
         }
         let child = &job.message;
         let nav = job.navigator.as_mut().unwrap();
-        let compact = format!(
-            "#{} — {} → {}{decision}",
-            child
-                .number
-                .ok_or_else(|| BotError::InvalidPayload("missing Navigator child number".into()))?,
-            truncate(&report.findings, 500),
-            truncate(&report.next_action, 500)
-        );
-        let mut progress = format!("[{label}]({}) complete. {compact}", child.location);
+        let number = child
+            .number
+            .ok_or_else(|| BotError::InvalidPayload("missing Navigator child number".into()))?;
+        let findings = preview(&report.findings);
+        let actions = preview(&report.next_action);
+        let mut progress = if nav.step.is_final() {
+            format!(
+                "[Navigator round {} · synthesis #{number}]({}) complete. {findings}\n\n{actions}{decision}",
+                nav.round, child.location
+            )
+        } else {
+            format!(
+                "[{label}]({}) complete. #{number} — {findings} → {actions}",
+                child.location
+            )
+        };
         let handoff = reason
             .and(report.scope)
             .and_then(|scope| identities.navigator_target(scope))
@@ -952,53 +1063,50 @@ impl Inner {
         let mut next = job.clone();
         let nav = next.navigator.as_mut().unwrap();
         let text = outcome.final_answer.as_deref().unwrap_or(&outcome.summary);
-        let phase = outcome
-            .success
-            .then(|| match &nav.phase {
-                Phase::Verifying(goal) => {
-                    let result: Verification = serde_json::from_str(text).ok()?;
-                    if invalid_field(&result.findings) || invalid_field(&result.evidence) {
-                        return None;
-                    }
-                    next.mention.message.clone_from(goal);
-                    Some(Phase::Verified(result))
-                }
-                Phase::Active => {
-                    let report = Report::parse(text, None)?;
-                    nav.reports.push(report.clone());
-                    if nav.step.is_final() {
-                        (nav.reports.len() == usize::from(NavigatorStep::COUNT))
-                            .then_some(Phase::ReadyToMerge)
-                    } else {
-                        Some(Phase::Publishing(report))
-                    }
-                }
+        let phase = if !outcome.success {
+            Err(cyber_policy_notice(job, outcome)
+                .unwrap_or_else(|| "Agent failed. Check run history and permissions".into()))
+        } else {
+            match &nav.phase {
+                Phase::Verifying(goal) => Verification::parse(text)
+                    .map(|result| {
+                        next.mention.message.clone_from(goal);
+                        Phase::Verified(result)
+                    })
+                    .map_err(|reason| {
+                        format!("Invalid Navigator verification — {reason}. The goal remains open")
+                    }),
+                Phase::Active => Report::parse(text, None)
+                    .and_then(|report| {
+                        nav.reports.push(report.clone());
+                        if nav.step.is_final() {
+                            (nav.reports.len() == usize::from(NavigatorStep::COUNT))
+                                .then_some(Phase::ReadyToMerge)
+                                .ok_or_else(|| "incomplete research reports".into())
+                        } else {
+                            Ok(Phase::Publishing(report))
+                        }
+                    })
+                    .map_err(|reason| format!("Invalid Navigator result — {reason}")),
                 Phase::Merging => Report::parse(text, Some(&self.identities.navigator_targets()))
-                    .map(Phase::Publishing),
+                    .map(Phase::Publishing)
+                    .map_err(|reason| format!("Invalid Navigator result — {reason}")),
                 _ => unreachable!("inactive Navigator job"),
-            })
-            .flatten();
-        let Some(phase) = phase else {
-            let mut failed = outcome.clone();
-            let reason = if outcome.success {
-                failed.success = false;
-                failed.summary = if matches!(nav.phase, Phase::Verifying(_)) {
-                    "Invalid Navigator verification. The goal remains open.".into()
-                } else if matches!(nav.phase, Phase::Merging) {
-                    "Invalid Navigator result or missing decision or scope".into()
-                } else {
-                    "Invalid Navigator result or incomplete research reports".into()
-                };
-                failed.summary.clone()
-            } else {
-                cyber_policy_notice(job, outcome)
-                    .unwrap_or_else(|| "Agent failed. Check run history and permissions".into())
-            };
-            self.stop_navigation(job, &reason).await;
-            self.persist_outcome(&job.session_key(), job, agent, &failed);
-            return;
+            }
         };
-        nav.phase = phase;
+        nav.phase = match phase {
+            Ok(phase) => phase,
+            Err(reason) => {
+                let mut failed = outcome.clone();
+                if outcome.success {
+                    failed.success = false;
+                    failed.summary.clone_from(&reason);
+                }
+                self.stop_navigation(job, &reason).await;
+                self.persist_outcome(&job.session_key(), job, agent, &failed);
+                return;
+            }
+        };
         if let Err(error) = self.sessions.save_job(&next) {
             tracing::error!(%error,"could not checkpoint Navigator result");
             self.stop_navigation(job, "Could not save result").await;
@@ -1107,7 +1215,7 @@ impl Inner {
     ) -> Result<bool> {
         if !nav.verified_dependencies.is_empty()
             && !Handoff::all_resolved(
-                &api.conversation(&nav.parent).await?,
+                &api.issue_comments(&nav.parent).await?,
                 login,
                 &nav.verified_dependencies,
             )
@@ -1421,6 +1529,111 @@ mod tests {
     }
 
     #[test]
+    fn navigator_previews_end_on_sentences_within_the_budget() {
+        let tail = "語".repeat(501);
+        for sentence in [
+            "First. Second!",
+            "Verified round 2.",
+            "Tested?",
+            "检查完成。",
+            "進めますか？",
+            "成功！",
+        ] {
+            assert_eq!(preview(&format!("{sentence} {tail}")), sentence);
+        }
+        assert_eq!(preview(&format!("完成。{tail}")), "完成。");
+        assert_eq!(
+            preview(&format!("1. Check setup. 2. {tail}")),
+            "1. Check setup."
+        );
+        let exact = format!("{}.", "🦀".repeat(499));
+        assert_eq!(preview(&exact), exact);
+        assert_eq!(preview(&format!("{exact} more")), exact);
+        for prefix in ["v1.2 example.org/file ", ""] {
+            let clipped = preview(&format!("{prefix}{tail}"));
+            assert!(clipped.starts_with(prefix) && clipped.ends_with('…'));
+            assert_eq!(clipped.chars().count(), 500);
+        }
+    }
+
+    #[test]
+    fn navigator_preserves_long_text_and_handles_in_every_output() {
+        let targets = NavigatorTargets::default();
+        for value in [
+            "a".repeat(6000),
+            "a".repeat(6001),
+            "語".repeat(2000),
+            format!("{}@", "語".repeat(2000)),
+            format!("@agent --model=sample {}", "語".repeat(8000)),
+        ] {
+            let mut data = serde_json::json!({
+                "findings": value, "evidence": value, "limitations": value, "next_action": value
+            });
+            let report = Report::parse(&data.to_string(), None).unwrap();
+            assert_eq!(report.body().matches(&value).count(), 4);
+            data["decision"] = "enough".into();
+            data["scope"] = "none".into();
+            let synthesis = Report::parse(&data.to_string(), Some(&targets)).unwrap();
+            assert_eq!(synthesis.body(), report.body());
+            let verification =
+                serde_json::json!({"result":"changed", "findings":value, "evidence":value});
+            let verified = Verification::parse(&verification.to_string()).unwrap();
+            assert_eq!(verified.findings, value);
+            assert_eq!(verified.evidence, value);
+        }
+    }
+
+    #[test]
+    fn navigator_identifies_invalid_fields_without_echoing_values() {
+        let mut data = serde_json::json!({
+            "findings":"ok", "evidence":"ok", "limitations":"ok", "next_action":"ok"
+        });
+        for field in ["findings", "evidence", "limitations", "next_action"] {
+            for (value, reason) in [
+                (serde_json::json!(" \n "), "must not be blank"),
+                (serde_json::json!(42), "must be a string"),
+            ] {
+                data[field] = value;
+                assert_eq!(
+                    Report::parse(&data.to_string(), None).unwrap_err(),
+                    format!("{field} {reason}")
+                );
+            }
+            data[field] = "ok".into();
+        }
+        data["decision"] = "@secret".into();
+        assert_eq!(
+            Report::parse(&data.to_string(), Some(&NavigatorTargets::default())).unwrap_err(),
+            "decision must be enough or continue"
+        );
+        let verification = |s| Verification::parse(s).unwrap_err();
+        assert_eq!(
+            verification(
+                r#"{"result":"changed","findings":"ok","evidence":"ok","scope":"@secret"}"#
+            ),
+            "unexpected scope"
+        );
+        assert_eq!(
+            verification(
+                r#"{"result":"changed","findings":"ok","evidence":"ok","evidence":"@secret"}"#
+            ),
+            "duplicate evidence"
+        );
+        assert_eq!(
+            verification(r#"{"result":"changed","findings":"ok"}"#),
+            "missing evidence"
+        );
+        assert_eq!(
+            verification(r#"{"result":"changed","findings":"ok","evidence":" "}"#),
+            "evidence must not be blank"
+        );
+        assert_eq!(
+            verification(r#"{"result":"@secret","findings":"ok","evidence":"ok"}"#),
+            "result must be changed, satisfied or blocked"
+        );
+    }
+
+    #[test]
     fn navigator_only_an_unambiguous_report_can_advance() {
         let targets = NavigatorTargets {
             orchestrator: "lead".into(),
@@ -1430,15 +1643,15 @@ mod tests {
         let research = |text: &str| Report::parse(text, None);
         let merge = |text: &str| Report::parse(text, Some(&targets));
         let valid = r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d"}"#;
-        assert!(research(valid).is_some());
-        assert!(merge(valid).is_none());
+        assert!(research(valid).is_ok());
+        assert!(merge(valid).is_err());
         let old = valid.replace('}', r#","decision":"enough"}"#);
         assert!(serde_json::from_str::<Report>(&old).is_ok());
-        assert!(merge(&old).is_none());
+        assert!(merge(&old).is_err());
         let scope_only = valid.replace('}', r#","scope":"none"}"#);
-        assert!(research(&scope_only).is_none());
-        assert!(merge(&scope_only).is_none());
-        assert!(merge(&scope_only.replace('}', r#","decision":"maybe"}"#)).is_none());
+        assert!(research(&scope_only).is_err());
+        assert!(merge(&scope_only).is_err());
+        assert!(merge(&scope_only.replace('}', r#","decision":"maybe"}"#)).is_err());
         for scope in [
             "lead",
             "plan",
@@ -1452,18 +1665,18 @@ mod tests {
         ] {
             let input = old.replace('}', &format!(r#","scope":"{scope}"}}"#));
             assert_eq!(
-                merge(&input).is_some(),
+                merge(&input).is_ok(),
                 matches!(scope, "lead" | "plan" | "worker" | "none")
             );
-            assert!(research(&input).is_none());
+            assert!(research(&input).is_err());
         }
         for invalid in [
             valid.replace("\"b\"", "\" \""),
-            valid.replace("\"c\"", "\"@nav\""),
+            valid.replace("\"c\"", "\"  \""),
             valid.replace('}', ",\"decision\":\"enough\"}"),
             format!("prose {valid}"),
         ] {
-            assert!(research(&invalid).is_none());
+            assert!(research(&invalid).is_err());
         }
     }
 

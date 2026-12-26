@@ -8,5 +8,5 @@ Requested work:
 {{ message }}
 
 You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
-Post actionable findings in a new top-level PR comment. Mention only @{{ login }} and ask for fixes and a fresh review request.
+Post actionable findings in a new top-level PR comment. Start with @{{ login }} only and ask for fixes and a fresh review request.
 Omit @{{ human }} on initial completion. On follow-ups from {{ human }}, mention @{{ human }} in reply.

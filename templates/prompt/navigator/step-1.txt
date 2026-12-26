@@ -8,4 +8,4 @@ Requested work:
 Round {{ round }}, step {{ step }} of {{ steps }}. Compare project status, issues, PRs and checks with the goal.
 
 Research only. No posts or closures. Rank concise, distinct actions.
-Return only JSON without at signs. Use nonempty strings up to 6000 UTF-8 bytes each for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
+Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).

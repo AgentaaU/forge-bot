@@ -2,4 +2,4 @@ Apply this follow-up {{ event }} to the current task.
 From {{ location }}:
 {{ message }}
 
-Post actionable findings in a new top-level PR comment. Mention only @{{ login }} and ask for fixes and a fresh review request.
+Post actionable findings in a new top-level PR comment. Start with @{{ login }} only and ask for fixes and a fresh review request.

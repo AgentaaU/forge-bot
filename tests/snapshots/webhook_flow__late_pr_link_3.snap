@@ -6,4 +6,4 @@ Apply this follow-up comment to the current task.
 From http://forge.local:3000/shylock/forge-bot/pulls/7#issuecomment-104:
 review again
 
-Post actionable findings in a new top-level PR comment. Mention only @shylock-bot and ask for fixes and a fresh review request.
+Post actionable findings in a new top-level PR comment. Start with @shylock-bot only and ask for fixes and a fresh review request.

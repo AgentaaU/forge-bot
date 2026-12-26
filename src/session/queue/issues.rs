@@ -3,7 +3,9 @@
 use super::*;
 use crate::agent::DependencyAction;
 use crate::forge::reference;
-use crate::forge_api::{Issue, Issues, MergeCheck, MergeEvent, MergeTarget, PullDecision};
+use crate::forge_api::{
+    Issue, IssueComment, Issues, MergeCheck, MergeEvent, MergeTarget, PullDecision,
+};
 use crate::identity::UserRuntime;
 use crate::location::ForgeKind;
 use crate::session::status::dependencies::{Graph, Unavailable};
@@ -617,6 +619,13 @@ fn actionable(
     relevant && (!ready.is_empty() || pending.is_empty())
 }
 
+pub(super) struct RecordedMention<'a> {
+    target: &'a UserRuntime,
+    leading: bool,
+    pub(super) mention: Mention,
+    pub(super) bounds: RoundOptions,
+}
+
 struct ParentUpdate {
     action: DependencyAction,
     ascension: Option<i8>,
@@ -686,12 +695,28 @@ impl Inner {
         if dependencies.is_empty() {
             return Ok(vec![]);
         }
-        let comments = api.conversation(&message).await?;
-        let Some(plan) = self
-            .ready_plan(&message, &parent, owner, &comments, dependencies)
-            .await?
-        else {
-            return Ok(vec![]);
+        let comments = api.issue_comments(&message).await?;
+        let handoffs = if owner.role == UserRole::Navigator {
+            navigator::Handoff::all(&comments, login)
+        } else {
+            vec![]
+        };
+        let plan = if handoffs.is_empty() {
+            let Some(plan) = self
+                .ready_plan(&message, &parent, owner, &comments, dependencies)
+                .await?
+            else {
+                return Ok(vec![]);
+            };
+            plan
+        } else {
+            // Recorded Navigator work can only resume verification. Check the
+            // original request against each delivery below, even on refresh.
+            handoff::Plan {
+                children: dependencies,
+                prerequisites: vec![],
+                ascension: self.sessions.workflow_ascension(&message),
+            }
         };
         // Closing a prerequisite can unblock the entire nested plan. Recheck
         // all children, without counting the prerequisite as completed work
@@ -754,19 +779,6 @@ impl Inner {
             (DependencyAction::Dispatch, "dispatch")
         };
         message.title = parent.title;
-        // Assignment alone is not authorization. Require a visible request
-        // from an allowed participant to this specific coordinator.
-        let request = (parent.author, parent.body);
-        let authorized = |message: &mut ForgeMessage, handoff: &navigator::Handoff| {
-            std::iter::once(&request)
-                .chain(comments.iter())
-                .find(|(author, body)| {
-                    handoff.matches_request(body)
-                        && self
-                            .authorized_request(message, owner, author, body)
-                            .is_some()
-                })
-        };
         let done: Vec<_> = closed.iter().map(|(n, _)| *n).collect();
         let update = |mut message: ForgeMessage, key, snapshot: String, verification| {
             message.author = AUTO_TRIGGER_AUTHOR.into();
@@ -781,49 +793,71 @@ impl Inner {
                 verification,
             }
         };
-        if owner.role == UserRole::Navigator {
-            let handoffs = navigator::Handoff::all(&comments, login);
-            if !handoffs.is_empty() {
-                let mut updates = Vec::new();
-                if !ready.is_empty() {
-                    return Ok(updates);
-                }
-                for handoff in handoffs {
-                    let work = handoff.work;
-                    let Some(closure) = closed.iter().find(|c| c.0 == work) else {
-                        continue;
-                    };
-                    let key = format!(
-                        "navigator:{}:{}:{}:{closure:?}",
-                        message.repository.to_lowercase(),
-                        parent.number,
-                        owner.id
-                    );
-                    // A queued verification can only run for its own delivery.
-                    // Leave siblings and later closures to their own jobs.
-                    if refresh.is_some_and(|expected| expected != key) {
-                        continue;
-                    }
-                    let Some((_, body)) = authorized(&mut message, &handoff) else {
-                        continue;
-                    };
-                    message.body.clone_from(body);
-                    let nav = match handoff
-                        .verification(api.as_ref(), login, &message, &comments, closed.clone())
-                        .await
-                    {
-                        Ok(Some(nav)) => nav,
-                        Ok(None) => continue,
-                        Err(error) => {
-                            tracing::warn!(%error, work, "cannot verify Navigator handoff");
-                            continue;
-                        }
-                    };
-                    let snapshot = format!("Delegated work #{work}. Closed dependencies {done:?}.");
-                    updates.push(update(message.clone(), key, snapshot, Some(Box::new(nav))));
-                }
+        if !handoffs.is_empty() {
+            // Assignment alone is not authorization. Require the exact request
+            // and recheck its author and recipient under the current policy.
+            let request = IssueComment {
+                id: None,
+                edited: false,
+                author: parent.author,
+                body: parent.body,
+            };
+            let mut updates = Vec::new();
+            if !ready.is_empty() {
                 return Ok(updates);
             }
+            for handoff in handoffs {
+                let work = handoff.work;
+                let Some(closure) = closed.iter().find(|c| c.0 == work) else {
+                    continue;
+                };
+                let key = format!(
+                    "navigator:{}:{}:{}:{closure:?}",
+                    message.repository.to_lowercase(),
+                    parent.number,
+                    owner.id
+                );
+                // A queued verification can only run for its own delivery.
+                // Leave siblings and later closures to their own jobs.
+                if refresh.is_some_and(|expected| expected != key) {
+                    continue;
+                }
+                let Some((body, recorded)) = std::iter::once(&request)
+                    .chain(comments.iter())
+                    .filter(|comment| handoff.matches_request(&comment.body))
+                    .find_map(|IssueComment { author, body, .. }| {
+                        let recorded = self.recorded_mention(&mut message, author, body)?;
+                        (recorded.target.id == owner.id).then_some((body, recorded))
+                    })
+                else {
+                    continue;
+                };
+                message.body.clone_from(body);
+                let offset = recorded.mention.ascension;
+                let nav = match handoff
+                    .verification(
+                        api.as_ref(),
+                        login,
+                        &message,
+                        &comments,
+                        closed.clone(),
+                        recorded,
+                    )
+                    .await
+                {
+                    Ok(Some(nav)) => nav,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, work, "cannot verify Navigator handoff");
+                        continue;
+                    }
+                };
+                let snapshot = format!("Delegated work #{work}. Closed dependencies {done:?}.");
+                let mut delivery = update(message.clone(), key, snapshot, Some(Box::new(nav)));
+                delivery.ascension = delivery.ascension.or(offset);
+                updates.push(delivery);
+            }
+            return Ok(updates);
         }
         // A missing handoff must not downgrade verification to a legacy
         // acceptance prompt that allows the agent to close the goal itself.

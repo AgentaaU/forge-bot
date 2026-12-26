@@ -12,4 +12,4 @@ improve setup
 Round 2, step 2 of 3. Research relevant agent skill, expert or academic work. Cite original sources.
 
 Research only. No posts or closures. Rank concise, distinct actions.
-Return only JSON without at signs. Use nonempty strings up to 6000 UTF-8 bytes each for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
+Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).

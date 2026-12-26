@@ -25,7 +25,8 @@ or an orchestrator, depending on its scope.
 
 The examples use the [sample account names](README.md#agent-users). Exactly
 one `default` is required. All other roles are optional. Use a new top-level
-conversation comment for each handoff and mention only the intended agent.
+conversation comment for each handoff. Start it with the intended agent's
+mention and any forge-bot options. Mention only that agent.
 Agents have separate conversations, so link the plan, task or PR the next
 agent needs.
 
@@ -70,9 +71,33 @@ assignment and prerequisites again. The queue skips existing handoffs
 and checks assignment history before resuming an interrupted handoff.
 Check the parent for blockers if ownership or delivery is uncertain.
 
+New requests and plans must start with the agent handle. The queue can
+resume a human request delivered before this rule if the author is still
+authorized and the original delivery receipt matches. For an issue
+description, the receipt covers the repository, issue number, author and
+exact body. For a comment, the queue checks the Forgejo comment ID.
+An edit keeps that ID even when it changes the recipient. If Forgejo
+reports an update time, it must match the creation time for the queue
+to recover a request with text before the handle. This check applies
+to both the conversation and the assignment timeline.
+
+An older worker request with text before the handle prevents a retry
+only when the timeline shows the comment after the coordinator made the
+current assignment. The queue checks the exact comment ID against the
+human or agent delivery receipt according to who posted it. Status notes
+and other runs with similar instructions cannot establish delivery.
+Navigator can resume an existing delivery when its recorded hash matches
+the original request and the author is still authorized.
+
 When an orchestrator delegates an issue to a planner or an orchestrator,
 the queue checks that issue’s timeline against its current dependencies.
-Links the specialist added during the assignment identify its own children,
+For a pre-upgrade request with text before the handle, the queue matches
+the coordinator’s comment after assignment to its agent delivery receipt.
+Without that receipt, Forgejo can still establish a delegated plan. The
+coordinator’s comment must reference the open parent, and the specialist
+must have linked a child and directed its assigned worker back to the
+plan in a leading command. This recovery preserves existing direct plans.
+Links the specialist added after the handoff identify its own children,
 including reused issues that have yet to receive a handoff. Other dependencies
 are prerequisites. They must close and pass merge checks before the nested
 plan can proceed. Closing the last prerequisite wakes the plan even when
@@ -295,17 +320,28 @@ earlier rounds.
    Navigator acts as each user. If no relevant comments turn up, record the
    gap and use the parent goal to define a scenario.
 
-The third report compares expected and observed behavior, attempts and
-obstacles for each scenario. It separates simulated observations and their
-limitations from public feedback. Navigator assigns further testing to
-agents unless the requester explicitly requires human feedback.
+The third report records the revision, environment and whether runs used
+independent subagents or the fallback. Use distinct routes when relevant.
+For each scenario, compare expected and observed behavior, attempts and
+obstacles. Include reproducible inputs or durable links to evidence.
+Separate public comments on the product, feedback on comparable products
+and simulated observations with their limitations. Navigator assigns further
+testing to agents unless the requester explicitly requires human feedback.
 
 Each step returns findings, evidence, limitations and proposed actions.
 Only after all three reports pass validation does Navigator start a fresh
 conversation to merge them. It reconciles conflicting evidence, combines
 and prioritizes the actions, and decides whether more research is needed.
 Forge-bot publishes the full reports on their issues, with the synthesis
-alongside the third report, and links summaries on the parent.
+alongside the third report, and links summaries on the parent. Each preview
+of findings or next actions uses up to 500 characters and ends at a sentence
+boundary when possible. Full reports and verification evidence can include
+handles and long text. Blank fields and malformed output halt the sequence.
+
+The synthesis opens with the outcome. It records assumptions in
+`limitations` when the goal is underspecified and keeps optional observations
+in `findings`. Only required work and acceptance checks go into an actionable
+`next_action`. With `scope: none`, explain why no handoff is needed.
 
 For actionable work, Navigator creates one work issue linking the
 goal, the final round's three reports and the full prioritized list. The

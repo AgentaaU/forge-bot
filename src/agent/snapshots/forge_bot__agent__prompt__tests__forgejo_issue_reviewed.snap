@@ -14,7 +14,7 @@ fix this
 Inspect the request and any linked plan. Then make the needed changes and test. Commit, push and open or update a PR as appropriate.
 For implementation, ensure the task issue is assigned to you. Keep detailed validation on the PR and preserve its issue link on updates. Use ordinary links for partial work, parents and issues awaiting acceptance.
 For a PR delivering your assigned issue, put `Closes #467` in the PR description. Qualify cross-repository references with owner/repo.
-On PR submission and every update, request review of the current head in a new top-level PR conversation comment mentioning only @review-bot --ascension=-2. Include changes and validation results. End the turn after dispatch.
+On PR submission and every update, request review of the current head in a new top-level PR conversation comment. Start with @review-bot --ascension=-2 only. Include changes and validation results. End the turn after dispatch.
 Post results or blockers once without mentions. For work without a PR close only the verified task issue. Leave blockers and coordination parents open. Report failed assignment or closure on the issue.
 Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
 

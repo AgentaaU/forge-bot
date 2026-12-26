@@ -399,10 +399,10 @@ mod tests {
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,056 fixed characters.
+        // A reviewer replaces the standalone ascension line. 1,057 fixed characters.
         assert_eq!(
             estimate_preset_context_percent(&context, Some(128_000)),
-            Some(0.20625)
+            Some(0.20703125)
         );
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
@@ -411,7 +411,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 264);
+        assert_preset_tokens(&context, 265);
     }
 
     #[test]
@@ -434,14 +434,14 @@ mod tests {
         let (_, mut context) = sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 168);
+        assert_preset_tokens(&context, 169);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 168);
+        assert_preset_tokens(&context, 169);
         context.reply_target = ReplyTarget::Conversation;
-        assert_preset_tokens(&context, 132);
+        assert_preset_tokens(&context, 133);
         context.follow_up = true;
         context.first_pr_review = true;
-        assert_preset_tokens(&context, 103);
+        assert_preset_tokens(&context, 104);
         context.first_pr_review = false;
         assert_preset_tokens(&context, 43);
     }
@@ -462,9 +462,9 @@ mod tests {
             task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
             targets: Default::default(),
         });
-        assert_preset_tokens(&context, 136);
+        assert_preset_tokens(&context, 125);
         context.navigator.as_mut().unwrap().parent = "決定 {{ parent }}".repeat(1024);
-        assert_preset_tokens(&context, 136);
+        assert_preset_tokens(&context, 125);
     }
 
     #[test]

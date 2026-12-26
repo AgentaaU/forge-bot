@@ -3,5 +3,5 @@ From {{ location }}:
 {{ message }}
 
 Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
-Post actionable findings in a new top-level PR comment. Look up {{ source }}. Mention only a confirmed agent for fixes and re-review. Otherwise use no mentions.
+Post actionable findings in a new top-level PR comment. Look up {{ source }}. For a confirmed agent, start with their mention alone and ask for fixes and re-review. Otherwise use no mentions.
 Leave the issue open for the merge.

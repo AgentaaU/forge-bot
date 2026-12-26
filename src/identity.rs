@@ -284,6 +284,26 @@ impl Identities {
         &self,
         body: &str,
     ) -> Vec<(&Arc<UserRuntime>, std::ops::Range<usize>)> {
+        // Ordinary reports may quote commands or include addresses anywhere.
+        // Require a leading agent while retaining the multiple-recipient check.
+        let start = body.len() - body.trim_start().len();
+        if !body[start..].starts_with('@') {
+            return vec![];
+        }
+        let matches = self.agent_mentions(body);
+        if matches.iter().any(|(_, range)| range.start == start) {
+            matches
+        } else {
+            vec![]
+        }
+    }
+
+    /// Include non-leading handles when checking historical handoffs.
+    /// Live requests must go through `matching_user_mentions`.
+    pub(crate) fn agent_mentions(
+        &self,
+        body: &str,
+    ) -> Vec<(&Arc<UserRuntime>, std::ops::Range<usize>)> {
         self.users
             .iter()
             .filter(|user| user.is_agent())

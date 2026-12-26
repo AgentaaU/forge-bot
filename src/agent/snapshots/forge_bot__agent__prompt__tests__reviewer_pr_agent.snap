@@ -12,11 +12,11 @@ Requested work:
 fix this
 
 You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
-Post actionable findings in a new top-level PR comment. Mention only @bot and ask for fixes and a fresh review request.
+Post actionable findings in a new top-level PR comment. Start with @bot only and ask for fixes and a fresh review request.
 
 --- Follow-up ---
 Apply this follow-up comment to the current task.
 From https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this
 
-Post actionable findings in a new top-level PR comment. Mention only @bot and ask for fixes and a fresh review request.
+Post actionable findings in a new top-level PR comment. Start with @bot only and ask for fixes and a fresh review request.

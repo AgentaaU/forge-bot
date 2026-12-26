@@ -11,5 +11,5 @@ Requested work:
 review this head
 
 You are acting as a reviewer. Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
-Post actionable findings in a new top-level PR comment. Mention only @shylock-bot and ask for fixes and a fresh review request.
+Post actionable findings in a new top-level PR comment. Start with @shylock-bot only and ask for fixes and a fresh review request.
 For inline discussion reply in the same review thread (review id 1140, file `src/lib.rs`, line 42). Use top-level PR conversation comments for agent handoffs.

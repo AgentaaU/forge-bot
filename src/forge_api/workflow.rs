@@ -185,61 +185,31 @@ impl HttpForgeApi {
             .collect()
     }
 
-    pub(super) async fn issue_comments(
+    pub(super) async fn read_issue_comments(
         &self,
         message: &ForgeMessage,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<IssueComment>> {
         let number = dispatch_number(message)?;
         Ok(self
             .pages(message, &format!("issues/{number}/comments"))
             .await?
             .into_iter()
             .filter_map(|v| {
-                Some((
-                    v["user"]["login"].as_str()?.into(),
-                    v["body"].as_str()?.into(),
-                ))
+                Some(IssueComment {
+                    id: v["id"].as_i64().filter(|id| *id > 0),
+                    edited: comment_edited(&v),
+                    author: v["user"]["login"].as_str()?.into(),
+                    body: v["body"].as_str()?.into(),
+                })
             })
             .collect())
     }
 
-    pub(super) async fn read_dependency_history(
-        &self,
-        task: &ForgeMessage,
-        login: &str,
-        handoffs: &[(&str, &str)],
-    ) -> Result<Option<HashSet<u64>>> {
+    pub(super) async fn read_timeline(&self, task: &ForgeMessage) -> Result<IssueTimeline> {
         let number = dispatch_number(task)?;
-        let events = self
-            .pages(task, &format!("issues/{number}/timeline"))
-            .await?;
-        Ok(links_added_by(&task.repository, login, handoffs, events))
-    }
-
-    async fn last_assignment_by(
-        &self,
-        child: &ForgeMessage,
-        caller: &str,
-        worker: &str,
-    ) -> Result<bool> {
-        let number = dispatch_number(child)?;
-        let events = self
-            .pages(child, &format!("issues/{number}/timeline"))
-            .await?;
-        for event in events.iter().rev() {
-            match event["type"].as_str() {
-                Some("assignees" | "assignee") => {
-                    return Ok(authored_by(event, caller)
-                        && event["assignee"]["login"]
-                            .as_str()
-                            .is_some_and(|login| worker.eq_ignore_ascii_case(login))
-                        && event["removed_assignee"] == false);
-                }
-                None | Some("reopen" | "reopened") => break,
-                _ => {}
-            }
-        }
-        Ok(false)
+        self.pages(task, &format!("issues/{number}/timeline"))
+            .await
+            .map(IssueTimeline)
     }
 
     pub(super) async fn assign(
@@ -253,7 +223,11 @@ impl HttpForgeApi {
             // Only resume an interrupted handoff when the timeline confirms
             // this coordinator assigned this worker since the last reopen.
             if let Some(caller) = require_origin
-                && !self.last_assignment_by(message, caller, login).await?
+                && self
+                    .issue_timeline(message)
+                    .await?
+                    .after_assignment(caller, login)
+                    .is_none()
             {
                 return Err(BotError::ForgeApi(
                     "cannot establish assignment origin".into(),
@@ -513,13 +487,101 @@ impl MergeTarget {
     }
 }
 
+fn timestamp(value: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok()
+}
+
+// Legacy responses may omit update metadata. If an update is reported,
+// only equal instants establish that it was the original creation.
+fn comment_edited(comment: &Value) -> bool {
+    !comment["updated_at"].is_null()
+        && !matches!(
+            (timestamp(&comment["created_at"]), timestamp(&comment["updated_at"])),
+            (Some(created), Some(updated)) if created == updated
+        )
+}
+
+fn original_comment(event: &Value, author: &str, body: &str) -> bool {
+    event["type"] == "comment"
+        && authored_by(event, author)
+        && event["body"] == body
+        && !comment_edited(event)
+}
+
+/// Keep the assignment, handoff and subsequent links on one timeline snapshot.
+pub struct IssueTimeline(Vec<Value>);
+
+impl IssueTimeline {
+    fn after_assignment(&self, caller: &str, worker: &str) -> Option<&[Value]> {
+        for (i, event) in self.0.iter().enumerate().rev() {
+            match event["type"].as_str() {
+                Some("assignees" | "assignee") => {
+                    return (authored_by(event, caller)
+                        && event["assignee"]["login"]
+                            .as_str()
+                            .is_some_and(|login| worker.eq_ignore_ascii_case(login))
+                        && event["removed_assignee"] == false)
+                        .then_some(&self.0[i + 1..]);
+                }
+                None | Some("reopen" | "reopened") => break,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Only a matching comment in the current assignment can supply a
+    /// delivery receipt. Never borrow an id from an earlier assignment.
+    pub(crate) fn handoff_ids<'a>(
+        &'a self,
+        assigner: &str,
+        login: &str,
+        comment: &'a IssueComment,
+    ) -> impl Iterator<Item = i64> + 'a {
+        self.after_assignment(assigner, login)
+            .unwrap_or_default()
+            .iter()
+            .filter(move |event| original_comment(event, &comment.author, &comment.body))
+            .filter_map(|event| event["id"].as_i64().filter(|id| *id > 0))
+            .filter(move |&id| comment.id.is_none_or(|source| source == id))
+    }
+
+    pub(crate) fn delegated_links(
+        &self,
+        repo: &str,
+        author: &str,
+        login: &str,
+        body: &str,
+        source: Option<i64>,
+    ) -> Option<HashSet<u64>> {
+        let events = self.after_assignment(author, login)?;
+        // A different comment may have the same author and body. When a
+        // receipt exists, only consider links after that specific delivery.
+        let start = events.iter().position(|event| {
+            original_comment(event, author, body)
+                && source.is_none_or(|id| event["id"].as_i64() == Some(id))
+        })?;
+        links_added_by(repo, login, &[(author, body)], &events[start..])
+            .filter(|links| !links.is_empty())
+    }
+
+    pub(crate) fn links_added_by(
+        &self,
+        repo: &str,
+        login: &str,
+        handoffs: &[(&str, &str)],
+    ) -> Option<HashSet<u64>> {
+        links_added_by(repo, login, handoffs, &self.0)
+    }
+}
+
 // Timeline entries are chronological. A removal or a new link by a
 // different user supersedes any earlier link for that issue.
 fn links_added_by(
     repo: &str,
     login: &str,
     handoffs: &[(&str, &str)],
-    events: Vec<Value>,
+    events: &[Value],
 ) -> Option<HashSet<u64>> {
     // A parent can assign itself before linking prerequisites. Only the
     // first verified handoff in this assignment starts the nested plan.
@@ -541,7 +603,7 @@ fn links_added_by(
                 started = event["body"].as_str().is_some_and(|body| {
                     handoffs
                         .iter()
-                        .any(|(author, request)| body == *request && authored_by(&event, author))
+                        .any(|(author, request)| body == *request && authored_by(event, author))
                 });
                 continue;
             }
@@ -561,7 +623,7 @@ fn links_added_by(
         let Some(index) = other["number"].as_u64() else {
             continue;
         };
-        if added && authored_by(&event, login) {
+        if added && authored_by(event, login) {
             links.insert(index);
         } else {
             links.remove(&index);
@@ -655,7 +717,6 @@ enum Delivery {
 }
 
 fn delivery_status(pull: &Value, timeline: &[Value]) -> Option<Delivery> {
-    let timestamp = |value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok();
     let mut latest = None;
     for event in timeline {
         if matches!(event["type"].as_str()?, "reopen" | "reopened") {
@@ -675,6 +736,90 @@ fn delivery_status(pull: &Value, timeline: &[Value]) -> Option<Delivery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_updates_must_match_creation_when_reported() {
+        let created = "2026-12-22T12:00:00Z";
+        assert!(!comment_edited(&json!({})));
+        assert!(!comment_edited(
+            &json!({"created_at":created, "updated_at":"2026-12-22T20:00:00+08:00"})
+        ));
+        assert!(comment_edited(
+            &json!({"created_at":created, "updated_at":"2026-12-22T12:00:01Z"})
+        ));
+        assert!(comment_edited(&json!({"updated_at":created})));
+        assert!(comment_edited(
+            &json!({"created_at":created, "updated_at":"invalid"})
+        ));
+    }
+
+    #[test]
+    fn legacy_handoff_must_follow_the_current_assignment() {
+        let assign = json!({"type":"assignees","user":{"login":"lead"},
+            "assignee":{"login":"worker"},"removed_assignee":false});
+        let comment =
+            json!({"id":42,"type":"comment","user":{"login":"lead"},"body":"Please @worker help"});
+        let mut history = IssueTimeline(vec![assign.clone()]);
+        let source = IssueComment {
+            id: None,
+            edited: false,
+            author: "lead".into(),
+            body: "Please @worker help".into(),
+        };
+        let ids = |h: &IssueTimeline| h.handoff_ids("lead", "worker", &source).collect::<Vec<_>>();
+        assert!(ids(&history).is_empty());
+        history.0.push(comment.clone());
+        assert_eq!(ids(&history), [42]);
+        assert!(
+            history
+                .handoff_ids("other", "worker", &source)
+                .next()
+                .is_none()
+        );
+        assert!(
+            history
+                .handoff_ids("lead", "other", &source)
+                .next()
+                .is_none()
+        );
+        history.0.push(json!({"type":"reopen"}));
+        assert!(ids(&history).is_empty());
+        history.0.push(assign);
+        assert!(ids(&history).is_empty());
+        history.0.push(comment);
+        history.0[4]["id"] = json!(43);
+        assert_eq!(ids(&history), [43]);
+        // The conversation can be missing timestamps even when the timeline
+        // shows the edit. The ID must still be ineligible.
+        history.0[4]["created_at"] = json!("2026-12-22T12:00:00Z");
+        history.0[4]["updated_at"] = json!("2026-12-22T12:01:00Z");
+        assert!(ids(&history).is_empty());
+        history.0[4]["updated_at"] = history.0[4]["created_at"].clone();
+        assert_eq!(ids(&history), [43]);
+        history.0[4]["user"]["login"] = json!("other");
+        assert!(ids(&history).is_empty());
+    }
+
+    #[test]
+    fn repeated_handoff_text_does_not_backdate_a_delivery() {
+        let comment = |id| json!({"type":"comment","id":id,"user":{"login":"lead"},"body":"Please @planner help"});
+        let link = |number| {
+            json!({"type":"add_dependency","user":{"login":"planner"},
+            "dependent_issue":{"number":number,"repository":{"full_name":"a/b"}}})
+        };
+        let history = IssueTimeline(vec![
+            json!({"type":"assignees","user":{"login":"lead"},
+                "assignee":{"login":"planner"},"removed_assignee":false}),
+            comment(41),
+            link(4),
+            comment(42),
+            link(5),
+        ]);
+        assert_eq!(
+            history.delegated_links("a/b", "lead", "planner", "Please @planner help", Some(42)),
+            Some(HashSet::from([5]))
+        );
+    }
 
     #[test]
     fn dependency_links_belong_to_the_current_assignment_and_repository() {
@@ -707,7 +852,7 @@ mod tests {
                 "a/b",
                 "lead",
                 &[("lead", "old plan"), ("peer", "new plan")],
-                events
+                &events
             ),
             Some(HashSet::from([5]))
         );
@@ -729,18 +874,15 @@ mod tests {
             link(2),
         ];
         let handoffs = &[("lead", "delegate")];
-        assert_eq!(
-            links_added_by("a/b", "lead", handoffs, events.clone()),
-            None
-        );
+        assert_eq!(links_added_by("a/b", "lead", handoffs, &events), None);
         events.push(handoff.clone());
         assert_eq!(
-            links_added_by("a/b", "lead", handoffs, events.clone()),
+            links_added_by("a/b", "lead", handoffs, &events),
             Some(HashSet::new())
         );
         events.extend([link(3), handoff, link(4)]);
         assert_eq!(
-            links_added_by("a/b", "lead", handoffs, events),
+            links_added_by("a/b", "lead", handoffs, &events),
             Some(HashSet::from([3, 4]))
         );
     }

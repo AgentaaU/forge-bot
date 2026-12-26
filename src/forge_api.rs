@@ -16,7 +16,16 @@ use crate::forge::{ForgeMessage, ReplyTarget, ReviewCommentTarget};
 use crate::location::{ForgeKind, ForgeLocation};
 
 mod workflow;
-pub use workflow::{Issue, Issues, MergeTarget};
+pub use workflow::{Issue, IssueTimeline, Issues, MergeTarget};
+
+/// A top-level issue comment with its original delivery identity, when available.
+pub struct IssueComment {
+    pub id: Option<i64>,
+    /// The forge reports an update that cannot be attributed to creation.
+    pub edited: bool,
+    pub author: String,
+    pub body: String,
+}
 
 /// One read-only graph page. Invalid rows still count toward pagination.
 pub struct GraphPage {
@@ -154,17 +163,23 @@ pub trait ForgeApi: Send + Sync {
     async fn issues_for(&self, _message: &ForgeMessage, _relation: Issues) -> Result<Vec<Issue>> {
         Ok(vec![])
     }
-    /// Issue numbers whose latest dependency link was added by this assignee.
-    /// Count links after the first verified (author, body) handoff in the
+    /// Complete chronological history for assignment and dependency checks.
+    async fn issue_timeline(&self, _message: &ForgeMessage) -> Result<IssueTimeline> {
+        Err(BotError::ForgeApi("issue timeline unavailable".into()))
+    }
+    /// Links added by this assignee after the first verified handoff in the
     /// current assignment. None means no matching handoff. An empty set
     /// means a handoff exists but there are no nested links yet.
     async fn dependencies_added_by(
         &self,
-        _message: &ForgeMessage,
-        _login: &str,
-        _handoffs: &[(&str, &str)],
+        message: &ForgeMessage,
+        login: &str,
+        handoffs: &[(&str, &str)],
     ) -> Result<Option<HashSet<u64>>> {
-        Err(BotError::ForgeApi("dependency history unavailable".into()))
+        Ok(self
+            .issue_timeline(message)
+            .await?
+            .links_added_by(&message.repository, login, handoffs))
     }
     /// Fetch just one page for display. Workflow decisions must use the
     /// complete, strictly validated list from `issues_for`.
@@ -180,6 +195,20 @@ pub trait ForgeApi: Send + Sync {
     /// Top-level comment authors and bodies in publication order.
     async fn conversation(&self, _message: &ForgeMessage) -> Result<Vec<(String, String)>> {
         Ok(vec![])
+    }
+    /// Preserve source IDs for recovery without requiring them on older clients.
+    async fn issue_comments(&self, message: &ForgeMessage) -> Result<Vec<IssueComment>> {
+        Ok(self
+            .conversation(message)
+            .await?
+            .into_iter()
+            .map(|(author, body)| IssueComment {
+                id: None,
+                edited: false,
+                author,
+                body,
+            })
+            .collect())
     }
     /// Revalidate the live PR and reviews before any pinned fast-forward.
     async fn check_approved_pull(
@@ -711,13 +740,8 @@ impl ForgeApi for HttpForgeApi {
     async fn issues_for(&self, message: &ForgeMessage, relation: Issues) -> Result<Vec<Issue>> {
         self.read_issues(message, relation).await
     }
-    async fn dependencies_added_by(
-        &self,
-        message: &ForgeMessage,
-        login: &str,
-        handoffs: &[(&str, &str)],
-    ) -> Result<Option<HashSet<u64>>> {
-        self.read_dependency_history(message, login, handoffs).await
+    async fn issue_timeline(&self, message: &ForgeMessage) -> Result<IssueTimeline> {
+        self.read_timeline(message).await
     }
     async fn graph_page(
         &self,
@@ -729,7 +753,15 @@ impl ForgeApi for HttpForgeApi {
         self.read_graph_page(message, relation, page, seen).await
     }
     async fn conversation(&self, message: &ForgeMessage) -> Result<Vec<(String, String)>> {
-        self.issue_comments(message).await
+        Ok(self
+            .issue_comments(message)
+            .await?
+            .into_iter()
+            .map(|comment| (comment.author, comment.body))
+            .collect())
+    }
+    async fn issue_comments(&self, message: &ForgeMessage) -> Result<Vec<IssueComment>> {
+        self.read_issue_comments(message).await
     }
     async fn check_approved_pull(
         &self,

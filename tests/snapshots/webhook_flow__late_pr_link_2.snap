@@ -7,5 +7,5 @@ From http://forge.local:3000/shylock/forge-bot/pulls/7#issuecomment-103:
 review after linking
 
 Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
-Post actionable findings in a new top-level PR comment. Mention only @shylock-bot and ask for fixes and a fresh review request.
+Post actionable findings in a new top-level PR comment. Start with @shylock-bot only and ask for fixes and a fresh review request.
 Leave the issue open for the merge.

@@ -402,8 +402,10 @@ Pi RPC keeps Navigator sessions separate even with
 Once all three reports are ready, Navigator merges them in a separate
 conversation on the third issue. It weighs the evidence, prioritizes the
 combined actions and decides whether to continue research. Forge-bot
-publishes the reports on their issues and links progress and recommendations
-on the parent.
+publishes full reports on their issues. The parent gets short previews of
+the findings and next actions, with the outcome of the synthesis first.
+Navigator accepts long reports and embedded `@` characters. Only previews
+use a 500-character budget per field. The forge's own posting limits apply.
 For actionable goals, Navigator links one new work issue from the original issue or PR and posts
 a single dispatch there. Long or multi-task work
 goes to the orchestrator, a change needing design or validation planning
@@ -1251,8 +1253,13 @@ changing their own effort. Each child then has its own setting. For a
 separate PR without a known issue link, include the signed option in the
 handoff. A comment that simply references another issue inherits nothing.
 
-The mention is matched case-insensitively and only at a word boundary, so
-`foo@agent.com` does not trigger it. Self-mentions are ignored to avoid loops.
+Start a comment or description with the agent's full login, followed by
+any forge-bot options and then the task. Matching is case-insensitive.
+A handle in prose, code or a later paragraph cannot start a run. For
+example, `@agent --effort=high check setup` selects high effort, while
+`@agent check --effort=high` passes the option as task text. Comments
+addressing multiple agents are still rejected. Self-mentions are ignored
+except for authorized orchestrator handoffs.
 
 ## Security
 

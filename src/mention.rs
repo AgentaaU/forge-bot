@@ -1,8 +1,7 @@
 //! `@agent` mention detection.
 //!
-//! A webhook is only actionable when the comment mentions the bot. The
-//! extraction is deliberately forge agnostic: it operates on a plain comment
-//! body and a configurable trigger string.
+//! Agent commands begin with a trigger and optional launch arguments.
+//! Human notification handles can occur anywhere outside code.
 
 use std::ops::Range;
 
@@ -43,37 +42,23 @@ impl Mention {
     }
 }
 
-/// Find the first mention of `trigger` in `body`.
-///
-/// The trigger is matched case-insensitively at a word boundary (the character
-/// before it must not be alphanumeric or `_`). An optional `--agent=<name>`
-/// argument selects a specific adapter, e.g. `@agent --agent=codex fix it`.
-/// The space lets forges render `@agent` as a clickable mention.
-///
-/// Returns `None` when the trigger is absent.
+/// Only a leading trigger and the options immediately after it launch a task.
+/// Later handles and option examples belong to the message.
 pub fn extract_mention(body: &str, trigger: &str) -> Option<Mention> {
     let trigger = trigger.trim();
     if trigger.is_empty() {
         return None;
     }
-
+    let start = body.len() - body.trim_start().len();
     let lower_trigger: String = trigger.chars().flat_map(char::to_lowercase).collect();
-
-    let mut before_ok = true;
-    for (idx, ch) in body.char_indices() {
-        let can_start = before_ok;
-        before_ok = !(ch.is_alphanumeric() || ch == '_' || ch == '-');
-        if !can_start {
-            continue;
-        }
-        let Some(len) = matching_prefix_len(&body[idx..], &lower_trigger) else {
-            continue;
-        };
-        if let Some(mention) = extract_mention_at(body, idx..idx + len) {
-            return Some(mention);
-        }
+    let len = matching_prefix_len(&body[start..], &lower_trigger)?;
+    let end = start + len;
+    if body[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        || code_ranges(body).iter().any(|range| range.contains(&start))
+    {
+        return None;
     }
-    None
+    extract_mention_at(body, start..end)
 }
 
 /// Parse launch arguments after an already resolved mention in the original body.
@@ -97,10 +82,20 @@ impl RoundOptions {
 pub(crate) fn parse_options(
     body: &str,
     range: Range<usize>,
+    rounds: Option<&mut RoundOptions>,
+) -> Option<Mention> {
+    if !body[..range.start].trim().is_empty() {
+        return None;
+    }
+    options_after_handle(&body[range.end..], rounds)
+}
+
+/// Parse the suffix of a resolved handle. The caller checks its position
+/// for new requests or verifies evidence of a pre-upgrade delivery.
+pub(crate) fn options_after_handle(
+    after: &str,
     mut rounds: Option<&mut RoundOptions>,
 ) -> Option<Mention> {
-    let after = &body[range.end..];
-
     // Reject the old colon selector rather than treating it as a default-agent request.
     let after_spaces = after.trim_start_matches([' ', '\t']);
     if after_spaces
@@ -392,26 +387,35 @@ mod tests {
         assert_eq!(m.agent, None);
         assert_eq!(m.message, "fix --agent=pi-rpc");
 
-        let m = extract_mention("@agent--agent=pi-rpc fix it", "@agent").unwrap();
-        assert_eq!(m.agent, None);
-        assert_eq!(m.message, "--agent=pi-rpc fix it");
+        assert!(extract_mention("@agent--agent=pi-rpc fix it", "@agent").is_none());
     }
 
     #[test]
     fn is_case_insensitive() {
-        let m = extract_mention("Hey @Agent please review", "@agent").unwrap();
+        let m = extract_mention("  @Agent please review", "@agent").unwrap();
         assert_eq!(m.message, "please review");
     }
 
     #[test]
-    fn preserves_offsets_after_unicode_lowercase_expansion() {
-        let m = extract_mention("İİ @agent fix it", "@agent").unwrap();
-        assert_eq!(m.message, "fix it");
+    fn only_leading_commands_launch_tasks() {
+        for body in [
+            "Hey @agent please review",
+            "İİ @agent fix it",
+            "Result.\n@agent --model=other fix",
+            "    @agent code",
+            "@agent.other",
+        ] {
+            assert!(extract_mention(body, "@agent").is_none(), "{body}");
+        }
+        let task = format!("{}\n@agent --model=other", "語".repeat(3000));
+        let m = extract_mention(&format!("@agent --model=chosen {task}"), "@agent").unwrap();
+        assert_eq!(m.model.as_deref(), Some("chosen"));
+        assert_eq!(m.message, task);
     }
 
     #[test]
     fn keeps_unicode_message_at_a_character_boundary() {
-        let m = extract_mention("İ @agent中文", "@agent").unwrap();
+        let m = extract_mention("\u{3000}@agent中文", "@agent").unwrap();
         assert_eq!(m.message, "中文");
     }
 
@@ -424,8 +428,7 @@ mod tests {
 
     #[test]
     fn checks_original_boundary_after_unicode_lowercase_expansion() {
-        let m = extract_mention("İ@agent ignore this; @agent do this", "@agent").unwrap();
-        assert_eq!(m.message, "do this");
+        assert!(extract_mention("İ@agent ignore this; @agent do this", "@agent").is_none());
     }
 
     #[test]

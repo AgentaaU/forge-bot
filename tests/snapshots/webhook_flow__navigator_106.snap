@@ -11,8 +11,8 @@ improve setup
 
 Round 2, step 3 of 3. Search for public user comments about this product and comparable products. Cite the original comments. Summarize the relevant feedback and split it into distinct scenarios by user goal or problem. Keep each scenario linked to its sources. If you find no relevant comments, report the gap and derive a scenario from the parent goal.
 
-Give each scenario and its feedback summary to a separate fresh subagent. Ask each subagent to act as that user and try a safe, reproducible task through the product's normal interface. Omit solution hints for discovery tasks. If delegation is unavailable, act as the user for each scenario yourself.
+Give each scenario and its feedback summary to a separate fresh subagent. Ask each subagent to act as that user and try a safe, reproducible task through the product's normal interface. Choose distinct routes where relevant. Omit solution hints for discovery tasks. If delegation is unavailable, act as the user for each scenario yourself.
 
-Collect the results in one report. For each scenario, compare expected and observed behavior, attempts and obstacles. Label simulated observations and their limitations separately from public feedback. Explain what agents cannot assess. Use agents for further testing unless the requester explicitly requires humans.
+Report the revision, environment and whether runs used independent subagents or the fallback. Include reproducible inputs or durable evidence links. Scratch paths alone are insufficient. For each scenario, compare expected and observed behavior, attempts and obstacles. Separate feedback on this product, comparable-product comments and simulated observations with their limitations. Explain what agents cannot assess. Use agents for further testing unless the requester explicitly requires humans.
 Research only. No posts or closures. Rank concise, distinct actions.
-Return only JSON without at signs. Use nonempty strings up to 6000 UTF-8 bytes each for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
+Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).
