@@ -126,6 +126,32 @@ The [Lean model](lean/README.md) checks when work finishes, even with a
 single worker. It shows why a reviewed issue can stay open after the last
 agent exits and which assumptions guarantee eventual closure.
 
+### Sequential jobs
+
+To run a chain without a coordinator, post `@forge-bot do it` on #1,
+`@forge-bot --after=1 --ascension=+1 do it` on #2 and
+`@forge-navigator --after=2 --effort=xhigh do it` on #3. Use one leading
+`--after=N` per request on a Forgejo issue in the same repository. Direct
+human requests can be unassigned. Agent handoffs still need their assignment.
+Give the addressed account access to read issues and write dependencies.
+
+Forge-bot verifies the native link and keeps the original request in the job
+queue. The agent receives only the task text. A later request without the
+flag follows ordinary routing. Closing #1 releases #2 once its prerequisites
+pass the usual closure and reviewed merge checks. Closing #2 then releases
+Navigator. Agent success alone cannot release either job. Waiting consumes
+no worker or checkout and starts no Navigator step.
+
+Self-links, cycles, invalid numbers and unconfirmed links prevent admission.
+Check the issue numbers, original request, permissions and dependencies,
+then post a fresh request after correcting a rejection. For an accepted job,
+closure events, poll passes and startup recovery recheck the queue, including
+unassigned issues. Before launch the bot checks the original author, account,
+open destination, request text, native link and prerequisites again. A
+reopened prerequisite or failed check keeps the job queued. Restore the
+required state and allow another close event, poll or restart with recovery
+enabled to retry it.
+
 ### Upgrading in-flight work
 
 Drain active jobs on the old instance before upgrading. Back up the session

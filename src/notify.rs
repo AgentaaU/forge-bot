@@ -242,6 +242,34 @@ impl RecentComments {
     }
 }
 
+/// A description version can be visible on the issue before the editor's
+/// webhook arrives. Only a delivery by the expected author proves admission.
+pub(crate) struct DescriptionKey {
+    scope: String,
+    version: String,
+}
+
+impl DescriptionKey {
+    pub(crate) fn new(message: &ForgeMessage, event: &str, body: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(body.as_bytes()));
+        Self {
+            scope: format!("{}:{}:{event}:", message.forge, message.repository),
+            version: format!("d{}:{digest}", message.number.unwrap_or_default()),
+        }
+    }
+
+    pub(crate) fn for_author(&self, author: &str) -> String {
+        format!("{}{author}:{}", self.scope, self.version)
+    }
+
+    pub(crate) fn matches_version(&self, key: &str) -> bool {
+        key.strip_prefix(&self.scope)
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(_, version)| version == self.version)
+    }
+}
+
 /// Stable key used to dedupe notifications for the same delivery. Comments use
 /// their id; description events use the issue number plus a hash of the body,
 /// so an edited description is a new delivery but a re-delivery is not.
@@ -250,18 +278,7 @@ pub(crate) fn delivery_key(message: &ForgeMessage) -> String {
         (Some(id), _) => format!("{}:{}:c{id}", message.forge, message.repository),
         (None, Some(id)) => format!("{}:{}:r{id}", message.forge, message.repository),
         (None, None) => {
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(message.body.as_bytes());
-            let digest = hex::encode(hasher.finalize());
-            format!(
-                "{}:{}:{}:{}:d{}:{digest}",
-                message.forge,
-                message.repository,
-                message.event,
-                message.author,
-                message.number.unwrap_or_default()
-            )
+            DescriptionKey::new(message, &message.event, &message.body).for_author(&message.author)
         }
     }
 }

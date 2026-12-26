@@ -11,6 +11,7 @@ use crate::location::ForgeKind;
 use crate::session::status::dependencies::{Graph, Unavailable};
 
 mod handoff;
+mod sequential;
 
 const MAX_GRAPH_ISSUES: usize = 32;
 // Bound requests independently of node count. A page can contain only
@@ -18,6 +19,12 @@ const MAX_GRAPH_ISSUES: usize = 32;
 const MAX_GRAPH_PAGES: usize = 2 * MAX_GRAPH_ISSUES;
 
 pub(super) const UPDATE: &str = "issue_dependencies";
+
+enum Recheck<'a> {
+    Dependencies(Option<u64>),
+    Queued(&'a str),
+    DeferredChild(u64),
+}
 
 impl Dispatcher {
     fn reader(&self) -> &dyn ForgeApi {
@@ -152,6 +159,7 @@ impl Dispatcher {
     }
 
     pub(crate) async fn reconcile_repo(&self, repo: &str) {
+        let _ = self.inner.wake_after.send(repo.to_lowercase());
         let Some(scope) = self.inner.issue_message(repo, 1) else {
             return;
         };
@@ -238,6 +246,11 @@ impl Dispatcher {
     }
 
     async fn wake_dependents(&self, message: &ForgeMessage) -> Result<()> {
+        // Direct requests need no coordinator, assignment or reverse lookup.
+        let _ = self
+            .inner
+            .wake_after
+            .send(message.repository.to_lowercase());
         let Some(child) = self.reader().issue(message).await? else {
             return Ok(());
         };
@@ -286,7 +299,11 @@ impl Dispatcher {
         message: ForgeMessage,
         changed: Option<u64>,
     ) -> Result<()> {
-        for update in self.inner.parent_updates(message, changed, None).await? {
+        for update in self
+            .inner
+            .parent_updates(message, Recheck::Dependencies(changed))
+            .await?
+        {
             if !self.inner.auto.is_seen(&update.key)
                 && let Some((mut mention, agent)) = self.route(&update.message)?
             {
@@ -625,7 +642,7 @@ pub(super) struct RecordedMention<'a> {
     target: &'a UserRuntime,
     leading: bool,
     pub(super) mention: Mention,
-    pub(super) bounds: RoundOptions,
+    pub(super) bounds: RequestOptions,
 }
 
 #[derive(Clone, Default)]
@@ -680,9 +697,9 @@ impl Inner {
             if recorded.target.id != owner.id || !recorded.bounds.valid() {
                 continue;
             }
-            // A legacy mention needs a receipt or an authored handoff
-            // for this exact request. Examples in prose are not commands.
-            if !recorded.leading
+            // Both legacy mentions and scheduled requests need evidence
+            // of admission before they can change the recovered selection.
+            if (!recorded.leading || recorded.bounds.after.is_some())
                 && !handoffs.iter().any(|h| h.matches_request(&comment.body))
                 && !self.delivered_request(&source, comment)
             {
@@ -709,9 +726,13 @@ impl Inner {
     async fn parent_updates(
         &self,
         mut message: ForgeMessage,
-        changed: Option<u64>,
-        refresh: Option<&str>,
+        reason: Recheck<'_>,
     ) -> Result<Vec<ParentUpdate>> {
+        let (changed, refresh, retry_child) = match reason {
+            Recheck::Dependencies(changed) => (changed, None, None),
+            Recheck::Queued(key) => (None, Some(key), None),
+            Recheck::DeferredChild(number) => (None, None, Some(number)),
+        };
         let Some(parent) = self
             .api_for(Some(&self.identities.default_user().id))
             .issue(&message)
@@ -726,6 +747,7 @@ impl Inner {
             return Ok(vec![]);
         };
         if parent.closed
+            || (retry_child.is_some() && owner.role != UserRole::Orchestrator)
             || !matches!(
                 owner.role,
                 UserRole::Orchestrator | UserRole::Planner | UserRole::Navigator
@@ -783,9 +805,12 @@ impl Inner {
         // (including a pre-upgrade dispatch) must never perform forge writes.
         if owner.role == UserRole::Orchestrator && plan.children.iter().any(|d| !d.closed) {
             if refresh.is_none() {
-                self.release_children(&message, owner, &plan.children, changed)
+                self.release_children(&message, owner, &plan.children, changed, retry_child)
                     .await;
             }
+            return Ok(vec![]);
+        }
+        if retry_child.is_some() {
             return Ok(vec![]);
         }
         let mut closed = Vec::new();
@@ -1042,8 +1067,7 @@ impl Inner {
         let Some(update) = self
             .parent_updates(
                 message,
-                None,
-                Some(job.auto_key.as_deref().unwrap_or_default()),
+                Recheck::Queued(job.auto_key.as_deref().unwrap_or_default()),
             )
             .await?
             .pop()
@@ -1155,7 +1179,20 @@ impl Inner {
         repo: &str,
         dependencies: &[Issue],
     ) -> Result<bool> {
+        self.prerequisites_met_except(repo, dependencies, &HashSet::new())
+            .await
+    }
+
+    async fn prerequisites_met_except(
+        &self,
+        repo: &str,
+        dependencies: &[Issue],
+        deferred: &HashSet<u64>,
+    ) -> Result<bool> {
         for dependency in dependencies {
+            if deferred.contains(&dependency.number) {
+                continue;
+            }
             if !dependency.closed || !self.verified_dependency(repo, dependency).await? {
                 return Ok(false);
             }
@@ -1163,20 +1200,9 @@ impl Inner {
         Ok(true)
     }
 
-    /// Check the actual destination just before a queued handoff runs. A
-    /// delayed delivery may now point to a closed or reassigned issue.
-    pub(super) async fn assignment_ready(&self, job: &Job, user: &UserRuntime) -> Result<bool> {
+    async fn check_assignment_parent(&self, job: &Job, user: &UserRuntime) -> Result<()> {
         let api = self.api_for(job.user_id.as_deref());
         let same_account = user.login.eq_ignore_ascii_case(&job.message.author);
-        if same_account && (user.role != UserRole::Orchestrator || user.token.is_none()) {
-            return Ok(false);
-        }
-        let Some(issue) = api.issue(&job.message).await? else {
-            return Ok(!same_account);
-        };
-        if issue.closed {
-            return Ok(false);
-        }
         if self.requester_role(&job.message) == Some(UserRole::Orchestrator)
             && !self.has_coordination_parent(
                 &api.issues_for(&job.message, Issues::Dependents).await?,
@@ -1188,12 +1214,31 @@ impl Inner {
                 "missing coordination parent dependency".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Check the actual destination just before a queued handoff runs. A
+    /// delayed delivery may now point to a closed or reassigned issue.
+    pub(super) async fn assignment_ready(&self, job: &Job, user: &UserRuntime) -> Result<bool> {
+        let api = self.api_for(job.user_id.as_deref());
+        let same_account = user.login.eq_ignore_ascii_case(&job.message.author);
+        if same_account && (user.role != UserRole::Orchestrator || user.token.is_none()) {
+            return Ok(false);
+        }
+        let Some(issue) = api.issue(&job.message).await? else {
+            return Ok(!same_account && job.after.is_none());
+        };
+        if issue.closed {
+            return Ok(false);
+        }
+        self.check_assignment_parent(job, user).await?;
+        let dependencies = api.issues_for(&job.message, Issues::Dependencies).await?;
         if !issue.assigned_to(&user.login)
+            || job
+                .after
+                .is_some_and(|n| !dependencies.iter().any(|d| d.number == n))
             || !self
-                .prerequisites_met(
-                    &job.message.repository,
-                    &api.issues_for(&job.message, Issues::Dependencies).await?,
-                )
+                .prerequisites_met(&job.message.repository, &dependencies)
                 .await?
         {
             return Err(BotError::ForgeApi(

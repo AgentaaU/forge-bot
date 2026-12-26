@@ -887,6 +887,28 @@ stays bound to the configured adapter when the runtime agent changes.
 Changing them does not affect a run already in progress. As with the other
 controls, protect the page with reverse proxy authentication.
 
+### Sequential jobs
+
+On Forgejo, post these three requests up front on separate issues in the same
+repository. Substitute your configured account names.
+
+| Issue | Comment |
+| --- | --- |
+| #1 | `@forge-bot do it` |
+| #2 | `@forge-bot --after=1 --ascension=+1 do it` |
+| #3 | `@forge-navigator --effort=xhigh --after=2 do it` |
+
+Forge-bot creates or reuses the native dependency without changing assignments.
+A job can start once Forgejo confirms closure and any required merge checks
+pass. A successful run on an open issue leaves its dependents waiting. An
+already completed prerequisite permits immediate scheduling. Waiting jobs
+show their prerequisite on the status page and leave workers free.
+
+Use one positive issue number with `--after=` among the leading options.
+It applies only to that request. Later prose and code stay in the task text.
+Invalid, cyclic or unverifiable requests do not start. Check the issue for
+the reason and [troubleshooting steps](WORKFLOW.md#sequential-jobs).
+
 ### Forgejo issue dependencies
 
 **Create agent user** already requests the `write:issue` token scope.

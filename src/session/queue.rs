@@ -29,7 +29,7 @@ use crate::executor::Executor;
 use crate::forge::ForgeMessage;
 use crate::forge_api::{ForgeApi, HttpForgeApi};
 use crate::identity::Identities;
-use crate::mention::{Mention, RoundOptions, parse_options};
+use crate::mention::{Mention, RequestOptions, parse_options};
 use crate::notify::{Notifier, RecentComments, delivery_key};
 use crate::pet::PetService;
 use crate::policy::Policy;
@@ -92,6 +92,7 @@ struct Inner {
     /// Active adapter choices, initialized from explicitly saved defaults.
     user_agents: Mutex<HashMap<String, String>>,
     tx: mpsc::Sender<Job>,
+    wake_after: mpsc::UnboundedSender<String>,
     /// Serialize forge reconciliation and coalesce pending CI timers per PR.
     reconciliation: tokio::sync::Mutex<HashMap<(String, u64), crate::forge_api::MergeTarget>>,
     pressure: pressure::Gate,
@@ -182,6 +183,13 @@ impl Drop for RunningGuard<'_> {
 }
 
 impl Job {
+    fn needs_assignment_check(&self, user: &crate::identity::UserRuntime) -> bool {
+        self.is_assignment()
+            && self.navigator.is_none()
+            && (user.role != UserRole::Reviewer
+                || user.login.eq_ignore_ascii_case(&self.message.author))
+    }
+
     fn is_assignment(&self) -> bool {
         !self.message.is_pull_request
             && self.message.reply_target == crate::forge::ReplyTarget::Conversation
@@ -232,6 +240,7 @@ impl Dispatcher {
     ) -> Result<Arc<Self>> {
         let capacity = config.session.queue_capacity.max(1);
         let (tx, rx) = mpsc::channel(capacity);
+        let (wake_after, wake_rx) = mpsc::unbounded_channel();
 
         // Resolve identities before the pool starts so an invalid `[users.*]`
         // configuration fails fast instead of accepting webhooks it cannot
@@ -293,6 +302,7 @@ impl Dispatcher {
             accepted: Mutex::new(RecentComments::new(1024)),
             user_agents: Mutex::new(user_agents),
             tx,
+            wake_after,
             reconciliation: Default::default(),
             pressure: pressure::Gate::new(sampler),
             admissions: Mutex::default(),
@@ -305,7 +315,7 @@ impl Dispatcher {
         // Start the consumer before feeding persisted jobs. Recovery can exceed
         // the bounded channel capacity, so await space instead of dropping jobs.
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        tokio::spawn(scheduler_loop(inner.clone(), rx, done_tx, done_rx));
+        tokio::spawn(scheduler_loop(inner.clone(), rx, done_tx, done_rx, wake_rx));
         if config.session.recover {
             match inner.sessions.recover_jobs(|job| {
                 inner
@@ -485,15 +495,24 @@ impl Dispatcher {
             .unwrap_or_else(|| self.inner.agents.default_name());
         let mut id = Uuid::new_v4();
         let mut navigator = None;
+        // Scheduling options belong only to this authorized delivery. Synthetic
+        // updates and later conversation selections never inherit them.
+        let mut bounds = RequestOptions::default();
+        if delivery.is_some()
+            && let Some(range) = crate::mention::find_user_mention(&message.body, &user.login)
+        {
+            parse_options(
+                &message.body,
+                range,
+                user.role == UserRole::Navigator,
+                &mut bounds,
+            );
+        }
+        let after = bounds.after;
+        let invalid_after = bounds.invalid_after;
         if user.role == UserRole::Navigator
             && let Some(delivery) = &delivery
         {
-            // Re-read the original prefix after authorization. The generic
-            // Mention returned by route contains only adapter options and prose.
-            let mut bounds = RoundOptions::default();
-            if let Some(range) = crate::mention::find_user_mention(&message.body, &user.login) {
-                parse_options(&message.body, range, Some(&mut bounds));
-            }
             id = Navigation::sequence_id(&user.id, delivery);
             if !bounds.valid() {
                 if self.inner.sessions.reject_navigation(id)? {
@@ -505,6 +524,7 @@ impl Dispatcher {
             navigator = Some(Box::new(Navigation::new(id, message.clone(), bounds)));
         }
         let mut job = Job {
+            after,
             navigator,
             auto_key,
             recovered_effort: None,
@@ -525,6 +545,11 @@ impl Dispatcher {
             waiting,
         };
 
+        if (invalid_after || after.is_some())
+            && !self.inner.admit_after(&job, invalid_after).await?
+        {
+            return Ok(None);
+        }
         // Resolve and validate under the selection lock before saving a choice:
         // typos must not replace a working conversation preference.
         let permit = self
@@ -729,7 +754,7 @@ impl Dispatcher {
     /// A comment that addresses more than one configured user is rejected
     /// rather than routed arbitrarily.
     pub fn route(&self, message: &ForgeMessage) -> Result<Option<(Mention, String)>> {
-        let Some((recipient, mention)) = self.inner.parse_recipient(&message.body)? else {
+        let Some((recipient, mention, _)) = self.inner.parse_recipient(&message.body)? else {
             return Ok(None);
         };
         let agent = mention
@@ -1164,8 +1189,14 @@ async fn scheduler_loop(
     mut rx: mpsc::Receiver<Job>,
     done_tx: mpsc::UnboundedSender<String>,
     mut done_rx: mpsc::UnboundedReceiver<String>,
+    mut wake_rx: mpsc::UnboundedReceiver<String>,
 ) {
     let mut inbox = OrderedInbox::default();
+    // A parked delivery still owns its job file and receipt, but no worker
+    // or place at the head of an otherwise runnable conversation.
+    let mut parked: HashMap<String, Vec<Job>> = HashMap::new();
+    let mut probes = tokio::task::JoinSet::new();
+    let mut probing = HashSet::new();
     let concurrency = inner.config.session.workers.max(1);
     tracing::info!(concurrency, "agent worker pool started");
 
@@ -1203,6 +1234,9 @@ async fn scheduler_loop(
                     };
                     let key = ready.remove(position).expect("ready key");
                     let Some(queue) = queues.get_mut(&key) else { continue };
+                    if probing.contains(&key) {
+                        continue;
+                    }
                     // Serialize launch with acceptance. If the update is still
                     // awaiting acknowledgement, it will make this key ready
                     // again when it arrives through the ordered inbox.
@@ -1212,6 +1246,25 @@ async fn scheduler_loop(
                         && queue.front().is_some_and(|job| job.id == check.id)
                     {
                         queue.pop_front();
+                    }
+                    if let Some(job) = queue.front() && let Some(after) = job.after {
+                        // Leave the head in place to serialize this conversation,
+                        // but keep draining unrelated work during forge reads.
+                        let job = job.clone();
+                        let inner = inner.clone();
+                        probing.insert(key.clone());
+                        let holds = inner.pressure.holds();
+                        probes.spawn(async move {
+                            let result = inner.after_ready(&job, after, false).await;
+                            // A slow forge can outlive a clear sample. Refresh
+                            // load without repeating successful reads unless
+                            // the host actually held dispatch in the meantime.
+                            if matches!(result, Ok(true)) && !inner.pressure.recently_clear() {
+                                inner.pressure.wait().await;
+                            }
+                            (key, result, holds)
+                        });
+                        continue;
                     }
                     let job = queue.pop_front();
                     if queue.is_empty() {
@@ -1252,6 +1305,45 @@ async fn scheduler_loop(
                     ready.push_back(key);
                 }
                 queue.push_back(job);
+            }
+            Some(probe) = probes.join_next() => {
+                let (key, result, holds) = probe.expect("prerequisite check");
+                probing.remove(&key);
+                let queue = queues.get_mut(&key).expect("checking queue");
+                if matches!(result, Ok(true)) {
+                    // Another job may have taken the last slot during I/O.
+                    // A later launch must read the forge again after that hold.
+                    if running.len() < concurrency && !blocked.contains_key(&key)
+                        && inner.pressure.recently_clear() && inner.pressure.holds() == holds
+                    {
+                        let job = queue.pop_front().expect("checked job");
+                        running.insert(key.clone());
+                        spawn_job(&inner, job, key.clone(), &done_tx);
+                    }
+                } else {
+                    let job = queue.pop_front().expect("checked job");
+                    if let Err(error) = result {
+                        tracing::warn!(%error, job=%job.id, "cannot verify sequential request");
+                    }
+                    parked.entry(job.message.repository.to_lowercase()).or_default().push(job);
+                }
+                if queue.is_empty() {
+                    queues.remove(&key);
+                } else if !running.contains(&key) && !ready.contains(&key) {
+                    ready.push_back(key);
+                }
+            }
+            // Don't consume a close while its earlier read can still park
+            // the corresponding request. Every event rechecks live state.
+            Some(repo) = wake_rx.recv(), if probes.is_empty() => {
+                for job in parked.remove(&repo).unwrap_or_default() {
+                    let key = job.session_key();
+                    let queue = queues.entry(key.clone()).or_default();
+                    if queue.is_empty() && !running.contains(&key) && !blocked.contains_key(&key) {
+                        ready.push_back(key);
+                    }
+                    queue.push_back(job);
+                }
             }
             Some(key) = done_rx.recv() => {
                 running.remove(&key);
@@ -1464,7 +1556,7 @@ impl Inner {
     fn parse_recipient(
         &self,
         body: &str,
-    ) -> Result<Option<(&crate::identity::UserRuntime, Mention)>> {
+    ) -> Result<Option<(&crate::identity::UserRuntime, Mention, RequestOptions)>> {
         let matches = self.identities.matching_user_mentions(body);
         let (recipient, range) = match matches.as_slice() {
             [] => return Ok(None),
@@ -1477,15 +1569,16 @@ impl Inner {
                 )));
             }
         };
-        let mut rounds = RoundOptions::default();
+        let mut options = RequestOptions::default();
         let Some(mention) = parse_options(
             body,
             range,
-            (recipient.role == UserRole::Navigator).then_some(&mut rounds),
+            recipient.role == UserRole::Navigator,
+            &mut options,
         ) else {
             return Ok(None);
         };
-        Ok(Some((recipient, mention)))
+        Ok(Some((recipient, mention, options)))
     }
 
     /// Match the caller for prompt routing. Authorization is checked separately
@@ -1503,7 +1596,11 @@ impl Inner {
         if !self.config.reply.ack {
             return;
         }
-        let ack = if let Some(origin) = auto_trigger_origin(&job.message) {
+        let ack = if let Some(after) = job.after {
+            format!(
+                "🤖 Queued after issue #{after}. Waiting for verified prerequisites and a worker."
+            )
+        } else if let Some(origin) = auto_trigger_origin(&job.message) {
             format!("🤖 Waiting for host capacity and a worker — triggered by {origin}.")
         } else if job.waiting {
             WAITING_ACK.to_owned()
@@ -1682,7 +1779,11 @@ impl Inner {
     /// queue the job. An adapter with no live process
     /// returns `None`, keeping the existing "queue the next turn" behaviour.
     async fn try_merge_follow_up(&self, job: &Job) -> bool {
-        if job.navigator.is_some() || job.message.event == issues::UPDATE || job.is_assignment() {
+        if job.after.is_some()
+            || job.navigator.is_some()
+            || job.message.event == issues::UPDATE
+            || job.is_assignment()
+        {
             return false;
         }
         // Steering an existing turn cannot change its launch settings.
@@ -1885,11 +1986,8 @@ impl Inner {
         } else {
             None
         };
-        if job.is_assignment()
-            && job.navigator.is_none()
-            && (user.role != UserRole::Reviewer
-                || user.login.eq_ignore_ascii_case(&job.message.author))
-        {
+        // Sequential handoffs complete this check in the retryable probe.
+        if job.after.is_none() && job.needs_assignment_check(&user) {
             match self.assignment_ready(&job, &user).await {
                 Ok(true) => {}
                 result => {
@@ -3262,6 +3360,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher = dispatcher_for(test_config(dir.path()), dir.path());
         let job = Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3619,6 +3718,7 @@ mod tests {
         // earlier human mention with `--agent=custom` would have.
         let user = dispatcher.inner.recipient_for(&auto);
         let job = Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3649,6 +3749,7 @@ mod tests {
         removed.number = Some(2);
         let user = dispatcher.inner.recipient_for(&removed);
         let job = Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -3998,6 +4099,7 @@ mod tests {
     #[test]
     fn permission_failure_is_user_facing() {
         let job = Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -4419,6 +4521,7 @@ mod tests {
         assert_eq!(steering.runs(), 1);
 
         let mut settings_job = Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -4854,6 +4957,7 @@ mod tests {
     #[test]
     fn merged_notice_names_the_trigger() {
         let auto_job = |event: &str| Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -4936,6 +5040,7 @@ mod tests {
         .unwrap();
 
         let job = Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -5615,6 +5720,7 @@ mod tests {
                 }
                 for (number, agent) in [(1, "secondary"), (2, "primary")] {
                     let pending = Job {
+                        after: None,
                         navigator: None,
                         auto_key: None,
                         recovered_effort: None,
@@ -5719,6 +5825,7 @@ mod tests {
         // the shape produced before effort inheritance had a source marker.
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let seed = Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -6468,6 +6575,7 @@ mod tests {
                 .set_user_settings("default", UserAgentSettings::default())
                 .unwrap();
             let pending = Job {
+                after: None,
                 navigator: None,
                 auto_key: None,
                 recovered_effort: None,
@@ -9894,6 +10002,7 @@ echo finished
 
         for (number, token) in [(1, "TOKEN_A"), (2, "TOKEN_B"), (3, "TOKEN_C")] {
             let job = Job {
+                after: None,
                 navigator: None,
                 auto_key: Some(format!("ci:o/r:88:{number}")),
                 recovered_effort: None,
@@ -10503,6 +10612,7 @@ echo finished
         // restart with a job still in flight would.
         for (index, token) in ["TOKEN_A", "TOKEN_B"].into_iter().enumerate() {
             let mut job = Job {
+                after: None,
                 navigator: None,
                 auto_key: None,
                 recovered_effort: None,
@@ -10673,6 +10783,7 @@ echo finished
         };
         sessions
             .save_job(&Job {
+                after: None,
                 id: Uuid::new_v4(),
                 message: pull_request,
                 mention: Mention {

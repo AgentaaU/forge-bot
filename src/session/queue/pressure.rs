@@ -1,12 +1,14 @@
 //! Serialize host sampling across the scheduler and adapter retries.
 use crate::load::{self, Decision, Readings};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 pub(super) struct Gate {
     sampler: Arc<dyn Fn() -> Readings + Send + Sync>,
     last: Mutex<Option<(Decision, Instant)>>,
+    holds: AtomicUsize,
 }
 
 impl Gate {
@@ -14,7 +16,13 @@ impl Gate {
         Self {
             sampler: Arc::new(sampler),
             last: Mutex::new(None),
+            holds: AtomicUsize::new(0),
         }
+    }
+
+    /// A clear sample after a hold cannot validate an earlier forge read.
+    pub(super) fn holds(&self) -> usize {
+        self.holds.load(Ordering::Relaxed)
     }
 
     /// A checkout or a slow follow-up can outlive the dispatch sample.
@@ -54,6 +62,7 @@ impl Gate {
             if clear {
                 return;
             }
+            self.holds.fetch_add(1, Ordering::Relaxed);
             tracing::info!(reasons = ?report.reasons, "waiting for host capacity");
         }
     }
@@ -62,7 +71,6 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn new_pressure_invalidates_the_checkout_sample() {

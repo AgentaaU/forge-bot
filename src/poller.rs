@@ -117,10 +117,11 @@ impl Poller {
             .map(str::to_owned);
 
         for repo in self.repositories(&base, token.as_deref()).await? {
-            self.dispatcher.reconcile_repo(&repo).await;
             if let Err(error) = self.poll_repo(&base, token.as_deref(), &repo).await {
                 tracing::warn!(repo = %repo, %error, "failed to poll repository");
             }
+            // Resolve explicit requests before filling gaps in a coordinator's plan.
+            self.dispatcher.reconcile_repo(&repo).await;
             if let Err(error) = self.poll_reviews(&base, token.as_deref(), &repo).await {
                 tracing::warn!(repo = %repo, %error, "failed to poll reviews");
             }

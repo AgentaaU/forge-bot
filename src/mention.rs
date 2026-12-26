@@ -63,17 +63,19 @@ pub fn extract_mention(body: &str, trigger: &str) -> Option<Mention> {
 
 /// Parse launch arguments after an already resolved mention in the original body.
 pub fn extract_mention_at(body: &str, range: Range<usize>) -> Option<Mention> {
-    parse_options(body, range, None)
+    parse_options(body, range, false, &mut RequestOptions::default())
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct RoundOptions {
+pub(crate) struct RequestOptions {
+    pub after: Option<u64>,
+    pub invalid_after: bool,
     pub min: Option<u32>,
     pub max: Option<u32>,
     invalid: bool,
 }
 
-impl RoundOptions {
+impl RequestOptions {
     pub fn valid(&self) -> bool {
         !self.invalid && self.min.unwrap_or(1) <= self.max.unwrap_or(u32::MAX)
     }
@@ -82,19 +84,21 @@ impl RoundOptions {
 pub(crate) fn parse_options(
     body: &str,
     range: Range<usize>,
-    rounds: Option<&mut RoundOptions>,
+    navigator: bool,
+    options: &mut RequestOptions,
 ) -> Option<Mention> {
     if !body[..range.start].trim().is_empty() {
         return None;
     }
-    options_after_handle(&body[range.end..], rounds)
+    options_after_handle(&body[range.end..], navigator, options)
 }
 
 /// Parse the suffix of a resolved handle. The caller checks its position
 /// for new requests or verifies evidence of a pre-upgrade delivery.
 pub(crate) fn options_after_handle(
     after: &str,
-    mut rounds: Option<&mut RoundOptions>,
+    navigator: bool,
+    options: &mut RequestOptions,
 ) -> Option<Mention> {
     // Reject the old colon selector rather than treating it as a default-agent request.
     let after_spaces = after.trim_start_matches([' ', '\t']);
@@ -116,16 +120,24 @@ pub(crate) fn options_after_handle(
         let end = argument.find(char::is_whitespace).unwrap_or(argument.len());
         let token = &argument[..end];
         let (key, value) = token.split_once('=').unwrap_or((token, ""));
-        if let Some(bounds) = rounds.as_deref_mut()
-            && matches!(key, "--min_round" | "--max_round")
-        {
+        // Consume even malformed scheduling options so admission can reject
+        // them after authorization instead of launching an unguarded request.
+        if key == "--after" {
+            let number = value.parse::<u64>().ok().filter(|n| *n > 0);
+            options.invalid_after |=
+                options.after.is_some() || number.is_none() || value.starts_with('+');
+            options.after = number;
+            rest = &argument[end..];
+            continue;
+        }
+        if navigator && matches!(key, "--min_round" | "--max_round") {
             let slot = if key == "--min_round" {
-                &mut bounds.min
+                &mut options.min
             } else {
-                &mut bounds.max
+                &mut options.max
             };
             let number = value.parse::<u32>().ok().filter(|v| *v != 0);
-            bounds.invalid |= slot.is_some() || number.is_none() || value.starts_with('+');
+            options.invalid |= slot.is_some() || number.is_none() || value.starts_with('+');
             *slot = number;
             rest = &argument[end..];
             continue;
@@ -278,6 +290,45 @@ fn code_ranges(body: &str) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_is_a_single_positive_issue_number_in_the_option_prefix() {
+        for navigator in [false, true] {
+            for prefix in [
+                "--after=17 --agent=codex --model=m --effort=high --ascension=+1",
+                "--ascension=+1 --model=m --agent=codex --effort=high --after=17",
+            ] {
+                let mut options = RequestOptions::default();
+                let task = "keep --after=9 and `--after=0`\n```\n--after=1\n```";
+                let body = format!("@bot {prefix} {task}");
+                let m = parse_options(&body, 0..4, navigator, &mut options).unwrap();
+                assert_eq!(options.after, Some(17));
+                assert!(!options.invalid_after);
+                assert_eq!(m.message, task);
+                assert_eq!(
+                    m,
+                    extract_mention(&body.replace(" --after=17", ""), "@bot").unwrap()
+                );
+            }
+            for bad in [
+                "--after",
+                "--after=",
+                "--after=0",
+                "--after=-1",
+                "--after=+1",
+                "--after=１",
+                "--after=#1",
+                "--after=1.5",
+                "--after=18446744073709551616",
+                "--after=2 --after=2",
+                "--after=x --after=1",
+            ] {
+                let mut options = RequestOptions::default();
+                parse_options(&format!("@bot {bad} task"), 0..4, navigator, &mut options).unwrap();
+                assert!(options.invalid_after, "{bad}");
+            }
+        }
+    }
 
     #[test]
     fn ascention_alias_shares_the_ascension_option() {
@@ -577,11 +628,12 @@ mod navigator_tests {
             "--min_round=2 --agent=codex --max_round=3 --model=m --effort=high",
             "--effort=high --max_round=3 --model=m --min_round=2 --agent=codex",
         ] {
-            let body = format!("@nav --ascension=-1 {prefix} do this --max_round=0");
-            let mut options = RoundOptions::default();
-            let mention = parse_options(&body, 0..4, Some(&mut options)).unwrap();
+            let body = format!("@nav --ascension=-1 --after=2 {prefix} do this --max_round=0");
+            let mut options = RequestOptions::default();
+            let mention = parse_options(&body, 0..4, true, &mut options).unwrap();
             assert_eq!(mention.ascension, Some(-1));
             assert!(options.valid());
+            assert_eq!(options.after, Some(2));
             assert_eq!((options.min, options.max), (Some(2), Some(3)));
             assert_eq!(mention.message, "do this --max_round=0");
             assert_eq!(mention.agent.as_deref(), Some("codex"));
@@ -610,8 +662,8 @@ mod navigator_tests {
             "--max_round=5 --max_round=4",
             "--max_round=1 --min_round=2",
         ] {
-            let mut bounds = RoundOptions::default();
-            parse_options(&format!("@nav {option} go"), 0..4, Some(&mut bounds));
+            let mut bounds = RequestOptions::default();
+            parse_options(&format!("@nav {option} go"), 0..4, true, &mut bounds);
             assert!(!bounds.valid(), "{option}");
         }
     }

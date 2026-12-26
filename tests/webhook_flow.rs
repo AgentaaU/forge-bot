@@ -958,11 +958,28 @@ impl Workflow {
                 .route(
                     "/issues/{n}",
                     get(|State(db): State<Self>, Path(n): Path<String>| async move {
+                        let slow = {
+                            let mut s = db.0.lock().unwrap();
+                            let left = s["slow_reads"].as_u64().unwrap_or_default();
+                            let slow = n == "1" && left > 0;
+                            if slow {
+                                s["slow_reads"] = json!(left - 1);
+                            }
+                            slow
+                        };
+                        if slow {
+                            tokio::time::pause();
+                            tokio::time::advance(Duration::from_secs(16)).await;
+                            tokio::time::resume();
+                        }
                         Json(db.0.lock().unwrap()["issues"][&n].clone())
                     })
                     .patch(update_issue),
                 )
-                .route("/issues/comments", get(|| async { Json(json!([])) }))
+                .route("/issues/comments", get(|State(db): State<Self>| async move {
+                    let s = db.0.lock().unwrap();
+                    Json(s["polled"].as_array().cloned().unwrap_or_default())
+                }))
                 .route("/issues/{n}/timeline", get(timeline))
                 .route(
                     "/issues/{n}/comments",
@@ -1058,24 +1075,39 @@ impl Workflow {
                     "/issues/{n}/dependencies",
                     get(|State(db): State<Self>, Path(n): Path<String>| async move {
                         let s = db.0.lock().unwrap();
-                        Json(
+                        if s["dependency_fault"] == "read" {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                        Ok(Json(
                             s["deps"][n]
                                 .as_array()
                                 .unwrap()
                                 .iter()
                                 .map(|id| s["issues"][id.to_string()].clone())
                                 .collect::<Vec<_>>(),
-                        )
+                        ))
                     }).post(|State(db): State<Self>, Path(n): Path<String>, Json(body): Json<Value>| async move {
-                        db.0.lock().unwrap()["deps"][n].as_array_mut().unwrap().push(body["index"].clone());
+                        let mut s = db.0.lock().unwrap();
+                        if s["dependency_fault"] == "write" { return StatusCode::FORBIDDEN; }
+                        if s["dependency_fault"] != "unconfirmed" {
+                            s["deps"][n].as_array_mut().unwrap().push(body["index"].clone());
+                        }
+                        if s["dependency_fault"] == "lost" { return StatusCode::BAD_GATEWAY; }
                         StatusCode::CREATED
                     }),
                 )
                 .route(
                     "/issues/{n}/blocks",
                     get(|State(db): State<Self>, Path(n): Path<u64>| async move {
-                        let s = db.0.lock().unwrap();
-                        Json(
+                        let mut s = db.0.lock().unwrap();
+                        if s["fail_blocks"] == n {
+                            let remaining = s["good_parent_reads"].as_u64().unwrap_or_default();
+                            if remaining == 0 {
+                                return Err(StatusCode::BAD_GATEWAY);
+                            }
+                            s["good_parent_reads"] = json!(remaining - 1);
+                        }
+                        Ok(Json(
                             s["deps"]
                                 .as_object()
                                 .unwrap()
@@ -1083,7 +1115,7 @@ impl Workflow {
                                 .filter(|(_, v)| v.as_array().unwrap().contains(&json!(n)))
                                 .map(|(k, _)| s["issues"][k].clone())
                                 .collect::<Vec<_>>(),
-                        )
+                        ))
                     }),
                 )
                 .route("/pulls", get(|State(db): State<Self>, Query(params): Params| async move {
@@ -1244,9 +1276,1329 @@ echo "Verified the current task. $*"
 }
 
 async fn closed_event(h: &Harness, n: u64) {
-    let event = json!({"action":"closed","issue":{"number":n},"repository":{"full_name":"shylock/forge-bot"}});
-    assert_eq!(accepted(&h.app, "issues", &event.to_string()).await, 0);
+    wake_issue(h, n).await;
     assert_idle(h).await;
+}
+
+fn sequential_event(db: &Workflow, issue: u64, id: u64, body: &str) -> String {
+    let mut event = thread_comment(work_event(issue), id, "shylock", body);
+    event["comment"]["issue_url"] = event["issue"]["html_url"].clone();
+    db.0.lock().unwrap()["comments"][issue.to_string()]
+        .as_array_mut()
+        .unwrap()
+        .push(event["comment"].clone());
+    event.to_string()
+}
+
+async fn waiting_for(h: &Harness, count: usize) {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let capacity = h.dispatcher.capacity();
+            if capacity.free() == 1
+                && capacity.queued == count
+                && h.sessions.pending_jobs().unwrap().len() == count
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected only parked sequential jobs");
+}
+
+async fn wake_issue(h: &Harness, number: u64) {
+    let event = json!({"action":"closed","issue":{"number":number},"repository":{"full_name":"shylock/forge-bot"}});
+    assert_eq!(accepted(&h.app, "issues", &event.to_string()).await, 0);
+}
+
+#[tokio::test]
+async fn sequential_jobs_release_original_requests_once_and_keep_prompts_identical() {
+    let mut prompts = vec![];
+    for sequential in [true, false] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut s = db.0.lock().unwrap();
+            for n in 1..=3 {
+                add_workflow_issue(&mut s, n, &[]);
+            }
+            s["navigator"] = json!(true);
+            s["issues"]["3"]["assignees"] = json!([{"login":"nav"}]);
+        }
+        let h = navigator_codex_harness(dir.path(), workflow_api(&base), "items");
+        let second = if sequential {
+            "@shylock-bot --after=1 --agent=codex --ascension=+1 do it"
+        } else {
+            "@shylock-bot --agent=codex --ascension=+1 do it"
+        };
+        let third = if sequential {
+            "@nav --effort=xhigh --after=2 --max_round=1 do it"
+        } else {
+            "@nav --effort=xhigh --max_round=1 do it"
+        };
+        let two = sequential_event(&db, 2, 82, second);
+        let three = sequential_event(&db, 3, 83, third);
+        if sequential {
+            let one = sequential_event(&db, 1, 81, "@shylock-bot do it");
+            for event in [&one, &two, &three] {
+                assert_eq!(accepted(&h.app, "issue_comment", event).await, 1);
+            }
+            waiting_for(&h, 2).await;
+            assert_eq!(h.sessions.list().len(), 1);
+            assert_eq!(h.sessions.list()[0].runs[0].success, Some(true));
+            let threads = h.dispatcher.threads().unwrap();
+            for n in [2, 3] {
+                assert!(
+                    threads
+                        .iter()
+                        .any(|t| t.number == Some(n) && t.after == Some(n - 1))
+                );
+            }
+            {
+                let s = db.0.lock().unwrap();
+                assert_eq!(s["deps"], json!({"1":[],"2":[1],"3":[2]}));
+                assert_eq!(s["assigned"], json!([]));
+                assert_eq!(s["issues"].as_object().unwrap().len(), 3);
+            }
+            // A stale close event and duplicate deliveries are not authority.
+            wake_issue(&h, 1).await;
+            assert_eq!(accepted(&h.app, "issue_comment", &two).await, 0);
+            let other = review_event(84, 4, "shylock", "@shylock-bot independent");
+            assert_eq!(accepted(&h.app, "issue_comment", &other).await, 1);
+            waiting_for(&h, 2).await;
+            assert!(
+                h.sessions
+                    .get("user:default:forgejo:shylock/forge-bot:issue:4")
+                    .is_some()
+            );
+            assert_eq!(h.sessions.list().len(), 2);
+            db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
+            wake_issue(&h, 1).await;
+            wake_issue(&h, 1).await;
+            waiting_for(&h, 1).await;
+            assert_eq!(h.sessions.list().len(), 3);
+            assert_eq!(db.0.lock().unwrap()["issues"].as_object().unwrap().len(), 3);
+            db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+            closed_event(&h, 2).await;
+            closed_event(&h, 2).await;
+            assert_eq!(accepted(&h.app, "issue_comment", &three).await, 0);
+        } else {
+            for event in [&two, &three] {
+                assert_eq!(accepted(&h.app, "issue_comment", event).await, 1);
+                assert_idle(&h).await;
+            }
+        }
+        assert_idle(&h).await;
+        let mut rendered = Vec::new();
+        for (key, effort) in [
+            ("default:forgejo:shylock/forge-bot:issue:2", "high"),
+            ("nav:forgejo:shylock/forge-bot:issue:101", "xhigh"),
+        ] {
+            let session = h.sessions.get(&format!("user:{key}")).unwrap();
+            assert_eq!(session.runs.len(), 1);
+            let run = &session.runs[0];
+            assert_eq!(run.message.as_deref(), Some("do it"));
+            assert_eq!(run.effort.as_deref(), Some(effort));
+            rendered.push(
+                run.prompt
+                    .as_ref()
+                    .unwrap()
+                    .replace(dir.path().to_str().unwrap(), "[root]"),
+            );
+        }
+        assert_eq!(h.sessions.list().len(), if sequential { 6 } else { 4 });
+        prompts.push(rendered);
+        server.abort();
+    }
+    assert_eq!(prompts[0], prompts[1]);
+}
+
+#[tokio::test]
+async fn sequential_jobs_recover_recheck_and_never_inherit_after() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        add_workflow_issue(&mut s, 2, &[1]);
+        s["issues"]["1"]["state"] = json!("closed");
+    }
+    let pending = sequential_event(&db, 2, 82, "@shylock-bot --model=chosen --after=1 do it");
+    {
+        let h = workflow_with_load(dir.path(), &base, false, true);
+        assert_eq!(accepted(&h.app, "issue_comment", &pending).await, 1);
+        assert_eq!(db.0.lock().unwrap()["deps"]["2"], json!([1]));
+    }
+    // While the prerequisite is already closed, revoke the original
+    // author's permission and recover. A new authorized request in the
+    // same conversation can run, but must not release the older delivery.
+    {
+        let denied = harness_with_api(
+            dir.path(),
+            |config| {
+                config.policy.allow_all = false;
+                config.policy.allowed_users = vec!["other".into()];
+            },
+            workflow_api(&base),
+        );
+        let authorized = review_event(87, 2, "other", "@shylock-bot new request");
+        assert_eq!(accepted(&denied.app, "issue_comment", &authorized).await, 1);
+        waiting_for(&denied, 1).await;
+        assert_eq!(
+            denied.sessions.list()[0].runs[0].message.as_deref(),
+            Some("new request")
+        );
+    }
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("open");
+    let h = workflow_harness(dir.path(), &base, false);
+    assert_eq!(accepted(&h.app, "issue_comment", &pending).await, 0);
+    let next = review_event(83, 2, "shylock", "@shylock-bot independent");
+    assert_eq!(accepted(&h.app, "issue_comment", &next).await, 1);
+    waiting_for(&h, 1).await;
+    let runs = || {
+        h.sessions
+            .get("user:default:forgejo:shylock/forge-bot:issue:2")
+            .unwrap()
+            .runs
+    };
+    assert_eq!(runs()[1].message.as_deref(), Some("independent"));
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["state"] = json!("closed");
+        s["issues"]["2"]["assignees"] = json!([{"login":"other"}]);
+        s["polled"] = s["comments"]["2"].clone();
+    }
+    wake_issue(&h, 1).await;
+    let poller = workflow_poller(&h, dir.path(), &base);
+    poller.tick().await.unwrap();
+    assert_eq!(runs().len(), 2);
+    db.0.lock().unwrap()["issues"]["2"]["assignees"] = json!([]);
+    poller.tick().await.unwrap();
+    assert_idle(&h).await;
+    assert_eq!(runs().len(), 3);
+    assert_eq!(runs()[2].message.as_deref(), Some("do it"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_jobs_reject_invalid_edges_and_confirm_ambiguous_writes() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = workflow_harness(dir.path(), &base, false);
+    for (id, value, fault) in [
+        (90, "0", ""),
+        (91, "2", ""),
+        (92, "1", "cycle"),
+        (93, "1", "read"),
+        (94, "1", "write"),
+        (95, "1", "unconfirmed"),
+        (96, "7", "pr"),
+    ] {
+        {
+            let mut s = db.0.lock().unwrap();
+            add_workflow_issue(&mut s, 1, if fault == "cycle" { &[3] } else { &[] });
+            add_workflow_issue(&mut s, 2, &[]);
+            add_workflow_issue(&mut s, 3, &[2]);
+            add_workflow_issue(&mut s, 7, &[]);
+            s["issues"]["7"]["pull_request"] = json!({});
+            s["dependency_fault"] = json!(fault);
+        }
+        let event = sequential_event(&db, 2, id, &format!("@shylock-bot --after={value} do it"));
+        for _ in 0..2 {
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+        }
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["deps"]["2"], json!([]));
+        let comments = s["comments"]["2"].as_array().unwrap();
+        assert_eq!(comments.len(), 2);
+        assert!(
+            comments[1]["body"]
+                .as_str()
+                .unwrap()
+                .contains("No job started")
+        );
+    }
+    assert_idle(&h).await;
+    assert!(h.sessions.list().is_empty());
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["state"] = json!("closed");
+        s["dependency_fault"] = json!("lost");
+    }
+    let event = sequential_event(&db, 2, 97, "@shylock-bot --after=1 do it");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+    assert_eq!(db.0.lock().unwrap()["deps"]["2"], json!([1]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_jobs_recheck_authority_original_comment_and_reviewed_merge() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        add_workflow_issue(&mut s, 2, &[]);
+        reviewed_task(&mut s, 1);
+        s["pr"]["merged"] = json!(false);
+    }
+    let pending = sequential_event(&db, 2, 85, "@shylock-bot --after=1 do it");
+    let denied = review_event(86, 2, "stranger", "@shylock-bot --after=1 do it");
+    let h = workflow_harness(dir.path(), &base, true);
+    assert_eq!(accepted(&h.app, "issue_comment", &denied).await, 0);
+    assert_eq!(db.0.lock().unwrap()["deps"]["2"], json!([]));
+    assert_eq!(accepted(&h.app, "issue_comment", &pending).await, 1);
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
+    wake_issue(&h, 1).await;
+    let poller = workflow_poller(&h, dir.path(), &base);
+    for (id, fault) in ["merge", "read", "edit", "link"].into_iter().enumerate() {
+        {
+            let mut s = db.0.lock().unwrap();
+            s["pr"]["merged"] = json!(fault != "merge");
+            s["dependency_fault"] = json!(fault);
+            s["comments"]["2"][0]["user"]["login"] = if fault == "edit" {
+                json!("stranger")
+            } else {
+                json!("shylock")
+            };
+            if fault == "link" {
+                s["deps"]["2"] = json!([]);
+            }
+        }
+        poller.tick().await.unwrap();
+        let sentinel = review_event(100 + id as u64, 4, "shylock", "@shylock-bot other");
+        accepted(&h.app, "issue_comment", &sentinel).await;
+        waiting_for(&h, 1).await;
+        assert!(
+            h.sessions
+                .get("user:default:forgejo:shylock/forge-bot:issue:2")
+                .is_none()
+        );
+    }
+    db.0.lock().unwrap()["deps"]["2"] = json!([1]);
+    poller.tick().await.unwrap();
+    assert_idle(&h).await;
+    assert_eq!(
+        h.sessions
+            .get("user:default:forgejo:shylock/forge-bot:issue:2")
+            .unwrap()
+            .runs
+            .len(),
+        1
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_rejected_navigator_cannot_authorize_acceptance() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = workflow_harness(dir.path(), &base, false);
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        s["issues"]["3"]["assignees"] = json!([{"login":"nav"}]);
+        s["dependency_fault"] = json!("write");
+    }
+    let event = sequential_event(&db, 3, 81, "@nav --after=1 investigate");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        assert!(
+            s["comments"]["3"][1]["body"]
+                .as_str()
+                .unwrap()
+                .contains("No job started")
+        );
+        s["issues"]["2"]["state"] = json!("closed");
+    }
+    closed_event(&h, 2).await;
+    assert!(h.sessions.list().is_empty());
+    // Even if someone later adds the rejected edge it is not a delivery.
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["3"] = json!([1, 2]);
+        s["issues"]["1"]["state"] = json!("closed");
+    }
+    closed_event(&h, 1).await;
+    assert!(h.sessions.list().is_empty());
+    // A separate ordinary request still authorizes its own plan.
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["3"] = json!([2]);
+        s["issues"]["3"]["body"] = json!("@nav verify the existing work");
+    }
+    closed_event(&h, 2).await;
+    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_navigator_does_not_accept_unrelated_dependencies() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "none");
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        s["navigator"] = json!(true);
+        s["issues"]["2"]["state"] = json!("closed");
+        s["issues"]["3"]["body"] = json!("Goal");
+        s["issues"]["3"]["assignees"] = json!([{"login":"nav"}]);
+    }
+    let event = sequential_event(&db, 3, 81, "@nav --after=1 --max_round=1 do it");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
+    closed_event(&h, 1).await;
+    closed_event(&h, 2).await;
+    assert!(dir.path().join("101").exists());
+    let key = "user:nav:forgejo:shylock/forge-bot:issue:3";
+    assert!(h.sessions.get(key).is_none());
+    // An independent plan can still accept the original child.
+    db.0.lock().unwrap()["issues"]["3"]["body"] = json!("@nav verify the existing work");
+    closed_event(&h, 2).await;
+    let session = h.sessions.get(key).unwrap();
+    assert_eq!(session.runs.len(), 1);
+    assert_eq!(
+        session.runs[0].message.as_deref(),
+        Some("Closed dependencies [2].")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_follow_up_preserves_dispatch_of_existing_child() {
+    check_coordinator_follow_up(3).await;
+}
+
+#[tokio::test]
+async fn sequential_follow_up_new_prerequisite_is_never_dispatched_as_a_child() {
+    check_coordinator_follow_up(4).await;
+}
+
+async fn check_coordinator_follow_up(after: u64) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    if after == 4 {
+        add_workflow_issue(&mut db.0.lock().unwrap(), 4, &[]);
+    }
+    let body = format!("@lead-bot --after={after} summarize progress");
+    let event = sequential_event(&db, 1, 81, &body);
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+    let poller = workflow_poller(&h, dir.path(), &base);
+    for _ in 0..2 {
+        wake_issue(&h, 2).await;
+        poller.tick().await.unwrap();
+    }
+    db.handoff_event(3);
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!(["3"]));
+    assert!(h.sessions.list().is_empty());
+    assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
+    db.0.lock().unwrap()["issues"]["3"]["state"] = json!("closed");
+    if after == 4 {
+        // An open scheduling prerequisite holds final acceptance, but it
+        // is never assigned or counted among the coordinator's children.
+        wake_issue(&h, 3).await;
+        poller.tick().await.unwrap();
+        assert_eq!(db.0.lock().unwrap()["assigned"], json!(["3"]));
+        assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
+        db.0.lock().unwrap()["issues"]["4"]["state"] = json!("closed");
+    }
+    closed_event(&h, after).await;
+    let session = h
+        .sessions
+        .get("user:lead-bot:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    let messages: Vec<_> = session
+        .runs
+        .iter()
+        .filter_map(|r| r.message.as_deref())
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages.contains(&"summarize progress"));
+    assert!(messages.contains(&"Closed dependencies [2, 3]."));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_deleted_request_keeps_scheduling_link_out_of_dispatch() {
+    check_lost_schedule_evidence(4, LostEvidence::Comment).await;
+    check_lost_schedule_evidence(3, LostEvidence::Comment).await;
+}
+
+#[tokio::test]
+async fn sequential_fresh_session_keeps_scheduling_link_out_of_dispatch() {
+    check_lost_schedule_evidence(4, LostEvidence::Session).await;
+    check_lost_schedule_evidence(4, LostEvidence::RecreatedLink).await;
+    check_lost_schedule_evidence(3, LostEvidence::Session).await;
+}
+
+#[tokio::test]
+async fn sequential_delivery_alone_does_not_prove_a_reused_link() {
+    check_lost_schedule_evidence(4, LostEvidence::LinkReceipt).await;
+}
+
+enum LostEvidence {
+    Comment,
+    LinkReceipt,
+    Session,
+    RecreatedLink,
+}
+
+async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    add_workflow_issue(&mut db.0.lock().unwrap(), 4, &[]);
+    let body = format!("@lead-bot --after={after} summarize progress");
+    let event = sequential_event(&db, 1, 81, &body);
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    let h = match lost {
+        LostEvidence::LinkReceipt => {
+            drop(h);
+            let path = dir.path().join("auto-triggers.json");
+            let mut receipts: Vec<String> =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert!(receipts.iter().any(|r| r.starts_with("dependency:")));
+            receipts.retain(|r| !r.starts_with("dependency:"));
+            assert!(receipts.iter().any(|r| r.starts_with("delivery:")));
+            std::fs::write(path, serde_json::to_vec(&receipts).unwrap()).unwrap();
+            close_only_harness(dir.path(), &base, |_| {})
+        }
+        LostEvidence::RecreatedLink => {
+            drop(h);
+            let mut removal = dependency_event("lead-bot", 4);
+            removal["type"] = json!("remove_dependency");
+            db.0.lock().unwrap()["timeline"]["1"] = json!([[
+                dependency_event("lead-bot", 4),
+                {"type":"comment","user":{"login":"shylock"},"body":body,"id":81},
+                removal,
+                dependency_event("lead-bot", 4)
+            ]]);
+            close_only_harness(fresh.path(), &base, |_| {})
+        }
+        LostEvidence::Session => {
+            drop(h);
+            if after == 3 {
+                // The native timeline can prove this link predates the request.
+                db.0.lock().unwrap()["timeline"]["1"] = json!([[
+                    dependency_event("lead-bot", 3),
+                    {"type":"comment","user":{"login":"shylock"},"body":body,"id":81}
+                ]]);
+            }
+            close_only_harness(fresh.path(), &base, |_| {})
+        }
+        LostEvidence::Comment => {
+            db.0.lock().unwrap()["comments"]["1"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0);
+            h
+        }
+    };
+    db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+    wake_issue(&h, 2).await;
+    db.handoff_event(3);
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["assigned"], json!(["3"]));
+    assert_eq!(s["comments"]["4"], json!([]));
+    server.abort();
+}
+
+fn description_event(db: &Workflow, number: u64, body: &str) -> Value {
+    let mut event = work_event(number);
+    event["action"] = json!("opened");
+    event["issue"]["user"] = json!({"login":"shylock"});
+    event["issue"]["body"] = json!(body);
+    event.as_object_mut().unwrap().remove("comment");
+    db.0.lock().unwrap()["issues"][number.to_string()]["body"] = json!(body);
+    event
+}
+
+fn opening_request(db: &Workflow, number: u64, body: &str) -> String {
+    description_event(db, number, body).to_string()
+}
+
+fn edit_request(db: &Workflow, number: u64, editor: &str, body: &str) -> String {
+    let mut edit = description_event(db, number, body);
+    edit["action"] = json!("edited");
+    edit["sender"]["login"] = json!(editor);
+    edit.to_string()
+}
+
+#[tokio::test]
+async fn sequential_worker_description_prevents_a_second_handoff() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    db.0.lock().unwrap()["deps"]["1"] = json!([2]);
+    let event = opening_request(&db, 3, "@shylock-bot --after=2 do it");
+    assert_eq!(accepted(&h.app, "issues", &event).await, 1);
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["1"] = json!([2, 3]);
+        s["issues"]["2"]["state"] = json!("closed");
+    }
+    closed_event(&h, 2).await;
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["assigned"], json!([]));
+    assert!(!s["comments"]["3"].to_string().contains("[parent plan]"));
+    let runs = &h.sessions.list()[0].runs;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].message.as_deref(), Some("do it"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_accepted_opening_does_not_resolve_a_pending_edit() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    db.0.lock().unwrap()["deps"]["1"] = json!([2]);
+    let event = opening_request(&db, 3, "@shylock-bot --after=2 do it");
+    assert_eq!(accepted(&h.app, "issues", &event).await, 1);
+    let edit = edit_request(&db, 3, "shylock", "@shylock-bot --after=2 changed");
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["1"] = json!([2, 3]);
+        s["issues"]["2"]["state"] = json!("closed");
+    }
+    wake_issue(&h, 2).await;
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+    assert_eq!(accepted(&h.app, "issues", &edit).await, 1);
+    // The original job remains parked because its body no longer matches.
+    waiting_for(&h, 1).await;
+    let runs = &h.sessions.list()[0].runs;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].message.as_deref(), Some("changed"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_close_before_opening_waits_for_worker_description() {
+    check_deferred_description(Opening::Accepted).await;
+}
+
+#[tokio::test]
+async fn sequential_rejected_opening_releases_deferred_worker_without_polling() {
+    check_deferred_description(Opening::WriteDenied).await;
+}
+
+#[tokio::test]
+async fn sequential_stale_opening_does_not_dispatch_over_an_edit() {
+    check_deferred_description(Opening::Edited { edit_first: false }).await;
+    check_deferred_description(Opening::Edited { edit_first: true }).await;
+}
+
+#[derive(PartialEq)]
+enum Opening {
+    Accepted,
+    WriteDenied,
+    Edited { edit_first: bool },
+}
+
+async fn check_deferred_description(opening: Opening) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    let body = if opening == Opening::WriteDenied {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 4, &[]);
+        s["dependency_fault"] = json!("write");
+        "@shylock-bot --after=4 do it"
+    } else {
+        "@shylock-bot --after=2 do it"
+    };
+    let event = opening_request(&db, 3, body);
+    db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+    closed_event(&h, 2).await;
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+    if let Opening::Edited { edit_first } = opening {
+        let edit = edit_request(&db, 3, "shylock", "@shylock-bot --after=2 changed");
+        let deliveries = if edit_first {
+            [(&edit, 1), (&event, 0)]
+        } else {
+            [(&event, 0), (&edit, 1)]
+        };
+        for (payload, count) in deliveries {
+            assert_eq!(accepted(&h.app, "issues", payload).await, count);
+        }
+        assert_eq!(accepted(&h.app, "issues", &edit).await, 0);
+    } else {
+        assert_eq!(
+            accepted(&h.app, "issues", &event).await,
+            usize::from(opening == Opening::Accepted)
+        );
+    }
+    assert_eq!(accepted(&h.app, "issues", &event).await, 0);
+    let task = run_worker_handoffs(&h, &db).await;
+    match opening {
+        Opening::Accepted => assert_eq!(task, "do it"),
+        Opening::Edited { .. } => assert_eq!(task, "changed"),
+        Opening::WriteDenied => assert!(
+            task.starts_with("Implement and validate this issue"),
+            "{task}"
+        ),
+    }
+    server.abort();
+}
+
+async fn run_worker_handoffs(h: &Harness, db: &Workflow) -> String {
+    let comments = db.0.lock().unwrap()["comments"]["3"].clone();
+    for (i, comment) in comments.as_array().unwrap().iter().enumerate() {
+        let body = comment["body"].as_str().unwrap();
+        if body.contains("[parent plan]") {
+            let delivery = review_event(103 + i as u64, 3, "lead-bot", body);
+            assert_eq!(accepted(&h.app, "issue_comment", &delivery).await, 1);
+        }
+    }
+    assert_idle(h).await;
+    let session = h
+        .sessions
+        .get("user:default:forgejo:shylock/forge-bot:issue:3")
+        .unwrap();
+    assert_eq!(session.runs.len(), 1);
+    session.runs[0].message.clone().unwrap()
+}
+
+#[tokio::test]
+async fn sequential_rejected_worker_edit_allows_coordinator_dispatch() {
+    for (editor, close_first) in [("other", false), ("other", true), ("shylock", false)] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = close_only_harness(dir.path(), &base, |_| {});
+        {
+            let mut s = db.0.lock().unwrap();
+            s["issues"]["3"]["body"] = json!("Plain text");
+            add_workflow_issue(&mut s, 4, &[]);
+            if editor == "shylock" {
+                s["dependency_fault"] = json!("write");
+            }
+        }
+        let edit = edit_request(&db, 3, editor, "@shylock-bot --after=4 do it");
+        if close_first {
+            db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+            closed_event(&h, 2).await;
+            assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+        }
+        assert_eq!(accepted(&h.app, "issues", &edit).await, 0);
+        {
+            let s = db.0.lock().unwrap();
+            assert!(
+                s["comments"]["3"][0]["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("No job started")
+            );
+            assert_eq!(s["deps"]["3"], json!([2]));
+        }
+        if !close_first {
+            db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+            closed_event(&h, 2).await;
+            let poller = workflow_poller(&h, dir.path(), &base);
+            poller.tick().await.unwrap();
+            poller.tick().await.unwrap();
+        }
+        assert_eq!(db.0.lock().unwrap()["assigned"], json!(["3"]));
+        let task = run_worker_handoffs(&h, &db).await;
+        assert!(
+            task.starts_with("Implement and validate this issue"),
+            "{task}"
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn sequential_close_before_webhook_rechecks_rejected_worker() {
+    for reject in [false, true] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = close_only_harness(dir.path(), &base, |_| {});
+        let event = sequential_event(&db, 3, 81, "@shylock-bot --after=4 do it");
+        {
+            let mut s = db.0.lock().unwrap();
+            add_workflow_issue(&mut s, 4, &[]);
+            s["issues"]["4"]["state"] = json!("closed");
+            s["issues"]["2"]["state"] = json!("closed");
+            if reject {
+                s["dependency_fault"] = json!("write");
+            }
+        }
+        closed_event(&h, 2).await;
+        assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &event).await,
+            usize::from(!reject)
+        );
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+        assert_idle(&h).await;
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["assigned"], if reject { json!(["3"]) } else { json!([]) });
+        assert_eq!(
+            s["comments"]["3"]
+                .to_string()
+                .matches("[parent plan]")
+                .count(),
+            usize::from(reject)
+        );
+        assert_eq!(h.sessions.list().len(), usize::from(!reject));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn sequential_planner_description_resumes_for_later_child() {
+    check_direct_plan_start("plan-bot", true).await;
+}
+
+#[tokio::test]
+async fn sequential_orchestrator_description_resumes_for_later_child() {
+    check_direct_plan_start("lead-bot", true).await;
+}
+
+#[tokio::test]
+async fn sequential_planner_self_assignment_preserves_direct_plan() {
+    check_direct_plan_start("plan-bot", false).await;
+}
+
+#[tokio::test]
+async fn sequential_orchestrator_self_assignment_preserves_direct_plan() {
+    check_direct_plan_start("lead-bot", false).await;
+}
+
+async fn check_direct_plan_start(login: &str, description: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        s["issues"]["2"]["state"] = json!("closed");
+        s["issues"]["3"]["body"] = json!("Task");
+        if description {
+            s["issues"]["3"]["assignees"] = json!([{"login":login}]);
+        }
+    }
+    let body = format!("@{login} --after=1 plan this migration");
+    let (kind, event) = if description {
+        ("issues", opening_request(&db, 3, &body))
+    } else {
+        ("issue_comment", sequential_event(&db, 3, 81, &body))
+    };
+    assert_eq!(accepted(&h.app, kind, &event).await, 1);
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
+    closed_event(&h, 1).await;
+    let key = format!("user:{login}:forgejo:shylock/forge-bot:issue:3");
+    assert_eq!(h.sessions.get(&key).unwrap().runs.len(), 1);
+    {
+        let mut s = db.0.lock().unwrap();
+        let mut history = vec![dependency_event(login, 2)];
+        if !description {
+            history.push(json!({"type":"comment","user":{"login":"shylock"},"body":body,"id":81}));
+            s["issues"]["3"]["assignees"] = json!([{"login":login}]);
+            history.push(json!({"type":"assignees","user":{"login":login},"assignee":{"login":login},"removed_assignee":false}));
+        }
+        add_workflow_issue(&mut s, 4, &[]);
+        s["issues"]["4"]["state"] = json!("closed");
+        s["deps"]["3"] = json!([2, 1, 4]);
+        history.push(dependency_event(login, 4));
+        s["timeline"]["3"] = json!([history]);
+    }
+    closed_event(&h, 4).await;
+    workflow_poller(&h, dir.path(), &base).tick().await.unwrap();
+    assert_idle(&h).await;
+    let session = h.sessions.get(&key).unwrap();
+    assert_eq!(session.runs.len(), 2);
+    assert_eq!(
+        session.runs[1].message.as_deref(),
+        Some("Closed dependencies [4].")
+    );
+    // Removing the assignee and starting a new assignment must end
+    // the original plan, even when the same account takes it again.
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 5, &[]);
+        s["issues"]["5"]["state"] = json!("closed");
+        s["deps"]["3"] = json!([2, 1, 4, 5]);
+        s["timeline"]["3"][0].as_array_mut().unwrap().extend([
+            json!({"type":"assignees","user":{"login":login},"assignee":{"login":login},"removed_assignee":true}),
+            json!({"type":"assignees","user":{"login":login},"assignee":{"login":login},"removed_assignee":false}),
+            dependency_event(login, 5),
+        ]);
+    }
+    closed_event(&h, 5).await;
+    assert_eq!(h.sessions.get(&key).unwrap().runs.len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_poll_resolves_worker_request_before_dispatch() {
+    check_polled_worker(false, false).await;
+    check_polled_worker(false, true).await;
+}
+
+#[tokio::test]
+async fn sequential_close_defers_dispatch_until_poll_resolves_worker_request() {
+    check_polled_worker(true, false).await;
+    check_polled_worker(true, true).await;
+}
+
+async fn check_polled_worker(close_first: bool, reject: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    sequential_event(&db, 3, 81, "@shylock-bot --after=4 do it");
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 4, &[]);
+        s["issues"]["4"]["state"] = json!("closed");
+        s["issues"]["2"]["state"] = json!("closed");
+        s["polled"] = s["comments"]["3"].clone();
+        if reject {
+            s["dependency_fault"] = json!("write");
+        }
+    }
+    if close_first {
+        closed_event(&h, 2).await;
+        assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+    }
+    let poller = workflow_poller(&h, dir.path(), &base);
+    poller.tick().await.unwrap();
+    assert_idle(&h).await;
+    {
+        let mut s = db.0.lock().unwrap();
+        // Include any handoff the coordinator posted in the next poll.
+        for comment in s["comments"]["3"].as_array_mut().unwrap() {
+            if comment["body"].as_str().unwrap().contains("[parent plan]") {
+                let url = work_event(3)["issue"]["html_url"].clone();
+                comment["id"] = json!(82);
+                comment["issue_url"] = url.clone();
+                comment["html_url"] = json!(format!("{}#issuecomment-82", url.as_str().unwrap()));
+            }
+        }
+        s["polled"] = s["comments"]["3"].clone();
+    }
+    poller.tick().await.unwrap();
+    assert_idle(&h).await;
+    let session = h
+        .sessions
+        .get("user:default:forgejo:shylock/forge-bot:issue:3")
+        .unwrap();
+    assert_eq!(session.runs.len(), 1);
+    let message = session.runs[0].message.as_deref().unwrap();
+    if reject {
+        assert!(
+            message.starts_with("Implement and validate this issue"),
+            "{message}"
+        );
+    } else {
+        assert_eq!(message, "do it");
+    }
+    assert_eq!(
+        db.0.lock().unwrap()["assigned"],
+        if reject { json!(["3"]) } else { json!([]) }
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_planner_only_accepts_its_own_later_children() {
+    check_scheduled_plan("plan-bot").await;
+}
+
+#[tokio::test]
+async fn sequential_orchestrator_only_accepts_its_own_later_children() {
+    check_scheduled_plan("lead-bot").await;
+}
+
+async fn check_scheduled_plan(login: &str) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        s["issues"]["2"]["state"] = json!("closed");
+        s["issues"]["3"]["body"] = json!("Task");
+        s["issues"]["3"]["assignees"] = json!([{"login":login}]);
+    }
+    let body = format!("@{login} --after=1 plan this migration");
+    // An earlier rejected copy of the same command cannot move the
+    // beginning of this plan back before the unrelated link.
+    db.0.lock().unwrap()["dependency_fault"] = json!("write");
+    let rejected = sequential_event(&db, 3, 80, &body);
+    assert_eq!(accepted(&h.app, "issue_comment", &rejected).await, 0);
+    db.0.lock().unwrap()["dependency_fault"] = Value::Null;
+    let event = sequential_event(&db, 3, 81, &body);
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["state"] = json!("closed");
+        s["timeline"]["3"] = json!([[
+            {"type":"comment","user":{"login":"shylock"},"body":body,"id":80},
+            dependency_event(login, 2),
+            {"type":"comment","user":{"login":"shylock"},"body":body,"id":81},
+            dependency_event(login, 1)], []]);
+    }
+    closed_event(&h, 1).await;
+    closed_event(&h, 2).await;
+    let key = format!("user:{login}:forgejo:shylock/forge-bot:issue:3");
+    let session = h.sessions.get(&key).unwrap();
+    assert_eq!(session.runs.len(), 1);
+    assert_eq!(
+        session.runs[0].message.as_deref(),
+        Some("plan this migration")
+    );
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 4, &[]);
+        s["issues"]["4"]["state"] = json!("closed");
+        s["deps"]["3"] = json!([2, 1, 4]);
+        s["timeline"]["3"][1] = json!([dependency_event(login, 4)]);
+    }
+    closed_event(&h, 4).await;
+    let session = h.sessions.get(&key).unwrap();
+    assert_eq!(session.runs.len(), 2);
+    assert_eq!(
+        session.runs[1].message.as_deref(),
+        Some("Closed dependencies [4].")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_rejected_worker_does_not_block_coordinator_dispatch() {
+    for rejected in [true, false] {
+        check_scheduled_dispatch("shylock", rejected).await;
+    }
+}
+
+#[tokio::test]
+async fn sequential_rejected_self_handoff_does_not_block_coordinator_dispatch() {
+    for rejected in [true, false] {
+        check_scheduled_dispatch("lead-bot", rejected).await;
+    }
+}
+
+async fn check_scheduled_dispatch(author: &str, rejected: bool) {
+    let self_handoff = author == "lead-bot";
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 4, &[]);
+        if rejected {
+            s["dependency_fault"] = json!("write");
+        }
+    }
+    let event = if self_handoff {
+        let event = thread_comment(
+            work_event(3),
+            81,
+            author,
+            "@lead-bot --after=4 handle child for #1",
+        );
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["3"]["body"] = json!("Child");
+        s["issues"]["3"]["assignees"] = json!([{"login":"lead-bot"}]);
+        s["comments"]["3"] = json!([event["comment"]]);
+        event.to_string()
+    } else {
+        sequential_event(&db, 3, 81, "@shylock-bot --after=4 do it")
+    };
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &event).await,
+        usize::from(!rejected)
+    );
+    {
+        let mut s = db.0.lock().unwrap();
+        if rejected {
+            s["issues"]["3"]["assignees"] = json!([]);
+        }
+        s["dependency_fault"] = Value::Null;
+        s["issues"]["4"]["state"] = json!("closed");
+        s["issues"]["2"]["state"] = json!("closed");
+    }
+    closed_event(&h, 2).await;
+    // After an accepted self-handoff runs, even an unassigned child must
+    // stay deduplicated on the next close.
+    if self_handoff && !rejected {
+        db.0.lock().unwrap()["issues"]["3"]["assignees"] = json!([]);
+    }
+    closed_event(&h, 2).await;
+    let s = db.0.lock().unwrap();
+    assert_eq!(
+        s["assigned"],
+        if rejected { json!(["3"]) } else { json!([]) }
+    );
+    let handoffs = s["comments"]["3"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|comment| comment["body"].as_str().unwrap().contains("[parent plan]"))
+        .count();
+    assert_eq!(handoffs, usize::from(rejected));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_rejected_navigator_selection_is_skipped_on_recovery() {
+    check_navigator_selection_after_rejection("").await;
+}
+
+#[tokio::test]
+async fn sequential_navigator_recovers_selection_from_matching_handoff() {
+    check_navigator_selection_after_rejection("--after=3").await;
+}
+
+async fn check_navigator_selection_after_rejection(options: &str) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "early-satisfied");
+    db.0.lock().unwrap()["issues"]["3"]["state"] = json!("closed");
+    navigator_request(&h, &db, 77, "Improve onboarding", options).await;
+    db.0.lock().unwrap()["dependency_fault"] = json!("write");
+    let event = sequential_event(&db, 1, 78, "@nav --after=2 --model=sample Check progress");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    db.0.lock().unwrap()["dependency_fault"] = Value::Null;
+
+    let fresh = tempfile::tempdir().unwrap();
+    let restarted = navigator_harness(fresh.path(), workflow_api(&base), "early-satisfied");
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&restarted, 102).await;
+    let sequence = std::fs::read_to_string(fresh.path().join("sequence")).unwrap();
+    assert_eq!(sequence.lines().count(), 3, "{sequence}");
+    assert!(
+        sequence.lines().all(|run| run.contains("--model chosen ")),
+        "{sequence}"
+    );
+    server.abort();
+}
+
+fn scheduled_handoff(db: &Workflow, recipient: &str) -> String {
+    let body = format!("@{recipient} --after=2 handle child for #1");
+    let event = thread_comment(work_event(3), 83, "lead-bot", &body);
+    let mut s = db.0.lock().unwrap();
+    s["issues"]["1"]["body"] = json!("Parent");
+    s["deps"]["1"] = json!([3]);
+    add_workflow_issue(&mut s, 3, &[]);
+    s["issues"]["3"]["assignees"] = json!([{"login":recipient}]);
+    s["comments"]["3"] = json!([event["comment"]]);
+    s["timeline"]["3"] = json!([[
+        {"type":"assignees","user":{"login":"lead-bot"},"assignee":{"login":recipient},"removed_assignee":false},
+        {"type":"comment","user":{"login":"lead-bot"},"body":body}
+    ], [], []]);
+    event.to_string()
+}
+
+#[tokio::test]
+async fn sequential_self_handoff_does_not_accept_its_prerequisite() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = specialist_harness(dir.path(), &base, UserRole::Planner);
+    let event = scheduled_handoff(&db, "lead-bot");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["deps"]["3"], json!([2]));
+        s["timeline"]["3"][1] = json!([dependency_event("lead-bot", 2)]);
+        s["issues"]["2"]["state"] = json!("closed");
+    }
+    closed_event(&h, 2).await;
+    closed_event(&h, 2).await;
+    let key = "user:lead-bot:forgejo:shylock/forge-bot:issue:3";
+    let session = h.sessions.get(key).unwrap();
+    assert_eq!(session.runs.len(), 1);
+    assert_eq!(
+        session.runs[0].message.as_deref(),
+        Some("handle child for #1")
+    );
+    // A subsequent genuine child can still trigger acceptance.
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 4, &[]);
+        s["issues"]["4"]["state"] = json!("closed");
+        s["deps"]["3"] = json!([2, 4]);
+        s["timeline"]["3"][2] = json!([dependency_event("lead-bot", 4)]);
+    }
+    closed_event(&h, 4).await;
+    let session = h.sessions.get(key).unwrap();
+    assert_eq!(session.runs.len(), 2);
+    assert_eq!(
+        session.runs[1].message.as_deref(),
+        Some("Closed dependencies [4].")
+    );
+    server.abort();
+}
+
+enum ParentFault {
+    Read,
+    MissingLink,
+    FinalRead,
+}
+
+async fn retry_scheduled_handoff(fault: ParentFault) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = specialist_harness(dir.path(), &base, UserRole::Planner);
+    let event = scheduled_handoff(&db, "shylock-bot");
+    if matches!(fault, ParentFault::FinalRead) {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["2"]["state"] = json!("closed");
+        s["fail_blocks"] = json!(3);
+        // Permit admission and the initial parent check in the probe.
+        s["good_parent_reads"] = json!(2);
+    }
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    let original = h.sessions.pending_jobs().unwrap().pop().unwrap();
+    if !matches!(fault, ParentFault::FinalRead) {
+        {
+            let mut s = db.0.lock().unwrap();
+            if matches!(fault, ParentFault::Read) {
+                s["fail_blocks"] = json!(3);
+            } else {
+                s["deps"]["1"] = json!([]);
+            }
+            s["issues"]["2"]["state"] = json!("closed");
+        }
+        wake_issue(&h, 2).await;
+    }
+    // A later request in the same conversation cannot overtake the check.
+    let other = review_event(84, 3, "shylock", "@shylock-bot independent");
+    assert_eq!(accepted(&h.app, "issue_comment", &other).await, 1);
+    let key = original.session_key();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !h
+            .sessions
+            .get(&key)
+            .is_some_and(|s| s.runs.last().is_some_and(|r| r.finished_at.is_some()))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        h.sessions
+            .pending_jobs()
+            .unwrap()
+            .iter()
+            .filter(|j| j.id == original.id)
+            .count(),
+        1
+    );
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    {
+        let mut s = db.0.lock().unwrap();
+        s["fail_blocks"] = Value::Null;
+        s["deps"]["1"] = json!([3]);
+    }
+    closed_event(&h, 2).await;
+    closed_event(&h, 2).await;
+    let session = h.sessions.get(&key).unwrap();
+    assert_eq!(session.runs.len(), 2);
+    assert_eq!(session.runs[1].job_id, original.id);
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_handoff_survives_failed_parent_read() {
+    retry_scheduled_handoff(ParentFault::Read).await;
+}
+
+#[tokio::test]
+async fn sequential_handoff_survives_missing_parent_link() {
+    retry_scheduled_handoff(ParentFault::MissingLink).await;
+}
+
+#[tokio::test]
+async fn sequential_handoff_survives_failed_final_parent_check() {
+    retry_scheduled_handoff(ParentFault::FinalRead).await;
+}
+
+#[tokio::test]
+async fn sequential_capacity_hold_invalidates_a_successful_probe() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        s["issues"]["1"]["state"] = json!("closed");
+        s["slow_reads"] = json!(2);
+    }
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let h = harness_with_sampler(
+        dir.path(),
+        |config| config.session.recover = false,
+        workflow_api(&base),
+        move || {
+            let sample = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tx.send(sample).unwrap();
+            forge_bot::load::Readings {
+                memory_available: Some(if sample == 1 { 5. } else { 80. }),
+                ..Default::default()
+            }
+        },
+    );
+    let event = sequential_event(&db, 2, 82, "@shylock-bot --after=1 do it");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    assert_eq!(rx.recv().await, Some(0));
+    assert_eq!(rx.recv().await, Some(1));
+    // The refresh after a slow successful probe actually held dispatch.
+    // Reopen before host recovery. Only the independent request can run.
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("open");
+    assert_eq!(h.dispatcher.capacity().busy, 0);
+    tokio::time::pause();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    tokio::time::resume();
+    let other = review_event(84, 2, "shylock", "@shylock-bot independent");
+    assert_eq!(accepted(&h.app, "issue_comment", &other).await, 1);
+    waiting_for(&h, 1).await;
+    assert_eq!(
+        h.sessions.list()[0].runs[0].message.as_deref(),
+        Some("independent")
+    );
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
+    closed_event(&h, 1).await;
+    assert_eq!(
+        h.sessions.list()[0].runs[1].message.as_deref(),
+        Some("do it")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_slow_forge_read_refreshes_load_without_repeating_the_probe() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = specialist_harness(dir.path(), &base, UserRole::Planner);
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        s["issues"]["1"]["state"] = json!("closed");
+        s["slow_reads"] = json!(5);
+    }
+    let event = sequential_event(&db, 2, 82, "@shylock-bot --after=1 do it");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    wait_for_jobs(&h.sessions).await;
+    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+    // One admission read and one final probe, both slower than the host sample.
+    assert_eq!(db.0.lock().unwrap()["slow_reads"], json!(3));
+    server.abort();
 }
 
 #[tokio::test]
@@ -3002,6 +4354,174 @@ async fn lone_orchestrator_can_coordinate_a_separate_child_once() {
         prompt.contains("@lead-bot --ascension=+1 (orchestrator)"),
         "{prompt}"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_unverified_self_handoff_cannot_start_a_plan() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = specialist_harness(dir.path(), &base, UserRole::Planner);
+    scheduled_handoff(&db, "lead-bot");
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 4, &[]);
+        add_workflow_issue(&mut s, 5, &[4]);
+        s["deps"]["3"] = json!([2, 4, 5]);
+        s["issues"]["2"]["state"] = json!("closed");
+        s["issues"]["4"]["state"] = json!("closed");
+        s["timeline"]["3"][1] = json!([
+            dependency_event("lead-bot", 2),
+            dependency_event("lead-bot", 4),
+            dependency_event("lead-bot", 5)
+        ]);
+    }
+    closed_event(&h, 4).await;
+    workflow_poller(&h, dir.path(), &base).tick().await.unwrap();
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+    assert!(h.sessions.list().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_nested_self_follow_up_reuses_existing_child() {
+    check_nested_schedule("lead-bot", NestedWait::Child, false).await;
+    check_nested_schedule("lead-bot", NestedWait::Child, true).await;
+}
+
+#[tokio::test]
+async fn sequential_nested_human_follow_up_reuses_existing_child() {
+    check_nested_schedule("shylock", NestedWait::Child, false).await;
+}
+
+#[tokio::test]
+async fn sequential_nested_follow_up_does_not_block_its_own_prerequisite() {
+    check_nested_schedule("shylock", NestedWait::Dependent, false).await;
+    check_nested_schedule("lead-bot", NestedWait::Dependent, false).await;
+}
+
+#[tokio::test]
+async fn sequential_nested_scheduling_link_never_gets_a_worker_on_recovery() {
+    check_nested_schedule("lead-bot", NestedWait::Independent, true).await;
+    check_nested_schedule("shylock", NestedWait::Independent, true).await;
+    check_nested_schedule("lead-bot", NestedWait::Independent, false).await;
+}
+
+#[tokio::test]
+async fn sequential_nested_dispatch_still_waits_for_the_original_prerequisite() {
+    check_nested_schedule("lead-bot", NestedWait::OriginalBlocker, false).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NestedWait {
+    Child,
+    Dependent,
+    Independent,
+    OriginalBlocker,
+}
+
+async fn check_nested_schedule(author: &str, wait: NestedWait, restart: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let h = specialist_harness(dir.path(), &base, UserRole::Planner);
+    let after = if wait == NestedWait::Child { 5 } else { 6 };
+    let body = format!("@lead-bot --after={after} summarize progress for #1");
+    let event = thread_comment(work_event(3), 81, author, &body);
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 3, &[4, 5]);
+        add_workflow_issue(&mut s, 4, &[]);
+        add_workflow_issue(&mut s, 5, &[4]);
+        add_workflow_issue(
+            &mut s,
+            6,
+            if wait == NestedWait::Dependent {
+                &[5]
+            } else {
+                &[]
+            },
+        );
+        s["issues"]["3"]["assignees"] = json!([{"login":"lead-bot"}]);
+        let plan = json!({"type":"comment","user":{"login":"lead-bot"},"body":"@lead-bot coordinate for #1"});
+        s["comments"]["3"] = json!([plan, event["comment"]]);
+        let mut history = Vec::new();
+        if wait == NestedWait::OriginalBlocker {
+            s["deps"]["3"] = json!([2, 4, 5]);
+            history.push(dependency_event("lead-bot", 2));
+        }
+        history.extend([
+            plan,
+            dependency_event("lead-bot", 4),
+            dependency_event("lead-bot", 5),
+            json!({"type":"comment","user":{"login":author},"id":81,"body":body}),
+        ]);
+        s["timeline"]["3"] = json!([history]);
+    }
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &event.to_string()).await,
+        1
+    );
+    {
+        let mut s = db.0.lock().unwrap();
+        if after == 6 {
+            assert!(s["deps"]["3"].as_array().unwrap().contains(&json!(6)));
+            s["timeline"]["3"][0]
+                .as_array_mut()
+                .unwrap()
+                .push(dependency_event("lead-bot", 6));
+        }
+        s["issues"]["4"]["state"] = json!("closed");
+    }
+    let h = if restart {
+        drop(h);
+        specialist_harness(fresh.path(), &base, UserRole::Planner)
+    } else {
+        h
+    };
+    wake_issue(&h, 4).await;
+    if wait == NestedWait::OriginalBlocker {
+        assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+        db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+        wake_issue(&h, 2).await;
+    }
+    let poller = workflow_poller(&h, if restart { fresh.path() } else { dir.path() }, &base);
+    poller.tick().await.unwrap();
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!(["5"]));
+    db.child_handoff_event(3, 5);
+    assert_eq!(db.0.lock().unwrap()["comments"]["6"], json!([]));
+    assert!(h.sessions.list().is_empty());
+    assert_eq!(
+        h.sessions.pending_jobs().unwrap().len(),
+        usize::from(!restart)
+    );
+
+    // A later prerequisite must still gate acceptance of the whole plan.
+    db.0.lock().unwrap()["issues"]["5"]["state"] = json!("closed");
+    if after == 6 {
+        wake_issue(&h, 5).await;
+        poller.tick().await.unwrap();
+        assert!(h.sessions.list().is_empty());
+        assert_eq!(db.0.lock().unwrap()["assigned"], json!(["5"]));
+        db.0.lock().unwrap()["issues"]["6"]["state"] = json!("closed");
+    }
+    closed_event(&h, after).await;
+    closed_event(&h, after).await;
+    let session = h
+        .sessions
+        .get("user:lead-bot:forgejo:shylock/forge-bot:issue:3")
+        .unwrap();
+    let messages: Vec<_> = session
+        .runs
+        .iter()
+        .filter_map(|r| r.message.as_deref())
+        .collect();
+    assert_eq!(messages.len(), if restart { 1 } else { 2 }, "{messages:?}");
+    assert!(
+        messages.contains(&"Closed dependencies [4, 5]."),
+        "{messages:?}"
+    );
+    assert_eq!(messages.contains(&"summarize progress for #1"), !restart);
     server.abort();
 }
 
@@ -8135,6 +9655,7 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
         );
     });
     let mut job = Job {
+        after: None,
         navigator: None,
         auto_key: None,
         recovered_effort: None,

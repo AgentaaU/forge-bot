@@ -1172,6 +1172,7 @@ mod tests {
 
     fn job() -> Job {
         Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -1728,9 +1729,12 @@ mod tests {
     fn pending_jobs_preserve_settings_adapter_and_accept_older_records() {
         let mut pending = job();
         pending.model_agent = Some("primary".into());
+        pending.after = Some(17);
         let mut value = serde_json::to_value(&pending).unwrap();
         let restored: Job = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(restored.model_agent.as_deref(), Some("primary"));
+        assert_eq!(restored.after, Some(17));
+        value.as_object_mut().unwrap().remove("after");
         value.as_object_mut().unwrap().remove("model_agent");
         value["mention"]
             .as_object_mut()
@@ -1738,6 +1742,7 @@ mod tests {
             .remove("ascension");
         let legacy: Job = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.mention.ascension, None);
+        assert_eq!(legacy.after, None);
         assert_eq!(legacy.model_agent, None);
         assert!(legacy.navigator.is_none());
     }

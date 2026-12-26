@@ -254,6 +254,19 @@ impl HttpForgeApi {
         ))
     }
 
+    pub(super) async fn post_dependency(&self, parent: &ForgeMessage, number: u64) -> Result<()> {
+        let (owner, repo) = parent
+            .repository
+            .split_once('/')
+            .ok_or_else(|| BotError::ForgeApi("invalid repository".into()))?;
+        let path = format!("/{}/dependencies", dispatch_number(parent)?);
+        send(
+            self.issues_request(parent, Method::POST, &path)?
+                .json(&json!({"owner":owner,"repo":repo,"index":number})),
+        )
+        .await
+    }
+
     pub(super) async fn bind_work(
         &self,
         parent: &ForgeMessage,
@@ -266,16 +279,7 @@ impl HttpForgeApi {
             self.assign(parent, caller, None).await?;
             let dependencies = self.read_issues(parent, Issues::Dependencies).await?;
             if !dependencies.iter().any(|i| i.number == number) {
-                let (owner, repo) = parent
-                    .repository
-                    .split_once('/')
-                    .ok_or_else(|| BotError::ForgeApi("invalid repository".into()))?;
-                let path = format!("/{}/dependencies", dispatch_number(parent)?);
-                send(
-                    self.issues_request(parent, Method::POST, &path)?
-                        .json(&json!({"owner":owner,"repo":repo,"index":number})),
-                )
-                .await?;
+                self.add_dependency(parent, number).await?;
                 if !self
                     .read_issues(parent, Issues::Dependencies)
                     .await?
@@ -573,19 +577,129 @@ impl IssueTimeline {
     ) -> Option<HashSet<u64>> {
         links_added_by(repo, login, handoffs, &self.0)
     }
+
+    // A bare dependency is ambiguous after receipt loss. Only a link
+    // already present before this request can belong to the prior plan.
+    pub(crate) fn link_predates_request(&self, repo: &str, number: u64, id: i64) -> bool {
+        // Inspect the latest change to this edge. A removal and new
+        // addition supersede any evidence from a previous link.
+        let mut saw_request = false;
+        for event in self.0.iter().rev() {
+            if event["type"] == "comment" && event["id"] == id {
+                saw_request = true;
+            }
+            if dependency_number(repo, event) == Some(number) {
+                match event["type"].as_str() {
+                    Some("add_dependency") => return saw_request,
+                    Some("remove_dependency") => return false,
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    // Locate the first surviving child link. A later scheduling link
+    // cannot have been a prerequisite of that existing plan.
+    pub(crate) fn links_after_first_child(&self, repo: &str, children: &[Issue]) -> HashSet<u64> {
+        let mut additions = std::collections::HashMap::new();
+        for (position, event) in self.0.iter().enumerate() {
+            let Some(number) = dependency_number(repo, event) else {
+                continue;
+            };
+            match event["type"].as_str() {
+                Some("add_dependency") => {
+                    additions.insert(number, position);
+                }
+                Some("remove_dependency") => {
+                    additions.remove(&number);
+                }
+                _ => {}
+            }
+        }
+        let Some(first) = children
+            .iter()
+            .filter_map(|c| additions.get(&c.number))
+            .min()
+            .copied()
+        else {
+            return HashSet::new();
+        };
+        additions
+            .into_iter()
+            .filter_map(|(n, position)| (position > first).then_some(n))
+            .collect()
+    }
+
+    // A retry can have exactly the same text as a rejected request. Match
+    // the admitted comment before counting links created by its recipient.
+    pub(crate) fn links_after_requests(
+        &self,
+        repo: &str,
+        login: &str,
+        requests: &[&IssueComment],
+        opening: bool,
+    ) -> Option<HashSet<u64>> {
+        let start = if opening {
+            PlanStart::Description
+        } else {
+            PlanStart::Comment
+        };
+        links_after(repo, login, &self.0, start, |event| {
+            requests.iter().any(|request| {
+                request.id.is_some_and(|id| event["id"] == id)
+                    && original_comment(event, &request.author, &request.body)
+            })
+        })
+    }
 }
 
-// Timeline entries are chronological. A removal or a new link by a
-// different user supersedes any earlier link for that issue.
 fn links_added_by(
     repo: &str,
     login: &str,
     handoffs: &[(&str, &str)],
     events: &[Value],
 ) -> Option<HashSet<u64>> {
+    links_after(repo, login, events, PlanStart::Handoff, |event| {
+        event["body"].as_str().is_some_and(|body| {
+            handoffs
+                .iter()
+                .any(|(author, request)| body == *request && authored_by(event, author))
+        })
+    })
+}
+
+enum PlanStart {
+    Description,
+    Comment,
+    Handoff,
+}
+
+fn dependency_number(repo: &str, event: &Value) -> Option<u64> {
+    let other = &event["dependent_issue"];
+    if !other["repository"]["full_name"]
+        .as_str()?
+        .eq_ignore_ascii_case(repo)
+        || !other["pull_request"].is_null()
+    {
+        return None;
+    }
+    other["number"].as_u64()
+}
+
+// Timeline entries are chronological. A removal or a new link by a
+// different user supersedes any earlier link for that issue.
+fn links_after(
+    repo: &str,
+    login: &str,
+    events: &[Value],
+    start: PlanStart,
+    starts_plan: impl Fn(&Value) -> bool,
+) -> Option<HashSet<u64>> {
     // A parent can assign itself before linking prerequisites. Only the
     // first verified handoff in this assignment starts the nested plan.
-    let mut started = false;
+    let mut started = matches!(start, PlanStart::Description);
+    let mut first_assignment = true;
     let mut links = HashSet::new();
     for event in events {
         let added = match event["type"].as_str() {
@@ -595,16 +709,19 @@ fn links_added_by(
                     .as_str()
                     .is_some_and(|name| name.eq_ignore_ascii_case(login)) =>
             {
+                // An unassigned direct request can precede the coordinator
+                // taking ownership. Never carry a plan across reassignment.
+                started = started
+                    && first_assignment
+                    && event["removed_assignee"] == false
+                    && (matches!(start, PlanStart::Description)
+                        || (matches!(start, PlanStart::Comment) && authored_by(event, login)));
+                first_assignment = false;
                 links.clear();
-                started = false;
                 continue;
             }
             Some("comment") if !started => {
-                started = event["body"].as_str().is_some_and(|body| {
-                    handoffs
-                        .iter()
-                        .any(|(author, request)| body == *request && authored_by(event, author))
-                });
+                started = starts_plan(event);
                 continue;
             }
             _ if !started => continue,
@@ -612,15 +729,7 @@ fn links_added_by(
             Some("remove_dependency") => false,
             _ => continue,
         };
-        let other = &event["dependent_issue"];
-        if !other["repository"]["full_name"]
-            .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case(repo))
-            || !other["pull_request"].is_null()
-        {
-            continue;
-        }
-        let Some(index) = other["number"].as_u64() else {
+        let Some(index) = dependency_number(repo, event) else {
             continue;
         };
         if added && authored_by(event, login) {

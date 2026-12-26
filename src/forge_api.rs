@@ -163,6 +163,10 @@ pub trait ForgeApi: Send + Sync {
     async fn issues_for(&self, _message: &ForgeMessage, _relation: Issues) -> Result<Vec<Issue>> {
         Ok(vec![])
     }
+    /// Write only the dependency. Callers verify it against the native list.
+    async fn add_dependency(&self, _issue: &ForgeMessage, _number: u64) -> Result<()> {
+        Err(BotError::ForgeApi("issue dependencies unavailable".into()))
+    }
     /// Complete chronological history for assignment and dependency checks.
     async fn issue_timeline(&self, _message: &ForgeMessage) -> Result<IssueTimeline> {
         Err(BotError::ForgeApi("issue timeline unavailable".into()))
@@ -739,6 +743,9 @@ impl ForgeApi for HttpForgeApi {
     }
     async fn issues_for(&self, message: &ForgeMessage, relation: Issues) -> Result<Vec<Issue>> {
         self.read_issues(message, relation).await
+    }
+    async fn add_dependency(&self, issue: &ForgeMessage, number: u64) -> Result<()> {
+        self.post_dependency(issue, number).await
     }
     async fn issue_timeline(&self, message: &ForgeMessage) -> Result<IssueTimeline> {
         self.read_timeline(message).await

@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 pub struct Navigation {
     pub(crate) id: Uuid,
     parent: ForgeMessage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<u64>,
     min: u32,
     max: Option<u32>,
     round: u32,
@@ -420,7 +422,7 @@ impl Handoff {
     pub(super) fn resume_dispatch(
         self,
         parent: ForgeMessage,
-        bounds: RoundOptions,
+        bounds: RequestOptions,
         closed: Vec<Closure>,
     ) -> Option<Navigation> {
         if !bounds.valid() || self.round == 0 || bounds.max.is_some_and(|max| max < self.round) {
@@ -766,10 +768,11 @@ impl Navigation {
         Uuid::from_bytes(digest[..16].try_into().unwrap())
     }
 
-    pub(super) fn new(id: Uuid, parent: ForgeMessage, bounds: RoundOptions) -> Self {
+    pub(super) fn new(id: Uuid, parent: ForgeMessage, bounds: RequestOptions) -> Self {
         Self {
             id,
             parent,
+            after: bounds.after,
             min: bounds.min.unwrap_or(1),
             max: bounds.max,
             round: 1,
@@ -1596,6 +1599,9 @@ impl Inner {
     }
 
     pub(super) async fn drive_navigation(&self, mut job: Job) {
+        // The request has started. Research reports have their own issue
+        // numbers. Only the goal retains the original prerequisite.
+        job.after = None;
         if let Err(error) = self.advance_navigation(&mut job).await {
             tracing::warn!(%error,job=%job.id,"Navigator halted");
             let nav = job.navigator.as_ref().unwrap();
@@ -1657,17 +1663,20 @@ impl Inner {
         api: &dyn ForgeApi,
         login: &str,
     ) -> Result<bool> {
-        if nav.verified_dependencies.is_empty() {
-            return Ok(api.issue(&nav.parent).await?.is_none_or(|issue| {
-                !issue.closed && (issue.assignees.is_empty() || issue.assigned_to(login))
-            }) && api
-                .issues_for(&nav.parent, crate::forge_api::Issues::Dependencies)
-                .await?
-                .is_empty());
-        }
         let mut dependencies = api
             .issues_for(&nav.parent, crate::forge_api::Issues::Dependencies)
             .await?;
+        if nav.verified_dependencies.is_empty() {
+            // A research-only goal can have a scheduling prerequisite. It
+            // grants no authority to accept any other work on this issue.
+            return Ok(dependencies.iter().map(|d| d.number).eq(nav.after)
+                && self
+                    .prerequisites_met(&nav.parent.repository, &dependencies)
+                    .await?
+                && api.issue(&nav.parent).await?.is_none_or(|issue| {
+                    !issue.closed && (issue.assignees.is_empty() || issue.assigned_to(login))
+                }));
+        }
         // Only the linked work awaiting dispatch is exempt from the
         // closure snapshot, including while its predecessor is reverified.
         let awaiting_dispatch = match &nav.phase {
@@ -2070,7 +2079,7 @@ mod tests {
             Navigation::new(
                 Navigation::sequence_id("nav", delivery),
                 parent.clone(),
-                RoundOptions::default(),
+                RequestOptions::default(),
             )
             .context(Default::default())
         };
@@ -2247,6 +2256,7 @@ mod tests {
 
     fn pending_job(user: &str, parent: &ForgeMessage, nav: Navigation) -> Job {
         Job {
+            after: None,
             id: nav.id,
             navigator: Some(Box::new(nav)),
             message: parent.clone(),
@@ -2267,7 +2277,7 @@ mod tests {
         let mut parent = message("o/r");
         parent.body = format!("@{user} --agent=custom goal");
         let id = Uuid::new_v4();
-        let mut nav = Navigation::new(id, parent.clone(), RoundOptions::default());
+        let mut nav = Navigation::new(id, parent.clone(), RequestOptions::default());
         let api = Arc::new(RecordingForgeApi::new());
         let marker = nav.marker();
         let number = api.create_issue(&parent, "child", &marker).await.unwrap();
@@ -2356,7 +2366,7 @@ mod tests {
             parent.body = format!("@{user} --agent=custom --ascension=-2 goal");
             let id = Navigation::sequence_id(user, &delivery_key(&parent));
             assert_ne!(id, Navigation::sequence_id("other", &delivery_key(&parent)));
-            let mut nav = Navigation::new(id, parent.clone(), RoundOptions::default());
+            let mut nav = Navigation::new(id, parent.clone(), RequestOptions::default());
             nav.phase = Phase::Creating;
             let api = Arc::new(RecordingForgeApi::new());
             for _ in 0..copies {

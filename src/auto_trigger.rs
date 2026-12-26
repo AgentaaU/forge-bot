@@ -282,6 +282,30 @@ impl AutoTrigger {
         Ok(())
     }
 
+    pub(crate) fn receipt_suffix(&self, prefix: &str) -> Option<String> {
+        self.seen
+            .lock()
+            .expect("auto-trigger state poisoned")
+            .order
+            .iter()
+            .rev()
+            .find_map(|key| key.strip_prefix(prefix).map(str::to_owned))
+    }
+
+    pub(crate) fn rejected_description(&self, description: &crate::notify::DescriptionKey) -> bool {
+        self.seen
+            .lock()
+            .expect("auto-trigger state poisoned")
+            .order
+            .iter()
+            .rev()
+            .any(|key| {
+                key.strip_prefix("rejected:delivery:")
+                    .or_else(|| key.strip_prefix("rejected:handoff:"))
+                    .is_some_and(|key| description.matches_version(key))
+            })
+    }
+
     pub(crate) fn is_seen(&self, key: &str) -> bool {
         self.seen
             .lock()

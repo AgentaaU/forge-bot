@@ -82,6 +82,9 @@ pub struct ThreadStatus {
     pub preset_context_percent: Option<f64>,
     /// Follow-up mentions waiting behind the current run.
     pub queued: usize,
+    /// Native prerequisite for a queued sequential delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
     /// Total number of runs recorded for the conversation.
     pub runs: usize,
     pub created_at: DateTime<Utc>,
@@ -142,6 +145,9 @@ pub fn snapshot(sessions: Vec<Session>, pending: Vec<Job>) -> Vec<ThreadStatus> 
             context_compressions: None,
             preset_context_percent: None,
             queued: waiting.len() + 1,
+            after: first
+                .after
+                .or_else(|| waiting.iter().find_map(|job| job.after)),
             runs: 0,
             created_at: first.created_at,
             updated_at,
@@ -212,6 +218,10 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
             .percent()
         }),
         queued,
+        after: waiting
+            .iter()
+            .filter(|job| running.is_none_or(|r| r.job_id != job.id))
+            .find_map(|job| job.after),
         runs: session.runs.len(),
         created_at: session.created_at,
         updated_at: session.updated_at,
@@ -533,7 +543,10 @@ fn render_row(thread: &ThreadStatus, now: DateTime<Utc>) -> String {
         last = last,
         thread_cell = thread_cell,
         state = thread.state.label(),
-        label = thread.state.label(),
+        label = thread.after.map_or_else(
+            || thread.state.label().to_owned(),
+            |n| format!("{} · after #{n}", thread.state.label())
+        ),
         model = thread
             .model
             .as_deref()
@@ -729,6 +742,7 @@ mod tests {
     fn job(number: u64, is_pr: bool, agent: &str) -> Job {
         let path = if is_pr { "pulls" } else { "issues" };
         Job {
+            after: None,
             navigator: None,
             auto_key: None,
             recovered_effort: None,
@@ -1313,6 +1327,7 @@ mod tests {
             context_compressions: None,
             preset_context_percent: None,
             queued: 0,
+            after: None,
             runs: 0,
             created_at: now,
             updated_at: now,

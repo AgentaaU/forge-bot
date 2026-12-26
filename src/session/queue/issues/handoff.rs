@@ -1,6 +1,7 @@
 //! Release ready children as ordinary Forgejo comments. The reconciliation
 //! lock serializes close, poll and restart. The forge records each handoff.
 use super::*;
+use crate::notify::DescriptionKey;
 
 pub(super) struct Plan {
     pub children: Vec<Issue>,
@@ -38,7 +39,12 @@ impl Inner {
             ))
     }
 
-    fn self_request(&self, owner: &UserRuntime, author: &str, body: &str) -> Option<Mention> {
+    fn self_request(
+        &self,
+        owner: &UserRuntime,
+        author: &str,
+        body: &str,
+    ) -> Option<RecordedMention<'_>> {
         if owner.role != UserRole::Orchestrator
             || owner.token.is_none()
             || !owner.login.eq_ignore_ascii_case(author)
@@ -50,8 +56,13 @@ impl Inner {
         {
             return None;
         }
-        let (target, mention) = self.parse_recipient(body).ok()??;
-        (target.id == owner.id).then_some(mention)
+        let (target, mention, bounds) = self.parse_recipient(body).ok()??;
+        (target.id == owner.id).then_some(RecordedMention {
+            target,
+            leading: true,
+            mention,
+            bounds,
+        })
     }
 
     pub(super) fn has_coordination_parent(
@@ -71,18 +82,6 @@ impl Inner {
         })
     }
 
-    fn authorized_request(
-        &self,
-        message: &mut ForgeMessage,
-        recipient: &UserRuntime,
-        author: &str,
-        body: &str,
-    ) -> Option<Mention> {
-        let (target, mention) = self.parse_recipient(body).ok()??;
-        self.check_author(message, author, target)?;
-        (target.id == recipient.id).then_some(mention)
-    }
-
     // A recorded delivery can predate the leading-handle rule. Never use this
     // path to start a plan or admit a new comment.
     pub(super) fn recorded_mention(
@@ -96,11 +95,15 @@ impl Inner {
             return None;
         };
         self.check_author(message, author, target)?;
-        let mut bounds = RoundOptions::default();
+        let mut bounds = RequestOptions::default();
         let mention = crate::mention::options_after_handle(
             &body[range.end..],
-            (target.role == UserRole::Navigator).then_some(&mut bounds),
+            target.role == UserRole::Navigator,
+            &mut bounds,
         )?;
+        if bounds.invalid_after {
+            return None;
+        }
         Some(RecordedMention {
             target,
             leading: body[..range.start].trim().is_empty(),
@@ -130,11 +133,14 @@ impl Inner {
             .is_some_and(|u| u.is_agent())
     }
 
-    fn delivered_comment(&self, task: &ForgeMessage, id: i64, agent: bool) -> bool {
+    fn comment_receipt(task: &ForgeMessage, id: i64, agent: bool) -> String {
         let mut comment = task.clone();
         comment.comment_id = Some(id);
-        self.auto
-            .is_seen(&delivery_receipt(&delivery_key(&comment), agent))
+        delivery_receipt(&delivery_key(&comment), agent)
+    }
+
+    fn delivered_comment(&self, task: &ForgeMessage, id: i64, agent: bool) -> bool {
+        self.auto.is_seen(&Self::comment_receipt(task, id, agent))
     }
 
     pub(super) fn delivered_request(&self, task: &ForgeMessage, comment: &IssueComment) -> bool {
@@ -142,18 +148,14 @@ impl Inner {
         if let Some(id) = comment.id {
             return self.delivered_comment(task, id, agent);
         }
-        self.delivered_description(task, &comment.body, agent)
+        self.auto
+            .is_seen(&Self::description_receipt(task, &comment.body, agent))
     }
 
     // Description keys include the original event, author and body hash.
-    fn delivered_description(&self, task: &ForgeMessage, body: &str, agent: bool) -> bool {
-        let mut source = task.clone();
-        source.event = "issues".into();
-        source.body = body.to_owned();
-        source.comment_id = None;
-        source.review_id = None;
-        self.auto
-            .is_seen(&delivery_receipt(&delivery_key(&source), agent))
+    fn description_receipt(task: &ForgeMessage, body: &str, agent: bool) -> String {
+        let key = DescriptionKey::new(task, "issues", body);
+        delivery_receipt(&key.for_author(&task.author), agent)
     }
 
     // An edit can change the recipient while keeping the same receipt ID.
@@ -167,6 +169,61 @@ impl Inner {
             .filter(|request| request.leading || !comment.edited)
     }
 
+    fn handoff_request(
+        &self,
+        message: &mut ForgeMessage,
+        owner: &UserRuntime,
+        comment: &IssueComment,
+    ) -> Option<RecordedMention<'_>> {
+        let request =
+            if let Some(request) = self.self_request(owner, &comment.author, &comment.body) {
+                if request.bounds.invalid_after {
+                    return None;
+                }
+                message.author.clone_from(&comment.author);
+                request
+            } else {
+                self.recorded_comment(message, comment)?
+            };
+        (request.leading || request.bounds.after.is_none()).then_some(request)
+    }
+
+    // Only accepted commands can establish a plan or prove delegation.
+    fn recorded_handoff(
+        &self,
+        message: &mut ForgeMessage,
+        owner: &UserRuntime,
+        comment: &IssueComment,
+    ) -> Option<RecordedMention<'_>> {
+        self.handoff_request(message, owner, comment)
+            .filter(|request| {
+                request.bounds.after.is_none() || self.delivered_request(message, comment)
+            })
+    }
+
+    // Classify the edge even when the command cannot authorize a plan.
+    // In particular a fresh session can still see a scheduling link among
+    // the dependencies added by a previously verified orchestrator.
+    fn admitted_schedule(
+        &self,
+        after: u64,
+        receipt: Option<String>,
+        comment_id: Option<i64>,
+        dependencies: &[Issue],
+        uncertain: &mut HashMap<u64, Option<i64>>,
+    ) -> bool {
+        if !dependencies.iter().any(|d| d.number == after) {
+            return false;
+        }
+        if !receipt.as_ref().is_some_and(|key| {
+            self.auto.is_seen(&format!("reused:{after}:{key}"))
+                || self.auto.is_seen(&format!("rejected:{key}"))
+        }) {
+            uncertain.entry(after).or_insert(comment_id);
+        }
+        receipt.is_some_and(|key| self.auto.is_seen(&key))
+    }
+
     // A direct human request can predate the leading-command rule. Rebuild
     // the original receipt only after checking today's author and recipient.
     fn direct_request(
@@ -175,7 +232,9 @@ impl Inner {
         owner: &UserRuntime,
         issue: &Issue,
         comment: Option<&IssueComment>,
-    ) -> Option<Mention> {
+        dependencies: &[Issue],
+        uncertain: &mut HashMap<u64, Option<i64>>,
+    ) -> Option<(Mention, Option<u64>)> {
         let request = match comment {
             Some(c) => self.recorded_comment(message, c)?,
             None => self.recorded_mention(message, &issue.author, &issue.body)?,
@@ -183,17 +242,31 @@ impl Inner {
         if request.target.id != owner.id {
             return None;
         }
+        let agent = self.is_agent_author(&message.author);
+        let receipt = || match comment {
+            Some(c) => Some(Self::comment_receipt(message, c.id?, agent)),
+            None => Some(Self::description_receipt(message, &issue.body, agent)),
+        };
         if request.leading {
-            return Some(request.mention);
+            if let Some(after) = request.bounds.after
+                && !self.admitted_schedule(
+                    after,
+                    receipt(),
+                    comment.and_then(|c| c.id),
+                    dependencies,
+                    uncertain,
+                )
+            {
+                return None;
+            }
+            return Some((request.mention, request.bounds.after));
         }
-        if self.is_agent_author(&message.author) {
+        if agent {
             return None;
         }
-        let delivered = match comment {
-            Some(c) => self.delivered_comment(message, c.id?, false),
-            None => self.delivered_description(message, &issue.body, false),
-        };
-        delivered.then_some(request.mention)
+        self.auto
+            .is_seen(&receipt()?)
+            .then_some((request.mention, None))
     }
 
     /// With no local receipt, an established plan needs a second, independent
@@ -214,12 +287,12 @@ impl Inner {
             let Some(mut message) = self.agent_message(&task.repository, child.number) else {
                 continue;
             };
-            for (author, body) in api.conversation(&message).await? {
-                if author.eq_ignore_ascii_case(&owner.login)
+            for comment in api.issue_comments(&message).await? {
+                if comment.author.eq_ignore_ascii_case(&owner.login)
                     && self
-                        .authorized_request(&mut message, worker, &author, &body)
-                        .is_some()
-                    && links_parent(&body, task)
+                        .recorded_handoff(&mut message, owner, &comment)
+                        .is_some_and(|r| r.leading && r.target.id == worker.id)
+                    && links_parent(&comment.body, task)
                 {
                     return Ok(true);
                 }
@@ -240,9 +313,25 @@ impl Inner {
         dependencies: Vec<Issue>,
     ) -> Result<Option<Plan>> {
         let mut message = task.clone();
-        let initial = self.direct_request(&mut message, owner, issue, None);
-        let mut direct = initial.is_some();
-        let mut direct_offset = initial.and_then(|m| m.ascension);
+        let mut scheduled: HashSet<_> = dependencies
+            .iter()
+            .map(|d| d.number)
+            .filter(|&n| self.auto.is_seen(&sequential::link_receipt(task, n)))
+            .collect();
+        let mut uncertain = HashMap::new();
+        let initial = self.direct_request(
+            &mut message,
+            owner,
+            issue,
+            None,
+            &dependencies,
+            &mut uncertain,
+        );
+        let mut direct = initial.as_ref().is_some_and(|(_, after)| after.is_none());
+        let opening = initial.as_ref().is_some_and(|(_, after)| after.is_some())
+            && owner.role != UserRole::Navigator;
+        let mut direct_offset = initial.and_then(|(m, _)| m.ascension);
+        let mut scheduled_requests = Vec::new();
         let mut offset = direct_offset;
         let mut handoffs = Vec::new();
         let mut recovered = HashSet::new();
@@ -259,28 +348,44 @@ impl Inner {
                     .by_login(author)
                     .is_some_and(|u| u.role == UserRole::Orchestrator);
             if !delegated {
-                if let Some(request) =
-                    self.direct_request(&mut message, owner, issue, Some(comment))
-                {
-                    direct = true;
+                if let Some((request, after)) = self.direct_request(
+                    &mut message,
+                    owner,
+                    issue,
+                    Some(comment),
+                    &dependencies,
+                    &mut uncertain,
+                ) {
+                    if after.is_none() {
+                        direct = true;
+                    } else if owner.role != UserRole::Navigator {
+                        scheduled_requests.push(comment);
+                    }
                     direct_offset = request.ascension.or(direct_offset);
                     offset = request.ascension.or(offset);
                 }
                 continue;
             }
 
-            let (request, leading) = if let Some(request) = self.self_request(owner, author, body) {
-                message.author.clone_from(author);
-                (request, true)
-            } else {
-                let Some(recorded) = self.recorded_comment(&mut message, comment) else {
-                    continue;
-                };
-                if recorded.target.id != owner.id {
-                    continue;
-                }
-                (recorded.mention, recorded.leading)
+            let Some(recorded) = self.handoff_request(&mut message, owner, comment) else {
+                continue;
             };
+            if recorded.target.id != owner.id {
+                continue;
+            }
+            if let Some(after) = recorded.bounds.after
+                && !self.admitted_schedule(
+                    after,
+                    comment
+                        .id
+                        .map(|id| Self::comment_receipt(&message, id, true)),
+                    comment.id,
+                    &dependencies,
+                    &mut uncertain,
+                )
+            {
+                continue;
+            }
             // Apply the same parent check as live assignment delivery.
             let parents = match &parents {
                 Some(issues) => issues,
@@ -294,7 +399,7 @@ impl Inner {
             ) {
                 continue;
             }
-            if !leading {
+            if !recorded.leading {
                 let history = match &timeline {
                     Some(history) => history,
                     None => timeline.insert(api.issue_timeline(task).await?),
@@ -322,46 +427,114 @@ impl Inner {
             } else {
                 handoffs.push((author.as_str(), body.as_str()));
             }
-            offset = request.ascension.or(offset);
+            offset = recorded.mention.ascension.or(offset);
+        }
+
+        // Missing receipts cannot promote a possible scheduling link
+        // to a child. Keep independent children actionable even if the
+        // timeline is unavailable.
+        uncertain.retain(|number, _| !scheduled.contains(number));
+        if !uncertain.is_empty() {
+            if timeline.is_none() {
+                timeline = api.issue_timeline(task).await.ok();
+            }
+            for (number, id) in uncertain {
+                if !timeline.as_ref().zip(id).is_some_and(|(history, id)| {
+                    history.link_predates_request(&task.repository, number, id)
+                }) {
+                    scheduled.insert(number);
+                }
+            }
         }
 
         let mut links = if handoffs.is_empty() {
             None
-        } else if let Some(history) = timeline {
-            history.links_added_by(&task.repository, &owner.login, &handoffs)
-        } else {
+        } else if timeline.is_none() && scheduled.is_empty() {
             api.dependencies_added_by(task, &owner.login, &handoffs)
                 .await?
+        } else {
+            let history = match &timeline {
+                Some(history) => history,
+                None => timeline.insert(api.issue_timeline(task).await?),
+            };
+            history.links_added_by(&task.repository, &owner.login, &handoffs)
         };
         // Each set accounts for all removals through the end of the same
         // timeline. Preserve the children of the first verified handoff.
         if !recovered.is_empty() {
             links.get_or_insert_default().extend(recovered);
         }
+        // Scheduling does not turn old dependencies into children. Without
+        // an independent plan, only later links made by the coordinator
+        // itself can establish work under the scheduled request.
+        if links.is_none() && !direct && (opening || !scheduled_requests.is_empty()) {
+            let history = match &timeline {
+                Some(history) => history,
+                None => timeline.insert(api.issue_timeline(task).await?),
+            };
+            links = history.links_after_requests(
+                &task.repository,
+                &owner.login,
+                &scheduled_requests,
+                opening,
+            );
+            if opening {
+                message.author.clone_from(&issue.author);
+                let key = Self::description_receipt(
+                    &message,
+                    &issue.body,
+                    self.is_agent_author(&issue.author),
+                );
+                let Some(prior) = self.auto.receipt_suffix(&format!("opening:{key}:")) else {
+                    return Ok(None);
+                };
+                scheduled.extend(serde_json::from_str::<Vec<u64>>(&prior)?);
+            }
+        }
         let current = self.sessions.workflow_ascension(task);
         // A previous assignment cannot authorize or suppress a direct plan.
         // A current handoff with no children must still wait for its own links.
-        let Some(links) = links else {
-            return Ok(direct.then_some(Plan {
-                children: dependencies,
-                prerequisites: vec![],
-                ascension: current.or(direct_offset),
-            }));
-        };
-        let (children, prerequisites): (Vec<_>, Vec<_>) = dependencies
-            .into_iter()
-            .partition(|issue| links.contains(&issue.number));
-        if children.is_empty()
-            || !self
-                .prerequisites_met(&task.repository, &prerequisites)
-                .await?
+        if links.is_none() && !direct {
+            return Ok(None);
+        }
+        let (children, prerequisites): (Vec<_>, Vec<_>) =
+            dependencies.into_iter().partition(|issue| {
+                !scheduled.contains(&issue.number)
+                    && links
+                        .as_ref()
+                        .is_none_or(|links| links.contains(&issue.number))
+            });
+        if children.is_empty() {
+            return Ok(None);
+        }
+        // Dispatch must respect the original plan's prerequisites. A
+        // follow-up can wait on work downstream of a child still to be
+        // dispatched. Final acceptance always checks every prerequisite.
+        let dispatching =
+            owner.role == UserRole::Orchestrator && children.iter().any(|child| !child.closed);
+        let mut deferred = HashSet::new();
+        if dispatching && !scheduled.is_empty() {
+            if links.is_none() {
+                deferred = scheduled;
+            } else if let Some(history) = &timeline {
+                let later = history.links_after_first_child(&task.repository, &children);
+                deferred.extend(scheduled.intersection(&later));
+            }
+        }
+        if !self
+            .prerequisites_met_except(&task.repository, &prerequisites, &deferred)
+            .await?
         {
             return Ok(None);
         }
         Ok(Some(Plan {
             children,
             prerequisites,
-            ascension: current.or(offset),
+            ascension: current.or(if links.is_none() {
+                direct_offset
+            } else {
+                offset
+            }),
         }))
     }
 
@@ -371,11 +544,15 @@ impl Inner {
         owner: &UserRuntime,
         children: &[Issue],
         changed: Option<u64>,
+        retry_child: Option<u64>,
     ) {
         let closed = children
             .iter()
             .any(|c| c.closed && changed.is_none_or(|n| n == c.number));
-        for child in children.iter().filter(|c| !c.closed) {
+        for child in children
+            .iter()
+            .filter(|c| !c.closed && retry_child.is_none_or(|n| n == c.number))
+        {
             let Some(task) = self.issue_message(&parent.repository, child.number) else {
                 continue;
             };
@@ -479,18 +656,44 @@ impl Inner {
         // The owner can delegate initial work and acceptance fixes on a child issue.
         // A separate request for planning from someone else is not that handoff.
         let mut message = task.clone();
+        // The dependency listing can omit the issue body. Check the
+        // current description before both assignment and handoff.
+        let Some(issue) = api.issue(task).await? else {
+            return Ok(true);
+        };
+        if let Some(request) = self.recorded_mention(&mut message, &issue.author, &issue.body)
+            && request.target.role == UserRole::Default
+        {
+            let description = DescriptionKey::new(task, "issues", &issue.body);
+            let receipt = delivery_receipt(
+                &description.for_author(&issue.author),
+                self.is_agent_author(&issue.author),
+            );
+            if self.auto.is_seen(&receipt) {
+                return Ok(true);
+            }
+            // A close can beat either an opening or an edit. Only rejection
+            // of this exact body releases the handoff. Forgejo reports the
+            // editor on the webhook but the creator on the issue.
+            if request.leading
+                && request.bounds.after.is_some()
+                && !self.auto.rejected_description(&description)
+            {
+                return Ok(true);
+            }
+        }
         let mut timeline = None;
         for comment in &api.issue_comments(task).await? {
             let IssueComment { author, body, .. } = comment;
-            if self.self_request(owner, author, body).is_some() {
-                if links_parent(body, parent) {
-                    return Ok(true);
-                }
-                continue;
-            }
-            let Some(recorded) = self.recorded_comment(&mut message, comment) else {
+            let Some(recorded) = self.handoff_request(&mut message, owner, comment) else {
                 continue;
             };
+            if recorded.target.id == owner.id
+                && author.eq_ignore_ascii_case(&owner.login)
+                && !links_parent(body, parent)
+            {
+                continue;
+            }
             let target = recorded.target;
             if target.role != UserRole::Default
                 && !(author.eq_ignore_ascii_case(&owner.login)
@@ -499,6 +702,16 @@ impl Inner {
                 continue;
             }
             if recorded.leading {
+                // A close or startup sweep can see a comment before the
+                // webhook or poller resolves it. Defer a competing dispatch
+                // until admission has explicitly rejected the request.
+                if recorded.bounds.after.is_some() {
+                    let Some(id) = comment.id else { continue };
+                    let receipt = Self::comment_receipt(task, id, self.is_agent_author(author));
+                    if self.auto.is_seen(&format!("rejected:{receipt}")) {
+                        continue;
+                    }
+                }
                 return Ok(true);
             }
             let agent = self.is_agent_author(author);
