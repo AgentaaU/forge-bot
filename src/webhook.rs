@@ -25,6 +25,8 @@ use crate::session::status;
 use crate::session::{Dispatcher, ThreadState, UserAgentSettings};
 
 mod pi_admin;
+#[doc(hidden)]
+pub mod pi_registered;
 mod provision;
 
 type ModelCatalogCache = std::collections::HashMap<
@@ -39,6 +41,8 @@ pub struct AppState {
     pub adapters: Arc<std::collections::HashMap<String, Arc<dyn ForgeAdapter>>>,
     pub agents: Arc<AgentRegistry>,
     pub dispatcher: Arc<Dispatcher>,
+    /// Re-execute this binary as the agent. Integration tests run in a separate harness.
+    pub forge_bot_exe: &'static str,
     /// Latest client diagnostic report uploaded from `/notifications`. The
     /// Android notification path depends on OS/browser state the server cannot
     /// see, so the page uploads its self-test here for the operator to read.
@@ -59,6 +63,7 @@ impl AppState {
             adapters: Arc::new(adapters),
             agents,
             dispatcher,
+            forge_bot_exe: "/proc/self/exe",
             diagnostics: Arc::new(Mutex::new(None)),
             model_catalogs: Arc::new(Mutex::new(ModelCatalogCache::new())),
             pi_admin: Arc::default(),

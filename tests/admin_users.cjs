@@ -127,6 +127,7 @@ test('Pi login confirms the global change, clears the key and reports partial fa
         await input.fill('sk-test');
         await submit.click();
         await page.getByText(/Saved for worker\. Failed for reviewer/).waitFor();
+        assert.match(await page.locator('#pi-login-result').textContent(), /Python 3/);
         assert.equal(await input.inputValue(), '');
         await input.fill('sk-test-2');
         await submit.click();
@@ -139,7 +140,7 @@ test('Pi login confirms the global change, clears the key and reports partial fa
     }
 });
 
-test('Pi installation confirms the package and global scope, then allows retrying failures', async () => {
+test('Pi install or update confirms the package and global scope, then allows retrying failures', async () => {
     const browser = await chromium.launch();
     try {
         const page = await browser.newPage();
@@ -156,22 +157,23 @@ test('Pi installation confirms the package and global scope, then allows retryin
         });
         await page.goto('http://admin.test/admin');
         const input = page.getByLabel('Package source');
-        const submit = page.getByRole('button', { name: 'Install for all agents' });
+        const submit = page.getByRole('button', { name: 'Install or update for all agents' });
         const source = 'npm:@example/pi-tools@1.0.0';
         await input.fill(' ' + source + ' ');
         page.once('dialog', dialog => {
-            assert.ok(dialog.message().includes(source + ' for all agent users across all repositories'));
+            assert.ok(dialog.message().includes('Install or update ' + source + ' for all agent users across all repositories'));
             return dialog.dismiss();
         });
         await submit.click();
-        await page.getByText('Installation canceled.').waitFor();
+        await page.getByText('Install or update canceled.').waitFor();
         assert.deepEqual(requests, []);
         page.on('dialog', dialog => dialog.accept());
         await submit.click();
-        await page.getByText(/Installed .* for worker\. Failed for reviewer/).waitFor();
+        await page.getByText(/Installed or updated .* for worker\. Failed for reviewer/).waitFor();
+        assert.doesNotMatch(await page.locator('#pi-install-result').textContent(), /Python/);
         assert.equal((await input.inputValue()).trim(), source);
         await submit.click();
-        await page.getByText(/Installed .* for worker, reviewer/).waitFor();
+        await page.getByText(/Installed or updated .* for worker, reviewer/).waitFor();
         assert.deepEqual(requests, [{ source }, { source }]);
         assert.equal(await input.inputValue(), '');
     } finally {

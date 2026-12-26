@@ -1,6 +1,7 @@
 //! Command line entry point.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
@@ -30,6 +31,8 @@ enum Command {
     Poll,
     /// Validate the configuration and print a summary.
     Check,
+    #[command(hide = true)]
+    PiRegistered { source: String },
     /// Estimate host load without loading service configuration.
     Load {
         /// Print the decision and readings as JSON.
@@ -38,16 +41,18 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     let config = || {
         forge_bot::init_tracing();
         Config::load(cli.config.as_deref())
     };
     match cli.command.unwrap_or(Command::Serve) {
-        Command::Serve => forge_bot::serve(config()?).await?,
-        Command::Poll => forge_bot::poll(config()?).await?,
+        Command::Serve => tokio::runtime::Runtime::new()?.block_on(forge_bot::serve(config()?))?,
+        Command::Poll => tokio::runtime::Runtime::new()?.block_on(forge_bot::poll(config()?))?,
+        Command::PiRegistered { source } => {
+            return Ok(forge_bot::webhook::pi_registered::status(&source));
+        }
         Command::Check => print_summary(&config()?)?,
         Command::Load { json } => {
             let report = forge_bot::load::sample().evaluate();
@@ -65,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_summary(config: &Config) -> anyhow::Result<()> {

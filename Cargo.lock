@@ -812,6 +812,7 @@ dependencies = [
  "pulldown-cmark",
  "reqwest",
  "rustix",
+ "semver",
  "serde",
  "serde_json",
  "serde_path_to_error",

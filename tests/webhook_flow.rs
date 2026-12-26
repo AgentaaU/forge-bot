@@ -153,12 +153,13 @@ fn harness_with_sampler(
     )
     .unwrap();
 
-    let state = forge_bot::webhook::AppState::new(
+    let mut state = forge_bot::webhook::AppState::new(
         config.clone(),
         adapters,
         agents.clone(),
         dispatcher.clone(),
     );
+    state.forge_bot_exe = env!("CARGO_BIN_EXE_forge-bot");
 
     Harness {
         dispatcher,
@@ -9142,6 +9143,237 @@ printf '{"packages":["%s"]}\n' "$2" > .pi/agent/settings.json
 }
 
 #[tokio::test]
+async fn admin_pi_install_updates_only_the_registered_source_per_account() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("pi");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+test "$PWD" = "$HOME"
+test "$#" = 2
+printf '%s %s\n' "$1" "$2" >> calls
+case "$1" in
+    install)
+        mkdir -p .pi/agent
+        printf '{"packages":["%s"]}\n' "$2" > .pi/agent/settings.json ;;
+    update)
+        test ! -e fail
+        if test -e unregister; then echo '{}' > .pi/agent/settings.json; fi ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = harness_with(dir.path(), |config| {
+        config.pi_rpc.command = script.display().to_string();
+        let mut reviewer = config.users["default"].clone();
+        reviewer.role = UserRole::Reviewer;
+        reviewer.host_user = "reviewer".into();
+        config.users.insert("reviewer".into(), reviewer.clone());
+        config.users.insert("second".into(), reviewer);
+    });
+    let agent = dir.path().join("home/agent");
+    let reviewer = dir.path().join("home/reviewer");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::create_dir_all(reviewer.join(".pi/agent")).unwrap();
+    let settings = reviewer.join(".pi/agent/settings.json");
+    let source = "npm:@example/tools";
+    let filtered = json!({"packages":["npm:other", {"source":source, "skills":[]}]}).to_string();
+    std::fs::write(&settings, &filtered).unwrap();
+    let submit = async |source: &str, status| {
+        let body = pi_post(
+            &h,
+            "/admin/pi-install",
+            "application/json",
+            json!({"source":source}),
+            status,
+        )
+        .await;
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let success = json!({"updated":["default","reviewer","second"],"failed":[]});
+    let partial = json!({"updated":["default"],"failed":["reviewer","second"]});
+    assert_eq!(submit(source, StatusCode::OK).await, success);
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), filtered);
+    // Neither a failed update nor lost registration should fall back to install.
+    for marker in ["fail", "unregister"] {
+        std::fs::write(reviewer.join(marker), "").unwrap();
+        assert_eq!(
+            submit(source, StatusCode::INTERNAL_SERVER_ERROR).await,
+            partial
+        );
+        std::fs::remove_file(reviewer.join(marker)).unwrap();
+    }
+    // A failed settings check must not be mistaken for a missing package.
+    std::fs::write(&settings, "broken").unwrap();
+    assert_eq!(
+        submit(source, StatusCode::INTERNAL_SERVER_ERROR).await,
+        partial
+    );
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "broken");
+    // A new pin must be registered with install. Updating would keep the old pin.
+    std::fs::write(&settings, r#"{"packages":["npm:@example/tools@1.0.0"]}"#).unwrap();
+    assert_eq!(
+        submit("npm:@example/tools@2.0.0", StatusCode::OK).await,
+        success
+    );
+    for (home, first) in [(&agent, "install"), (&reviewer, "update")] {
+        let updates = if home == &agent { 3 } else { 2 };
+        let expected = format!("{first} {source}\n")
+            + &format!("update {source}\n").repeat(updates)
+            + &format!("install {source}@2.0.0\n");
+        assert_eq!(
+            std::fs::read_to_string(home.join("calls")).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn admin_pi_install_repairs_missing_and_mismatched_registered_npm_pins() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("pi");
+    // Like Pi, update silently skips exact npm versions. Install restores them.
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+test "$#" = 2
+if test "$1" = install; then printf '%s' "$2" > installed; fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = harness_with(dir.path(), |config| {
+        config.pi_rpc.command = script.display().to_string();
+    });
+    let home = dir.path().join("home/agent");
+    std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+    let settings = home.join(".pi/agent/settings.json");
+    let installed = home.join("installed");
+    for source in ["npm:tools@1.0.0", "npm:@example/tools@v1.2.3-beta.1"] {
+        let original = json!({
+            "defaultModel":"unchanged",
+            "packages":["npm:other", {"source":source, "skills":[]}]
+        })
+        .to_string();
+        std::fs::write(&settings, &original).unwrap();
+        for wrong_version in [false, true] {
+            if wrong_version {
+                std::fs::write(&installed, "2.0.0").unwrap();
+            }
+            pi_post(
+                &h,
+                "/admin/pi-install",
+                "application/json",
+                json!({"source":source}),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(std::fs::read_to_string(&installed).unwrap(), source);
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+            std::fs::remove_file(&installed).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_pi_install_reports_offline_updates_for_all_users_sharing_an_account() {
+    for (flag, offline) in [("1", true), ("True", true), ("yES", true), ("false", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness_with(dir.path(), |config| {
+            // Pi exits successfully even when it skips an offline update.
+            config.pi_rpc.command = "/bin/true".into();
+            config.pi_rpc.env.insert("PI_OFFLINE".into(), flag.into());
+            let mut reviewer = config.users["default"].clone();
+            reviewer.role = UserRole::Reviewer;
+            config.users.insert("reviewer".into(), reviewer);
+        });
+        let agent = dir.path().join("home/agent/.pi/agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(agent.join("settings.json"), r#"{"packages":["npm:tools"]}"#).unwrap();
+        let (status, expected) = if offline {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"updated":[],"failed":["default","reviewer"]}),
+            )
+        } else {
+            (
+                StatusCode::OK,
+                json!({"updated":["default","reviewer"],"failed":[]}),
+            )
+        };
+        let body = pi_post(
+            &h,
+            "/admin/pi-install",
+            "application/json",
+            json!({"source":"npm:tools"}),
+            status,
+        )
+        .await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn admin_pi_install_skips_accounts_with_any_malformed_package_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("pi");
+    std::fs::write(&script, "#!/bin/sh\ntouch called\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = harness_with(dir.path(), |config| {
+        config.pi_rpc.command = script.display().to_string();
+        let mut reviewer = config.users["default"].clone();
+        reviewer.role = UserRole::Reviewer;
+        reviewer.host_user = "reviewer".into();
+        config.users.insert("reviewer".into(), reviewer.clone());
+        config.users.insert("second".into(), reviewer);
+    });
+    let agent = dir.path().join("home/agent");
+    let reviewer = dir.path().join("home/reviewer");
+    for home in [&agent, &reviewer] {
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+    }
+    let npm = "npm:tools@1.0.0";
+    let git = "git:example.org/team/tools@v2";
+    let healthy = json!({"packages":[npm, {"source":git, "skills":[]}]});
+    std::fs::write(agent.join(".pi/agent/settings.json"), healthy.to_string()).unwrap();
+    for (source, packages) in [
+        (npm, json!([npm, null])),
+        (npm, json!([{}, {"source":npm}])),
+        (npm, json!([npm, {"source":42}])),
+        (git, json!(["git:example.org/team/tools@v1", {}])),
+        (git, json!([null])),
+    ] {
+        std::fs::write(
+            reviewer.join(".pi/agent/settings.json"),
+            json!({"packages":packages}).to_string(),
+        )
+        .unwrap();
+        let body = pi_post(
+            &h,
+            "/admin/pi-install",
+            "application/json",
+            json!({"source":source}),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"updated":["default"],"failed":["reviewer","second"]})
+        );
+        assert!(!reviewer.join("called").exists());
+        // Require a fresh invocation for the healthy account on every request.
+        std::fs::remove_file(agent.join("called")).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn admin_pi_install_checks_registration_for_each_account_even_on_zero_exit() {
     let dir = tempfile::tempdir().unwrap();
     let h = harness_with(dir.path(), |config| {
@@ -9563,7 +9795,7 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
             assert!(!response.headers().contains_key("www-authenticate"));
             let html = body_text(response).await;
             assert!(html.contains("<section>\n<h2>Create agent user</h2>"));
-            assert!(html.contains("<button disabled>Install for all agents</button>"));
+            assert!(html.contains("<button disabled>Install or update for all agents</button>"));
             assert!(html.contains("enable auth and configure an Admin token"));
             assert!(html.contains(&format!("data-setup-error=\"{setup_error}\"")));
         }

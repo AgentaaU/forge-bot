@@ -8,7 +8,7 @@ use axum::{Json, http::StatusCode, response::Response};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
-use super::{AppState, fresh};
+use super::{AppState, fresh, pi_registered};
 use crate::executor::{ExecSpec, Prepared};
 
 #[derive(serde::Deserialize)]
@@ -46,8 +46,7 @@ pub(super) struct InstallRequest {
     source: String,
 }
 
-pub(super) const AUTH_REQUIRED: &str =
-    "To install extensions, enable auth and configure an Admin token, then restart forge-bot.";
+pub(super) const AUTH_REQUIRED: &str = "To install or update extensions, enable auth and configure an Admin token, then restart forge-bot.";
 
 pub(super) async fn install(
     State(state): State<AppState>,
@@ -126,6 +125,17 @@ fn valid_source(source: &str) -> bool {
         && path.contains('/')
         && path.split('/').all(name)
         && reference.is_none_or(|r| r.split('/').all(name))
+}
+
+// Pi skips exact npm versions during update, even if the installed files
+// are missing or belong to another version. Tags and Git refs still update.
+fn exact_npm_pin(source: &str) -> bool {
+    source
+        .strip_prefix("npm:")
+        .and_then(|spec| spec.trim_start_matches('@').split_once('@'))
+        .is_some_and(|(_, version)| {
+            semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).is_ok()
+        })
 }
 
 enum Change {
@@ -221,17 +231,18 @@ async fn apply_to_account(state: &AppState, host: &str, change: &Change) -> anyh
             .stderr(Stdio::null());
         Ok(prepared)
     };
-    let python = |script: &str| {
-        prepare(ExecSpec {
-            program: "/usr/bin/python3".into(),
-            args: vec!["-IS".into(), "-c".into(), script.into()],
-            ..Default::default()
-        })
-    };
     match change {
         // Pi's own login command requires a TTY. Only stdin carries the credential.
         Change::Login(credential) => {
-            let mut helper = python(include_str!("pi_login.py"))?;
+            let mut helper = prepare(ExecSpec {
+                program: "/usr/bin/python3".into(),
+                args: vec![
+                    "-IS".into(),
+                    "-c".into(),
+                    include_str!("pi_login.py").into(),
+                ],
+                ..Default::default()
+            })?;
             let mut child = helper.command.stdin(Stdio::piped()).spawn()?;
             child
                 .stdin
@@ -242,12 +253,38 @@ async fn apply_to_account(state: &AppState, host: &str, change: &Change) -> anyh
             anyhow::ensure!(child.wait().await?.success(), "Pi login failed");
         }
         Change::Install(source) => {
-            // Install globally for this account, outside any repository. Never
-            // forward RPC flags, model choices or forge credentials to the installer.
+            let registered = async || -> anyhow::Result<bool> {
+                let mut check = prepare(ExecSpec {
+                    program: state.forge_bot_exe.into(),
+                    args: vec!["pi-registered".into(), source.clone()],
+                    ..Default::default()
+                })?;
+                match check.command.status().await?.code() {
+                    Some(0) => Ok(true),
+                    Some(code) if code == i32::from(pi_registered::ABSENT) => Ok(false),
+                    _ => anyhow::bail!("Cannot read Pi package registrations"),
+                }
+            };
             let pi = &state.config.pi_rpc;
+            let present = registered().await?;
+            // Pi returns success when offline mode skips an update.
+            if present
+                && pi.env.get("PI_OFFLINE").is_some_and(|v| {
+                    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+                })
+            {
+                anyhow::bail!("Pi updates disabled in offline mode");
+            }
+            // Update retains the registered pin. Install changed sources
+            // and reconcile exact npm pins against the files on disk.
+            let action = if present && !exact_npm_pin(source) {
+                "update"
+            } else {
+                "install"
+            };
             let mut installer = prepare(ExecSpec {
                 program: pi.command.clone(),
-                args: vec!["install".into(), source.clone()],
+                args: vec![action.into(), source.clone()],
                 env: pi.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 cwd: Some(account.home.clone()),
                 ..Default::default()
@@ -257,13 +294,11 @@ async fn apply_to_account(state: &AppState, host: &str, change: &Change) -> anyh
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .status()
                 .await?;
-            anyhow::ensure!(status.success(), "Pi install failed");
+            anyhow::ensure!(status.success(), "Pi {action} failed");
 
             // Pi can exit successfully even when it fails to save settings.
             // Check as the same account, within the original install timeout.
-            let mut check = python(include_str!("pi_registered.py"))?;
-            let status = check.command.arg(source).status().await?;
-            anyhow::ensure!(status.success(), "Pi package registration not confirmed");
+            anyhow::ensure!(registered().await?, "Pi package registration not confirmed");
         }
     }
     Ok(())

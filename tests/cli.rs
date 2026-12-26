@@ -5,6 +5,54 @@
 
 use std::process::Command;
 
+#[tokio::test]
+async fn pi_registration_reports_only_status_and_bounds_settings_reads() {
+    let home = tempfile::tempdir().unwrap();
+    let agent = home.path().join(".pi/agent");
+    let path = agent.join("settings.json");
+    let check = async |expected| {
+        let run = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge-bot"))
+            .args(["pi-registered", "npm:tools"])
+            .env("PATH", "")
+            .env("FORGE_BOT_CONFIG", home.path().join("missing.toml"))
+            .env("HOME", home.path())
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("settings check blocked")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    };
+    check(3).await;
+    std::fs::create_dir_all(&agent).unwrap();
+    for (contents, status) in [
+        ("{}", 3),
+        (r#"{"packages":["npm:tools@1"]}"#, 3),
+        (r#"{"packages":[{"source":"npm:tools","skills":[]}]}"#, 0),
+        ("[]", 1),
+        (r#"{"packages":null}"#, 1),
+        (r#"{"packages":["npm:tools",null]}"#, 1),
+        (r#"{"packages":[{},{"source":"npm:tools"}]}"#, 1),
+        (r#"{"packages":[{"source":42}]}"#, 1),
+        (r#"{"packages":["npm:tools"],"other":NaN}"#, 1),
+    ] {
+        write(&path, contents);
+        check(status).await;
+    }
+    let mut settings = b"\xef\xbb\xbf{\"packages\":[\"npm:tools\"]}".to_vec();
+    settings.resize(1024 * 1024, b' ');
+    std::fs::write(&path, &settings).unwrap();
+    check(0).await;
+    settings.push(b' ');
+    std::fs::write(&path, settings).unwrap();
+    check(1).await;
+    std::fs::remove_file(&path).unwrap();
+    rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RUSR).unwrap();
+    check(1).await;
+}
+
 #[test]
 fn version_reports_the_build_commit_without_config_or_runtime_git() {
     let dir = tempfile::tempdir().unwrap();

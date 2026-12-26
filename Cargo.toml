@@ -25,6 +25,7 @@ pet-alert = "=0.1.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2", "query"] }
 rustix = { version = "1.1", features = ["fs"] }
+semver = "1.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 serde_path_to_error = "0.1.20"
