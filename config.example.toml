@@ -1,4 +1,6 @@
 # Admin authentication is disabled by default. Set true to enable it.
+# Without it, anyone who can reach Admin can install Pi extensions that
+# run code as every agent account. Restrict access to trusted operators.
 auth = false
 # With auth=true, admin access requires a token. Prefer the environment.
 # admin_token = "dedicated-operator-secret"

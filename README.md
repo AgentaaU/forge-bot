@@ -663,8 +663,8 @@ with every current automatic-selection candidate exactly once; invalid lists
 return 400 without changing the ranking.
 
 Set top-level `auth = true` to require an operator credential on all `/admin`
-routes. When `auth` is false or omitted, admin routes accept requests without
-credentials, except that Pi extension installs and updates are disabled.
+routes. When `auth` is false or omitted, all admin routes accept requests
+without credentials. Restrict access to trusted operators.
 With authentication enabled, set top-level `admin_token` or `FORGE_BOT_ADMIN_TOKEN` to a dedicated secret;
 missing or empty credentials deny admin access (401). Browsers prompt for username
 `operator` and the token as the password. API clients can send
@@ -693,9 +693,11 @@ the endpoint returns HTTP 500 and keeps successful updates. Check the
 affected accounts for a busy, malformed or symlinked credential file
 before retrying. Refresh Admin to reload Pi’s model list.
 
-**Install or update a Pi extension** on the web Admin page requires `auth = true` and
-an operator token. **Packages can run code with every agent account’s
-permissions.** Review the source first. Enter an npm package such as
+**Install or update a Pi extension** uses the same authentication setting as
+the rest of Admin. With `auth` false or omitted, anyone who can reach Admin
+can install or update packages for all agents. **Packages can run code with
+every agent account’s permissions.** Review the source first.
+Enter an npm package such as
 `npm:@example/pi-tools@1.0.0` or an HTTPS Git source such as
 `git:github.com/example/pi-tools@v1` or `https://github.com/example/pi-tools`.
 Pin a version or commit to install the same code for each account.

@@ -10664,7 +10664,7 @@ printf '{"packages":["%s"]}\n' "$2" > .pi/agent/settings.json
 }
 
 #[tokio::test]
-async fn admin_pi_install_updates_only_the_registered_source_per_account() {
+async fn admin_pi_install_and_update_without_credentials_when_auth_is_off() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("pi");
@@ -10689,6 +10689,8 @@ esac
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let h = harness_with(dir.path(), |config| {
+        config.auth = false;
+        config.admin_token = None;
         config.pi_rpc.command = script.display().to_string();
         let mut reviewer = config.users["default"].clone();
         reviewer.role = UserRole::Reviewer;
@@ -10705,15 +10707,14 @@ esac
     let filtered = json!({"packages":["npm:other", {"source":source, "skills":[]}]}).to_string();
     std::fs::write(&settings, &filtered).unwrap();
     let submit = async |source: &str, status| {
-        let body = pi_post(
-            &h,
-            "/admin/pi-install",
-            "application/json",
-            json!({"source":source}),
-            status,
-        )
-        .await;
-        serde_json::from_str::<Value>(&body).unwrap()
+        let request = Request::post("/admin/pi-install")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"source":source}).to_string()))
+            .unwrap();
+        let response = h.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        serde_json::from_str::<Value>(&body_text(response).await).unwrap()
     };
     let success = json!({"updated":["default","reviewer","second"],"failed":[]});
     let partial = json!({"updated":["default"],"failed":["reviewer","second"]});
@@ -10990,7 +10991,7 @@ async fn admin_pi_install_blocks_overlapping_changes_and_times_out() {
 }
 
 #[tokio::test]
-async fn admin_pi_install_requires_operator_auth_and_one_remote_source() {
+async fn admin_pi_install_requires_one_remote_source_and_default_agent_directory() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home/agent");
     std::fs::create_dir_all(&home).unwrap();
@@ -11050,26 +11051,21 @@ async fn admin_pi_install_requires_operator_auth_and_one_remote_source() {
     )
     .await;
     assert!(!home.join("install").exists());
-    for (auth, expected) in [(false, StatusCode::FORBIDDEN), (true, StatusCode::CONFLICT)] {
-        let dir = tempfile::tempdir().unwrap();
-        let h = harness_with(dir.path(), |config| {
-            config.auth = auth;
-            if auth {
-                config
-                    .pi_rpc
-                    .env
-                    .insert("PI_CODING_AGENT_DIR".into(), "/shared".into());
-            }
-        });
-        pi_post(
-            &h,
-            path,
-            "application/json",
-            json!({"source":"https://example.org/org/repo"}),
-            expected,
-        )
-        .await;
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path(), |config| {
+        config
+            .pi_rpc
+            .env
+            .insert("PI_CODING_AGENT_DIR".into(), "/shared".into());
+    });
+    pi_post(
+        &h,
+        path,
+        "application/json",
+        json!({"source":"https://example.org/org/repo"}),
+        StatusCode::CONFLICT,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -11316,8 +11312,8 @@ async fn admin_auth_false_allows_access_and_mutation_without_credentials() {
             assert!(!response.headers().contains_key("www-authenticate"));
             let html = body_text(response).await;
             assert!(html.contains("<section>\n<h2>Create agent user</h2>"));
-            assert!(html.contains("<button disabled>Install or update for all agents</button>"));
-            assert!(html.contains("enable auth and configure an Admin token"));
+            assert!(html.contains("<button>Install or update for all agents</button>"));
+            assert!(html.contains(r#"<p id="pi-install-result" role="status"></p>"#));
             assert!(html.contains(&format!("data-setup-error=\"{setup_error}\"")));
         }
         let response = h

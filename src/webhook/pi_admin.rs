@@ -46,17 +46,10 @@ pub(super) struct InstallRequest {
     source: String,
 }
 
-pub(super) const AUTH_REQUIRED: &str = "To install or update extensions, enable auth and configure an Admin token, then restart forge-bot.";
-
 pub(super) async fn install(
     State(state): State<AppState>,
     request: Result<Json<InstallRequest>, JsonRejection>,
 ) -> Response {
-    // Packages can execute code as every agent. Never expose installation
-    // to anonymous callers, even on gateways that allow public Admin access.
-    if !state.config.auth {
-        return fresh((StatusCode::FORBIDDEN, AUTH_REQUIRED));
-    }
     let Ok(Json(request)) = request else {
         return fresh((StatusCode::BAD_REQUEST, "Expected a JSON package source"));
     };

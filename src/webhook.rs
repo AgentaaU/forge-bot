@@ -424,12 +424,6 @@ async fn admin_page(
         rows = rows,
         provisioning_error =
             status::escape_html(provision::setup_error(&state.config).unwrap_or_default()),
-        install_disabled = if state.config.auth { "" } else { " disabled" },
-        install_error = if state.config.auth {
-            ""
-        } else {
-            pi_admin::AUTH_REQUIRED
-        },
         user_rows = user_rows,
         repository = status::escape_html(repository),
         thread_rows = thread_rows

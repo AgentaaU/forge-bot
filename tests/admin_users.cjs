@@ -6,7 +6,6 @@ const { chromium } = require('playwright');
 
 function adminPage(error = '') {
     return fs.readFileSync('web/admin.html', 'utf8')
-        .replaceAll('{install_disabled}', '').replace('{install_error}', '')
         .replace('{provisioning_error}', error).replaceAll('{repository}', 'owner/repo')
         .replaceAll('{{', '{').replaceAll('}}', '}');
 }
