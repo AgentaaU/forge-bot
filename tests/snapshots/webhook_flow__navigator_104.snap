@@ -11,5 +11,7 @@ improve setup
 
 Round 2, step 1 of 3. Compare project status, issues, PRs and checks with the goal.
 
+Include competitive product analysis. Compare the features and workflows this project and competing products offer for the same goal. Cite primary sources for each comparison. Explain strengths, gaps and trade-offs, and flag missing evidence.
+
 Research only. No posts or closures. Rank concise, distinct actions.
 Return only JSON. Use nonempty strings for "findings", "evidence" (sources or steps), "limitations" (include gaps) and "next_action" (all actions by priority).

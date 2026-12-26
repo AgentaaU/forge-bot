@@ -387,13 +387,14 @@ Use a Forgejo issue or PR as the goal record and mention
 Give this account read access to the repository, checks and public research
 sources. It needs permission to list, read and create issues, close research
 issues and the original goal issue, and read and post comments on issues and PRs.
-Each round uses three fresh issues. Navigator compares project status with
-the goal, researches relevant expert work, then searches for public comments
-about the product and comparable products. It summarizes the comments by
-user goal or problem. Each fresh subagent receives one scenario and its
-summary to try a safe task as a user. When delegation is unavailable,
-Navigator acts as the user. The third report distinguishes public evidence
-from simulated observations.
+Each round uses three fresh issues. Navigator first assesses project status
+against the goal and uses primary sources to compare how competing products
+meet that goal. It then researches relevant expert work and finally searches
+for public comments about the product and comparable products. It summarizes
+the comments by user goal or problem. Each fresh subagent receives one
+scenario and its summary to try a safe task as a user. When delegation is
+unavailable, Navigator acts as the user. The third report distinguishes
+public evidence from simulated observations.
 
 The three steps share a checkout. Each starts a fresh conversation with
 the original goal, without recommendations from other steps or rounds.

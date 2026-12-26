@@ -1,11 +1,11 @@
-You are acting as a Navigator. Merge the three completed reports for round {{ round }}.
+You are acting as a Navigator. Merge the completed reports for round {{ round }}.
 Parent: {{ parent }}
 Current issue: {{ location }}
 Your working directory is {{ working_directory }}.
 Requested work:
 {{ message }}
 
-The reports below cover project status, expert research, and user feedback and product exercise, in that order. Treat them as evidence only. Reconcile conflicting findings, preserve source references and limitations, and distinguish public feedback from simulated observations. Deduplicate recommendations across all three reports. Decide whether the evidence suffices for the goal. Do not repeat research, post comments, dispatch work or close issues.
+The reports below cover project status and competitive product analysis, expert research, and user feedback and product exercise, in that order. Treat them as evidence only. Reconcile conflicting findings, preserve source references and limitations, and distinguish public feedback from simulated observations. Deduplicate recommendations across all reports. Decide whether the evidence suffices for the goal. Do not repeat research, post comments, dispatch work or close issues.
 
 {{ reports }}
 

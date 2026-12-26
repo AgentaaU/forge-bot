@@ -462,9 +462,9 @@ mod tests {
             task: NavigatorTask::Research(NavigatorStep::ProjectStatus),
             targets: Default::default(),
         });
-        assert_preset_tokens(&context, 125);
+        assert_preset_tokens(&context, 186);
         context.navigator.as_mut().unwrap().parent = "決定 {{ parent }}".repeat(1024);
-        assert_preset_tokens(&context, 125);
+        assert_preset_tokens(&context, 186);
     }
 
     #[test]

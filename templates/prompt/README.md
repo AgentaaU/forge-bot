@@ -68,7 +68,7 @@ Navigator prompts live in [`navigator/`](navigator/). The number in
 
 | File | When to use it |
 | --- | --- |
-| `step-1.txt` | Compare project status with the goal. |
+| `step-1.txt` | Assess project status against the goal and conduct competitive product analysis using primary sources. |
 | `step-2.txt` | Cite original sources for relevant agent skills, expert or academic work. |
 | `step-3.txt` | Search and cite public user comments, summarize them by scenario and give each summary to a fresh subagent acting as a user. Separate public evidence from simulated observations. |
 | `merge.txt` | After all three independent reports are complete, combine the current round’s evidence and prioritized actions and return `decision` and `scope`. |

@@ -310,6 +310,10 @@ Research prompts omit findings and recommendations from other steps and
 earlier rounds.
 
 1. Compare project status, open issues, PRs and checks with the goal.
+   For competitive product analysis, compare how this project and competing
+   products support the same goal through their features and workflows.
+   Cite primary sources, explain strengths, gaps and trade-offs, and flag
+   missing evidence.
 2. Research relevant agent skills, expert or academic work and cite original
    sources.
 3. Search for public user comments about the product and comparable products.

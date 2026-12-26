@@ -10475,7 +10475,7 @@ async fn navigator_isolates_research_and_merges_only_complete_rounds() {
             assert!(!body.contains('@'));
             let step = format!("{}, step {}", i / 3 + 1, i % 3 + 1);
             let topic = [
-                "project status",
+                "project status and competitive product analysis",
                 "expert research",
                 "user feedback and product exercise",
             ][i % 3];

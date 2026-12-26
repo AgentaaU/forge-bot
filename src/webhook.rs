@@ -1212,7 +1212,7 @@ const DEFAULT_DESCRIPTION: &str =
     "Responds to an issue comment with a reviewer and a human available.";
 const PLANNER_DESCRIPTION: &str = "Posts a plan and asks the default agent to implement it.";
 const ORCHESTRATOR_DESCRIPTION: &str = "Defines acceptance checks and dependencies, delegates each complete outcome to one agent and verifies the integrated result.";
-const NAVIGATOR_DESCRIPTION: &str = "Runs three research issues per round. Checks project status, researches expert work, then turns public user comments into scenarios for subagents to try as users. Dispatches actionable work to one agent on a new issue. Resumes on the goal issue for acceptance when the work issue closes. Chooses by scope and falls back from orchestrator to planner to default.";
+const NAVIGATOR_DESCRIPTION: &str = "Runs three research issues per round. Checks project status and compares competing products, researches expert work, then turns public user comments into scenarios for subagents to try as users. Dispatches actionable work to one agent on a new issue. Resumes on the goal issue for acceptance when the work issue closes. Chooses by scope and falls back from orchestrator to planner to default.";
 const REVIEWER_DESCRIPTION: &str = "Responds to a review request on a pull request.";
 const HUMAN_DESCRIPTION: &str = "Humans receive notifications and can help when an agent needs assistance. This role runs no agent and has no prompt template.";
 

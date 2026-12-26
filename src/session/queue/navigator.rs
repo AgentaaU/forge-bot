@@ -976,7 +976,7 @@ impl Navigation {
 
     fn label(&self) -> String {
         let topic = match self.step {
-            NavigatorStep::ProjectStatus => "project status",
+            NavigatorStep::ProjectStatus => "project status and competitive product analysis",
             NavigatorStep::ExpertResearch => "expert research",
             NavigatorStep::FeedbackAndExercise => "user feedback and product exercise",
         };
