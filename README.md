@@ -975,7 +975,7 @@ sizes. Until both values are known and the window size is positive, the page
 shows **—** and `/status.json` returns `null` for `context_percent`.
 
 The same cell shows how often the agent compressed its context during that
-run, for example **25.1% (2 compressions)**. Codex app-server, Pi RPC and
+run, for example **25.1% (2 comp)**. Codex app-server, Pi RPC and
 Claude Code report completed compressions independently of the percentage.
 The count resets when a new run or fallback agent starts. Older runs and
 agents without compression reporting omit the count. In `/status.json`,

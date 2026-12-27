@@ -455,8 +455,7 @@ fn context_cell(thread: &ThreadStatus) -> String {
         .unwrap_or_else(|| "—".to_owned());
     match thread.context_compressions {
         None => usage,
-        Some(1) => format!("{usage} (1 compression)"),
-        Some(count) => format!("{usage} ({count} compressions)"),
+        Some(count) => format!("{usage} ({count} comp)"),
     }
 }
 
@@ -960,13 +959,13 @@ mod tests {
             let json = serde_json::to_value(&threads[0]).unwrap();
             assert_eq!(json["context_compressions"], 2);
             assert_eq!(json["context_percent"], 25.125);
-            assert!(render_html(&threads, None).contains("<td>25.1% (2 compressions)</td>"));
+            assert!(render_html(&threads, None).contains("<td>25.1% (2 comp)</td>"));
         }
 
         for (count, expected) in [
             (None, "—"),
-            (Some(0), "— (0 compressions)"),
-            (Some(1), "— (1 compression)"),
+            (Some(0), "— (0 comp)"),
+            (Some(1), "— (1 comp)"),
         ] {
             let mut active = running();
             active.context_compressions = count;
