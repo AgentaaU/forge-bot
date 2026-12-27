@@ -619,8 +619,8 @@ pub struct WorkspaceConfig {
     pub root: PathBuf,
     /// Reuse a workspace for the same repository number across turns.
     pub reuse: bool,
-    /// Delete idle checkouts under `root` after this many seconds. Zero
-    /// disables cleanup.
+    /// Delete idle managed worktrees in agent homes and legacy checkouts
+    /// under `root` after this many seconds. Zero disables cleanup.
     pub retention_secs: u64,
     /// Git author used for agent commits.
     pub git_author_name: String,

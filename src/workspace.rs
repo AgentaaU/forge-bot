@@ -45,6 +45,8 @@ pub struct WorkspaceManager {
     /// Launches `git` through the same account boundary as the agents.
     executor: Arc<Executor>,
     shared_hosts: HashSet<String>,
+    /// Only configured agent accounts, never every entry in the passwd file.
+    agent_homes: HashSet<PathBuf>,
 }
 
 impl WorkspaceManager {
@@ -57,6 +59,7 @@ impl WorkspaceManager {
             git_author_email: config.git_author_email.clone(),
             executor,
             shared_hosts: HashSet::new(),
+            agent_homes: HashSet::new(),
         }
     }
 
@@ -65,6 +68,11 @@ impl WorkspaceManager {
         for user in identities.users().iter().filter(|user| user.is_agent()) {
             if !seen.insert(&user.host_user) {
                 self.shared_hosts.insert(user.host_user.clone());
+            } else if let Some(account) = self.executor.account(&user.host_user)
+                && account.home.is_absolute()
+                && account.home.parent().is_some()
+            {
+                self.agent_homes.insert(account.home.clone());
             }
         }
         self
@@ -109,28 +117,56 @@ impl WorkspaceManager {
         }
     }
 
+    // A configured home may alias the legacy root or one of its user
+    // namespaces. Never follow a final symlink as an independent sweep root.
+    fn open_cleanup_root(&self, path: &Path) -> io::Result<File> {
+        match open_directory(path) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotADirectory
+                    && self.agent_homes.contains(path) =>
+            {
+                if let Some((dir, relative)) = self.verified_legacy_directory(path)?
+                    && (relative.as_os_str().is_empty()
+                        || relative.to_str().is_some_and(is_valid_user_identifier))
+                {
+                    return Ok(dir);
+                }
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    // Resolve an alias for comparison only. Return the directory reopened
+    // without symlinks or mount crossings from the pinned legacy root.
+    fn verified_legacy_directory(&self, path: &Path) -> io::Result<Option<(File, PathBuf)>> {
+        let root = open_directory(&self.root)?;
+        let alias = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)?;
+        let Some(relative) = checkout_path_within_root(&root, &alias)? else {
+            return Ok(None);
+        };
+        let directory = open_descendant(root, &relative)?;
+        Ok(
+            (directory_identity(&directory.metadata()?) == directory_identity(&alias.metadata()?))
+                .then_some((directory, relative)),
+        )
+    }
+
     /// Refresh the idle timer before a job stops protecting this checkout.
     pub(crate) fn record_use(&self, path: &Path) {
         let touch = || -> io::Result<()> {
-            let mut directory = open_directory(&self.root)?;
-            // Resolve aliases through opened directories, then verify that the
-            // checkout reached from the cleanup root is the same inode.
-            let checkout = File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY)
-                .open(path)?;
-            let Some(relative) = checkout_path_within_root(&directory, &checkout)? else {
-                return Ok(());
-            };
-            for component in relative.components() {
-                let Component::Normal(name) = component else {
-                    return Ok(());
-                };
-                directory = open_child_directory(&directory, name)?;
+            // A nested account home can itself be a verified alias or mount.
+            // Select the nearest home before enforcing the no-follow and
+            // mount checks on its descendants.
+            if let Some(home) = path.ancestors().find(|dir| self.agent_homes.contains(*dir)) {
+                let relative = path.strip_prefix(home).expect("ancestor is a prefix");
+                let directory = open_descendant(self.open_cleanup_root(home)?, relative)?;
+                return directory.set_modified(SystemTime::now());
             }
-            if directory_identity(&directory.metadata()?)
-                == directory_identity(&checkout.metadata()?)
-            {
+            if let Some((directory, _)) = self.verified_legacy_directory(path)? {
                 directory.set_modified(SystemTime::now())?;
             }
             Ok(())
@@ -148,16 +184,8 @@ impl WorkspaceManager {
         &self,
         retention: Duration,
         protected: &HashSet<PathBuf>,
-    ) -> io::Result<Option<WorkspaceTrash>> {
+    ) -> io::Result<Option<RetiredWorkspaces>> {
         if retention.is_zero() {
-            return Ok(None);
-        }
-        let root = match open_directory(&self.root) {
-            Ok(root) => root,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if has_git_marker(&root)? {
             return Ok(None);
         }
         let now = SystemTime::now();
@@ -177,25 +205,65 @@ impl WorkspaceManager {
             }
         }
         let mounts = read_mounts()?;
-        let trash = match WorkspaceTrash::open(&root) {
-            Ok(trash) => {
-                worktree::retry_pending(&trash, &root, None, &mounts)?;
-                Some(trash)
+        // Pin all roots before the first sweep. Homes take precedence over
+        // the legacy layout even through different paths to the same inode.
+        let mut root_ids = HashSet::new();
+        let mut roots = Vec::new();
+        let legacy = (!self.agent_homes.contains(&self.root)).then_some(&self.root);
+        for path in self.agent_homes.iter().chain(legacy) {
+            match self.open_cleanup_root(path) {
+                Ok(root) => {
+                    if root_ids.insert(directory_identity(&root.metadata()?)) {
+                        roots.push((path, root));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(dir = %path.display(), %error, "failed to open workspace root")
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+        }
+        // Keep trash on the checkout's mount. A missing legacy root or one
+        // unusable home must not prevent cleanup of the other accounts.
+        let sweep = |path: &Path, root: &File| -> io::Result<Option<WorkspaceTrash>> {
+            let home = self.agent_homes.contains(path);
+            if has_git_marker(root)? {
+                return Ok(None);
+            }
+            let trash = match WorkspaceTrash::open(root) {
+                Ok(trash) => {
+                    worktree::retry_pending(&trash, root, None, &mounts)?;
+                    Some(trash)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let mut sweep = WorkspaceSweep {
+                now,
+                retention,
+                protected,
+                protected_ids: &protected_ids,
+                mounts: &mounts,
+                root,
+                root_ids: &root_ids,
+                managed_only: home,
+                trash,
+            };
+            sweep.namespace(root, path, !home)?;
+            Ok(sweep.trash)
         };
-        let mut sweep = WorkspaceSweep {
-            now,
-            retention,
-            protected,
-            protected_ids,
-            mounts,
-            root: &root,
-            trash,
-        };
-        sweep.namespace(&root, &self.root, true)?;
-        Ok(sweep.trash)
+        let mut retired = Vec::new();
+        for (path, root) in &roots {
+            match sweep(path, root) {
+                Ok(Some(trash)) => retired.push(trash),
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(dir = %path.display(), %error, "failed to sweep workspace root")
+                }
+            }
+        }
+        Ok((!retired.is_empty()).then_some(RetiredWorkspaces(retired)))
     }
 
     /// Ensure a checkout exists for `message` and return its path.
@@ -229,9 +297,9 @@ impl WorkspaceManager {
 
         // Preserve existing standalone clones, including their local branches.
         let standalone = dir.join(".git").is_dir();
-        let backing = self
-            .checkout_root(host_user, user_id)
-            .join(worktree::backing_name(message.forge, user_id, &clone_url));
+        let checkout_root = self.checkout_root(host_user, user_id);
+        let backing =
+            checkout_root.join(worktree::backing_name(message.forge, user_id, &clone_url));
         let repo = if standalone {
             &dir
         } else {
@@ -246,7 +314,12 @@ impl WorkspaceManager {
             if existing {
                 worktree::check_backing(&dir, repo)?;
             } else {
-                if let Ok(root) = open_directory(&self.root)
+                let trash_root = if self.agent_homes.contains(&checkout_root) {
+                    &checkout_root
+                } else {
+                    &self.root
+                };
+                if let Ok(root) = self.open_cleanup_root(trash_root)
                     && let Ok(trash) = WorkspaceTrash::open(&root)
                 {
                     worktree::retry_pending(&trash, &root, Some((&lock, &dir)), &read_mounts()?)?;
@@ -294,24 +367,43 @@ struct WorkspaceSweep<'a> {
     now: SystemTime,
     retention: Duration,
     protected: &'a HashSet<PathBuf>,
-    protected_ids: HashSet<(u64, u64)>,
-    mounts: Vec<Mount>,
+    protected_ids: &'a HashSet<(u64, u64)>,
+    mounts: &'a [Mount],
     root: &'a File,
+    root_ids: &'a HashSet<(u64, u64)>,
+    managed_only: bool,
     trash: Option<WorkspaceTrash>,
 }
 
 impl WorkspaceSweep<'_> {
-    fn namespace(&mut self, dir: &File, logical: &Path, root: bool) -> io::Result<()> {
+    fn namespace(&mut self, dir: &File, logical: &Path, allow_users: bool) -> io::Result<()> {
         visit_directories(dir, logical, |name, path, logical| {
             let checkout = name.rsplit_once('-').is_some_and(|(repo, suffix)| {
-                repo.contains("__") && sanitize(repo) == repo && is_checkout_suffix(suffix)
+                if !is_checkout_suffix(suffix) {
+                    return false;
+                }
+                if !self.managed_only {
+                    return repo.contains("__") && sanitize(repo) == repo;
+                }
+                repo.split_once("__").is_some_and(|(forge, project)| {
+                    matches!(forge, "forgejo" | "gitea" | "github" | "unknown")
+                        && is_project_hash(project)
+                })
             });
-            let user_namespace = root && is_valid_user_identifier(name);
+            let user_namespace = allow_users && is_valid_user_identifier(name);
             let gitlab_namespace = name == "gitlab";
             if !checkout && !user_namespace && !gitlab_namespace {
                 return Ok(());
             }
             let child = open_child_directory(dir, OsStr::new(name))?;
+            // A configured home gets its own, narrower sweep. Never treat
+            // another path to it as a legacy user namespace as well.
+            if self
+                .root_ids
+                .contains(&directory_identity(&child.metadata()?))
+            {
+                return Ok(());
+            }
             if has_git_marker(&child)? {
                 if checkout {
                     self.checkout(dir, &child, path, logical)?;
@@ -330,7 +422,7 @@ impl WorkspaceSweep<'_> {
 
     fn gitlab_projects(&mut self, namespace: &File, dir: &File, logical: &Path) -> io::Result<()> {
         visit_directories(dir, logical, |name, _, logical| {
-            if name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if is_project_hash(name) {
                 let project = open_child_directory(dir, OsStr::new(name))?;
                 if has_git_marker(&project)? {
                     return Ok(());
@@ -363,12 +455,15 @@ impl WorkspaceSweep<'_> {
             return Ok(());
         }
         let (git, registration) = match open_child_directory(dir, OsStr::new(".git")) {
+            // Homes may contain unrelated clones, even at a matching path.
+            // Only a linked worktree with a verified managed registration qualifies.
+            Ok(_) if self.managed_only => return Ok(()),
             Ok(git) => (git, None),
             Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
                 let Some(link) = worktree::Registration::open(namespace, dir)? else {
                     return Ok(());
                 };
-                if has_mount_at_or_below(&link.admin, &self.mounts)? {
+                if has_mount_at_or_below(&link.admin, self.mounts)? {
                     return Ok(());
                 }
                 (link.admin.try_clone()?, Some(link))
@@ -386,7 +481,7 @@ impl WorkspaceSweep<'_> {
             .duration_since(modified)
             .is_ok_and(|age| age >= self.retention)
             && !has_registered_worktrees(&git)?
-            && !has_mount_at_or_below(dir, &self.mounts)?
+            && !has_mount_at_or_below(dir, self.mounts)?
         {
             if let Some(link) = &registration
                 && !link.removable()?
@@ -457,7 +552,20 @@ fn has_registered_worktrees(git: &File) -> io::Result<bool> {
     Ok(fs::read_dir(directory_path(&worktrees))?.next().is_some())
 }
 
-pub(crate) struct WorkspaceTrash(File);
+pub(crate) struct RetiredWorkspaces(Vec<WorkspaceTrash>);
+
+impl RetiredWorkspaces {
+    pub(crate) fn purge(self) -> io::Result<()> {
+        // Attempt every root even if one of the directories became unreadable.
+        let mut result = Ok(());
+        for trash in self.0 {
+            result = result.and(trash.purge());
+        }
+        result
+    }
+}
+
+struct WorkspaceTrash(File);
 
 impl WorkspaceTrash {
     fn open(root: &File) -> io::Result<Self> {
@@ -673,8 +781,22 @@ pub(crate) fn directory_identity(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
+fn is_project_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn is_checkout_suffix(suffix: &str) -> bool {
     suffix == "latest" || (!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn open_descendant(mut dir: File, relative: &Path) -> io::Result<File> {
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::other("invalid workspace path"));
+        };
+        dir = open_child_directory(&dir, name)?;
+    }
+    Ok(dir)
 }
 
 pub(crate) fn open_child_directory(parent: &File, name: &OsStr) -> io::Result<File> {

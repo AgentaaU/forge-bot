@@ -256,7 +256,7 @@ most important options:
 | `agent_sequence` | Ordered agent names for unqualified mentions and capacity fallback. The first registered name becomes the default; only listed agents are fallback candidates. When omitted, the built-in order starts with `codex`. Explicit `@agent --agent=<name>` still takes priority. |
 | `[forgejo]` | `base_url`, `webhook_secret`, `token`, `bot_username`. |
 | `[policy]` | `allow_all`, `allowed_users`, `allowed_repos`. |
-| `[workspace]` | Whether to prepare a checkout, where to keep it, and how long to keep idle checkouts under `root` (`retention_secs`, default seven days). |
+| `[workspace]` | Whether to prepare a checkout, where to keep it, and how long to keep idle checkouts (`retention_secs`, default seven days). |
 | `[reply]` | `ack` defaults to true. The acknowledgement and fallback notices share a status comment. Forgejo agents post their own results. On other forges, `result = true` adds a completion summary (default false). Failures always post a brief notice with the final attempt’s cause when recognized. Raw diagnostics stay in server logs and run history. |
 | `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Set `fallback = false` to disable automatic fallback (enabled by default). Configure `cooldown_secs` (default 5 h) and extra `markers` here too. `[quota]` is an alias. |
@@ -290,20 +290,25 @@ and repository configuration are shared within a backing repository. Build
 outputs such as `target/` still occupy space in each worktree. With
 `reuse = true`, follow-ups fetch updates and keep local edits and HEAD.
 
-At startup and once a day, forge-bot removes idle Git checkouts
-from `[workspace].root` (`~/.local/state/forge-bot/workspaces` in the
-example config). Cleanup includes checkouts left by older deployments and
-keeps checkouts needed by queued or running jobs, checkouts with registered
-linked worktrees, and checkouts with nested mounts. Cleanup removes the
-registration of each expired managed worktree and leaves user-created
-worktrees and bare repositories in place. A nested Git checkout protects
-its parent even when it belongs to another repository. The idle period is measured
-from the last workspace or Git directory modification. Expiration deletes
-the local checkout, including any unpushed changes. Set
-`[workspace] retention_secs = 0` to disable cleanup. The scan is confined to
-the configured root. If a checkout is replaced during the move to trash or
-cleanup stops before verification, the checkout stays in
-`.forge-bot-trash` with an `unverified-` prefix for recovery. If cleanup
+At startup and once a day, forge-bot checks each configured agent's
+`host_user` home for idle worktrees. It removes a checkout and its Git
+registration only when the registration points back to the checkout and
+carries forge-bot's management marker. Standalone clones, user-created
+worktrees and bare repositories in those homes stay in place. The same
+sweep still cleans up older checkouts, including standalone clones, under
+`[workspace].root`. That directory need not exist for home cleanup to run.
+
+Queued and running jobs protect their checkouts. Cleanup also skips locked
+worktrees and checkouts with nested mounts, nested Git checkouts or registered
+child worktrees. The idle period starts at the most recent job completion or
+modification of the checkout or its Git directory. Expiration deletes local
+changes, including unpushed work. Set `[workspace] retention_secs = 0` to
+disable cleanup everywhere.
+
+Each home and the configured root use their own gateway-private
+`.forge-bot-trash` directory. If a checkout is replaced during the move to
+trash or cleanup stops before verification, the checkout stays there with
+an `unverified-` prefix for recovery. If cleanup
 stops between moving a verified checkout and its registration, the checkout
 stays under `pending-worktree-`. The next sweep or preparation of that
 workspace retries the move after checking the pair and its locks.

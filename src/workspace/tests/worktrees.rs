@@ -188,20 +188,58 @@ async fn cleanup_unregisters_only_the_expired_managed_worktree() {
     );
 }
 
+fn home_manager(root: &Path) -> WorkspaceManager {
+    let config: crate::config::Config = toml::from_str(
+        r#"
+        [forgejo]
+        bot_username = "bot"
+        [users.alice]
+        role = "default"
+        host_user = "agent"
+        [users.bob]
+        role = "reviewer"
+        host_user = "agent"
+        [users.planner]
+        role = "planner"
+        host_user = "plan"
+        [users.owner]
+        role = "human"
+        host_user = "human"
+    "#,
+    )
+    .unwrap();
+    let identities = crate::identity::Identities::resolve(&config, &[]).unwrap();
+    let accounts = ["agent", "plan", "human", "other"]
+        .into_iter()
+        .zip(1000..)
+        .map(|(name, uid)| {
+            (
+                name.to_owned(),
+                crate::executor::HostAccount {
+                    name: name.into(),
+                    uid,
+                    gid: uid,
+                    home: root.join(name),
+                },
+            )
+        })
+        .collect();
+    WorkspaceManager::new(
+        &WorkspaceConfig {
+            root: root.join("legacy"),
+            ..Default::default()
+        },
+        Arc::new(Executor::with_accounts_for_tests(accounts)),
+    )
+    .with_users(&identities)
+}
+
 #[tokio::test]
 async fn agent_users_on_one_host_have_separate_backing_repositories() {
     let temp = tempfile::tempdir().unwrap();
     let message = remote(temp.path()).await;
-    let home = temp.path().join("home");
-    let account = crate::executor::HostAccount {
-        name: "agent".into(),
-        uid: 1000,
-        gid: 1000,
-        home: home.clone(),
-    };
-    let executor = Executor::with_accounts_for_tests([(account.name.clone(), account)].into());
-    let mut manager = WorkspaceManager::new(&WorkspaceConfig::default(), Arc::new(executor));
-    manager.shared_hosts.insert("agent".into());
+    let home = temp.path().join("agent");
+    let manager = home_manager(temp.path());
     let a = manager
         .prepare(&message, &[], Some("agent"), Some("alice"))
         .await
@@ -213,6 +251,283 @@ async fn agent_users_on_one_host_have_separate_backing_repositories() {
     assert_eq!(a.parent(), Some(home.as_path()));
     assert_eq!(b.parent(), Some(home.as_path()));
     assert_ne!(common(&a).await, common(&b).await);
+}
+
+#[tokio::test]
+async fn home_cleanup_only_retires_idle_managed_worktrees_of_configured_agents() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = home_manager(temp.path());
+    let mut message = remote(temp.path()).await;
+    let host = Some("agent");
+    let user = Some("alice");
+    let stale = manager.prepare(&message, &[], host, user).await.unwrap();
+    let repo = common(&stale).await;
+    let busy = manager
+        .prepare(&message, &[], host, Some("bob"))
+        .await
+        .unwrap();
+    let human = manager
+        .prepare(&message, &[], Some("human"), user)
+        .await
+        .unwrap();
+    let other = manager
+        .prepare(&message, &[], Some("other"), user)
+        .await
+        .unwrap();
+    message.number = Some(4);
+    let used = manager.prepare(&message, &[], host, user).await.unwrap();
+    message.number = Some(5);
+    let manual = manager.path_for_run(&message, host, user, None);
+    git(
+        &stale,
+        &["worktree", "add", "--detach", manual.to_str().unwrap()],
+    )
+    .await;
+    message.number = Some(6);
+    let standalone = manager.path_for_run(&message, host, user, None);
+    checkout(&standalone, SystemTime::now() - Duration::from_secs(600));
+    message.forge = ForgeKind::GitLab;
+    message.is_pull_request = true;
+    let mr = manager
+        .prepare(&message, &[], Some("plan"), Some("planner"))
+        .await
+        .unwrap();
+    let mr_repo = common(&mr).await;
+    for path in [&stale, &busy, &used, &manual, &mr, &human, &other] {
+        age(path).await;
+    }
+    assert!(!manager.root.exists());
+    assert!(
+        manager
+            .retire_stale(Duration::ZERO, &HashSet::new())
+            .unwrap()
+            .is_none()
+    );
+    assert!(stale.exists() && mr.exists());
+    manager.record_use(&used);
+    let protected = HashSet::from([busy.clone()]);
+    let trash = manager
+        .retire_stale(Duration::from_secs(60), &protected)
+        .unwrap()
+        .unwrap();
+    assert!(!stale.exists() && !mr.exists());
+    for (path, backing) in [(&stale, &repo), (&mr, &mr_repo)] {
+        assert!(
+            !git(backing, &["worktree", "list", "--porcelain"])
+                .await
+                .contains(path.to_str().unwrap())
+        );
+    }
+    trash.purge().unwrap();
+    for home in ["agent", "plan"] {
+        assert_eq!(
+            fs::read_dir(temp.path().join(home).join(TRASH_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+    assert!(standalone.join(".git/HEAD").is_file());
+    for path in [&busy, &used, &manual, &human, &other] {
+        assert_eq!(git(path, &["log", "-1", "--format=%s"]).await, "base");
+    }
+}
+
+#[test]
+fn overlapping_legacy_root_does_not_broaden_home_cleanup() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut manager = home_manager(temp.path());
+    manager.root = temp.path().to_owned();
+    let old = SystemTime::now() - Duration::from_secs(600);
+    let standalone = manager.path_for_run(&msg(), Some("agent"), Some("alice"), None);
+    let legacy = manager.root.join("Org__Repo-1");
+    checkout(&standalone, old);
+    checkout(&legacy, old);
+
+    // An unsafe trash path must neither redirect the gateway nor stop
+    // independent roots from being swept.
+    let plan = manager.root.join("plan");
+    fs::create_dir(&plan).unwrap();
+    symlink(&standalone, plan.join(TRASH_DIR)).unwrap();
+    let alias = manager.path_for_run(&msg(), Some("plan"), Some("planner"), None);
+    symlink(&standalone, &alias).unwrap();
+    let before = fs::metadata(&standalone).unwrap().modified().unwrap();
+    manager.record_use(&alias);
+    assert_eq!(
+        fs::metadata(&standalone).unwrap().modified().unwrap(),
+        before
+    );
+    manager
+        .retire_stale(Duration::from_secs(60), &HashSet::new())
+        .unwrap()
+        .unwrap()
+        .purge()
+        .unwrap();
+    assert!(!legacy.exists());
+    assert!(standalone.join(".git/HEAD").is_file());
+    assert!(alias.is_symlink());
+}
+
+#[test]
+fn aliased_legacy_root_and_namespace_keep_the_stricter_home_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let homes = temp.path().join("homes");
+    let mut manager = home_manager(&homes);
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+    let standalone = manager.path_for_run(&msg(), Some("agent"), Some("alice"), None);
+    let old = SystemTime::now() - Duration::from_secs(600);
+    checkout(&standalone, old);
+    // The intermediate symlink is not the final component in either case.
+    for root in [alias.join("homes/agent"), alias.join("homes")] {
+        manager.root = root;
+        if let Some(trash) = manager
+            .retire_stale(Duration::from_secs(60), &HashSet::new())
+            .unwrap()
+        {
+            trash.purge().unwrap();
+        }
+        assert!(
+            standalone.join(".git/HEAD").is_file(),
+            "root: {:?}",
+            manager.root
+        );
+    }
+}
+
+#[tokio::test]
+async fn symlinked_home_records_use_before_job_protection_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = home_manager(temp.path());
+    let worker = manager.root.join("worker");
+    fs::create_dir_all(&worker).unwrap();
+    std::os::unix::fs::symlink(&worker, temp.path().join("agent")).unwrap();
+    check_home_activity(&manager, remote(temp.path()).await).await;
+}
+
+#[tokio::test]
+async fn nested_symlinked_home_records_use_independently_of_the_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let homes = temp.path().join("homes");
+    let mut manager = home_manager(&homes);
+    manager.agent_homes.insert(homes.clone());
+    let worker = manager.root.join("worker");
+    fs::create_dir_all(&worker).unwrap();
+    std::os::unix::fs::symlink(&worker, homes.join("agent")).unwrap();
+    check_home_activity(&manager, remote(temp.path()).await).await;
+}
+
+#[tokio::test]
+#[ignore = "run inside a private user and mount namespace with unshare --map-root-user --mount"]
+async fn nested_bind_mounted_home_records_use_independently_of_the_parent() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let homes = temp.path().join("homes");
+    let mut manager = home_manager(&homes);
+    manager.agent_homes.insert(homes.clone());
+    let worker = temp.path().join("worker");
+    let home = homes.join("agent");
+    fs::create_dir(&worker).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    assert!(
+        Command::new("mount")
+            .arg("--bind")
+            .arg(&worker)
+            .arg(&home)
+            .status()
+            .unwrap()
+            .success()
+    );
+    check_home_activity(&manager, remote(temp.path()).await).await;
+    assert!(
+        Command::new("umount")
+            .arg(&home)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+async fn check_home_activity(manager: &WorkspaceManager, mut message: ForgeMessage) {
+    let host = Some("agent");
+    let user = Some("alice");
+    let used = manager.prepare(&message, &[], host, user).await.unwrap();
+    message.number = Some(4);
+    let stale = manager.prepare(&message, &[], host, user).await.unwrap();
+    age(&used).await;
+    age(&stale).await;
+    // Only the home itself may be an alias. A checkout symlink must not
+    // refresh another worktree, even if the target is in that same home.
+    message.number = Some(5);
+    let alias = manager.path_for_run(&message, host, user, None);
+    std::os::unix::fs::symlink(&stale, &alias).unwrap();
+    manager.record_use(&alias);
+    let before = fs::metadata(&used).unwrap().modified().unwrap();
+    manager.record_use(&used);
+    // No pending job protects the checkout once the run has finished.
+    manager
+        .retire_stale(Duration::from_secs(60), &HashSet::new())
+        .unwrap()
+        .unwrap()
+        .purge()
+        .unwrap();
+    assert!(used.join(".git").is_file());
+    assert!(fs::metadata(&used).unwrap().modified().unwrap() > before);
+    assert_eq!(git(&used, &["log", "-1", "--format=%s"]).await, "base");
+    assert!(alias.is_symlink());
+    assert!(!stale.exists());
+}
+
+#[test]
+fn home_symlink_outside_legacy_namespaces_cannot_redirect_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = home_manager(temp.path());
+    let home = temp.path().join("agent");
+    fs::create_dir(&manager.root).unwrap();
+    for target in [
+        temp.path().join("outside"),
+        manager.root.join("worker/nested"),
+    ] {
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &home).unwrap();
+        assert!(manager.open_cleanup_root(&home).is_err());
+        fs::remove_file(&home).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn home_preparation_retries_interrupted_retirement_before_the_next_sweep() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = home_manager(temp.path());
+    let message = remote(temp.path()).await;
+    let host = Some("agent");
+    let user = Some("alice");
+    let dir = manager.prepare(&message, &[], host, user).await.unwrap();
+    let home = open_directory(dir.parent().unwrap()).unwrap();
+    let trash = WorkspaceTrash::get_or_create(&home).unwrap();
+    let checkout = open_directory(&dir).unwrap();
+    let link = worktree::Registration::open(&home, &checkout)
+        .unwrap()
+        .unwrap();
+    let pending = link.stage(&trash, &dir, &checkout).unwrap();
+    drop(link);
+    let manager = home_manager(temp.path());
+    assert_eq!(
+        manager.prepare(&message, &[], host, user).await.unwrap(),
+        dir
+    );
+    assert!(!directory_path(&trash.0).join(pending).exists());
+    manager
+        .retire_stale(Duration::from_secs(60), &HashSet::new())
+        .unwrap()
+        .unwrap()
+        .purge()
+        .unwrap();
+    assert!(dir.join(".git").is_file());
+    assert_eq!(fs::read_dir(directory_path(&trash.0)).unwrap().count(), 0);
 }
 
 async fn fixture(root: &Path) -> (WorkspaceManager, ForgeMessage) {
