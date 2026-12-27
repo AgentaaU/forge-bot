@@ -222,10 +222,12 @@ for line in sys.stdin:
         time.sleep(delay)
         mode = os.environ.get("FAKE_CODEX_NAVIGATOR")
         if mode:
-            report = dict(findings="setup", evidence="test", limitations="local", next_action="document", scope="none")
+            report = dict(findings="setup", evidence="test", limitations="local", next_action="document",
+                          goal_status="satisfied", scope="none")
             if 'Include "decision"' in params["input"][0]["text"]:
                 report["decision"] = "enough"
                 if "Round 1" not in params["input"][0]["text"] or mode != "two-rounds":
+                    report["goal_status"] = "unmet"
                     report["scope"] = "shylock-bot"
             answer = json.dumps(report)
             if mode == "invalid":

@@ -168,6 +168,14 @@ enum Decision {
     Continue,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GoalStatus {
+    ResearchOnly,
+    Satisfied,
+    Unmet,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report<S = NavigationScope> {
@@ -177,6 +185,9 @@ struct Report<S = NavigationScope> {
     next_action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<Decision>,
+    // Older publication checkpoints lack this field. Require it on new reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal_status: Option<GoalStatus>,
     scope: S,
 }
 
@@ -676,6 +687,7 @@ fn parse_output<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Resu
             "limitations",
             "next_action",
             "decision",
+            "goal_status",
             "scope",
             "result",
         ] {
@@ -691,6 +703,7 @@ fn parse_output<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Resu
             if path == field {
                 let expected = match field {
                     "decision" => "enough or continue",
+                    "goal_status" => "research_only, satisfied or unmet",
                     "result" => "changed, satisfied or blocked",
                     _ => "a string",
                 };
@@ -744,19 +757,37 @@ impl Report {
         let scope = targets
             .scope_for(&report.scope)
             .ok_or("scope must be a prompted login or none")?;
+        // Validate before checkpointing: neither a research decision nor a
+        // round limit can authorize closure without a consistent assessment.
+        match (report.goal_status.ok_or("missing goal_status")?, scope) {
+            (GoalStatus::Unmet, NavigationScope::None) => {
+                return Err("goal_status is unmet but scope is none. \
+                            A handoff is required. The goal remains open"
+                    .into());
+            }
+            (GoalStatus::Unmet, _) | (_, NavigationScope::None) => {}
+            _ => return Err("scope must be none for a research_only or satisfied goal".into()),
+        }
         Ok(Self {
             findings: report.findings,
             evidence: report.evidence,
             limitations: report.limitations,
             next_action: report.next_action,
             decision: report.decision,
+            goal_status: report.goal_status,
             scope,
         })
     }
 
     fn body(&self) -> String {
+        let goal = match self.goal_status {
+            Some(GoalStatus::Unmet) => "**Parent goal** Unmet. Implementation required.\n\n",
+            Some(GoalStatus::Satisfied) => "**Parent goal** Already satisfied.\n\n",
+            Some(GoalStatus::ResearchOnly) => "**Parent goal** Research only.\n\n",
+            None => "",
+        };
         format!(
-            "**Findings** {}\n\n**Evidence** {}\n\n**Limitations** {}\n\n**Next action** {}",
+            "{goal}**Findings** {}\n\n**Evidence** {}\n\n**Limitations** {}\n\n**Next action** {}",
             self.findings, self.evidence, self.limitations, self.next_action
         )
     }
@@ -2141,7 +2172,8 @@ mod tests {
             format!("@agent --model=sample {}", "語".repeat(8000)),
         ] {
             let mut data = serde_json::json!({
-                "findings": value, "evidence": value, "limitations": value, "next_action": value, "scope":"none"
+                "findings": value, "evidence": value, "limitations": value, "next_action": value,
+                "goal_status":"satisfied", "scope":"none"
             });
             let report =
                 Report::parse(&data.to_string(), &NavigatorTargets::default(), false).unwrap();
@@ -2177,6 +2209,12 @@ mod tests {
             }
             data[field] = "ok".into();
         }
+        data["goal_status"] = "@secret".into();
+        assert_eq!(
+            Report::parse(&data.to_string(), &NavigatorTargets::default(), false).unwrap_err(),
+            "goal_status must be research_only, satisfied or unmet"
+        );
+        data["goal_status"] = "satisfied".into();
         data["decision"] = "@secret".into();
         assert_eq!(
             Report::parse(&data.to_string(), &NavigatorTargets::default(), true).unwrap_err(),
@@ -2218,12 +2256,12 @@ mod tests {
         };
         let step = |text: &str| Report::parse(text, &targets, false);
         let final_step = |text: &str| Report::parse(text, &targets, true);
-        let valid = r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d"}"#;
+        let valid = r#"{"findings":"a","evidence":"b","limitations":"c","next_action":"d","goal_status":"unmet"}"#;
         assert_eq!(step(valid).unwrap_err(), "missing scope");
         assert!(final_step(valid).is_err());
         let old = valid.replace('}', r#","decision":"enough"}"#);
         assert!(final_step(&old).is_err());
-        let scope_only = valid.replace('}', r#","scope":"none"}"#);
+        let scope_only = valid.replace('}', r#","scope":"lead"}"#);
         assert!(step(&scope_only).is_ok());
         assert!(final_step(&scope_only).is_err());
         assert!(final_step(&scope_only.replace('}', r#","decision":"maybe"}"#)).is_err());
@@ -2231,7 +2269,6 @@ mod tests {
             "lead",
             "plan",
             "worker",
-            "none",
             "unknown",
             "@lead",
             "orchestrator",
@@ -2239,10 +2276,10 @@ mod tests {
             "default",
         ] {
             let input = old.replace('}', &format!(r#","scope":"{scope}"}}"#));
-            let allowed = matches!(scope, "lead" | "plan" | "worker" | "none");
+            let allowed = matches!(scope, "lead" | "plan" | "worker");
             assert_eq!(final_step(&input).is_ok(), allowed);
             assert!(step(&input).is_err());
-            assert_eq!(step(&scope_only.replace("none", scope)).is_ok(), allowed);
+            assert_eq!(step(&scope_only.replace("lead", scope)).is_ok(), allowed);
         }
         for invalid in [
             valid.replace("\"b\"", "\" \""),
@@ -2251,6 +2288,34 @@ mod tests {
             format!("prose {valid}"),
         ] {
             assert!(step(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn navigator_requires_consistent_goal_status_and_scope_on_every_step() {
+        let targets = NavigatorTargets {
+            orchestrator: "lead".into(),
+            ..Default::default()
+        };
+        for last in [false, true] {
+            let mut data = serde_json::json!({
+                "findings":"a", "evidence":"b", "limitations":"c", "next_action":"d", "scope":"none"
+            });
+            if last {
+                data["decision"] = "enough".into();
+            }
+            let parse = |data: &serde_json::Value| Report::parse(&data.to_string(), &targets, last);
+            assert_eq!(parse(&data).unwrap_err(), "missing goal_status");
+            // A previously accepted publication checkpoint can still resume.
+            let old: Report = serde_json::from_value(data.clone()).unwrap();
+            assert!(old.body().starts_with("**Findings**"));
+            for status in ["unmet", "satisfied", "research_only"] {
+                data["goal_status"] = status.into();
+                data["scope"] = "none".into();
+                assert_eq!(parse(&data).is_ok(), status != "unmet");
+                data["scope"] = "lead".into();
+                assert_eq!(parse(&data).is_ok(), status == "unmet");
+            }
         }
     }
 

@@ -64,9 +64,11 @@ without mentions, except for replies using `reviewer/follow-up-issue-human.txt`.
 ## Navigator
 
 Navigator prompts live in [`navigator/`](navigator/). The number in
-`step-<n>.txt` identifies the step within each research round. Each step chooses a
-recipient or `none` and runs independently of earlier reports. Only step
-three decides whether more research is needed.
+`step-<n>.txt` identifies the step within each research round. Each step
+independently assesses the parent goal and calls the implementing role by
+returning its login in `scope`. Only an explicit research-only request or
+an already satisfied goal permits `none`. Step three also decides whether
+more research is needed.
 
 | File | When to use it |
 | --- | --- |

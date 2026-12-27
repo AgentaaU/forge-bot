@@ -12031,7 +12031,7 @@ fn navigator_harness(
                     token: Some("nav-token".into()),
                 },
             );
-            if matches!(mode, "planner" | "orchestrator" | "fallback") {
+            if matches!(mode, "planner" | "orchestrator" | "fallback" | "game") {
                 add_planner(config, "plan-bot");
                 if mode == "orchestrator" {
                     add_planner(config, "forgejo-event");
@@ -12065,6 +12065,7 @@ fn navigator_harness(
             if grep -q '^Verify the delivery for round' "$prompt"; then
                 result=$MODE
                 case $MODE in
+                    game) result=changed;;
                     steps|three-actions|early-change|early-block|early-satisfied|final-continue)
                         result=satisfied
                         if [ -e "$TRACE/change-102" ] && grep -q 'Delegated work #102' "$prompt"; then result=changed; fi
@@ -12106,18 +12107,20 @@ fn navigator_harness(
                 retry) if [ "$n" = 101 ]; then exit 1; fi; MODE=none;;
             esac
             decision=''
-            if grep -q 'For "scope"' "$prompt"; then decision=',"scope":"none"'; fi
+            scope=none
             next_action="action from $n"
             case $MODE:$n in
-                steps:101|steps:103|three-actions:*|early-*:101)
-                    decision=',"scope":"shylock-bot"';;
+                game:101)
+                    scope=lead-bot
+                    next_action='Reduce mandatory mini-games. Add enemies and battles. Verify progression.';;
+                steps:101|steps:103|three-actions:*|early-*:101) scope=shylock-bot;;
             esac
             if grep -q 'Include "decision"' "$prompt" && [ "$MODE" != missing ]; then
                 scope=shylock-bot
                 case $MODE in
                     changed|final-continue) if [ "$n" -gt 103 ]; then scope=none; fi;;
                     two-rounds|continue-twice) if [ "$n" = 103 ]; then scope=none; fi;;
-                    steps|early-*) scope=none;;
+                    steps|early-*|game|conflict|research) scope=none;;
                     twice|shared*) if [ "$n" -gt 107 ]; then scope=none; fi;;
                     planner|fallback) scope=plan-bot;;
                     orchestrator) scope=lead-bot;;
@@ -12131,8 +12134,14 @@ fn navigator_harness(
                 case $MODE:$n in
                     continue:103|continue-twice:103|final-continue:103) decision=',"decision":"continue"';;
                 esac
-                decision=$decision',"scope":"'$scope'"'
             fi
+            status=unmet
+            if [ "$scope" = none ]; then status=satisfied; fi
+            case $MODE:$n in
+                research:*) status=research_only;;
+                conflict:103) status=unmet; next_action='Reduce mandatory mini-games. Add enemies and battles.';;
+            esac
+            decision=$decision',"scope":"'$scope'","goal_status":"'$status'"'
             if [ "$MODE" = long ]; then
                 printf '{"findings":"Outcome verified. %s","next_action":"Check setup. %s","evidence":"%s","limitations":"local"%s}' "$detail" "$detail" "$detail" "$decision"
                 exit
@@ -12170,6 +12179,9 @@ async fn navigator_command(h: &Harness, db: &Workflow, id: u64, body: &str) {
     event["comment"]["body"] = json!(body);
     {
         let mut s = db.0.lock().unwrap();
+        if let Some(title) = s["issues"]["1"]["title"].as_str() {
+            event["issue"]["title"] = json!(title);
+        }
         if s["navigator"] != true {
             s["issues"]["1"]["assignees"] = json!([]);
             s["deps"]["1"] = json!([]);
@@ -12211,6 +12223,111 @@ async fn lose_verdict_response(h: &Harness, db: &Workflow, work: u64) {
     })
     .await
     .expect("expected only the lost verdict checkpoint after the queue drained");
+}
+
+#[tokio::test]
+async fn navigator_hands_off_unmet_parent_goal_at_first_assessment() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "game");
+    let title = "Avoid repetitive mini-games, add more enemies and more battles";
+    db.0.lock().unwrap()["issues"]["1"]["title"] = json!(title);
+    navigator_command(&h, &db, 77, "@nav do it").await;
+    let prompt = std::fs::read_to_string(dir.path().join("101")).unwrap();
+    assert!(prompt.contains(title) && prompt.contains("Requested work:\ndo it"));
+    assert!(prompt.contains(r#""lead-bot" for long or multi-task work"#));
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        assert_eq!(s["deps"]["1"], json!([102]));
+        assert_eq!(s["issues"]["101"]["state"], "closed");
+        assert!(
+            s["comments"]["101"]
+                .to_string()
+                .contains("Unmet. Implementation required.")
+        );
+        assert_eq!(
+            s["issues"]["102"]["assignees"],
+            json!([{"login":"lead-bot"}])
+        );
+        assert!(
+            s["issues"]["102"]["body"].as_str().unwrap().contains(
+                "Reduce mandatory mini-games. Add enemies and battles. Verify progression."
+            )
+        );
+        let posts = s["comments"]["102"].as_array().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert!(
+            posts[0]["body"]
+                .as_str()
+                .unwrap()
+                .starts_with("@lead-bot Coordinate")
+        );
+        assert!(s["issues"]["103"].is_null());
+    }
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+    assert_eq!(
+        trace
+            .lines()
+            .map(|line| line.split_once(' ').unwrap().0)
+            .collect::<Vec<_>>(),
+        ["101", "1", "103", "104", "105", "106", "107"]
+    );
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["issues"]["1"]["state"], "closed");
+    assert_eq!(s["deps"]["1"], json!([102]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_requires_a_consistent_no_handoff_reason_before_closing() {
+    for (mode, goal, options, closed) in [
+        ("conflict", "Add enemies and battles", "", false),
+        (
+            "conflict",
+            "Add enemies and battles",
+            "--max_round=1",
+            false,
+        ),
+        ("none", "Ensure the game has battles", "", true),
+        ("research", "Research only: assess combat variety", "", true),
+    ] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = navigator_harness(dir.path(), workflow_api(&base), mode);
+        navigator_request(&h, &db, 77, goal, options).await;
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["deps"]["1"], json!([]));
+        assert!(s["issues"]["104"].is_null());
+        assert_eq!(
+            s["issues"]["1"]["state"],
+            if closed { "closed" } else { "open" }
+        );
+        let notes = s["comments"]["1"].to_string();
+        assert_eq!(notes.contains("Navigator finished"), closed);
+        if closed {
+            let status = if mode == "research" {
+                "Research only."
+            } else {
+                "Already satisfied."
+            };
+            assert!(s["comments"]["103"].to_string().contains(status));
+        } else {
+            for issue in ["1", "103"] {
+                let notes = s["comments"][issue].to_string();
+                assert_eq!(
+                    notes
+                        .matches("goal_status is unmet but scope is none")
+                        .count(),
+                    1
+                );
+                assert!(notes.contains("A handoff is required. The goal remains open"));
+            }
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -13831,7 +13948,15 @@ async fn navigator_isolates_steps_and_applies_round_bounds() {
             let prompt = std::fs::read_to_string(dir.path().join(n.to_string())).unwrap();
             assert!(!prompt.contains("finding ") && !prompt.contains("action from "));
             assert_eq!(prompt.contains("decision"), i % 3 == 2);
-            assert!(prompt.contains("scope"));
+            assert!(
+                prompt.contains(r#"call the implementing role by returning its login in "scope""#)
+            );
+            assert!(
+                prompt.contains(
+                    "Forge-bot creates the work issue, assigns it and dispatches the work"
+                )
+            );
+            assert!(!prompt.contains("Your role is research only"));
             snapshot_prompt(&format!("navigator_{n}"), &dir, &prompt);
             let session = h
                 .sessions

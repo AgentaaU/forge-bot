@@ -404,11 +404,13 @@ the step issue and previews the findings and next actions on the goal.
 Navigator accepts long reports and embedded `@` characters. Only previews
 use a 500-character budget per field. The forge's own posting limits apply.
 
-When a step needs no modification, Navigator advances immediately after
-closing the report issue. Otherwise it creates a work issue with this
-step’s report and prioritized actions. Long or multi-task work goes to the
-orchestrator, a change needing design or validation planning goes to the
-planner, and a straightforward change goes to the default agent. Missing
+Navigator researches the parent goal and delegates required changes by
+returning the implementer’s login in `scope`. It skips the handoff only
+for an explicit research-only request or a goal already met.
+As soon as a step identifies required changes, Navigator creates a work issue
+with that step’s report and prioritized actions. Long or multi-task work goes
+to the orchestrator, a change needing design or validation planning goes to
+the planner, and a straightforward change goes to the default agent. Missing
 roles fall back from orchestrator to planner to default, with the first
 user ID in the selected role receiving the request.
 
@@ -418,6 +420,8 @@ delivery](WORKFLOW.md#reassessing-a-delivery) before starting the next step
 on the updated project. Blocked or unverified work stops progress.
 After step three, a round with verified changes requires reassessment.
 A satisfied or research-only goal can close after the required rounds.
+If a report says the goal is unmet but names no implementer, Navigator
+posts a notice and leaves the goal open, even at the round limit.
 A PR can host research and receive a work link. Use an issue for automatic
 resumption after a handoff.
 

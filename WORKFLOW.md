@@ -358,22 +358,25 @@ and simulated observations with their limitations. Navigator assigns further
 testing to agents unless the requester explicitly requires human feedback.
 
 Each step returns findings, evidence, limitations, a prioritized next
-action and a `scope`. Lead with the outcome. Record assumptions in
-`limitations` when the goal is underspecified and keep optional observations
-in `findings`. Include only required work and acceptance checks in an
-actionable `next_action`. Blank fields, unknown recipients and malformed
-output halt the sequence.
+action, `goal_status` and `scope`. Assess the parent and request together:
+“do it” refers to the work described on the parent. Lead with the outcome.
+Record assumptions in `limitations` when the goal is underspecified and keep
+optional observations in `findings`. Include only required work and acceptance
+checks in an actionable `next_action`. Blank fields, unknown recipients and
+malformed output halt the sequence.
 
 Forge-bot publishes each report on its own issue, closes that issue and
 links a summary on the goal. Each preview of findings or next actions uses
 up to 500 characters and ends at a sentence boundary when possible.
 Full reports and verification evidence can include handles and long text.
 
-* When the step needs no modification, return `none` and explain why in
-  `next_action`. Navigator moves directly to the next step or evaluates the
-  round bounds after step three.
-* When the step requires action, Navigator creates a work issue linking the
-  goal and this step's report, with the full prioritized list. The original
+* Use `goal_status: research_only` for an explicit research-only request or
+  `satisfied` when the project already meets the goal. Set `scope` to `none`
+  and explain why in `next_action`. Navigator advances to the next step or
+  evaluates the round bounds after step three.
+* Use `goal_status: unmet` as soon as the parent goal requires changes.
+  Set `scope` to the implementing agent. Navigator creates a work issue
+  linking the goal and report, with the full prioritized list. The original
   issue or PR shows the summary and a link to the waiting work issue.
   Research pauses until Navigator verifies the delivery.
 
@@ -392,8 +395,10 @@ Forge-bot resolves these choices before sending each research prompt.
 Navigator returns a listed login without an at sign in `scope`, or `none`
 to skip the handoff. An account named `none` appears as `user:none` to keep
 that choice distinct. Only step three also returns `decision`, either
-`enough` or `continue`. This controls further rounds. Any work for step
-three still runs first.
+`enough` or `continue`. This controls further research, not goal completion.
+Any work for step three still runs first. A missing goal status or a conflict
+between status and scope halts the sequence and leaves the goal open, even
+with `enough` or at the round limit.
 
 For example, step one can reproduce a broken setup link and select the
 default agent to fix and verify it. Step two starts after acceptance and
