@@ -242,6 +242,8 @@ pub struct AgentContext {
     /// or recovered history behind those choices. `None` leaves the agent's own
     /// default. Only adapters reporting [`Agent::supports_effort`] apply it.
     pub effort: Option<String>,
+    /// Request fast service for this run only. False leaves the agent's tier alone.
+    pub fast_mode: bool,
 }
 
 /// Bounded output buffer for a run in progress. It is never persisted.
@@ -648,6 +650,7 @@ mod tests {
             user_id: None,
             model: None,
             effort: None,
+            fast_mode: false,
         };
         let env = ctx.environment(&request);
         assert!(

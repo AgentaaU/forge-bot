@@ -820,6 +820,8 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
                  (format "Default (%s)" configured) current))
          (effective (if (string-empty-p agent) configured agent))
          (unchanged (equal effective (or current configured)))
+         ;; A save replaces all overrides, including the web-only Fast mode.
+         (fast-mode (and unchanged (equal effective "codex") (assq 'fast_mode user)))
          (catalog (condition-case error
                       (forge-bot--request "/admin/agent-models"
                                           `((user . ,id) (repository . ,repository)
@@ -852,7 +854,8 @@ CUSTOM adds a `forge-bot--custom-model' entry that asks for a model ID."
       (forge-bot--admin-action
        "agent-settings"
        `((user . ,id) (repository . ,repository) (agent . ,agent)
-         (model . ,model) (effort . ,effort))
+         (model . ,model) (effort . ,effort)
+         ,@(when fast-mode (list fast-mode)))
        (format "Settings saved for %s" id)))))
 
 (defun forge-bot--create-user (&optional setup-error)

@@ -75,9 +75,10 @@
 </form>
 <details>
   <summary>How defaults and saved settings apply</summary>
-  <p><strong>Bot-wide</strong> · Save settings changes the agent until restart. Save persistently keeps the agent across restarts. To clear that choice, select the configured default and save persistently. Both buttons keep model and effort across restarts.</p>
+  <p><strong>Bot-wide</strong> · Save settings changes the agent until restart. Save persistently keeps the agent across restarts. To clear that choice, select the configured default and save persistently. Both buttons keep model, effort and fast mode across restarts.</p>
   <p><strong>Repository</strong> · Save settings stores a complete override for that repository and user across restarts. Use bot defaults removes one override. Clear repo-wide settings removes overrides for all users in the selected repository.</p>
   <p><strong>Model and effort</strong> · The default model restores the configured <code>agent_model</code>. Default effort lets the agent choose. Pi RPC lists the thinking levels reported for the selected model when available. The list includes models from the user's agent catalog when available, configured models and recently reported models for that agent. Choose Custom model to enter another ID.</p>
+  <p><strong>Fast mode</strong> · Requests Codex priority service for new turns. This can increase usage. Leave unchecked to use the thread’s normal service tier.</p>
 </details>
 <div class="table-scroll" tabindex="0" role="region" aria-label="Agent models and effort">
 <table id="user-settings"><thead><tr><th>User</th><th>Agent</th><th>Model</th><th>Effort</th><th>Action</th></tr></thead><tbody>{user_rows}</tbody></table>
@@ -273,6 +274,7 @@ document.querySelectorAll('select[data-model]').forEach(select => {{
     const row = select.closest('tr');
     const agent = row.querySelector('select[data-user-agent]');
     const effort = row.querySelector('select[data-effort]');
+    const fastMode = row.querySelector('[data-fast-mode]');
     const catalogStatus = row.querySelector('[data-model-status]');
     let reasoningEfforts = {{}};
     const updateEfforts = (selected, preserve = false) => {{
@@ -358,6 +360,8 @@ document.querySelectorAll('select[data-model]').forEach(select => {{
         previous = '';
         reasoningEfforts = {{}};
         updateEfforts('');
+        fastMode.checked = false;
+        fastMode.disabled = (agent.value || agent.dataset.defaultAgent) !== 'codex';
         loadModels();
     }});
     select.addEventListener('change', () => {{
@@ -383,7 +387,8 @@ const settingsForRow = row => ({{
     repository: document.body.dataset.repository,
     agent: row.querySelector('select[data-user-agent]').value,
     model: row.querySelector('select[data-model]').value,
-    effort: row.querySelector('select[data-effort]').value
+    effort: row.querySelector('select[data-effort]').value,
+    fast_mode: row.querySelector('[data-fast-mode]').checked
 }});
 document.querySelectorAll('button[data-user]').forEach(button => {{
     const row = button.closest('tr');
@@ -395,10 +400,10 @@ document.querySelectorAll('button[data-user]').forEach(button => {{
         row.dataset.dirty = String(JSON.stringify(settingsForRow(row)) !== saved);
         status.textContent = row.dataset.dirty === 'true' ? 'Unsaved changes — click Save settings.' : 'No unsaved changes';
     }};
-    row.querySelectorAll('select').forEach(select => {{
+    row.querySelectorAll('select, [data-fast-mode]').forEach(control => {{
         // Model/adapter listeners may restore a canceled custom choice or reset
         // dependent controls first. Compare the final values for this event.
-        select.addEventListener('change', () => queueMicrotask(updateDirty));
+        control.addEventListener('change', () => queueMicrotask(updateDirty));
     }});
     const save = async persist => {{
         const settings = settingsForRow(row);
@@ -439,6 +444,7 @@ const invalidateSettings = row => {{
         select.replaceChildren(new Option('Bot defaults — reload to view', ''));
         select.disabled = true;
     }});
+    row.querySelector('[data-fast-mode]').checked = false;
     row.querySelectorAll('input').forEach(input => input.disabled = true);
     row.querySelector('[data-save-status]').textContent = 'Reset saved. Bot defaults are active; reload to view them.';
 }};

@@ -9958,6 +9958,7 @@ async fn admin_sets_each_agent_users_model_and_effort() {
         "{html}"
     );
     assert!(html.contains("Not supported by this agent"), "{html}");
+    assert!(html.contains(r#"aria-label="Fast mode for default" disabled"#));
     assert!(!html.contains("data-user=\"alice\""), "{html}");
 
     let rejected = [
@@ -9988,7 +9989,8 @@ async fn admin_sets_each_agent_users_model_and_effort() {
         assert_eq!(response.status(), expected, "{body}");
     }
     for effort in ["max", "ultra", "persistent"] {
-        let body = json!({"user": "reviewer", "agent": "codex", "effort": effort});
+        let body =
+            json!({"user": "reviewer", "agent": "codex", "effort": effort, "fast_mode": true});
         let response = post(h.app.clone(), Body::from(body.to_string()), true).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT, "{body}");
         assert_eq!(
@@ -9996,6 +9998,7 @@ async fn admin_sets_each_agent_users_model_and_effort() {
             Some(effort)
         );
         let html = get_admin(h.app.clone()).await;
+        assert!(html.contains(r#"aria-label="Fast mode for reviewer" checked"#));
         assert!(html.contains(&format!(
             "<option value=\"{effort}\" selected>{effort}</option>"
         )));
@@ -10303,6 +10306,10 @@ async fn ranking_refreshes_default_dependent_user_controls() {
 
 async fn save_pi_effort(h: &Harness, model: &str, effort: &str, expected: StatusCode) {
     let body = json!({"user":"default", "agent":"pi-rpc", "model":model, "effort":effort});
+    save_agent_settings(h, body, expected).await;
+}
+
+async fn save_agent_settings(h: &Harness, body: Value, expected: StatusCode) {
     let response = h
         .app
         .clone()
@@ -10318,6 +10325,80 @@ async fn save_pi_effort(h: &Harness, model: &str, effort: &str, expected: Status
         .await
         .unwrap();
     assert_eq!(response.status(), expected, "{body}");
+}
+
+#[tokio::test]
+async fn admin_fast_mode_applies_only_to_selected_codex_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        harness_with(dir.path(), |config| {
+            config.agent_sequence = vec!["codex".into(), "custom".into()];
+            config
+                .agents
+                .overrides
+                .insert("codex".into(), fake_codex_agent(dir.path()));
+        })
+    };
+    let h = start();
+    save_agent_settings(
+        &h,
+        json!({"user":"default", "fast_mode":true}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    drop(h);
+
+    // A fast-only override survives restart without pinning a model or effort.
+    let h = start();
+    save_agent_settings(
+        &h,
+        json!({"user":"default", "agent":"custom", "fast_mode":true}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(h.dispatcher.user_settings("default").fast_mode);
+    let repo = "shylock/forge-bot";
+    for (id, settings) in [
+        (1, None),
+        (
+            2,
+            Some(json!({"user":"default", "repository":repo, "fast_mode":false})),
+        ),
+        (
+            3,
+            Some(json!({"user":"default", "repository":repo, "fast_mode":true, "effort":"high"})),
+        ),
+        (
+            4,
+            Some(json!({"user":"default", "repository":repo, "reset":true})),
+        ),
+        (5, Some(json!({"user":"default", "fast_mode":false}))),
+    ] {
+        if let Some(body) = settings {
+            save_agent_settings(&h, body, StatusCode::NO_CONTENT).await;
+        }
+        let event = review_event(id, 1, "shylock", "@shylock-bot do it");
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+    }
+    assert!(h.dispatcher.user_settings("default").is_empty());
+    let turns: Vec<Value> = std::fs::read_to_string(dir.path().join("rpc.log"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|call| call["method"] == "turn/start")
+        .map(|call| call["params"].clone())
+        .collect();
+    assert_eq!(turns.len(), 5);
+    for (turn, fast) in turns.iter().zip([true, false, true, true, false]) {
+        assert_eq!(turn["threadId"], "thread-1");
+        assert!(turn.get("serviceTier").is_none());
+        assert_eq!(
+            turn.get("serviceTierForTurn"),
+            fast.then(|| json!("priority")).as_ref()
+        );
+    }
+    assert_eq!(turns[2]["effort"], "high");
 }
 
 #[tokio::test]

@@ -128,6 +128,9 @@ pub struct UserAgentSettings {
     /// Reasoning effort level for the user's configured agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Request a faster service tier without changing the model or effort.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_mode: bool,
 }
 
 /// The model owner in older records is not an instruction to select an agent.
@@ -142,7 +145,7 @@ struct StoredUserSettings {
 impl UserAgentSettings {
     /// Whether no override is set.
     pub fn is_empty(&self) -> bool {
-        self.model.is_none() && self.effort.is_none()
+        self.model.is_none() && self.effort.is_none() && !self.fast_mode
     }
 }
 
@@ -2286,9 +2289,9 @@ mod user_settings_tests {
 
     fn settings(model: &str, effort: &str) -> UserAgentSettings {
         UserAgentSettings {
-            agent: None,
             model: Some(model.into()),
             effort: Some(effort.into()),
+            ..Default::default()
         }
     }
 

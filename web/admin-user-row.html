@@ -1,7 +1,7 @@
 <tr>
   <td>{user}</td>
   <td data-label="Agent">
-    <select data-user-agent aria-label="Agent for {user}">{agent_options}</select>
+    <select data-user-agent data-default-agent="{default_agent}" aria-label="Agent for {user}">{agent_options}</select>
   </td>
   <td data-label="Model">
     <select data-model aria-label="Model for {user}">{model_options}</select>
@@ -9,6 +9,7 @@
   </td>
   <td data-label="Effort">
     <select data-effort{effort_disabled} aria-label="Effort for {user}">{effort_options}</select>
+    <label><input type="checkbox" data-fast-mode aria-label="Fast mode for {user}"{fast_mode}> Fast mode (Codex)</label>
   </td>
   <td>
     <button data-user="{user}">Save settings</button>

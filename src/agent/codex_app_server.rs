@@ -97,14 +97,15 @@ impl CodexAppServerAgent {
     }
 
     /// Identity of a live run. Reusing a process is only valid for the same
-    /// workspace, account and model; anything else must not be steered because
+    /// workspace, account, model and speed; anything else must not be steered because
     /// Codex cannot change those mid-turn.
     fn signature(&self, context: &AgentContext) -> String {
         format!(
-            "{}|{}|{}",
+            "{}|{}|{}|{}",
             context.workspace.display(),
             context.host_user.as_deref().unwrap_or_default(),
             context.model.as_deref().unwrap_or_default(),
+            context.fast_mode,
         )
     }
 
@@ -245,6 +246,10 @@ impl CodexAppServerAgent {
             });
             if let Some(effort) = &effort {
                 turn["effort"] = json!(effort);
+            }
+            if context.fast_mode {
+                // Unlike serviceTier, this does not stick to a resumed thread.
+                turn["serviceTierForTurn"] = json!("priority");
             }
             let response = match process.request("turn/start", turn, deadline).await {
                 Ok(response) => response,

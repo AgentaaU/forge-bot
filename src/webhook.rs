@@ -700,6 +700,7 @@ struct AdminUser {
     model: Option<String>,
     models: std::collections::BTreeSet<String>,
     effort: Option<String>,
+    fast_mode: bool,
 }
 
 /// Only expose the adapter and model settings needed for the operator controls.
@@ -772,6 +773,7 @@ fn admin_users(state: &AppState, repository: &str) -> Vec<AdminUser> {
             model: settings.model,
             models,
             effort: settings.effort,
+            fast_mode: settings.fast_mode,
         });
     }
     rows
@@ -808,10 +810,16 @@ fn agent_user_rows(state: &AppState, repository: &str) -> String {
         rows.push_str(&format!(
             include_str!("../web/admin-user-row.html"),
             user = status::escape_html(&user.id),
+            default_agent = status::escape_html(&user.default_agent),
             agent_options = agent_options,
             model_options = model_options(&user),
             effort_disabled = if levels.is_empty() { " disabled" } else { "" },
             effort_options = effort_options(user.effort.as_deref(), levels),
+            fast_mode = match agent {
+                "codex" if user.fast_mode => " checked",
+                "codex" => "",
+                _ => " disabled",
+            },
         ));
     }
     if rows.is_empty() {
@@ -983,10 +991,12 @@ struct AgentSettingsRequest {
     /// Empty restores the agent's own effort default.
     #[serde(default)]
     effort: String,
+    #[serde(default)]
+    fast_mode: bool,
 }
 
 // JSON-only, like the other admin controls, so a cross-origin form cannot
-// change which model or effort a user's runs get.
+// change a user's run settings.
 async fn save_agent_settings(
     State(state): State<AppState>,
     Json(request): Json<AgentSettingsRequest>,
@@ -1037,6 +1047,9 @@ async fn save_agent_settings(
     })
     .or_else(|| user.agent.clone())
     .unwrap_or_else(|| state.agents.default_name());
+    if request.fast_mode && effective_agent != "codex" {
+        return (StatusCode::BAD_REQUEST, "fast mode requires Codex\n").into_response();
+    }
     let model = request.model.trim();
     if model.len() > MAX_MODEL_LEN || model.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return (StatusCode::BAD_REQUEST, "invalid model\n").into_response();
@@ -1091,6 +1104,7 @@ async fn save_agent_settings(
         agent: Some(effective_agent),
         model: (!model.is_empty()).then(|| model.to_owned()),
         effort: (!effort.is_empty()).then(|| effort.to_owned()),
+        fast_mode: request.fast_mode,
     };
     if !repository.is_empty() {
         return match state.dispatcher.set_repository_settings(

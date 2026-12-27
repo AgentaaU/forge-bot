@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright');
 
-test('Codex and Pi effort choices follow the model and adapter', async () => {
+test('effort follows the model and adapter, and fast mode is scoped to Codex', async () => {
     const browser = await chromium.launch({ headless: true });
     try {
         const page = await browser.newPage();
@@ -23,7 +23,8 @@ test('Codex and Pi effort choices follow the model and adapter', async () => {
         }));
         const row = fs.readFileSync('web/admin-user-row.html', 'utf8')
             .replaceAll('{user}', 'alice')
-            .replace('{agent_options}', '<option value="claude" data-effort-levels="low medium high xhigh">Claude</option><option value="codex" data-effort-levels="low medium high xhigh max ultra">Codex</option><option value="pi-rpc" data-effort-levels="low medium high xhigh">Pi</option>')
+            .replace('{default_agent}', 'codex').replace('{fast_mode}', ' disabled')
+            .replace('{agent_options}', '<option value="">Configured default (codex)</option><option selected value="claude" data-effort-levels="low medium high xhigh">Claude</option><option value="codex" data-effort-levels="low medium high xhigh max ultra">Codex</option><option value="pi-rpc" data-effort-levels="low medium high xhigh">Pi</option>')
             .replace('{model_options}', '<option value="">Agent default</option><option data-custom-model>Custom model…</option>')
             .replace('{effort_disabled}', '').replace('{effort_options}', '<option value="">Agent default</option>');
         const html = fs.readFileSync('web/admin.html', 'utf8')
@@ -35,7 +36,12 @@ test('Codex and Pi effort choices follow the model and adapter', async () => {
         const agent = page.locator('select[data-user-agent]');
         const model = page.locator('select[data-model]');
         const effort = page.locator('select[data-effort]');
+        const fast = page.getByRole('checkbox', { name: 'Fast mode for alice' });
+        assert.equal(await fast.isDisabled(), true);
+        await agent.selectOption('');
+        assert.equal(await fast.isEnabled(), true);
         await agent.selectOption('codex');
+        await fast.check();
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
         await model.selectOption('sol');
         await effort.selectOption('ultra');
@@ -51,9 +57,15 @@ test('Codex and Pi effort choices follow the model and adapter', async () => {
         await page.getByRole('button', { name: 'Save persistently' }).click();
         await page.getByText('Saved persistently', { exact: false }).waitFor();
         assert.deepEqual(submitted, {
-            user: 'alice', repository: '', agent: 'codex', model: 'luna', effort: 'max', persist: true
+            user: 'alice', repository: '', agent: 'codex', model: 'luna', effort: 'max', fast_mode: true, persist: true
         });
+        await fast.uncheck();
+        assert.match(await page.locator('[data-save-status]').textContent(), /Unsaved changes/);
+        await fast.check();
+        assert.match(await page.locator('[data-save-status]').textContent(), /No unsaved changes/);
         await agent.selectOption('pi-rpc');
+        assert.equal(await fast.isDisabled(), true);
+        assert.equal(await fast.isChecked(), false);
         await model.selectOption(other);
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'high', 'max']);
         await effort.selectOption('max');
@@ -64,7 +76,7 @@ test('Codex and Pi effort choices follow the model and adapter', async () => {
         await page.getByRole('button', { name: 'Save settings', exact: true }).click();
         await page.getByText('Saved for all repositories.', { exact: false }).waitFor();
         assert.deepEqual(submitted, {
-            user: 'alice', repository: '', agent: 'pi-rpc', model: astra, effort: 'persistent'
+            user: 'alice', repository: '', agent: 'pi-rpc', model: astra, effort: 'persistent', fast_mode: false
         });
         await model.selectOption(other);
         assert.equal(await effort.inputValue(), '');

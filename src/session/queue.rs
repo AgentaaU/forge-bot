@@ -1718,12 +1718,12 @@ impl Inner {
                     .then(|| user.agent_model.clone())
                     .flatten()
             }),
-            effort: overrides.effort,
             agent: Some(agent),
+            ..overrides
         }
     }
 
-    /// Effective model and effort for launching `name`.
+    /// Effective model, effort and fast mode for launching `name`.
     ///
     /// Explicit values belong to the requested adapter. Admin settings belong
     /// to `settings.agent`, and recovered history belongs to the conversation's
@@ -1735,7 +1735,7 @@ impl Inner {
         settings: &UserAgentSettings,
         name: &str,
         offset: i8,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<String>, Option<String>, bool) {
         let owns_admin_settings = settings.agent.as_deref() == Some(name);
         let model = job.mention.model.clone().or_else(|| {
             owns_admin_settings
@@ -1769,7 +1769,7 @@ impl Inner {
         } else {
             effort
         };
-        (model, effort)
+        (model, effort, owns_admin_settings && settings.fast_mode)
     }
 
     /// Try to deliver `job` into the run already in flight for its
@@ -1835,14 +1835,19 @@ impl Inner {
             return false;
         };
         let settings = self.run_settings(job, &user);
-        let (model, effort) = self.launch_settings(job, &settings, &name, context.effort_offset());
+        let (model, effort, fast_mode) =
+            self.launch_settings(job, &settings, &name, context.effort_offset());
         // A live process cannot adopt another adapter or launch settings.
         // Queue this mention so the next run uses the saved admin choices.
         // An implicit follow-up may join the fallback chosen for the same
         // requested adapter. Explicit adapter choices must still match exactly.
         let same_adapter =
             name == job.agent || (job.mention.agent.is_none() && requested_agent == job.agent);
-        if !same_adapter || context.model != model || context.effort != effort {
+        if !same_adapter
+            || context.model != model
+            || context.effort != effort
+            || context.fast_mode != fast_mode
+        {
             return false;
         }
 
@@ -2208,6 +2213,7 @@ impl Inner {
             user_id: user_id.clone(),
             model: None,
             effort: None,
+            fast_mode: false,
             reviewer: self
                 .identities
                 .reviewer_for(&user.login)
@@ -2263,7 +2269,7 @@ impl Inner {
             context.explicit_model = job.mention.model.is_some();
             context.explicit_effort = job.mention.effort.is_some();
             // Inline or inherited model requirements pin this invocation to its adapter.
-            (context.model, context.effort) =
+            (context.model, context.effort, context.fast_mode) =
                 self.launch_settings(&job, &settings, name, context.effort_offset());
             if self.config.reply.ack {
                 notices.retain(|notice| !notice.starts_with("Model: "));
@@ -4581,11 +4587,16 @@ mod tests {
         assert!(!dispatcher.inner.try_merge_follow_up(&settings_job).await);
         settings_job.mention.ascension = None;
         for repository in ["", "o/r"] {
-            for (model, effort) in [(Some("new-admin-model"), None), (None, Some("high"))] {
+            for (model, effort, fast_mode) in [
+                (Some("new-admin-model"), None, false),
+                (None, Some("high"), false),
+                (None, None, true),
+            ] {
                 let settings = UserAgentSettings {
                     agent: Some("steering".into()),
                     model: model.map(str::to_owned),
                     effort: effort.map(str::to_owned),
+                    fast_mode,
                 };
                 if repository.is_empty() {
                     dispatcher.set_user_settings("default", settings).unwrap();
@@ -4624,6 +4635,7 @@ mod tests {
                 Some(UserAgentSettings {
                     agent: Some("steering".into()),
                     model: Some("unrelated-model".into()),
+                    fast_mode: true,
                     effort: Some("high".into()),
                 }),
             )
@@ -5746,6 +5758,7 @@ mod tests {
                             "default",
                             UserAgentSettings {
                                 agent: Some("primary".into()),
+                                fast_mode: false,
                                 model: Some("admin-primary-model".into()),
                                 effort: Some("high".into()),
                             },
@@ -6034,6 +6047,7 @@ mod tests {
                             "default",
                             UserAgentSettings {
                                 agent: None,
+                                fast_mode: false,
                                 model: Some("admin-primary-model".into()),
                                 effort: Some("high".into()),
                             },
@@ -6449,6 +6463,7 @@ mod tests {
                     crate::session::UserAgentSettings {
                         agent: None,
                         model: Some("override-model".into()),
+                        fast_mode: false,
                         effort: Some("high".into()),
                     },
                 )
@@ -6480,6 +6495,7 @@ mod tests {
                         agent: None,
                         model: Some("alternate-model".into()),
                         effort: Some("low".into()),
+                        fast_mode: false,
                     },
                 )
                 .unwrap();
@@ -6558,6 +6574,7 @@ mod tests {
                     Some(UserAgentSettings {
                         agent: Some("alternate".into()),
                         model: Some("repository-model".into()),
+                        fast_mode: false,
                         effort: Some("medium".into()),
                     }),
                 )
@@ -6639,6 +6656,7 @@ mod tests {
                         agent: None,
                         model: Some("alternate-model".into()),
                         effort: Some("low".into()),
+                        fast_mode: false,
                     },
                 )
                 .unwrap();
@@ -6686,6 +6704,7 @@ mod tests {
                     UserAgentSettings {
                         agent: None,
                         model: Some("unowned-model".into()),
+                        fast_mode: false,
                         effort: Some("high".into()),
                     },
                 )
@@ -6777,9 +6796,8 @@ mod tests {
             .set_user_settings(
                 "default",
                 UserAgentSettings {
-                    agent: None,
-                    model: None,
                     effort: Some("high".into()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -6820,9 +6838,8 @@ mod tests {
             .set_user_settings(
                 "default",
                 UserAgentSettings {
-                    agent: None,
-                    model: None,
                     effort: Some("low".into()),
+                    ..Default::default()
                 },
             )
             .unwrap();

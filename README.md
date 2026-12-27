@@ -845,8 +845,8 @@ that bot defaults are active and stays disabled until reload; other rows keep
 their edits.
 Repository overrides (including adapter-only choices) persist in
 `repository-agent-settings.json` under the session directory. They apply to future
-runs, without changing a running process. A follow-up with different agent, model
-or effort settings waits for a new run instead of steering the existing process.
+runs, without changing a running process. A follow-up with different agent, model,
+effort or fast mode settings waits for a new run instead of steering the existing process.
 The JSON settings endpoint also accepts
 `"repository":"owner/repo"`; send `"reset":true` to remove that bot's override.
 
@@ -857,7 +857,8 @@ recipients are omitted). For each user an operator can set:
   For bot-wide settings, **Save settings** switches the adapter until restart.
   **Save persistently** also sets the adapter to use after restart. To clear
   the saved choice, select the configured default and click **Save persistently**.
-  Both buttons save model and effort. Running jobs keep their original adapter.
+  Both buttons save model, effort and fast mode. Running jobs keep their
+  original adapter.
   Automatic follow-ups continue with the conversation’s remembered adapter.
 * **Model**: replaces that user's `agent_model` for its next runs. An empty
   value restores the configured model (or the agent's own default). The menu
@@ -888,15 +889,21 @@ recipients are omitted). For each user an operator can set:
   The control is available for `codex` (`turn/start`), `claude` (`--effort`), and
   `pi-rpc` (`--thinking`). A request for an effort level outside the adapter's
   list returns 400.
+* **Fast mode** requests Codex’s `/fast` priority tier for new turns, including
+  on resumed threads, without changing the model or effort. This can increase
+  usage and requires an eligible model and account plus a Codex app-server
+  that supports `serviceTierForTurn`. Uncheck it to use the thread’s own tier.
 
 Each save is `POST /admin/agent-settings` with a JSON body such as
-`{"user":"forge-reviewer","agent":"codex","model":"gpt-fast","effort":"high"}`; an empty `model`
-or `effort` clears that override. An omitted `agent` preserves the current
-runtime choice. An empty `agent` restores configuration. Include `"persist":true`
+`{"user":"forge-reviewer","agent":"codex","model":"gpt-fast","effort":"high","fast_mode":true}`.
+An empty `model` or `effort` clears that override. A false or omitted
+`fast_mode` clears the priority request. Setting it to true for another
+adapter returns 400. An omitted `agent` preserves the current runtime
+choice. An empty `agent` restores configuration. Include `"persist":true`
 to save or clear the bot-wide adapter choice across restarts. Ordinary saves
 leave the previously saved adapter choice intact. Unknown adapters
 return 400. Unknown or human users return 404, and an invalid model or effort
-returns 400. Model and effort overrides are written to `agent-settings.json`
+returns 400. Model, effort and fast mode overrides are written to `agent-settings.json`
 in the session directory together with their owning adapter, so they survive
 restarts. Settings owned by another adapter are ignored, including after the
 runtime agent choice resets on restart. Older settings without an owner are
