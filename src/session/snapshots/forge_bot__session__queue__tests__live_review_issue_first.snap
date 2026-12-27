@@ -10,7 +10,8 @@ Apply this follow-up comment to the current task.
 From http://forge.local/o/r/pulls/4:
 assess
 
-Inspect the PR diff and run checks. Once clean, rebase onto the current base and squash to one commit. Recheck the final diff and tests. Only if both pass, formally approve the final head without mentions.
+Inspect the PR diff and check automatic CI build and test results for the current head. Run local builds or tests only to diagnose a CI failure on that head.
+Once clean, rebase onto the current base and squash to one commit. Recheck the diff and CI results on the final head. Only if both pass, formally approve the final head without mentions.
 Post actionable findings in a new top-level PR comment. Start with @shylock-bot only and ask for fixes and a fresh review request.
 Leave the issue open for the merge.
 

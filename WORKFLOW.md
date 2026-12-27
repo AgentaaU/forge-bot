@@ -204,13 +204,16 @@ On an issue or PR, give the default agent a change and a way to verify it.
    and validation results and mentions only the selected reviewer. Forge-bot
    picks the first eligible reviewer in user ID order, excluding the running
    account. With no reviewer configured, it skips this instruction.
-3. The reviewer posts actionable findings in a top-level PR comment
-   mentioning only the implementing agent for fixes. The implementer
-   requests fresh review on the updated head. For human submitters, post
-   findings without mentions.
+3. The reviewer inspects the diff and checks automatic CI build and test
+   results for the current head. Run local builds or tests, including the
+   full suite, only to diagnose a CI failure on that head. Post actionable
+   findings in a top-level PR comment mentioning only the implementing agent
+   for fixes. The implementer requests fresh review on the updated head.
+   For human submitters, post findings without mentions.
 4. Once clean, the reviewer rebases onto the current base, squashes to one
-   commit, verifies the final diff and checks and submits a formal approval
-   on that exact commit. Report approval and checks without mentions.
+   commit and rechecks the diff and CI results for that exact commit.
+   Formally approve only if both pass. Report approval and checks without
+   mentions.
 5. Each signed Forgejo approval triggers a fresh check of the PR, base branch
    and formal reviews. The configured reviewer must approve the current head,
    even when the branch requires zero approvals. Once the branch threshold is

@@ -459,10 +459,14 @@ of changes and checks. Forge-bot picks the first `role = "reviewer"` account
 in user ID order, excluding the running account. With no reviewer configured,
 it skips this instruction.
 
-The reviewer sends findings to the implementing agent for fixes and
-fresh review. Once clean, it rebases, squashes, retests and formally approves
-the tested head. On a signed Forgejo approval webhook, forge-bot uses the
-reviewer's token to request a fast-forward to the approved head once the
+The reviewer checks the diff and automatic CI build and test results for
+the current head. It runs local builds or tests, including the full suite,
+only to diagnose a CI failure on that head. It sends findings to the
+implementing agent for fixes and fresh review. Once clean, it rebases and
+squashes, then formally approves only after the final diff and CI checks pass.
+
+On a signed Forgejo approval webhook, forge-bot uses the reviewer's token
+to request a fast-forward to the approved head once the
 configured reviewer and enough distinct reviewers have approved it to meet
 the base branch requirement. If required checks are pending, forge-bot
 [rechecks the PR and reviews](doc/forgejo-webhook.md#events) and retries

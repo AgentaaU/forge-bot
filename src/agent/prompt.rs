@@ -434,14 +434,14 @@ mod tests {
         let (_, mut context) = sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 169);
+        assert_preset_tokens(&context, 203);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 169);
+        assert_preset_tokens(&context, 203);
         context.reply_target = ReplyTarget::Conversation;
-        assert_preset_tokens(&context, 133);
+        assert_preset_tokens(&context, 168);
         context.follow_up = true;
         context.first_pr_review = true;
-        assert_preset_tokens(&context, 104);
+        assert_preset_tokens(&context, 139);
         context.first_pr_review = false;
         assert_preset_tokens(&context, 43);
     }
@@ -873,6 +873,10 @@ mod tests {
                 assert_eq!(
                     live.contains("review id 7, file `src/lib.rs`, line 42"),
                     mention && pr && !reviewer
+                );
+                assert_eq!(
+                    live.contains("Run local builds or tests only to diagnose a CI failure"),
+                    first
                 );
                 if first {
                     assert!(live.contains("formally approve the final head without mentions"));

@@ -15459,7 +15459,8 @@ async fn pi_mention_rejected_before_dispatch_keeps_initial_review_instructions()
     let prompt: String = serde_json::from_str(&tasks).unwrap();
     assert_eq!(retry.prompt.as_deref(), Some(prompt.as_str()));
     assert!(
-        prompt.contains("You are acting as a reviewer. Inspect the PR diff and run checks."),
+        prompt.contains("You are acting as a reviewer. Inspect the PR diff")
+            && prompt.contains("automatic CI build and test results for the current head"),
         "{prompt}"
     );
     assert!(prompt.contains("rebase onto the current base") && prompt.contains("formally approve"));
