@@ -597,8 +597,10 @@ are never materialised as a file at all.
 ### Temporary files
 
 Each agent process, Git command and executor helper gets a private directory
-under `/tmp/forge-bot-scratch`. Use `"$TMPDIR"` for temporary files. `TMP` and
-`TEMP` point to the same directory. When the process finishes or is cancelled,
+under `/tmp/forge-bot-scratch`. If space or quota runs out during allocation,
+the gateway retries under `/var/tmp/forge-bot-scratch` before launching the
+process. Use `"$TMPDIR"` for temporary files. `TMP` and `TEMP` point to the
+same directory. When the process finishes or is cancelled,
 the gateway stops remaining descendants and removes the scratch tree once
 the cgroup is empty. A pooled Pi process keeps its scratch across requests,
 including reuse by other conversations. It expires after `[pi_rpc] idle_ttl_secs`

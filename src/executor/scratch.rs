@@ -2,7 +2,7 @@
 //! A locked, gateway-owned sibling records the leaf identity for crash recovery.
 
 use std::fs::{self, File, Permissions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,16 +19,33 @@ use crate::workspace::{
 };
 
 const ROOT: &str = "/tmp/forge-bot-scratch";
+const FALLBACK: &str = "/var/tmp/forge-bot-scratch";
 
-fn gateway_root() -> io::Result<File> {
-    verified_root(Path::new(ROOT), 0)
+// A full tmpfs can still allow mkdir and open, but fail the first write to
+// the recovery record. Retry the whole allocation, never a launched command.
+fn with_space_fallback<T>(mut attempt: impl FnMut(&Path) -> io::Result<T>) -> io::Result<T> {
+    attempt(Path::new(ROOT)).or_else(|error| {
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ) {
+            return Err(error);
+        }
+        tracing::warn!(%error, root = ROOT, fallback = FALLBACK, "scratch storage exhausted");
+        attempt(Path::new(FALLBACK)).map_err(|fallback| {
+            io::Error::new(
+                fallback.kind(),
+                format!("{ROOT}: {error}; {FALLBACK}: {fallback}"),
+            )
+        })
+    })
 }
 
 fn verified_root(path: &Path, owner: u32) -> io::Result<File> {
     let parent = open_directory(path.parent().unwrap())?;
     let tmp = parent.metadata()?;
     if tmp.uid() != owner || (tmp.mode() & 0o022 != 0 && tmp.mode() & 0o1000 == 0) {
-        return Err(io::Error::other("unsafe /tmp parent"));
+        return Err(io::Error::other("unsafe scratch parent"));
     }
     let name = path.file_name().unwrap();
     let root = match open_child_directory(&parent, name) {
@@ -110,7 +127,9 @@ impl Scratch {
         owner: Option<(&HostAccount, &Path)>,
     ) -> io::Result<Self> {
         if owner.is_some() {
-            Self::create_in(command, gateway_root()?, Path::new(ROOT), owner)
+            with_space_fallback(|path| {
+                Self::create_in(command, verified_root(path, 0)?, path, owner)
+            })
         } else {
             let dir = tempfile::Builder::new()
                 .prefix("forge-bot-test-")
@@ -229,15 +248,17 @@ pub(super) fn cleanup(group: Option<&Path>, scratch: Option<Scratch>) -> io::Res
     Ok(())
 }
 
-/// Validate storage before admitting jobs. Only the potentially long scan
-/// runs concurrently with launches, using the already verified descriptor.
+/// Validate storage before admitting jobs. Recover both locations even if
+/// space on the primary has become available again since the last launch.
 pub(super) fn initialize(groups: PathBuf) -> crate::error::Result<()> {
-    let root = writable_root(Path::new(ROOT), 0).map_err(|error| {
+    with_space_fallback(|path| writable_root(path, 0)).map_err(|error| {
         crate::error::BotError::Config(format!("cannot use scratch root {ROOT}: {error}"))
     })?;
     tokio::task::spawn_blocking(move || {
-        if let Err(error) = recover_in(root, &groups) {
-            tracing::warn!(%error, "scratch recovery failed");
+        for path in [ROOT, FALLBACK].map(Path::new) {
+            if let Err(error) = recover_root(path, &groups) {
+                tracing::warn!(%error, path = %path.display(), "scratch recovery failed");
+            }
         }
     });
     Ok(())
@@ -246,9 +267,25 @@ pub(super) fn initialize(groups: PathBuf) -> crate::error::Result<()> {
 fn writable_root(path: &Path, owner: u32) -> io::Result<File> {
     let root = verified_root(path, owner)?;
     let probe = format!(".probe-{}", Uuid::new_v4());
-    mkdirat(&root, probe.as_str(), Mode::RWXU)?;
-    unlinkat(&root, probe.as_str(), AtFlags::REMOVEDIR)?;
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory_path(&root).join(&probe))?;
+    unlinkat(&root, probe.as_str(), AtFlags::empty())?;
+    file.write_all(b"x")?;
     Ok(root)
+}
+
+fn recover_root(path: &Path, groups: &Path) -> io::Result<()> {
+    // Do not provision an unused fallback just for recovery.
+    if let Err(error) = path.symlink_metadata() {
+        return match error.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ => Err(error),
+        };
+    }
+    recover_in(verified_root(path, 0)?, groups)
 }
 
 fn recover_in(root: File, groups: &Path) -> io::Result<()> {
@@ -425,6 +462,97 @@ mod tests {
             drop(prepared);
         }
         assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn only_storage_exhaustion_retries_scratch_allocation() {
+        for errno in [libc::ENOSPC, libc::EDQUOT, libc::EACCES, libc::EIO] {
+            let mut attempts = Vec::new();
+            let result = with_space_fallback(|path| {
+                attempts.push(path.to_owned());
+                Err::<(), _>(io::Error::from_raw_os_error(errno))
+            });
+            let error = result.unwrap_err();
+            if matches!(errno, libc::ENOSPC | libc::EDQUOT) {
+                assert_eq!(attempts, [Path::new(ROOT), Path::new(FALLBACK)]);
+                assert!(error.to_string().contains(FALLBACK));
+            } else {
+                assert_eq!(attempts, [Path::new(ROOT)]);
+                assert_eq!(error.raw_os_error(), Some(errno));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires unshare and permission to mount private tmpfs filesystems"]
+    async fn full_tmpfs_retries_record_write_and_recovers_fallback() {
+        // Run in a fresh mount namespace with a one-page, full /tmp. The
+        // tmpfs can create directories and files but cannot write a lease.
+        const CHILD: &str = "FORGE_BOT_TEST_FULL_TMPFS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("unshare")
+                .args(["--map-root-user", "--mount", "sh", "-ec"])
+                .arg(
+                    r#"
+                    mount -t tmpfs -o size=4k tmpfs /tmp
+                    mount -t tmpfs tmpfs /var/tmp
+                    exec "$@"
+                "#,
+                )
+                .arg("sh")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let mut fill = tempfile::tempfile_in("/tmp").unwrap();
+        fill.write_all(b"full").unwrap();
+        let groups = tempfile::tempdir_in("/var/tmp").unwrap();
+        let groups = groups.path();
+        let name = format!("run-{}", Uuid::new_v4());
+        let group = groups.join("agent").join(&name);
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("cgroup.events"), "populated 0\n").unwrap();
+        let account = HostAccount {
+            name: "agent".into(),
+            uid: 0,
+            gid: 0,
+            home: groups.into(),
+        };
+        let mut command = Command::new("/bin/sh");
+        initialize(groups.into()).unwrap();
+        assert!(Path::new(FALLBACK).is_dir());
+        let scratch = Scratch::create(&mut command, Some((&account, &group))).unwrap();
+        let leaf = Path::new(FALLBACK).join(&name);
+        assert_eq!(fs::read_dir(ROOT).unwrap().count(), 0);
+        let script = r#"test "$TMP" = "$TEMP"; test "$TMP" = "$TMPDIR"; echo ok >"$TMPDIR/result""#;
+        assert!(
+            command
+                .args(["-ec", script])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(leaf.join("result").is_file());
+
+        // Simulate restart after /tmp has space again.
+        drop(scratch);
+        drop(fill);
+        initialize(groups.into()).unwrap();
+        wait_for(&Path::new(FALLBACK).join(format!("{name}.json")), false).await;
+        assert!(!leaf.exists());
+        let scratch = Scratch::create(&mut command, Some((&account, &group))).unwrap();
+        assert!(Path::new(ROOT).join(name).is_dir());
+        scratch.purge().unwrap();
     }
 
     #[test]

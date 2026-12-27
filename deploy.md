@@ -207,31 +207,39 @@ cgroup.
 
 ### Scratch storage
 
-The gateway creates `/tmp/forge-bot-scratch` as root with mode `0711`. Keep
-`/tmp` root-owned with the sticky bit when shared. Both `serve` and `poll`
-verify the root and test write access before accepting jobs. If startup reports
-a scratch root conflict, inspect the entry without following symlinks.
+The gateway creates `/tmp/forge-bot-scratch` as root with mode `0711`.
+If the startup write probe or a process's scratch allocation fails with
+`ENOSPC` or `EDQUOT`, the gateway retries once under `/var/tmp/forge-bot-scratch`.
+This helps when `/tmp` is a full tmpfs and `/var/tmp` has separate capacity.
+It does not move running processes or retry failed commands.
+
+Keep both parents root-owned with the sticky bit when shared. Both locations
+must pass the same ownership, mode and path checks before use. A permission
+or safety failure does not trigger a retry. Inspect conflicts without
+following symlinks:
 
 ```bash
-stat -c '%F uid=%u mode=%a %n' -- /tmp/forge-bot-scratch
+stat -c '%F uid=%u mode=%a %n' -- /tmp/forge-bot-scratch /var/tmp/forge-bot-scratch
 ```
 
-Expect a directory with UID `0` and mode `711`. An existing private directory
-such as UID `945` with mode `700` belongs to another account. Leave it intact
-until its owner has identified its contents and arranged to relocate it safely.
+The fallback may not exist yet. Expect UID `0` and mode `711` for each
+existing scratch root. A private directory with UID `945` and mode `700`,
+for example, belongs to another account. Leave it intact until its owner
+has identified its contents and arranged to relocate it safely.
 Do not change permissions or ownership to make an unknown entry pass the check.
 Once the path is free, restart the gateway to create its own root.
 
 Each process gets a unique `0700` directory owned by its
 Linux account. `TMPDIR`, `TMP` and `TEMP` point there. Space is charged to
-the filesystem backing `/tmp`, including memory when it is a tmpfs.
+the selected filesystem, including memory when it is a tmpfs.
 
 The gateway removes scratch after the run cgroup empties. Pooled Pi clients
 retain it until exit or eviction, including automatic eviction after
-`[pi_rpc] idle_ttl_secs` idle seconds. At startup the gateway retries
-interrupted cleanup only with an unlocked gateway record, a matching directory
-and a verifiably empty cgroup. It skips uncertain entries and nested mounts.
-Check the logs for cleanup failures before investigating leftovers.
+`[pi_rpc] idle_ttl_secs` idle seconds. At startup the gateway checks both
+locations for interrupted cleanup. It requires an unlocked gateway record,
+a matching directory and a verifiably empty cgroup. It skips uncertain
+entries and nested mounts. Check the logs for cleanup failures before
+investigating leftovers.
 
 Use the checkout for work needed by later requests. Session and workspace
 retention policies still apply independently. Files written directly to
