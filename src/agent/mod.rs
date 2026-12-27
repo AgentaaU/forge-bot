@@ -67,6 +67,16 @@ pub fn effort_levels(agent: &str) -> &'static [&'static str] {
     }
 }
 
+/// Pi checks mention levels against the live model and its extensions. Its
+/// static levels are only the Admin fallback and the Ascension ladder.
+pub(crate) fn accepts_mention_effort(agent: &str, level: &str) -> bool {
+    if agent == "pi-rpc" {
+        is_effort_level(level)
+    } else {
+        effort_levels(agent).contains(&level)
+    }
+}
+
 /// Shift a known baseline once. Persistent is a mode outside the ordered levels.
 pub(crate) fn shifted_effort(agent: &str, baseline: String, offset: i8) -> String {
     let levels = effort_levels(agent);
@@ -557,6 +567,18 @@ pub trait Agent: Send + Sync {
     /// Run the agent for one request. Implementations should be idempotent and
     /// must not panic on agent failure.
     async fn run(&self, request: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome>;
+
+    /// Record dispatch only after any adapter-specific preflight checks. Most
+    /// adapters dispatch immediately; Pi must first verify the effective effort.
+    async fn run_with_dispatch<'a>(
+        &self,
+        request: &AgentRequest,
+        context: &AgentContext,
+        dispatch: Box<dyn FnOnce() + Send + 'a>,
+    ) -> Result<AgentOutcome> {
+        dispatch();
+        self.run(request, context).await
+    }
 
     /// Deliver a follow-up into a conversation that already has a run in
     /// flight, without starting another agent.

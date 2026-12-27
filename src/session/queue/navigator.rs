@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Navigation {
     pub(crate) id: Uuid,
-    parent: ForgeMessage,
+    pub(in crate::session) parent: ForgeMessage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<u64>,
     min: u32,
@@ -1505,6 +1505,7 @@ impl Navigation {
 
 impl Inner {
     pub(super) async fn stop_navigation(&self, job: &Job, reason: &str) {
+        self.settle_pi_effort(job, false);
         let mut stopped = job.clone();
         let nav = stopped.navigator.as_mut().unwrap();
         let user = self.user_for(job.user_id.as_deref()).ok();

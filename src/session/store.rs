@@ -164,6 +164,16 @@ pub struct ConversationSelection {
     /// seeded once from the last run in the same conversation.
     #[serde(default)]
     pub effort_checked: bool,
+    /// Snapshot the newest choice at admission, but keep the last confirmed
+    /// baseline until the live Pi model has checked each queued request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_pi_efforts: Vec<PendingPiEffort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingPiEffort {
+    job_id: Uuid,
+    level: String,
 }
 
 const CONVERSATION_SELECTIONS_FILE: &str = "conversation-selections.json";
@@ -396,6 +406,43 @@ impl SessionStore {
         let mut next = selections.clone();
         next.ascensions
             .insert(Self::key(&job.message, None), offset);
+        self.save_selections(&mut selections, next)
+    }
+
+    pub(super) fn finish_pi_effort(&self, job: &Job, confirmed: bool) -> Result<()> {
+        // Navigator admits a parent sequence, then runs each research step
+        // under a new job ID on a separate child issue.
+        let (message, id) = job
+            .navigator
+            .as_ref()
+            .map_or((&job.message, job.id), |nav| (&nav.parent, nav.id));
+        let key = Self::selection_key(message, job.user_id.as_deref());
+        let mut selections = self
+            .conversation_selections
+            .lock()
+            .expect("selection mutex poisoned");
+        let Some(index) = selections.users.get(&key).and_then(|selection| {
+            selection
+                .pending_pi_efforts
+                .iter()
+                .position(|p| p.job_id == id)
+        }) else {
+            return Ok(());
+        };
+        let mut next = selections.clone();
+        let selection = next.users.get_mut(&key).unwrap();
+        // Navigator children can finish out of order. Confirmation supersedes
+        // only earlier choices; rejection retires just this request.
+        let pending = selection.pending_pi_efforts.remove(index);
+        if confirmed {
+            selection.pending_pi_efforts.drain(..index);
+            selection.effort = Some(pending.level);
+            selection.recovered_effort = None;
+        }
+        self.save_selections(&mut selections, next)
+    }
+
+    fn save_selections(&self, selections: &mut Selections, next: Selections) -> Result<()> {
         let path = self.dir.join(CONVERSATION_SELECTIONS_FILE);
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
@@ -490,15 +537,23 @@ impl SessionStore {
             previous_for_agent.is_some_and(|selection| !selection.effort_checked);
         // An unsupported explicit request still fails for this job, but it
         // cannot replace the saved effort used by subsequent mentions.
-        let effort = job
-            .mention
-            .effort
-            .as_ref()
-            .filter(|level| {
-                supports_effort && crate::agent::effort_levels(&agent).contains(&level.as_str())
-            })
-            .cloned()
-            .or_else(|| previous_for_agent.and_then(|selection| selection.effort.clone()));
+        let mut effort = previous_for_agent.and_then(|selection| selection.effort.clone());
+        let mut pending_pi_efforts = previous_for_agent
+            .map(|s| s.pending_pi_efforts.clone())
+            .unwrap_or_default();
+        if let Some(level) = &job.mention.effort
+            && supports_effort
+            && crate::agent::accepts_mention_effort(&agent, level)
+        {
+            if agent == "pi-rpc" {
+                pending_pi_efforts.push(PendingPiEffort {
+                    job_id: job.id,
+                    level: level.clone(),
+                });
+            } else {
+                effort = Some(level.clone());
+            }
+        }
         // A recovered value has unknown provenance: use it only as a fallback
         // behind an admin setting, never as an explicit preference. Consume the
         // migration even when the matching history has no effort.
@@ -523,6 +578,7 @@ impl SessionStore {
             effort,
             recovered_effort,
             effort_checked: true,
+            pending_pi_efforts,
         };
         job.agent = selection.agent.clone();
         job.mention.model = selection.model.clone();
@@ -530,6 +586,7 @@ impl SessionStore {
             .mention
             .effort
             .take()
+            .or_else(|| selection.pending_pi_efforts.last().map(|p| p.level.clone()))
             .or_else(|| selection.effort.clone());
         job.recovered_effort = selection.recovered_effort.clone();
 
@@ -1519,6 +1576,7 @@ mod tests {
                 effort: None,
                 recovered_effort: None,
                 effort_checked: false,
+                pending_pi_efforts: vec![],
             },
         )]);
         std::fs::write(
@@ -1618,6 +1676,7 @@ mod tests {
                 effort: None,
                 recovered_effort: None,
                 effort_checked: false,
+                pending_pi_efforts: vec![],
             },
         )]);
         std::fs::write(
@@ -1652,6 +1711,7 @@ mod tests {
                 effort: None,
                 recovered_effort: None,
                 effort_checked: true,
+                pending_pi_efforts: vec![],
             },
         )]);
         std::fs::write(
@@ -1680,7 +1740,47 @@ mod tests {
     }
 
     #[test]
-    fn codex_only_efforts_are_inherited_only_for_codex() {
+    fn queued_pi_efforts_preserve_admission_order_and_the_last_confirmed_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let select = |store: &SessionStore, level: Option<&str>| {
+            let mut request = job();
+            request.agent = "pi-rpc".into();
+            request.mention.effort = level.map(str::to_owned);
+            store
+                .select_conversation(&mut request, |_| Ok(true))
+                .unwrap();
+            request
+        };
+        let first = select(&store, Some("max"));
+        let second = select(&store, Some("persistent"));
+        drop(store);
+        let store = SessionStore::open(dir.path()).unwrap();
+        store.finish_pi_effort(&first, true).unwrap();
+        let queued = select(&store, None);
+        store.finish_pi_effort(&second, false).unwrap();
+        assert_eq!(queued.mention.effort.as_deref(), Some("persistent"));
+        assert_eq!(select(&store, None).mention.effort.as_deref(), Some("max"));
+
+        // Navigator reports on separate child issues may settle out of order.
+        let older = select(&store, Some("high"));
+        let cancelled = select(&store, Some("persistent"));
+        let newer = select(&store, Some("medium"));
+        store.finish_pi_effort(&cancelled, false).unwrap();
+        assert_eq!(
+            select(&store, None).mention.effort.as_deref(),
+            Some("medium")
+        );
+        store.finish_pi_effort(&newer, true).unwrap();
+        store.finish_pi_effort(&older, true).unwrap();
+        assert_eq!(
+            select(&store, None).mention.effort.as_deref(),
+            Some("medium")
+        );
+    }
+
+    #[test]
+    fn extended_efforts_are_inherited_for_codex_but_not_claude() {
         for agent in ["codex", "claude"] {
             let dir = tempfile::tempdir().unwrap();
             let store = SessionStore::open(dir.path()).unwrap();

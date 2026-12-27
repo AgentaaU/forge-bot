@@ -340,6 +340,28 @@ impl PiRpcClient {
         Ok(super::shift_on_ladder(&ladder, baseline.into(), offset))
     }
 
+    async fn apply_thinking_level(&mut self, state: &SessionState, level: &str) -> Result<()> {
+        let available = self.available_thinking_levels().await?;
+        if available.iter().any(|name| name == level) {
+            if state.effort.as_deref() != Some(level) {
+                self.set_thinking_level(level).await?;
+            }
+            Ok(())
+        } else if level == "persistent"
+            && state.persistent_model
+            && self.has_persistent_extension().await
+        {
+            self.enable_persistent().await
+        } else {
+            Err(BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: format!(
+                    "Pi does not support the explicitly requested effort `{level}` for the active model"
+                ),
+            })
+        }
+    }
+
     async fn set_thinking_level(&mut self, level: &str) -> Result<()> {
         self.command(json!({"type": "set_thinking_level", "level": level}))
             .await?;
@@ -417,9 +439,12 @@ impl PiRpcClient {
                 }
             }
         }
+        // Validate mentions over RPC after Pi selects or resumes the model.
+        // An unsupported CLI level can abort startup or seed a new session.
+        let launch_effort = settings.effort.filter(|_| !settings.explicit_effort);
         let spec = ExecSpec {
             program: config.command.clone(),
-            args: rpc_arguments(&launch_config, session_id, settings.model, settings.effort),
+            args: rpc_arguments(&launch_config, session_id, settings.model, launch_effort),
             env,
             cwd: (!workspace.as_os_str().is_empty()).then(|| workspace.to_path_buf()),
             host_user: host_user.map(str::to_owned),
@@ -1475,6 +1500,16 @@ impl Agent for PiPoolAgent {
     }
 
     async fn run(&self, request: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
+        self.run_with_dispatch(request, context, Box::new(|| {}))
+            .await
+    }
+
+    async fn run_with_dispatch<'a>(
+        &self,
+        request: &AgentRequest,
+        context: &AgentContext,
+        dispatch: Box<dyn FnOnce() + Send + 'a>,
+    ) -> Result<AgentOutcome> {
         let started = Instant::now();
         let key = conversation_key(context);
 
@@ -1523,28 +1558,32 @@ impl Agent for PiPoolAgent {
                 .insert(key.clone(), file.clone());
         }
 
-        // A resumed session can retain its previous level. Older Pi versions
-        // also silently substitute another level for an unsupported CLI value.
-        if let Some(level) = context.effort.as_ref()
-            && state.effort.as_ref() != Some(level)
-            && (context.explicit_effort || !has_thinking_arg(&self.inner.config.args))
-        {
-            let client = guard.client_mut()?;
-            if client.available_thinking_levels().await?.contains(level) {
-                client.set_thinking_level(level).await?;
-            } else if level == "persistent"
-                && state.persistent_model
-                && client.has_persistent_extension().await
-            {
-                client.enable_persistent().await?;
+        let model = state.model.clone();
+        *context.reported_model.lock().expect("model mutex poisoned") = model.clone();
+        // An explicit request covers both the baseline and its Ascension
+        // target. Neither failure may dispatch the task to a fallback.
+        let effort_error = |level: &str, source| {
+            if context.explicit_effort {
+                BotError::RequestedEffort {
+                    level: level.to_owned(),
+                    source: Box::new(source),
+                }
             } else {
-                return Err(BotError::Agent {
-                    name: "pi-rpc".into(),
-                    reason: format!(
-                        "Pi does not support the explicitly requested effort `{level}` for the active model"
-                    ),
-                });
+                source
             }
+        };
+        // A resumed session can retain a level the active model doesn't offer.
+        // Check every explicit request, even when get_state echoes that level.
+        if let Some(level) = context.effort.as_ref()
+            && (context.explicit_effort
+                || (state.effort.as_ref() != Some(level)
+                    && !has_thinking_arg(&self.inner.config.args)))
+        {
+            guard
+                .client_mut()?
+                .apply_thinking_level(&state, level)
+                .await
+                .map_err(|error| effort_error(level, error))?;
             state.effort = Some(level.clone());
         }
 
@@ -1565,13 +1604,18 @@ impl Agent for PiPoolAgent {
             let target = guard
                 .client_mut()?
                 .shifted_thinking_level(baseline, context.effort_offset())
-                .await?;
+                .await
+                .map_err(|error| effort_error(baseline, error))?;
             if target != baseline {
                 sessions.set_pi_baseline(session, Some(baseline));
                 restore = Some(baseline.to_owned());
             }
             if target != current {
-                guard.client_mut()?.set_thinking_level(&target).await?;
+                guard
+                    .client_mut()?
+                    .set_thinking_level(&target)
+                    .await
+                    .map_err(|error| effort_error(&target, error))?;
                 state.effort = Some(target);
             }
             if restore.is_none() && saved.is_some() {
@@ -1582,8 +1626,7 @@ impl Agent for PiPoolAgent {
             .reported_effort
             .lock()
             .expect("effort mutex poisoned") = state.effort.clone();
-        let model = state.model.clone();
-        *context.reported_model.lock().expect("model mutex poisoned") = model.clone();
+        dispatch();
         context.start_compression_tracking();
         match guard
             .client_mut()?

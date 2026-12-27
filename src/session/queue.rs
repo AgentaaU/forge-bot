@@ -1972,7 +1972,7 @@ impl Inner {
                     tracing::warn!(%error, job=%job.id, "cannot refresh dependency update");
                 }
                 if self.claim_outcome(&job) {
-                    if let Err(error) = self.sessions.remove_job(job.id) {
+                    if let Err(error) = self.remove_finished_job(&job) {
                         tracing::warn!(%error, "could not remove obsolete update");
                     } else if let Some(key) = &job.auto_key
                         && let Err(error) = self.auto.forget(key)
@@ -2000,7 +2000,7 @@ impl Inner {
                                 user_id.as_deref(),
                             ).await;
                         }
-                        if let Err(error) = self.sessions.remove_job(job.id) {
+                        if let Err(error) = self.remove_finished_job(&job) {
                             tracing::warn!(%error,"could not remove obsolete delivery");
                         }
                     }
@@ -2328,7 +2328,7 @@ impl Inner {
                 }
             };
             if let Some(level) = job.mention.effort.as_deref()
-                && (!agent.supports_effort() || !crate::agent::effort_levels(name).contains(&level))
+                && (!agent.supports_effort() || !crate::agent::accepts_mention_effort(name, level))
             {
                 let outcome = AgentOutcome::failure(
                     format!(
@@ -2357,16 +2357,23 @@ impl Inner {
                 *reported_context = Default::default();
                 context.reported_context = Arc::clone(reported_context);
             }
-            if let Err(error) = self.sessions.set_running_agent(
-                &key,
-                job.id,
-                name,
-                build_prompt(&request, &context),
-                estimate_preset_tokens(&context),
-                context.first_pr_review,
-            ) {
-                tracing::warn!(%error, "failed to persist running agent");
-            }
+            // A rejected preflight still gets a run record and diagnostics,
+            // but must not consume the initial prompt or first PR review.
+            let dispatch = || {
+                if name == "pi-rpc" {
+                    self.settle_pi_effort(&job, true);
+                }
+                if let Err(error) = self.sessions.set_running_agent(
+                    &key,
+                    job.id,
+                    name,
+                    build_prompt(&request, &context),
+                    estimate_preset_tokens(&context),
+                    context.first_pr_review,
+                ) {
+                    tracing::warn!(%error, "failed to persist running agent");
+                }
+            };
 
             // Publish the running agent so a same-thread follow-up can be
             // delivered into it while it works. The guard clears the entry
@@ -2402,7 +2409,7 @@ impl Inner {
                 outcome
             };
 
-            let run = agent.run(&request, &context);
+            let run = agent.run_with_dispatch(&request, &context, Box::new(dispatch));
             tokio::pin!(run);
             let mut refresh = tokio::time::interval(Duration::from_millis(100));
             let mut last_settings = execution_settings_notice(None, None);
@@ -2434,8 +2441,17 @@ impl Inner {
                     break result;
                 }
             };
+            if name == "pi-rpc" && result.is_err() {
+                self.settle_pi_effort(&job, false);
+            }
             let mut outcome = match result {
                 Ok(outcome) => outcome,
+                Err(error @ BotError::RequestedEffort { .. }) => {
+                    let outcome = agent_failure(&error);
+                    failures.push(format!("**{name}**: {}", truncate(&outcome.summary, 1000)));
+                    last_outcome = Some(outcome);
+                    break;
+                }
                 Err(error) if error.is_agent_unavailable() => {
                     // The adapter cannot start at all (missing binary, wrong
                     // command, ...). Skip it like a capacity hit so the next
@@ -2843,6 +2859,22 @@ impl Inner {
             .await;
     }
 
+    fn settle_pi_effort(&self, job: &Job, confirmed: bool) {
+        if job.agent == "pi-rpc"
+            && job.mention.effort.is_some()
+            && let Err(error) = self.sessions.finish_pi_effort(job, confirmed)
+        {
+            tracing::warn!(%error, job = %job.id, "failed to save Pi effort selection");
+        }
+    }
+
+    fn remove_finished_job(&self, job: &Job) -> Result<()> {
+        // Cancellation and setup errors may bypass the adapter altogether.
+        // Already settled choices no longer have a pending entry.
+        self.settle_pi_effort(job, false);
+        self.sessions.remove_job(job.id)
+    }
+
     fn persist_outcome(
         self: &Arc<Self>,
         key: &str,
@@ -2882,7 +2914,7 @@ impl Inner {
             self.workspaces.record_use(&workspace);
         }
         if job.navigator.is_none()
-            && let Err(error) = self.sessions.remove_job(job.id)
+            && let Err(error) = self.remove_finished_job(job)
         {
             tracing::warn!(%error, "failed to remove persisted job");
         }
@@ -3014,6 +3046,8 @@ fn failure_cause(summary: &str) -> Option<&'static str> {
             "Access was denied."
         } else if lower.contains("does not support the explicitly requested effort") {
             "The agent does not support the requested effort level."
+        } else if lower.contains("could not apply explicitly requested effort") {
+            "The agent could not confirm the requested effort level."
         } else if lower.contains("unexecuted tool call") {
             "The agent returned an unexecuted tool call."
         } else if has(&["invalid argument", "wrong argument", "unknown option"]) {

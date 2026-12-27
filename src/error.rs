@@ -32,6 +32,14 @@ pub enum BotError {
     #[error("agent `{name}` failed: {reason}")]
     Agent { name: String, reason: String },
 
+    /// An explicit effort could not be verified. Do not retry the task on a
+    /// different adapter as if this were an ordinary agent failure.
+    #[error("could not apply explicitly requested effort `{level}`: {source}")]
+    RequestedEffort {
+        level: String,
+        source: Box<BotError>,
+    },
+
     #[error("forge api error: {0}")]
     ForgeApi(String),
 

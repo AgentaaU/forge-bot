@@ -1280,8 +1280,11 @@ mention. Colon selector forms are no longer accepted.
 
 Leading `--agent=`, `--model=`, `--effort=` and `--ascension=` options may appear in any
 order. The last repeated option wins. Model IDs are passed through exactly;
-effort can be `low`, `medium`, `high`, or `xhigh`. Codex also accepts `max`,
-`ultra`, and `persistent` when supported by the selected model.
+effort can be `low`, `medium`, `high`, or `xhigh`. Codex and Pi RPC also accept
+`max`, `ultra`, and `persistent` when supported by the selected model. Pi checks
+its active model’s native levels and can also enable `persistent` through the
+Astra extension. If Pi cannot confirm the requested effort, the task is not sent
+and the previous effort preference is preserved.
 Explicit agent, model, and effort choices override configured and admin defaults
 and are remembered for later calls to the same bot in that conversation,
 including a PR whose description closes/fixes/resolves or addresses the issue.

@@ -15261,37 +15261,46 @@ fn pi_ascension_harness(dir: &std::path::Path, levels: &str) -> Harness {
 
 fn pi_effort_harness(dir: &std::path::Path, levels: &str, extension: Option<&str>) -> Harness {
     harness_with(dir, |config| {
-        if let Some(extension) = extension {
-            config
-                .pi_rpc
-                .env
-                .insert("FAKE_PI_PERSISTENT".into(), extension.into());
-            config.pi_rpc.env.insert(
-                "FAKE_PI_COMMAND_LOG".into(),
-                dir.join("commands").display().to_string(),
-            );
-        }
-        config.agent_sequence = vec!["pi-rpc".into()];
-        config.pi_rpc.command =
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_pi_rpc.py").into();
-        let result = dir.join("pi-result");
-        std::fs::write(&result, r#"{"status":"complete","summary":"verified"}"#).unwrap();
-        config
-            .pi_rpc
-            .env
-            .insert("FAKE_PI_RESULT".into(), result.display().to_string());
-        config.pi_rpc.env.insert(
-            "FAKE_PI_THINKING_LOG".into(),
-            dir.join("thinking").display().to_string(),
-        );
-        config
-            .pi_rpc
-            .env
-            .insert("FAKE_PI_LEVELS".into(), levels.into());
+        configure_pi_effort(config, dir, levels, extension)
     })
 }
 
-async fn pi_prompt(h: &Harness, dir: &std::path::Path, id: usize, options: &str, expected: &str) {
+fn configure_pi_effort(
+    config: &mut Config,
+    dir: &std::path::Path,
+    levels: &str,
+    extension: Option<&str>,
+) {
+    if let Some(extension) = extension {
+        config
+            .pi_rpc
+            .env
+            .insert("FAKE_PI_PERSISTENT".into(), extension.into());
+        config.pi_rpc.env.insert(
+            "FAKE_PI_COMMAND_LOG".into(),
+            dir.join("commands").display().to_string(),
+        );
+    }
+    config.agent_sequence = vec!["pi-rpc".into()];
+    config.pi_rpc.command =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_pi_rpc.py").into();
+    let result = dir.join("pi-result");
+    std::fs::write(&result, r#"{"status":"complete","summary":"verified"}"#).unwrap();
+    config
+        .pi_rpc
+        .env
+        .insert("FAKE_PI_RESULT".into(), result.display().to_string());
+    config.pi_rpc.env.insert(
+        "FAKE_PI_THINKING_LOG".into(),
+        dir.join("thinking").display().to_string(),
+    );
+    config
+        .pi_rpc
+        .env
+        .insert("FAKE_PI_LEVELS".into(), levels.into());
+}
+
+async fn pi_mention(h: &Harness, id: usize, options: &str) -> forge_bot::session::RunRecord {
     let mut event: Value = serde_json::from_str(PAYLOAD).unwrap();
     event["comment"]["id"] = json!(id);
     event["comment"]["body"] = json!(format!("@shylock-bot {options} run"));
@@ -15300,11 +15309,16 @@ async fn pi_prompt(h: &Harness, dir: &std::path::Path, id: usize, options: &str,
         1
     );
     wait_for_jobs(&h.sessions).await;
-    let session = h
-        .sessions
+    h.sessions
         .get("user:default:forgejo:shylock/forge-bot:issue:1")
-        .unwrap();
-    let run = session.runs.last().unwrap();
+        .unwrap()
+        .runs
+        .pop()
+        .unwrap()
+}
+
+async fn pi_prompt(h: &Harness, dir: &std::path::Path, id: usize, options: &str, expected: &str) {
+    let run = pi_mention(h, id, options).await;
     assert_eq!(run.success, Some(true), "{:?}", run.summary);
     let trace = std::fs::read_to_string(dir.join("thinking")).unwrap();
     let session_id = trace.split_whitespace().next().unwrap();
@@ -15319,6 +15333,301 @@ async fn pi_prompt(h: &Harness, dir: &std::path::Path, id: usize, options: &str,
         run.model.as_deref(),
         Some(settings.model.as_deref().unwrap_or("test/fake-pi"))
     );
+}
+
+#[tokio::test]
+async fn pi_mention_rejected_before_dispatch_keeps_initial_review_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path(), |config| {
+        configure_pi_effort(config, dir.path(), "medium max", None);
+        add_reviewer(config);
+        config.pi_rpc.env.insert(
+            "FAKE_PI_TASK_LOG".into(),
+            dir.path().join("tasks").display().to_string(),
+        );
+    });
+    for (id, level) in [(101, "persistent"), (102, "max")] {
+        let event = review_event(
+            id,
+            7,
+            "shylock-bot",
+            &format!("@review-bot --effort={level} review"),
+        );
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+        assert_idle(&h).await;
+    }
+    let sessions = h.sessions.list();
+    let [failed, retry] = sessions[0].runs.as_slice() else {
+        panic!("{sessions:?}")
+    };
+    assert_eq!(failed.success, Some(false));
+    assert!(
+        failed
+            .summary
+            .as_deref()
+            .unwrap()
+            .contains("`persistent` for the active model")
+    );
+    assert_eq!(failed.model.as_deref(), Some("test/fake-pi"));
+    assert_eq!(failed.prompt, None);
+    assert_eq!(failed.pr_review_job, None);
+    assert_eq!(retry.success, Some(true));
+    assert_eq!(retry.pr_review_job, Some(retry.job_id));
+    let tasks = std::fs::read_to_string(dir.path().join("tasks")).unwrap();
+    let prompt: String = serde_json::from_str(&tasks).unwrap();
+    assert_eq!(retry.prompt.as_deref(), Some(prompt.as_str()));
+    assert!(
+        prompt.contains("You are acting as a reviewer. Inspect the PR diff and run checks."),
+        "{prompt}"
+    );
+    assert!(prompt.contains("rebase onto the current base") && prompt.contains("formally approve"));
+}
+
+#[tokio::test]
+async fn pi_mention_navigator_settles_the_original_parent_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+    let h = harness_with_api(
+        dir.path(),
+        |config| {
+            configure_pi_effort(config, dir.path(), "medium max", None);
+            add_planner(config, "nav");
+            config.users.get_mut("nav").unwrap().role = UserRole::Navigator;
+        },
+        api,
+    );
+    // The fixture returns no Navigator report, so each sequence stops after
+    // its first research child, independently of Pi accepting the effort.
+    for (id, option) in [
+        (101, "--effort=max"),
+        (102, "--effort=persistent"),
+        (103, ""),
+    ] {
+        let mut event: Value = serde_json::from_str(PAYLOAD).unwrap();
+        event["comment"]["id"] = json!(id);
+        event["comment"]["body"] = json!(format!("@nav {option} research"));
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &event.to_string()).await,
+            1
+        );
+        assert_idle(&h).await;
+        let child = h
+            .sessions
+            .get(&format!("user:nav:forgejo:shylock/forge-bot:issue:{id}"))
+            .unwrap();
+        let run = &child.runs[0];
+        if id == 102 {
+            assert!(
+                run.summary
+                    .as_deref()
+                    .unwrap()
+                    .contains("`persistent` for the active model")
+            );
+        } else {
+            assert_eq!(run.effort.as_deref(), Some("max"), "{run:?}");
+        }
+    }
+    let selections: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("conversation-selections.json")).unwrap(),
+    )
+    .unwrap();
+    let parent = &selections["user:nav:forgejo:shylock/forge-bot:issue:1"];
+    assert_eq!(parent["effort"], "max");
+    assert!(parent.get("pending_pi_efforts").is_none());
+}
+
+#[tokio::test]
+async fn pi_mention_cancelled_during_validation_keeps_confirmed_choice_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || pi_effort_harness(dir.path(), "medium max", None);
+    let h = start();
+    pi_prompt(&h, dir.path(), 1, "--effort=max", "max").await;
+    drop(h);
+    let gate = dir.path().join("gate");
+    let h = harness_with(dir.path(), |config| {
+        configure_pi_effort(config, dir.path(), "medium max", None);
+        config
+            .pi_rpc
+            .env
+            .insert("FAKE_PI_STATE_GATE".into(), gate.display().to_string());
+    });
+    let event = PAYLOAD.replace("--agent=custom", "--effort=persistent");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !gate.with_extension("waiting").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let key = "user:default:forgejo:shylock/forge-bot:issue:1";
+    assert!(h.dispatcher.terminate(key));
+    assert_idle(&h).await;
+    drop(h);
+    let h = start();
+    for id in [3, 4] {
+        let run = pi_mention(&h, id, "").await;
+        assert_eq!(run.success, Some(true), "{run:?}");
+        assert_eq!(run.effort.as_deref(), Some("max"));
+    }
+    let cancelled = &h.sessions.get(key).unwrap().runs[1];
+    assert!(cancelled.summary.as_deref().unwrap().contains("terminated"));
+    assert_eq!(cancelled.prompt, None);
+}
+
+#[tokio::test]
+async fn pi_mention_failed_ascension_never_dispatches_to_codex() {
+    for (setting, value, reason) in [
+        (
+            "FAKE_PI_FAIL_LEVELS_ON",
+            "2",
+            "thinking level lookup failed",
+        ),
+        (
+            "FAKE_PI_APPLIED_LEVEL",
+            "medium",
+            "Pi did not apply thinking level high",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness_with(dir.path(), |config| {
+            configure_pi_effort(config, dir.path(), "medium high", None);
+            config.agent_sequence.push("codex".into());
+            config
+                .agents
+                .overrides
+                .insert("codex".into(), fake_codex_agent(dir.path()));
+            config.pi_rpc.env.insert(setting.into(), value.into());
+        });
+        let run = pi_mention(&h, 1, "--effort=medium --ascension=+1").await;
+        assert_eq!(run.success, Some(false), "{run:?}");
+        assert_eq!(run.agent, "pi-rpc");
+        assert!(run.summary.as_deref().unwrap().contains(reason), "{run:?}");
+        assert_eq!(run.prompt, None);
+        assert!(!dir.path().join("thinking").exists());
+        assert!(!dir.path().join("rpc.log").exists());
+    }
+}
+
+#[tokio::test]
+async fn pi_mention_confirms_persistent_on_default_astra_and_native_max_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || pi_effort_harness(dir.path(), "medium high max", Some("installed"));
+    let h = start();
+    let run = pi_mention(&h, 1, "--effort=persistent").await;
+    assert_eq!(run.success, Some(true), "{:?}", run.summary);
+    assert_eq!(run.model.as_deref(), Some("openai-codex/gpt-6.3-astra"));
+    assert_eq!(run.effort.as_deref(), Some("persistent"));
+    assert_eq!(run.message.as_deref(), Some("run"));
+    drop(h);
+    let h = start();
+    for (id, options, expected) in [
+        (2, "", "persistent"),
+        (3, "--effort=max", "max"),
+        (4, "", "max"),
+    ] {
+        let run = pi_mention(&h, id, options).await;
+        assert_eq!(run.success, Some(true), "{:?}", run.summary);
+        assert_eq!(run.effort.as_deref(), Some(expected));
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("commands")).unwrap(),
+        "/thinking persistent\n".repeat(2)
+    );
+    let trace = std::fs::read_to_string(dir.path().join("thinking")).unwrap();
+    let id = trace.split_whitespace().next().unwrap();
+    assert_eq!(
+        trace,
+        format!("{id} persistent\n{id} persistent\n{id} max\n{id} max\n")
+    );
+}
+
+#[tokio::test]
+async fn pi_mention_rejects_unavailable_or_unconfirmed_effort_before_the_task() {
+    for (level, extension) in [
+        ("max", None),
+        ("persistent", None),
+        ("persistent", Some("unrelated")),
+        ("persistent", Some("unconfirmed")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = pi_effort_harness(dir.path(), "medium high", extension);
+        let run = pi_mention(&h, 1, &format!("--effort={level}")).await;
+        assert_eq!(run.success, Some(false), "{run:?}");
+        assert_eq!(run.agent, "pi-rpc", "{run:?}");
+        let reason = if extension == Some("unconfirmed") {
+            "did not confirm persistent thinking".to_owned()
+        } else {
+            format!(
+                "does not support the explicitly requested effort `{level}` for the active model"
+            )
+        };
+        assert!(run.summary.as_deref().unwrap().contains(&reason), "{run:?}");
+        assert!(!dir.path().join("thinking").exists());
+        assert_eq!(
+            dir.path().join("commands").exists(),
+            extension == Some("unconfirmed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn pi_mention_does_not_prompt_or_fall_back_after_a_silent_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("prompts");
+    let h = harness_with(dir.path(), |config| {
+        config.agent_sequence = vec!["pi-rpc".into(), "custom".into()];
+        config.pi_rpc.command =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_pi_rpc.py").into();
+        config.pi_rpc.env.extend([
+            ("FAKE_PI_LEVELS".into(), "medium high max".into()),
+            ("FAKE_PI_APPLIED_LEVEL".into(), "high".into()),
+            ("FAKE_PI_PROMPT_LOG".into(), log.display().to_string()),
+        ]);
+    });
+    let run = pi_mention(&h, 1, "--effort=max").await;
+    assert_eq!(run.success, Some(false), "{run:?}");
+    assert_eq!(run.agent, "pi-rpc");
+    assert!(
+        run.summary
+            .unwrap()
+            .contains("Pi did not apply thinking level max")
+    );
+    assert!(!log.exists());
+
+    let run = pi_mention(&h, 2, "--agent=claude --effort=max").await;
+    assert_eq!(run.success, Some(false));
+    assert!(
+        run.summary
+            .unwrap()
+            .contains("agent `claude` does not support the explicitly requested effort `max`")
+    );
+}
+
+#[tokio::test]
+async fn pi_mention_rejection_preserves_the_previous_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = pi_effort_harness(dir.path(), "medium high max", None);
+    pi_prompt(&h, dir.path(), 1, "--effort=max", "max").await;
+    let failed = pi_mention(&h, 2, "--effort=persistent").await;
+    assert_eq!(failed.success, Some(false));
+    let run = pi_mention(&h, 3, "").await;
+    assert_eq!(run.success, Some(true), "{run:?}");
+    assert_eq!(run.effort.as_deref(), Some("max"));
+    drop(h);
+
+    // The session still reports max, but the active model no longer offers it.
+    let h = pi_effort_harness(dir.path(), "medium high", None);
+    let stale = pi_mention(&h, 4, "--effort=max").await;
+    assert_eq!(stale.success, Some(false), "{stale:?}");
+    assert!(
+        stale
+            .summary
+            .unwrap()
+            .contains("`max` for the active model")
+    );
+    let trace = std::fs::read_to_string(dir.path().join("thinking")).unwrap();
+    assert_eq!(trace.lines().count(), 2);
 }
 
 #[tokio::test]

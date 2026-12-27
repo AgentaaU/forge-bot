@@ -105,6 +105,7 @@ def emit_usage():
 terminal = os.environ.get("FAKE_PI_TERMINAL_ON_STEER")
 waiting = False
 prompt_count = 0
+level_queries = 0
 event_batches = json.loads(os.environ.get("FAKE_PI_EVENT_BATCHES", "null"))
 for line in sys.stdin:
     line = line.strip()
@@ -135,6 +136,9 @@ for line in sys.stdin:
                           "success": True, "data": {"disposition": disposition}}), flush=True)
     elif kind == "prompt":
         prompt_id = request_id
+        if task_log := os.environ.get("FAKE_PI_TASK_LOG"):
+            with open(task_log, "a") as handle:
+                handle.write(json.dumps(message["message"]) + "\n")
         if prompt_log:
             with open(prompt_log, "a") as handle:
                 handle.write("received\n")
@@ -222,17 +226,27 @@ for line in sys.stdin:
         print(json.dumps({"type": "response", "id": request_id, "success": True,
                           "data": {"models": [model]}}), flush=True)
     elif kind == "get_available_thinking_levels":
+        level_queries += 1
+        if os.environ.get("FAKE_PI_FAIL_LEVELS_ON") == str(level_queries):
+            print(json.dumps({"type": "response", "id": request_id, "success": False,
+                              "error": "thinking level lookup failed"}), flush=True)
+            continue
         print(json.dumps({"type": "response", "id": request_id, "success": True,
                           "data": {"levels": levels}}), flush=True)
     elif kind == "set_thinking_level":
         persistent = False
-        level = message["level"] if message["level"] in levels else levels[-1]
+        level = os.environ.get("FAKE_PI_APPLIED_LEVEL") or (
+            message["level"] if message["level"] in levels else levels[-1]
+        )
         if thinking_log:
             with open(f"{thinking_log}.{session_id}", "w") as handle:
                 handle.write(level)
         print(json.dumps({"type": "response", "id": request_id, "success": True}), flush=True)
     elif kind == "get_state":
         gate = os.environ.get("FAKE_PI_STATE_GATE")
+        if gate and not os.path.exists(gate):
+            with open(gate + ".waiting", "w") as handle:
+                handle.write(request_id)
         while gate and not os.path.exists(gate):
             time.sleep(0.01)
         print(json.dumps({"type": "response", "id": request_id, "success": True,
