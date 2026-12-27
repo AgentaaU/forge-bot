@@ -10301,6 +10301,25 @@ async fn ranking_refreshes_default_dependent_user_controls() {
     assert!(after.contains("<option value=\"high\""));
 }
 
+async fn save_pi_effort(h: &Harness, model: &str, effort: &str, expected: StatusCode) {
+    let body = json!({"user":"default", "agent":"pi-rpc", "model":model, "effort":effort});
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/agent-settings")
+                .header("authorization", "Bearer test-operator-token")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected, "{body}");
+}
+
 #[tokio::test]
 async fn admin_discovers_and_caches_models_per_user_and_resolved_agent() {
     let dir = tempfile::tempdir().unwrap();
@@ -10382,7 +10401,15 @@ async fn admin_discovers_and_caches_models_per_user_and_resolved_agent() {
         "models": ["first", "second"],
         "reasoning_efforts": {"first": ["max", "ultra"]},
     });
-    let pi_catalog = json!({"supported": true, "models": ["test/pi-model"]});
+    let pi_catalog = json!({
+        "supported": true,
+        "models": ["openai-codex/gpt-6.3-astra", "test/both", "test/pi-model"],
+        "reasoning_efforts": {
+            "": ["medium", "high"], "test/pi-model": ["medium", "high"],
+            "openai-codex/gpt-6.3-astra": ["high", "max"],
+            "test/both": ["max", "persistent"],
+        },
+    });
     for user in ["default", "default", "reviewer"] {
         let (status, body) = query(user, None).await;
         assert_eq!(status, StatusCode::OK);
@@ -10425,6 +10452,26 @@ async fn admin_discovers_and_caches_models_per_user_and_resolved_agent() {
     // None of these read-only requests stores a model override.
     assert!(h.sessions.user_settings("default").is_empty());
 
+    // Validate the same per-model capabilities on direct POST, not just in JS.
+    let before_saves = std::fs::read_to_string(&log).unwrap().lines().count();
+    for (model, effort, expected) in [
+        ("openai-codex/gpt-6.3-astra", "max", StatusCode::NO_CONTENT),
+        (
+            "openai-codex/gpt-6.3-astra",
+            "persistent",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("test/both", "persistent", StatusCode::NO_CONTENT),
+        ("test/both", "high", StatusCode::BAD_REQUEST),
+        ("", "max", StatusCode::BAD_REQUEST),
+    ] {
+        save_pi_effort(&h, model, effort, expected).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        before_saves
+    );
+
     // A new OpenAI key may change Pi's catalog for both users. Keep the
     // cached Codex catalog and the current adapter selection.
     let calls = || std::fs::read_to_string(&log).unwrap().lines().count();
@@ -10442,6 +10489,34 @@ async fn admin_discovers_and_caches_models_per_user_and_resolved_agent() {
         assert_eq!(query(user, None).await.0, StatusCode::OK);
     }
     assert_eq!(calls(), before + 2);
+}
+
+#[tokio::test]
+async fn pi_effort_uses_the_configured_model_and_preserves_saved_choices_when_discovery_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("home/agent")).unwrap();
+    let start = |fail| {
+        harness_with(dir.path(), |config| {
+            config.agent_sequence = vec!["pi-rpc".into()];
+            config.users.get_mut("default").unwrap().agent_model = Some("test/both".into());
+            config.pi_rpc.command = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/fake_model_catalog.py"
+            )
+            .into();
+            if fail {
+                config.pi_rpc.env.insert("CATALOG_FAIL".into(), "1".into());
+            }
+        })
+    };
+    let h = start(false);
+    save_pi_effort(&h, "", "persistent", StatusCode::NO_CONTENT).await;
+    save_pi_effort(&h, "", "medium", StatusCode::BAD_REQUEST).await;
+    drop(h);
+    let h = start(true);
+    save_pi_effort(&h, "", "persistent", StatusCode::NO_CONTENT).await;
+    save_pi_effort(&h, "another/model", "persistent", StatusCode::BAD_REQUEST).await;
+    save_pi_effort(&h, "another/model", "high", StatusCode::NO_CONTENT).await;
 }
 
 #[tokio::test]
@@ -15101,6 +15176,38 @@ async fn pi_prompt(h: &Harness, dir: &std::path::Path, id: usize, options: &str,
     );
     assert_eq!(run.effort.as_deref(), Some(expected));
     assert_eq!(run.model.as_deref(), Some("test/fake-pi"));
+}
+
+#[tokio::test]
+async fn admin_pi_extended_efforts_survive_reload_and_apply_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("home/agent")).unwrap();
+    let start = || pi_ascension_harness(dir.path(), "low medium high xhigh max persistent");
+    let mut h = start();
+    save_pi_effort(&h, "test/fake-pi", "ultra", StatusCode::BAD_REQUEST).await;
+    for (id, effort) in [(1, "max"), (2, "persistent"), (3, "high")] {
+        save_pi_effort(&h, "test/fake-pi", effort, StatusCode::NO_CONTENT).await;
+        drop(h);
+        h = start();
+        let response = h
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .header("authorization", "Bearer test-operator-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = body_text(response).await;
+        assert!(!html.contains("data-effort-levels=\"low medium high xhigh max persistent\""));
+        assert!(html.contains(&format!(
+            "<option value=\"{effort}\" selected>{effort}</option>"
+        )));
+        pi_prompt(&h, dir.path(), id, "", effort).await;
+    }
 }
 
 #[tokio::test]

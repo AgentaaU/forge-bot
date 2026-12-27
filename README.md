@@ -864,9 +864,14 @@ recipients are omitted). For each user an operator can set:
   are preserved; arguments that cannot safely be translated (such as profiles
   or workspace changes) make discovery unsupported. Saved/configured/reported
   choices and **Custom model** remain usable if discovery fails or an adapter has no catalog protocol.
-* **Effort** can be `low`, `medium`, `high` or `xhigh`, with
-  `max`, `ultra`, and `persistent` also available for Codex. When a selected Codex model
-  supplies effort options in the catalog, the menu shows the supported choices.
+* **Effort** uses the selected Pi model’s `thinkingLevelMap` and Pi’s
+  `get_available_thinking_levels` for the active model. For example, `max` and
+  `persistent` appear only when supported. Without capability data, Admin
+  offers `low`, `medium`, `high` and `xhigh` and preserves saved choices.
+  If Pi cannot apply the requested level, the Pi attempt stops before sending
+  a prompt. Automatic fallback may still try another adapter.
+  Codex also supports `max`, `ultra` and `persistent`. When a selected Codex
+  model supplies effort options, the menu shows the supported choices.
   For agent defaults, custom models, or unavailable catalog data, Codex checks
   compatibility at run time. The default leaves the effort choice to the agent.
   The control is available for `codex` (`turn/start`), `claude` (`--effort`), and
@@ -1304,8 +1309,8 @@ ordered levels are `low`, `medium`, `high` and `xhigh`, followed by `max` and
 `ultra` on Codex. Shifts stop at either end. Pi RPC uses only the levels from
 `low` through `xhigh` that the active model supports. It starts with the
 unshifted effort and restores it after the prompt so retries use the same
-baseline. Codex's `persistent` mode, unknown defaults and adapters without
-effort support stay unchanged.
+baseline. Other Pi levels, Codex's `persistent` mode, unknown defaults and
+adapters without effort support stay unchanged.
 Ascension leaves model selection alone.
 
 The issue and its linked PRs share the offset across roles and restarts.

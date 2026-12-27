@@ -77,7 +77,7 @@
   <summary>How defaults and saved settings apply</summary>
   <p><strong>Bot-wide</strong> · Save settings changes the agent until restart. Save persistently keeps the agent across restarts. To clear that choice, select the configured default and save persistently. Both buttons keep model and effort across restarts.</p>
   <p><strong>Repository</strong> · Save settings stores a complete override for that repository and user across restarts. Use bot defaults removes one override. Clear repo-wide settings removes overrides for all users in the selected repository.</p>
-  <p><strong>Model and effort</strong> · The default model restores the configured <code>agent_model</code>. Default effort lets the agent choose. The list includes models from the user's agent catalog when available, configured models and recently reported models for that agent. Choose Custom model to enter another ID.</p>
+  <p><strong>Model and effort</strong> · The default model restores the configured <code>agent_model</code>. Default effort lets the agent choose. Pi RPC lists the thinking levels reported for the selected model when available. The list includes models from the user's agent catalog when available, configured models and recently reported models for that agent. Choose Custom model to enter another ID.</p>
 </details>
 <div class="table-scroll" tabindex="0" role="region" aria-label="Agent models and effort">
 <table id="user-settings"><thead><tr><th>User</th><th>Agent</th><th>Model</th><th>Effort</th><th>Action</th></tr></thead><tbody>{user_rows}</tbody></table>
@@ -277,8 +277,7 @@ document.querySelectorAll('select[data-model]').forEach(select => {{
     let reasoningEfforts = {{}};
     const updateEfforts = (selected, preserve = false) => {{
         const levels = (agent.selectedOptions[0].dataset.effortLevels || '').split(' ').filter(Boolean);
-        const advertised = Object.hasOwn(reasoningEfforts, select.value) ? reasoningEfforts[select.value] : levels;
-        const available = levels.filter(level => advertised.includes(level));
+        const available = Object.hasOwn(reasoningEfforts, select.value) ? reasoningEfforts[select.value] : levels;
         const choices = [new Option(levels.length ? 'Agent default' : 'Not supported by this agent', ''),
             ...available.map(level => new Option(level, level))];
         if (preserve && selected && !available.includes(selected)) {{

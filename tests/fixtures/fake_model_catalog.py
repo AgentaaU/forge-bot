@@ -39,6 +39,18 @@ for line in sys.stdin:
     elif method == 'get_available_models':
         assert '--no-session' in sys.argv
         print(json.dumps({'id': request['id'], 'type': 'response', 'success': True,
-                          'data': {'models': [{'provider': 'test', 'id': 'pi-model'}]}}), flush=True)
+                          'data': {'models': [
+                              {'provider': 'test', 'id': 'pi-model'},
+                              {'provider': 'openai-codex', 'id': 'gpt-6.3-astra',
+                               'thinkingLevelMap': {'high': 'high', 'max': 'max', 'persistent': None}},
+                              {'provider': 'test', 'id': 'both',
+                               'thinkingLevelMap': {'max': 'max', 'persistent': 'provider-mode'}},
+                          ]}}), flush=True)
+    elif method == 'get_available_thinking_levels':
+        print(json.dumps({'id': request['id'], 'type': 'response', 'success': True,
+                          'data': {'levels': ['medium', 'high']}}), flush=True)
+    elif method == 'get_state':
+        print(json.dumps({'id': request['id'], 'type': 'response', 'success': True,
+                          'data': {'model': {'provider': 'test', 'id': 'pi-model'}}}), flush=True)
     else:
         raise AssertionError('Unexpected request: ' + method)

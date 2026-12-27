@@ -610,46 +610,15 @@ async fn agent_models(
     if state.agents.get(&name).is_err() {
         return (StatusCode::BAD_REQUEST, "unknown agent\n").into_response();
     }
-    // Cache by user AND resolved adapter: changing ranking can change the
-    // default adapter, and different accounts have different provider access.
-    let cache = state
-        .model_catalogs
-        .lock()
-        .expect("model catalog mutex poisoned")
-        .entry((request.user.clone(), name.to_owned()))
-        .or_default()
-        .clone();
-    let mut cached = cache.lock().await;
-    let catalog = if let Some((_, catalog)) = cached
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(300))
-    {
-        catalog.clone()
-    } else {
-        match crate::agent::catalog::available_models(
-            &state.config,
-            &name,
-            state.dispatcher.executor(),
-            &user.host_user,
-        )
-        .await
-        {
-            Ok(mut catalog) => {
-                if let Some(catalog) = &mut catalog {
-                    catalog.models.sort();
-                    catalog.models.dedup();
-                }
-                *cached = Some((std::time::Instant::now(), catalog.clone()));
-                catalog
-            }
-            Err(error) => {
-                tracing::warn!(user = %request.user, agent = %name, %error, "model discovery failed");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Model discovery unavailable; saved and custom choices are still usable.\n",
-                )
-                    .into_response();
-            }
+    let catalog = match user_model_catalog(&state, &request.user, &name, user).await {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            tracing::warn!(user = %request.user, agent = %name, %error, "model discovery failed");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Model discovery unavailable; saved and custom choices are still usable.\n",
+            )
+                .into_response();
         }
     };
     let supported = catalog.is_some();
@@ -659,6 +628,62 @@ async fn agent_models(
         response["reasoning_efforts"] = json!(catalog.reasoning_efforts);
     }
     Json(response).into_response()
+}
+
+/// Use the same catalog for the menu and for validating a submitted Pi choice.
+async fn user_model_catalog(
+    state: &AppState,
+    id: &str,
+    name: &str,
+    user: &crate::config::UserConfig,
+) -> crate::error::Result<Option<ModelCatalog>> {
+    // Cache by user AND resolved adapter: changing ranking can change the
+    // default adapter, and different accounts have different provider access.
+    let cache = state
+        .model_catalogs
+        .lock()
+        .expect("model catalog mutex poisoned")
+        .entry((id.to_owned(), name.to_owned()))
+        .or_default()
+        .clone();
+    let mut cached = cache.lock().await;
+    let mut catalog = if let Some((_, catalog)) = cached
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(300))
+    {
+        catalog.clone()
+    } else {
+        let mut catalog = crate::agent::catalog::available_models(
+            &state.config,
+            name,
+            state.dispatcher.executor(),
+            &user.host_user,
+        )
+        .await?;
+        if let Some(catalog) = &mut catalog {
+            catalog.models.sort();
+            catalog.models.dedup();
+        }
+        *cached = Some((std::time::Instant::now(), catalog.clone()));
+        catalog
+    };
+    // The empty menu value restores agent_model, not necessarily the model
+    // active in Pi's read-only discovery process. Ranking can change at runtime.
+    if name == "pi-rpc"
+        && user
+            .agent
+            .as_deref()
+            .unwrap_or(&state.agents.default_name())
+            == name
+        && let Some(model) = user.agent_model.as_deref().filter(|id| !id.is_empty())
+        && let Some(catalog) = &mut catalog
+    {
+        catalog.reasoning_efforts.remove("");
+        if let Some(levels) = catalog.reasoning_efforts.get(model).cloned() {
+            catalog.reasoning_efforts.insert(String::new(), levels);
+        }
+    }
+    Ok(catalog)
 }
 
 /// Longest model ID an operator may enter. Real identifiers are far shorter;
@@ -841,6 +866,13 @@ fn effort_options(current: Option<&str>, levels: &[&str]) -> String {
         return "<option value=\"\">Not supported by this agent</option>".to_owned();
     }
     let mut options = String::from("<option value=\"\">Agent default</option>");
+    // A saved Pi level may only be advertised by its asynchronously loaded catalog.
+    if let Some(saved) = current.filter(|level| !levels.contains(level)) {
+        let saved = status::escape_html(saved);
+        options.push_str(&format!(
+            "<option value=\"{saved}\" selected>{saved}</option>"
+        ));
+    }
     for &level in levels {
         let selected = if current == Some(level) {
             " selected"
@@ -1019,12 +1051,40 @@ async fn save_agent_settings(
             )
                 .into_response();
         }
-        if !levels.contains(&effort) {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("effort must be one of {}\n", levels.join(", ")),
-            )
-                .into_response();
+        let advertised = if effective_agent == "pi-rpc" {
+            user_model_catalog(&state, &request.user, &effective_agent, user)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|mut catalog| catalog.reasoning_efforts.remove(model))
+        } else {
+            None
+        };
+        if let Some(choices) = advertised {
+            if !choices.iter().any(|level| level == effort) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Pi does not advertise that thinking level for this model\n",
+                )
+                    .into_response();
+            }
+        } else if !levels.contains(&effort) {
+            // A failed refresh must not force an operator to clear a saved level.
+            let saved = state
+                .dispatcher
+                .repository_settings(repository, &request.user)
+                .unwrap_or_else(|| state.dispatcher.user_settings(&request.user));
+            if effective_agent != "pi-rpc"
+                || saved.agent.as_deref() != Some("pi-rpc")
+                || saved.model.as_deref().unwrap_or_default() != model
+                || saved.effort.as_deref() != Some(effort)
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("effort must be one of {}\n", levels.join(", ")),
+                )
+                    .into_response();
+            }
         }
     }
     let settings = UserAgentSettings {

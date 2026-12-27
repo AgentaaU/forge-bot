@@ -27,20 +27,68 @@ fn malformed(agent: &str) -> BotError {
     }
 }
 
-pub(crate) fn pi_models(data: &Value) -> Result<Vec<String>> {
-    data["models"]
-        .as_array()
-        .ok_or_else(|| malformed("pi"))?
-        .iter()
-        .map(|model| {
-            let provider = model["provider"].as_str().filter(|s| !s.is_empty());
-            let id = model["id"].as_str().filter(|s| !s.is_empty());
-            match (provider, id) {
-                (Some(provider), Some(id)) => Ok(format!("{provider}/{id}")),
-                _ => Err(malformed("pi")),
+// Only expose level names, never provider-specific mapped values or CLI flags.
+fn pi_level_name(level: &str) -> bool {
+    level.len() <= 64
+        && level.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && level
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn pi_model_levels(model: &Value) -> Option<Vec<String>> {
+    if model["reasoning"] == false {
+        return Some(vec!["off".into()]);
+    }
+    let map = model["thinkingLevelMap"].as_object();
+    if map.is_none() && model["reasoning"] != true {
+        return None; // Older catalogs may provide only a model ID.
+    }
+    // Pi uses provider defaults through high, null disables a level, and
+    // higher levels must be explicitly mapped. Keys are Pi's CLI names.
+    let mut levels = Vec::new();
+    const IMPLICIT: &[&str] = &["off", "minimal", "low", "medium", "high"];
+    for &name in IMPLICIT {
+        if model["reasoning"] == true && map.is_none_or(|map| !map.contains_key(name)) {
+            levels.push(name.to_owned());
+        }
+    }
+    if let Some(map) = map {
+        for (name, value) in map {
+            if value.is_string() && pi_level_name(name) {
+                levels.push(name.clone());
             }
-        })
-        .collect()
+        }
+    }
+    levels.sort_by_key(|level| {
+        IMPLICIT
+            .iter()
+            .copied()
+            .chain(["xhigh"])
+            .position(|name| name == level)
+            .unwrap_or(usize::MAX)
+    });
+    Some(levels)
+}
+
+pub(crate) fn pi_models(data: &Value) -> Result<ModelCatalog> {
+    let mut catalog = ModelCatalog::default();
+    for model in data["models"].as_array().ok_or_else(|| malformed("pi"))? {
+        let provider = model["provider"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| malformed("pi"))?;
+        let id = model["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| malformed("pi"))?;
+        let name = format!("{provider}/{id}");
+        if let Some(levels) = pi_model_levels(model) {
+            catalog.reasoning_efforts.insert(name.clone(), levels);
+        }
+        catalog.models.push(name);
+    }
+    Ok(catalog)
 }
 
 // Explicitly kill even when a query future is cancelled: WireProcess's reader
@@ -144,9 +192,14 @@ pub async fn available_models(
                         if let Some(efforts) = model["supportedReasoningEfforts"].as_array() {
                             catalog.reasoning_efforts.insert(
                                 id.to_owned(),
-                                efforts
+                                super::CODEX_EFFORT_LEVELS
                                     .iter()
-                                    .filter_map(|option| option["reasoningEffort"].as_str())
+                                    .copied()
+                                    .filter(|level| {
+                                        efforts
+                                            .iter()
+                                            .any(|option| option["reasoningEffort"] == *level)
+                                    })
                                     .map(str::to_owned)
                                     .collect(),
                             );
@@ -174,10 +227,19 @@ pub async fn available_models(
                     Some(host_user),
                     LaunchSettings::default(),
                 )?;
-                Ok(Some(ModelCatalog {
-                    models: client.available_models().await?,
-                    ..Default::default()
-                }))
+                let mut catalog = client.model_catalog().await?;
+                // This RPC only describes the active model. Never switch models
+                // to probe other entries or use these levels for the whole list.
+                if let Ok(mut levels) = client.available_thinking_levels().await {
+                    levels.retain(|level| pi_level_name(level));
+                    if let Ok(state) = client.session_state().await
+                        && let Some(model) = state.model
+                    {
+                        catalog.reasoning_efforts.insert(model, levels.clone());
+                    }
+                    catalog.reasoning_efforts.insert(String::new(), levels);
+                }
+                Ok(Some(catalog))
             }
             _ => Ok(None),
         }
@@ -228,7 +290,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .models,
-            ["test/pi-model"]
+            ["test/pi-model", "openai-codex/gpt-6.3-astra", "test/both"]
         );
         assert_eq!(
             available_models(&config, "pi", &executor, "agent")
@@ -337,13 +399,33 @@ mod tests {
     }
 
     #[test]
+    fn pi_levels_follow_the_model_map_and_exclude_disabled_and_invalid_keys() {
+        let catalog = pi_models(&json!({"models": [
+            {"provider":"a", "id":"same", "reasoning":true, "thinkingLevelMap":{
+                "minimal": null, "high":null, "xhigh":"high", "max":"max", "off":null,
+                "--flag":"bad", "new-mode":"opaque", "persistent":null
+            }},
+            {"provider":"b", "id":"same", "reasoning":false},
+            {"provider":"c", "id":"same"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            catalog.reasoning_efforts["a/same"],
+            ["low", "medium", "xhigh", "max", "new-mode"]
+        );
+        assert_eq!(catalog.reasoning_efforts["b/same"], ["off"]);
+        assert!(!catalog.reasoning_efforts.contains_key("c/same"));
+    }
+
+    #[test]
     fn pi_catalog_preserves_provider_identity() {
         assert_eq!(
             pi_models(&json!({"models": [
                 {"provider": "one", "id": "shared"},
                 {"provider": "two", "id": "shared"}
             ]}))
-            .unwrap(),
+            .unwrap()
+            .models,
             ["one/shared", "two/shared"]
         );
         assert!(pi_models(&json!({"models": [{"id": "missing-provider"}]})).is_err());

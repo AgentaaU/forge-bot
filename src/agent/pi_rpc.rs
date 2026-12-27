@@ -24,6 +24,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout};
@@ -61,6 +62,11 @@ pub struct LaunchSettings<'a> {
     pub explicit_effort: bool,
 }
 
+fn has_thinking_arg(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--thinking" || arg.starts_with("--thinking="))
+}
+
 /// Arguments for a `pi --mode rpc` process.
 ///
 /// `session_id` is only used when sessions are persisted (`no_session =
@@ -94,9 +100,7 @@ fn rpc_arguments(
     }
     // Likewise a per-user reasoning effort, unless the operator set `--thinking`.
     if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty())
-        && !args
-            .iter()
-            .any(|arg| arg == "--thinking" || arg.starts_with("--thinking="))
+        && !has_thinking_arg(&args)
     {
         args.push("--thinking".to_owned());
         args.push(effort.to_owned());
@@ -208,6 +212,10 @@ impl PiRpcClient {
 
     /// Query the same model catalog used by Pi's model selector.
     pub async fn available_models(&mut self) -> Result<Vec<String>> {
+        Ok(self.model_catalog().await?.models)
+    }
+
+    pub(super) async fn model_catalog(&mut self) -> Result<super::catalog::ModelCatalog> {
         let record = self
             .command(json!({ "type": "get_available_models" }))
             .await?;
@@ -239,25 +247,27 @@ impl PiRpcClient {
         })
     }
 
+    pub(super) async fn available_thinking_levels(&mut self) -> Result<Vec<String>> {
+        let response = self
+            .command(json!({"type": "get_available_thinking_levels"}))
+            .await?;
+        Vec::deserialize(&response["data"]["levels"]).map_err(|_| BotError::Agent {
+            name: "pi-rpc".into(),
+            reason: "Pi did not return a list of thinking levels".into(),
+        })
+    }
+
     async fn shifted_thinking_level(&mut self, baseline: &str, offset: i8) -> Result<String> {
         if offset == 0 {
             return Ok(baseline.to_owned());
         }
-        let response = self
-            .command(json!({"type": "get_available_thinking_levels"}))
-            .await?;
-        let available = response["data"]["levels"]
-            .as_array()
-            .ok_or_else(|| BotError::Agent {
-                name: "pi-rpc".into(),
-                reason: "Pi did not return a list of thinking levels".into(),
-            })?;
+        let available = self.available_thinking_levels().await?;
         // Keep Ascension's ordering and bounds even if Pi also offers off,
         // minimal or max. Some models support only a subset of this ladder.
         let ladder: Vec<_> = super::EFFORT_LEVELS
             .iter()
             .copied()
-            .filter(|level| available.iter().any(|value| value.as_str() == Some(*level)))
+            .filter(|level| available.iter().any(|name| name == level))
             .collect();
         Ok(super::shift_on_ladder(&ladder, baseline.into(), offset))
     }
@@ -1445,6 +1455,25 @@ impl Agent for PiPoolAgent {
                 .insert(key.clone(), file.clone());
         }
 
+        // A resumed session can retain its previous level. Older Pi versions
+        // also silently substitute another level for an unsupported CLI value.
+        if let Some(level) = context.effort.as_ref()
+            && state.effort.as_ref() != Some(level)
+            && (context.explicit_effort || !has_thinking_arg(&self.inner.config.args))
+        {
+            let client = guard.client_mut()?;
+            if !client.available_thinking_levels().await?.contains(level) {
+                return Err(BotError::Agent {
+                    name: "pi-rpc".into(),
+                    reason: format!(
+                        "Pi does not support the explicitly requested effort `{level}` for the active model"
+                    ),
+                });
+            }
+            client.set_thinking_level(level).await?;
+            state.effort = Some(level.clone());
+        }
+
         // Pi starts with the unshifted launch effort or its session default.
         // After interruption the session may still hold our temporary level.
         let sessions = &self.inner.sessions;
@@ -2092,6 +2121,37 @@ mod tests {
             std::fs::read_to_string(log).unwrap(),
             format!("{id} high\n{id} high\n{id} medium\n")
         );
+    }
+
+    #[tokio::test]
+    async fn pi_rejects_an_unsupported_extended_effort_before_prompting() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("thinking");
+        let mut config = PiRpcConfig {
+            command: fake_pi_command(),
+            ..Default::default()
+        };
+        config
+            .env
+            .insert("FAKE_PI_THINKING_LOG".into(), log.display().to_string());
+        let agent = PiPoolAgent::new(&config, store(), 1);
+        let request = AgentRequest {
+            location: "http://forge.local/o/r/issues/1".parse().unwrap(),
+            message: "go".into(),
+        };
+        let mut context = AgentContext {
+            workspace: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        agent.run(&request, &context).await.unwrap();
+        context.effort = Some("persistent".into());
+        let error = agent.run(&request, &context).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support the explicitly requested effort `persistent`")
+        );
+        assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
     }
 
     #[tokio::test]

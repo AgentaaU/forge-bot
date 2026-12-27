@@ -192,6 +192,11 @@ for line in sys.stdin:
             ),
             flush=True,
         )
+    elif kind == "get_available_models":
+        assert "--no-session" in argv and "--model" not in argv and "--thinking" not in argv
+        model = {"provider": "test", "id": "fake-pi"}
+        print(json.dumps({"type": "response", "id": request_id, "success": True,
+                          "data": {"models": [model]}}), flush=True)
     elif kind == "get_available_thinking_levels":
         print(json.dumps({"type": "response", "id": request_id, "success": True,
                           "data": {"levels": levels}}), flush=True)

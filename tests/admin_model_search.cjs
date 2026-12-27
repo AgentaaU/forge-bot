@@ -4,12 +4,18 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright');
 
-test('Codex effort choices follow the model and adapter', async () => {
+test('Codex and Pi effort choices follow the model and adapter', async () => {
     const browser = await chromium.launch({ headless: true });
     try {
         const page = await browser.newPage();
+        const astra = 'openai-codex/gpt-6.3-astra';
+        const both = 'test/both';
         await page.route('**/admin/agent-models', route => route.fulfill({
-            json: {
+            json: route.request().postDataJSON().agent === 'pi-rpc' ? {
+                supported: true,
+                models: [astra, both],
+                reasoning_efforts: { '': ['medium', 'high'], [astra]: ['high', 'max'], [both]: ['max', 'persistent'] }
+            } : {
                 supported: true,
                 models: ['sol', 'luna'],
                 reasoning_efforts: { sol: ['high', 'max', 'ultra'], luna: ['high', 'max'] }
@@ -17,7 +23,7 @@ test('Codex effort choices follow the model and adapter', async () => {
         }));
         const row = fs.readFileSync('web/admin-user-row.html', 'utf8')
             .replaceAll('{user}', 'alice')
-            .replace('{agent_options}', '<option value="claude" data-effort-levels="low medium high xhigh">Claude</option><option value="codex" data-effort-levels="low medium high xhigh max ultra">Codex</option>')
+            .replace('{agent_options}', '<option value="claude" data-effort-levels="low medium high xhigh">Claude</option><option value="codex" data-effort-levels="low medium high xhigh max ultra">Codex</option><option value="pi-rpc" data-effort-levels="low medium high xhigh">Pi</option>')
             .replace('{model_options}', '<option value="">Agent default</option><option data-custom-model>Custom model…</option>')
             .replace('{effort_disabled}', '').replace('{effort_options}', '<option value="">Agent default</option>');
         const html = fs.readFileSync('web/admin.html', 'utf8')
@@ -47,6 +53,19 @@ test('Codex effort choices follow the model and adapter', async () => {
         assert.deepEqual(submitted, {
             user: 'alice', repository: '', agent: 'codex', model: 'luna', effort: 'max', persist: true
         });
+        await agent.selectOption('pi-rpc');
+        await model.selectOption(astra);
+        assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'high', 'max']);
+        await effort.selectOption('max');
+        await model.selectOption(both);
+        assert.equal(await effort.inputValue(), 'max');
+        assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'max', 'persistent']);
+        await effort.selectOption('persistent');
+        await model.selectOption(astra);
+        assert.equal(await effort.inputValue(), '');
+        assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'high', 'max']);
+        await model.selectOption('');
+        assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'medium', 'high']);
         await agent.selectOption('claude');
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'low', 'medium', 'high', 'xhigh']);
         assert.equal(await effort.inputValue(), '');
