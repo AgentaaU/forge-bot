@@ -58,10 +58,10 @@
 <h2>Install or update a Pi extension</h2>
 <p>For each agent account, update the specified package if already installed or install it if missing. This applies across all repositories. Only install packages you trust. Extensions can run code with each account’s permissions.</p>
 <form id="pi-install" method="post">
-  <label>Package source <input name="source" required maxlength="512" spellcheck="false" placeholder="npm:@example/pi-tools@1.0.0"></label>
+  <label>Package source <input name="source" required maxlength="512" spellcheck="false" placeholder="npm:pi-shylock-distro"></label>
   <button>Install or update for all agents</button>
 </form>
-<p>Use an npm package or an HTTPS Git repository, such as <code>git:github.com/example/pi-tools@v1</code>. Updates keep pins. To change a pin, enter the new version or commit.</p>
+<p>Enter the source as you would after <code>pi install</code>. For npm, include the <code>npm:</code> prefix, as in <code>npm:pi-shylock-distro</code> or <code>npm:@example/pi-tools@1.0.0</code>. For HTTPS Git repositories, use a source like <code>git:github.com/example/pi-tools@v1</code>. Updates keep pins. To change a pin, enter the new version or commit.</p>
 <p id="pi-install-result" role="status"></p>
 </section>
 <section>

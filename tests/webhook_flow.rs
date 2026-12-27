@@ -10872,11 +10872,16 @@ esac
         submit("npm:@example/tools@2.0.0", StatusCode::OK).await,
         success
     );
+    // Pass Pi's unscoped npm source unchanged on both install and update.
+    let unscoped = "npm:pi-shylock-distro";
+    assert_eq!(submit(unscoped, StatusCode::OK).await, success);
+    assert_eq!(submit(unscoped, StatusCode::OK).await, success);
     for (home, first) in [(&agent, "install"), (&reviewer, "update")] {
         let updates = if home == &agent { 3 } else { 2 };
         let expected = format!("{first} {source}\n")
             + &format!("update {source}\n").repeat(updates)
-            + &format!("install {source}@2.0.0\n");
+            + &format!("install {source}@2.0.0\n")
+            + &format!("install {unscoped}\nupdate {unscoped}\n");
         assert_eq!(
             std::fs::read_to_string(home.join("calls")).unwrap(),
             expected
@@ -11136,6 +11141,7 @@ async fn admin_pi_install_requires_one_remote_source_and_default_agent_directory
         "--local",
         "./extension",
         "file:/tmp/extension",
+        "pi-shylock-distro",
         "npm:",
         "npm:--help",
         "npm:pkg --local",
@@ -11155,7 +11161,7 @@ async fn admin_pi_install_requires_one_remote_source_and_default_agent_directory
         "https://sk-test@example.org/org/repo",
         &format!("npm:{}", "x".repeat(509)),
     ] {
-        pi_post(
+        let message = pi_post(
             &h,
             path,
             "application/json",
@@ -11163,6 +11169,7 @@ async fn admin_pi_install_requires_one_remote_source_and_default_agent_directory
             StatusCode::BAD_REQUEST,
         )
         .await;
+        assert!(message.contains("npm:pi-shylock-distro"));
     }
     pi_post(
         &h,

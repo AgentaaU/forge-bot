@@ -697,8 +697,9 @@ before retrying. Refresh Admin to reload Pi’s model list.
 the rest of Admin. With `auth` false or omitted, anyone who can reach Admin
 can install or update packages for all agents. **Packages can run code with
 every agent account’s permissions.** Review the source first.
-Enter an npm package such as
-`npm:@example/pi-tools@1.0.0` or an HTTPS Git source such as
+Enter the source as you would after `pi install`. For npm packages, include
+the `npm:` prefix, as in `npm:pi-shylock-distro` or `npm:@example/pi-tools@1.0.0`.
+For HTTPS Git repositories, use
 `git:github.com/example/pi-tools@v1` or `https://github.com/example/pi-tools`.
 Pin a version or commit to install the same code for each account.
 
@@ -722,7 +723,7 @@ afterwards counts as a failure for every agent sharing the account.
 Existing Pi processes keep running. New Pi processes load the package.
 Use `pi list` as the affected Linux user to check an install.
 
-`POST /admin/pi-install` accepts JSON such as `{"source":"npm:pi-tools"}`.
+`POST /admin/pi-install` accepts JSON such as `{"source":"npm:pi-shylock-distro"}`.
 Local paths, npm archive filenames, SSH sources, embedded credentials and
 CLI flags are rejected. Allow up to two minutes per Linux account.
 Overlapping Pi logins, installs and updates return HTTP 409. The response

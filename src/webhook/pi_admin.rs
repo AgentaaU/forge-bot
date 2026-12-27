@@ -57,7 +57,7 @@ pub(super) async fn install(
     if !valid_source(source) {
         return fresh((
             StatusCode::BAD_REQUEST,
-            "Enter an npm: package or an HTTPS Git repository.",
+            "Enter an npm source such as npm:pi-shylock-distro or an HTTPS Git repository.",
         ));
     }
     apply(state, Change::Install(source.to_owned())).await

@@ -157,7 +157,8 @@ test('Pi install or update confirms the package and global scope, then allows re
         await page.goto('http://admin.test/admin');
         const input = page.getByLabel('Package source');
         const submit = page.getByRole('button', { name: 'Install or update for all agents' });
-        const source = 'npm:@example/pi-tools@1.0.0';
+        const source = 'npm:pi-shylock-distro';
+        assert.equal(await input.getAttribute('placeholder'), source);
         await input.fill(' ' + source + ' ');
         page.once('dialog', dialog => {
             assert.ok(dialog.message().includes('Install or update ' + source + ' for all agent users across all repositories'));
