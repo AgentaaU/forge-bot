@@ -15131,7 +15131,21 @@ async fn navigator_reconciles_child_and_parent_posts_independently_after_restart
 }
 
 fn pi_ascension_harness(dir: &std::path::Path, levels: &str) -> Harness {
+    pi_effort_harness(dir, levels, None)
+}
+
+fn pi_effort_harness(dir: &std::path::Path, levels: &str, extension: Option<&str>) -> Harness {
     harness_with(dir, |config| {
+        if let Some(extension) = extension {
+            config
+                .pi_rpc
+                .env
+                .insert("FAKE_PI_PERSISTENT".into(), extension.into());
+            config.pi_rpc.env.insert(
+                "FAKE_PI_COMMAND_LOG".into(),
+                dir.join("commands").display().to_string(),
+            );
+        }
         config.agent_sequence = vec!["pi-rpc".into()];
         config.pi_rpc.command =
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_pi_rpc.py").into();
@@ -15175,7 +15189,70 @@ async fn pi_prompt(h: &Harness, dir: &std::path::Path, id: usize, options: &str,
         format!("{session_id} {expected}")
     );
     assert_eq!(run.effort.as_deref(), Some(expected));
-    assert_eq!(run.model.as_deref(), Some("test/fake-pi"));
+    let settings = h.sessions.user_settings("default");
+    assert_eq!(
+        run.model.as_deref(),
+        Some(settings.model.as_deref().unwrap_or("test/fake-pi"))
+    );
+}
+
+#[tokio::test]
+async fn admin_pi_persistent_extension_applies_on_astra_and_reactivates_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("home/agent")).unwrap();
+    let start = || {
+        pi_effort_harness(
+            dir.path(),
+            "minimal low medium high xhigh max",
+            Some("installed"),
+        )
+    };
+    let astra = "openai-codex/gpt-6.3-astra";
+    let commands = dir.path().join("commands");
+    let h = start();
+    save_pi_effort(&h, "", "persistent", StatusCode::NO_CONTENT).await;
+    save_pi_effort(&h, astra, "persistent", StatusCode::NO_CONTENT).await;
+    assert!(
+        !commands.exists(),
+        "discovery must not execute slash commands"
+    );
+    pi_prompt(&h, dir.path(), 1, "--ascension=+1", "persistent").await;
+    drop(h);
+    let h = start();
+    pi_prompt(&h, dir.path(), 2, "", "persistent").await;
+    assert_eq!(
+        std::fs::read_to_string(&commands).unwrap(),
+        "/thinking persistent\n".repeat(2)
+    );
+    save_pi_effort(&h, astra, "high", StatusCode::NO_CONTENT).await;
+    pi_prompt(&h, dir.path(), 3, "--ascension=-0", "high").await;
+}
+
+#[tokio::test]
+async fn stale_pi_persistent_settings_require_the_exact_handler_and_local_confirmation() {
+    for mode in ["unrelated", "unconfirmed", "started"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home/agent")).unwrap();
+        let start = |extension| pi_effort_harness(dir.path(), "high max", Some(extension));
+        let astra = "openai-codex/gpt-6.3-astra";
+        let h = start("installed");
+        save_pi_effort(&h, astra, "persistent", StatusCode::NO_CONTENT).await;
+        drop(h);
+        let h = start(mode);
+        if mode == "unrelated" {
+            save_pi_effort(&h, astra, "persistent", StatusCode::BAD_REQUEST).await;
+        }
+        let payload = PAYLOAD.replace("--agent=custom", "--agent=pi-rpc");
+        assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+        wait_for_jobs(&h.sessions).await;
+        let session = h
+            .sessions
+            .get("user:default:forgejo:shylock/forge-bot:issue:1")
+            .unwrap();
+        assert_eq!(session.runs.last().unwrap().success, Some(false), "{mode}");
+        assert_eq!(dir.path().join("commands").exists(), mode != "unrelated");
+        assert!(!dir.path().join("thinking").exists(), "{mode}");
+    }
 }
 
 #[tokio::test]

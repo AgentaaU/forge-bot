@@ -100,6 +100,8 @@ fn rpc_arguments(
     }
     // Likewise a per-user reasoning effort, unless the operator set `--thinking`.
     if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty())
+        // Persistent may be a session-only extension, not a valid CLI flag.
+        && effort != "persistent"
         && !has_thinking_arg(&args)
     {
         args.push("--thinking".to_owned());
@@ -171,6 +173,8 @@ pub struct SessionState {
     pub context_window: Option<u64>,
     /// Reasoning effort returned by get_state.
     pub effort: Option<String>,
+    /// Whether pi-extension-persistent supports this model and transport.
+    pub persistent_model: bool,
     /// Model selected by the agent, `provider/id` when the protocol names both.
     pub model: Option<String>,
     /// Exact session id the process is currently on.
@@ -179,14 +183,32 @@ pub struct SessionState {
     pub file: Option<String>,
 }
 
+/// Match pi-extension-persistent's provider/API pairs, not just a model ID.
+pub(super) fn persistent_model(model: &Value) -> bool {
+    model["id"] == "gpt-6.3-astra"
+        && model["reasoning"] != false
+        && matches!(
+            (model["provider"].as_str(), model["api"].as_str()),
+            (Some("openai-codex"), Some("openai-codex-responses"))
+                | (Some("openai"), Some("openai-responses"))
+        )
+}
+
 impl PiRpcClient {
     /// Send one JSON command and wait for its matching `response` record.
     ///
     /// `get_state`-style queries use this too; an explicit failure response is
     /// reported as an agent error so callers cannot mistake it for success.
     async fn command(&mut self, value: Value) -> Result<Value> {
+        self.command_with_events(value, |_| {}).await
+    }
+
+    async fn command_with_events(
+        &mut self,
+        mut value: Value,
+        mut observe: impl FnMut(&Value),
+    ) -> Result<Value> {
         let request_id = self.next_request_id();
-        let mut value = value;
         value["id"] = json!(request_id);
         self.send(&value).await?;
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -207,19 +229,64 @@ impl PiRpcClient {
                 }
                 return Ok(record);
             }
+            observe(&record);
         }
     }
 
     /// Query the same model catalog used by Pi's model selector.
     pub async fn available_models(&mut self) -> Result<Vec<String>> {
-        Ok(self.model_catalog().await?.models)
+        Ok(super::catalog::pi_models(&self.model_data().await?, false)?.models)
     }
 
-    pub(super) async fn model_catalog(&mut self) -> Result<super::catalog::ModelCatalog> {
-        let record = self
-            .command(json!({ "type": "get_available_models" }))
+    pub(super) async fn model_data(&mut self) -> Result<Value> {
+        let mut record = self
+            .command(json!({"type": "get_available_models"}))
             .await?;
-        crate::agent::catalog::pi_models(&record["data"])
+        Ok(record["data"].take())
+    }
+
+    /// A slash command without its extension could become an ordinary model
+    /// prompt. Require the registered handler, including when bundled in a distro.
+    pub(super) async fn has_persistent_extension(&mut self) -> bool {
+        let Ok(record) = self.command(json!({"type":"get_commands"})).await else {
+            return false;
+        };
+        let Some(commands) = record["data"]["commands"].as_array() else {
+            return false;
+        };
+        commands.iter().any(|cmd| {
+            cmd["name"] == "thinking"
+                && cmd["source"] == "extension"
+                && cmd["sourceInfo"]["path"].as_str().is_some_and(|path| {
+                    Path::new(path).ends_with("pi-extension-persistent/index.ts")
+                })
+        })
+    }
+
+    async fn enable_persistent(&mut self) -> Result<()> {
+        // The extension leaves get_state.thinkingLevel at the native level.
+        // Require a fresh status from this command as well as local handling.
+        let mut enabled = false;
+        let response = self
+            .command_with_events(
+                json!({"type":"prompt", "message":"/thinking persistent"}),
+                |event| {
+                    if event["type"] == "extension_ui_request"
+                        && event["method"] == "setStatus"
+                        && event["statusKey"] == "persistent"
+                    {
+                        enabled = event["statusText"] == "persistent";
+                    }
+                },
+            )
+            .await?;
+        if response["success"] != true || response["data"]["disposition"] != "handled" || !enabled {
+            return Err(BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: "Pi did not confirm persistent thinking for this session".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Read the live process's session state: the selected model, the exact
@@ -237,6 +304,7 @@ impl PiRpcClient {
         };
         Ok(SessionState {
             context_window: data["model"]["contextWindow"].as_u64(),
+            persistent_model: persistent_model(&data["model"]),
             effort: data["thinkingLevel"]
                 .as_str()
                 .filter(|value| !value.trim().is_empty())
@@ -1462,7 +1530,14 @@ impl Agent for PiPoolAgent {
             && (context.explicit_effort || !has_thinking_arg(&self.inner.config.args))
         {
             let client = guard.client_mut()?;
-            if !client.available_thinking_levels().await?.contains(level) {
+            if client.available_thinking_levels().await?.contains(level) {
+                client.set_thinking_level(level).await?;
+            } else if level == "persistent"
+                && state.persistent_model
+                && client.has_persistent_extension().await
+            {
+                client.enable_persistent().await?;
+            } else {
                 return Err(BotError::Agent {
                     name: "pi-rpc".into(),
                     reason: format!(
@@ -1470,7 +1545,6 @@ impl Agent for PiPoolAgent {
                     ),
                 });
             }
-            client.set_thinking_level(level).await?;
             state.effort = Some(level.clone());
         }
 

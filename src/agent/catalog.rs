@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::pi_rpc::{LaunchSettings, PiRpcClient};
+use super::pi_rpc::{LaunchSettings, PiRpcClient, persistent_model};
 use super::wire::WireProcess;
 use crate::config::Config;
 use crate::error::{BotError, Result};
@@ -71,7 +71,13 @@ fn pi_model_levels(model: &Value) -> Option<Vec<String>> {
     Some(levels)
 }
 
-pub(crate) fn pi_models(data: &Value) -> Result<ModelCatalog> {
+fn add_persistent(levels: &mut Vec<String>) {
+    if !levels.iter().any(|level| level == "persistent") {
+        levels.push("persistent".into());
+    }
+}
+
+pub(crate) fn pi_models(data: &Value, persistent: bool) -> Result<ModelCatalog> {
     let mut catalog = ModelCatalog::default();
     for model in data["models"].as_array().ok_or_else(|| malformed("pi"))? {
         let provider = model["provider"]
@@ -83,7 +89,10 @@ pub(crate) fn pi_models(data: &Value) -> Result<ModelCatalog> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| malformed("pi"))?;
         let name = format!("{provider}/{id}");
-        if let Some(levels) = pi_model_levels(model) {
+        if let Some(mut levels) = pi_model_levels(model) {
+            if persistent && persistent_model(model) {
+                add_persistent(&mut levels);
+            }
             catalog.reasoning_efforts.insert(name.clone(), levels);
         }
         catalog.models.push(name);
@@ -227,7 +236,14 @@ pub async fn available_models(
                     Some(host_user),
                     LaunchSettings::default(),
                 )?;
-                let mut catalog = client.model_catalog().await?;
+                let data = client.model_data().await?;
+                // pi-extension-persistent augments the picker, not the native
+                // levels RPC. Discovery must never execute its slash command.
+                let persistent = data["models"]
+                    .as_array()
+                    .is_some_and(|models| models.iter().any(persistent_model))
+                    && client.has_persistent_extension().await;
+                let mut catalog = pi_models(&data, persistent)?;
                 // This RPC only describes the active model. Never switch models
                 // to probe other entries or use these levels for the whole list.
                 if let Ok(mut levels) = client.available_thinking_levels().await {
@@ -235,6 +251,9 @@ pub async fn available_models(
                     if let Ok(state) = client.session_state().await
                         && let Some(model) = state.model
                     {
+                        if persistent && state.persistent_model {
+                            add_persistent(&mut levels);
+                        }
                         catalog.reasoning_efforts.insert(model, levels.clone());
                     }
                     catalog.reasoning_efforts.insert(String::new(), levels);
@@ -400,14 +419,17 @@ mod tests {
 
     #[test]
     fn pi_levels_follow_the_model_map_and_exclude_disabled_and_invalid_keys() {
-        let catalog = pi_models(&json!({"models": [
-            {"provider":"a", "id":"same", "reasoning":true, "thinkingLevelMap":{
-                "minimal": null, "high":null, "xhigh":"high", "max":"max", "off":null,
-                "--flag":"bad", "new-mode":"opaque", "persistent":null
-            }},
-            {"provider":"b", "id":"same", "reasoning":false},
-            {"provider":"c", "id":"same"}
-        ]}))
+        let catalog = pi_models(
+            &json!({"models": [
+                {"provider":"a", "id":"same", "reasoning":true, "thinkingLevelMap":{
+                    "minimal": null, "high":null, "xhigh":"high", "max":"max", "off":null,
+                    "--flag":"bad", "new-mode":"opaque", "persistent":null
+                }},
+                {"provider":"b", "id":"same", "reasoning":false},
+                {"provider":"c", "id":"same"}
+            ]}),
+            false,
+        )
         .unwrap();
         assert_eq!(
             catalog.reasoning_efforts["a/same"],
@@ -418,17 +440,41 @@ mod tests {
     }
 
     #[test]
+    fn persistent_extension_is_scoped_to_supported_astra_transports() {
+        let data = json!({"models": [
+            {"provider":"openai-codex", "id":"gpt-6.3-astra", "api":"openai-codex-responses", "reasoning":true},
+            {"provider":"openai", "id":"gpt-6.3-astra", "api":"openai-responses", "reasoning":true},
+            {"provider":"openai", "id":"gpt-6.3-astra-healthcare", "api":"openai-responses", "reasoning":true},
+            {"provider":"other", "id":"gpt-6.3-astra", "api":"openai-responses", "reasoning":true}
+        ]});
+        let catalog = pi_models(&data, true).unwrap();
+        let supported: Vec<_> = catalog
+            .reasoning_efforts
+            .iter()
+            .filter(|(_, levels)| levels.iter().any(|level| level == "persistent"))
+            .map(|(model, _)| model.as_str())
+            .collect();
+        assert_eq!(
+            supported,
+            ["openai-codex/gpt-6.3-astra", "openai/gpt-6.3-astra"]
+        );
+    }
+
+    #[test]
     fn pi_catalog_preserves_provider_identity() {
         assert_eq!(
-            pi_models(&json!({"models": [
-                {"provider": "one", "id": "shared"},
-                {"provider": "two", "id": "shared"}
-            ]}))
+            pi_models(
+                &json!({"models": [
+                    {"provider": "one", "id": "shared"},
+                    {"provider": "two", "id": "shared"}
+                ]}),
+                false
+            )
             .unwrap()
             .models,
             ["one/shared", "two/shared"]
         );
-        assert!(pi_models(&json!({"models": [{"id": "missing-provider"}]})).is_err());
-        assert!(pi_models(&json!({})).is_err());
+        assert!(pi_models(&json!({"models": [{"id": "missing-provider"}]}), false).is_err());
+        assert!(pi_models(&json!({}), false).is_err());
     }
 }

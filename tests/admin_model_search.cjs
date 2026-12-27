@@ -9,12 +9,12 @@ test('Codex and Pi effort choices follow the model and adapter', async () => {
     try {
         const page = await browser.newPage();
         const astra = 'openai-codex/gpt-6.3-astra';
-        const both = 'test/both';
+        const other = 'openai-codex/gpt-6.2-astra';
         await page.route('**/admin/agent-models', route => route.fulfill({
             json: route.request().postDataJSON().agent === 'pi-rpc' ? {
                 supported: true,
-                models: [astra, both],
-                reasoning_efforts: { '': ['medium', 'high'], [astra]: ['high', 'max'], [both]: ['max', 'persistent'] }
+                models: [astra, other],
+                reasoning_efforts: { '': ['medium', 'high'], [astra]: ['high', 'max', 'persistent'], [other]: ['high', 'max'] }
             } : {
                 supported: true,
                 models: ['sol', 'luna'],
@@ -54,14 +54,19 @@ test('Codex and Pi effort choices follow the model and adapter', async () => {
             user: 'alice', repository: '', agent: 'codex', model: 'luna', effort: 'max', persist: true
         });
         await agent.selectOption('pi-rpc');
-        await model.selectOption(astra);
+        await model.selectOption(other);
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'high', 'max']);
         await effort.selectOption('max');
-        await model.selectOption(both);
-        assert.equal(await effort.inputValue(), 'max');
-        assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'max', 'persistent']);
-        await effort.selectOption('persistent');
         await model.selectOption(astra);
+        assert.equal(await effort.inputValue(), 'max');
+        assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'high', 'max', 'persistent']);
+        await effort.selectOption('persistent');
+        await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+        await page.getByText('Saved for all repositories.', { exact: false }).waitFor();
+        assert.deepEqual(submitted, {
+            user: 'alice', repository: '', agent: 'pi-rpc', model: astra, effort: 'persistent'
+        });
+        await model.selectOption(other);
         assert.equal(await effort.inputValue(), '');
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'high', 'max']);
         await model.selectOption('');

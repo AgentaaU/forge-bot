@@ -42,10 +42,14 @@ for line in sys.stdin:
                           'data': {'models': [
                               {'provider': 'test', 'id': 'pi-model'},
                               {'provider': 'openai-codex', 'id': 'gpt-6.3-astra',
-                               'thinkingLevelMap': {'high': 'high', 'max': 'max', 'persistent': None}},
+                               'api': 'openai-codex-responses',
+                               'thinkingLevelMap': {'high': 'high', 'max': 'max'}},
                               {'provider': 'test', 'id': 'both',
                                'thinkingLevelMap': {'max': 'max', 'persistent': 'provider-mode'}},
                           ]}}), flush=True)
+    elif method == 'get_commands':
+        print(json.dumps({'id': request['id'], 'type': 'response', 'success': True,
+                          'data': {'commands': []}}), flush=True)
     elif method == 'get_available_thinking_levels':
         print(json.dumps({'id': request['id'], 'type': 'response', 'success': True,
                           'data': {'levels': ['medium', 'high']}}), flush=True)

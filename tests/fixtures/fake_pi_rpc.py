@@ -49,6 +49,14 @@ session_file = os.environ.get(
 )
 thinking_log = os.environ.get("FAKE_PI_THINKING_LOG")
 levels = os.environ.get("FAKE_PI_LEVELS", "off minimal low medium high xhigh").split()
+extension = os.environ.get("FAKE_PI_PERSISTENT")
+persistent = False
+model = {"provider": "test", "id": "fake-pi"}
+if extension:
+    model = {"provider": "openai-codex", "id": "gpt-6.3-astra", "reasoning": True,
+             "api": "openai-codex-responses", "thinkingLevelMap": {"max": "max"}}
+    assert "persistent" not in argv
+
 default_level = os.environ.get("FAKE_PI_THINKING", "medium")
 if "--thinking" in argv:
     default_level = argv[argv.index("--thinking") + 1]
@@ -108,7 +116,24 @@ for line in sys.stdin:
         continue
     kind = message.get("type")
     request_id = message.get("id")
-    if kind == "prompt":
+    if kind == "get_commands":
+        path = "/agent/pi-shylock-distro/node_modules/pi-extension-persistent/index.ts"
+        if extension == "unrelated":
+            path = "/agent/other/index.ts"
+        commands = [{"name": "thinking", "source": "extension", "sourceInfo": {"path": path}}]
+        print(json.dumps({"type": "response", "id": request_id, "success": True,
+                          "data": {"commands": commands if extension else []}}), flush=True)
+    elif kind == "prompt" and message["message"] == "/thinking persistent":
+        log_command("/thinking persistent")
+        assert extension and "--no-session" not in argv
+        if extension != "unconfirmed":
+            persistent = True
+            print(json.dumps({"type": "extension_ui_request", "method": "setStatus",
+                              "statusKey": "persistent", "statusText": "persistent"}), flush=True)
+        disposition = "started" if extension == "started" else "handled"
+        print(json.dumps({"type": "response", "id": request_id, "command": "prompt",
+                          "success": True, "data": {"disposition": disposition}}), flush=True)
+    elif kind == "prompt":
         prompt_id = request_id
         if prompt_log:
             with open(prompt_log, "a") as handle:
@@ -116,7 +141,7 @@ for line in sys.stdin:
         log_session()
         if thinking_log:
             with open(thinking_log, "a") as handle:
-                handle.write(f"{session_id} {level}\n")
+                handle.write(f"{session_id} {'persistent' if persistent else level}\n")
         time.sleep(delay)
         if terminal != "prompt" or "reject this steer after" in message.get("message", ""):
             print(
@@ -194,13 +219,13 @@ for line in sys.stdin:
         )
     elif kind == "get_available_models":
         assert "--no-session" in argv and "--model" not in argv and "--thinking" not in argv
-        model = {"provider": "test", "id": "fake-pi"}
         print(json.dumps({"type": "response", "id": request_id, "success": True,
                           "data": {"models": [model]}}), flush=True)
     elif kind == "get_available_thinking_levels":
         print(json.dumps({"type": "response", "id": request_id, "success": True,
                           "data": {"levels": levels}}), flush=True)
     elif kind == "set_thinking_level":
+        persistent = False
         level = message["level"] if message["level"] in levels else levels[-1]
         if thinking_log:
             with open(f"{thinking_log}.{session_id}", "w") as handle:
@@ -211,7 +236,7 @@ for line in sys.stdin:
         while gate and not os.path.exists(gate):
             time.sleep(0.01)
         print(json.dumps({"type": "response", "id": request_id, "success": True,
-                          "data": {"model": {"provider": "test", "id": "fake-pi", "contextWindow": 4000},
+                          "data": {"model": {**model, "contextWindow": 4000},
                                    "thinkingLevel": level,
                                    "sessionId": session_id,
                                    "sessionFile": session_file}}), flush=True)
@@ -228,6 +253,7 @@ for line in sys.stdin:
         session_id = str(uuid.uuid4())
         session_file = f"/tmp/fake-pi-{session_id}.jsonl"
         level = read_level()
+        persistent = False
         log_command("new_session")
         print(json.dumps({"type": "response", "id": request_id,
                           "command": "new_session", "success": True,
@@ -249,6 +275,7 @@ for line in sys.stdin:
             session_id = restored
             session_file = path
         level = read_level()
+        persistent = False
         log_command("switch_session", path)
         print(json.dumps({"type": "response", "id": request_id,
                           "command": "switch_session", "success": True,

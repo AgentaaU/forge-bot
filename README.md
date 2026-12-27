@@ -866,10 +866,17 @@ recipients are omitted). For each user an operator can set:
   choices and **Custom model** remain usable if discovery fails or an adapter has no catalog protocol.
 * **Effort** uses the selected Pi model’s `thinkingLevelMap` and Pi’s
   `get_available_thinking_levels` for the active model. For example, `max` and
-  `persistent` appear only when supported. Without capability data, Admin
-  offers `low`, `medium`, `high` and `xhigh` and preserves saved choices.
+  `persistent` appear only when supported. Pi 1.11.0 also supports
+  `persistent` through `pi-extension-persistent` (included in
+  `npm:pi-shylock-distro` 0.2.0). When Pi registers the extension’s
+  `/thinking` command, Admin offers `persistent` for `openai-codex/gpt-6.3-astra`
+  and `openai/gpt-6.3-astra` on their respective Responses APIs. The extension
+  setting is session-only: forge-bot runs `/thinking persistent` locally and
+  checks Pi’s confirmation before each task, including after a resume.
+  Without capability data, Admin offers `low`, `medium`, `high` and `xhigh`
+  and preserves saved choices.
   If Pi cannot apply the requested level, the Pi attempt stops before sending
-  a prompt. Automatic fallback may still try another adapter.
+  the task prompt. Automatic fallback may still try another adapter.
   Codex also supports `max`, `ultra` and `persistent`. When a selected Codex
   model supplies effort options, the menu shows the supported choices.
   For agent defaults, custom models, or unavailable catalog data, Codex checks
