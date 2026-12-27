@@ -9875,6 +9875,21 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
     assert!(!row("reviewer").contains(option), "{html}");
 }
 
+async fn get_admin(app: axum::Router) -> String {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/admin")
+                .header("authorization", "Bearer test-operator-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    body_text(response).await
+}
+
 #[tokio::test]
 async fn admin_sets_each_agent_users_model_and_effort() {
     let dir = tempfile::tempdir().unwrap();
@@ -9913,20 +9928,6 @@ async fn admin_sets_each_agent_users_model_and_effort() {
     let start = || harness_with(dir.path(), configure);
     let h = start();
 
-    let get_admin = |app: axum::Router| async move {
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/admin")
-                    .header("authorization", "Bearer test-operator-token")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        body_text(response).await
-    };
     let post = |app: axum::Router, body: Body, json: bool| async move {
         let mut request = Request::builder()
             .method("POST")
@@ -15709,6 +15710,147 @@ async fn pi_mention_rejection_preserves_the_previous_effort() {
     );
     let trace = std::fs::read_to_string(dir.path().join("thinking")).unwrap();
     assert_eq!(trace.lines().count(), 2);
+}
+
+fn pi_fast_harness(dir: &std::path::Path, mode: &str) -> Harness {
+    harness_with(dir, |config| {
+        configure_pi_effort(config, dir, "medium high", None);
+        config.pi_rpc.env.insert("FAKE_PI_FAST".into(), mode.into());
+        config.pi_rpc.env.insert(
+            "FAKE_PI_COMMAND_LOG".into(),
+            dir.join("commands").display().to_string(),
+        );
+    })
+}
+
+#[tokio::test]
+async fn admin_pi_fast_mode_sets_the_session_preference_before_each_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || pi_fast_harness(dir.path(), "installed");
+    let h = start();
+    save_agent_settings(
+        &h,
+        json!({"user":"default", "fast_mode":true}),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    let run = pi_mention(&h, 1, "").await;
+    assert_eq!(run.success, Some(true), "{run:?}");
+    assert_eq!(run.model.as_deref(), Some("openai-codex/gpt-6.3-astra"));
+    assert_eq!(run.effort.as_deref(), Some("medium"));
+    drop(h);
+
+    let h = start();
+    let html = get_admin(h.app.clone()).await;
+    assert!(html.contains(r#"aria-label="Fast mode for default" checked"#));
+    let repo = "shylock/forge-bot";
+    for (id, settings) in [
+        (2, None),
+        (
+            3,
+            Some(json!({"user":"default", "repository":repo, "fast_mode":false})),
+        ),
+        (
+            4,
+            Some(json!({"user":"default", "repository":repo, "reset":true})),
+        ),
+        (5, Some(json!({"user":"default", "agent":"pi-rpc"}))),
+    ] {
+        if let Some(body) = settings {
+            save_agent_settings(&h, body, StatusCode::NO_CONTENT).await;
+        }
+        let run = pi_mention(&h, id, "").await;
+        assert_eq!(run.success, Some(true), "{run:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("commands")).unwrap(),
+        "/fast on\ntask\n/fast on\ntask\n/fast off\ntask\n/fast on\ntask\n/fast off\ntask\n"
+    );
+}
+
+#[tokio::test]
+async fn disabling_pi_fast_mode_stops_before_dispatch_when_session_state_is_unknown() {
+    for (mode, reason) in [
+        ("fail-second-state", "session state lookup failed"),
+        (
+            "incomplete-second-state",
+            "did not confirm the active model transport",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = pi_fast_harness(dir.path(), mode);
+        let commands = dir.path().join("commands");
+        save_agent_settings(
+            &h,
+            json!({"user":"default", "fast_mode":true}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        assert_eq!(pi_mention(&h, 1, "").await.success, Some(true));
+
+        save_agent_settings(
+            &h,
+            json!({"user":"default", "fast_mode":false}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        let failed = pi_mention(&h, 2, "").await;
+        assert_eq!(
+            std::fs::read_to_string(&commands).unwrap(),
+            "/fast on\ntask\n"
+        );
+        assert_eq!(failed.success, Some(false));
+        assert_eq!(failed.prompt, None);
+        assert!(failed.summary.unwrap().contains(reason));
+
+        // The saved branch can still have priority enabled on the next attempt.
+        assert_eq!(pi_mention(&h, 3, "").await.success, Some(true));
+        assert_eq!(
+            std::fs::read_to_string(commands).unwrap(),
+            "/fast on\ntask\n/fast off\ntask\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pi_fast_mode_requires_the_right_model_handler_and_local_confirmation() {
+    for mode in [
+        "missing",
+        "unrelated",
+        "other-api",
+        "inactive",
+        "unconfirmed",
+        "started",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = pi_fast_harness(dir.path(), mode);
+        save_agent_settings(
+            &h,
+            json!({"user":"default", "agent":"pi-rpc", "fast_mode":true}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        let run = pi_mention(&h, 1, "").await;
+        assert_eq!(run.success, Some(false), "{mode}: {run:?}");
+        assert_eq!(run.prompt, None, "{mode}");
+        let log = std::fs::read_to_string(dir.path().join("commands")).unwrap_or_default();
+        if matches!(mode, "missing" | "unrelated" | "other-api") {
+            assert!(log.is_empty(), "{mode}: {log}");
+            save_agent_settings(
+                &h,
+                json!({"user":"default", "fast_mode":false}),
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+            assert_eq!(pi_mention(&h, 2, "").await.success, Some(true), "{mode}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("commands")).unwrap(),
+                "task\n"
+            );
+        } else {
+            assert_eq!(log, "/fast on\n", "{mode}");
+        }
+    }
 }
 
 #[tokio::test]

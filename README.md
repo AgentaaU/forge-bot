@@ -891,10 +891,17 @@ recipients are omitted). For each user an operator can set:
   The control is available for `codex` (`turn/start`), `claude` (`--effort`), and
   `pi-rpc` (`--thinking`). A request for an effort level outside the adapter's
   list returns 400.
-* **Fast mode** requests Codex’s `/fast` priority tier for new turns, including
-  on resumed threads, without changing the model or effort. This can increase
-  usage and requires an eligible model and account plus a Codex app-server
-  that supports `serviceTierForTurn`. Uncheck it to use the thread’s own tier.
+* **Fast mode** requests priority processing for new turns, including on
+  resumed threads, without changing the model or effort. This can increase
+  usage and requires an eligible model and account.
+  * `codex` requires an app-server that supports `serviceTierForTurn`.
+    Uncheck it to use the thread’s own tier.
+  * `pi-rpc` requires [pi-extension-fast](https://forgejo.shylockhg.me/shylock/pi-extension-fast)
+    and an `openai-codex` model using `openai-codex-responses`. Pi remembers
+    the preference per session branch, so forge-bot sends `/fast on` when
+    checked and `/fast off` when unchecked on supported sessions. It checks
+    the registered command and Pi’s local confirmation before sending the task.
+    If Pi can’t enable fast mode, the Pi attempt stops before the task prompt.
 
 Each save is `POST /admin/agent-settings` with a JSON body such as
 `{"user":"forge-reviewer","agent":"codex","model":"gpt-fast","effort":"high","fast_mode":true}`.

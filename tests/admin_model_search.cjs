@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { chromium } = require('playwright');
 
-test('effort follows the model and adapter, and fast mode is scoped to Codex', async () => {
+test('effort follows the model and adapter, and fast mode is scoped to Codex and Pi RPC', async () => {
     const browser = await chromium.launch({ headless: true });
     try {
         const page = await browser.newPage();
@@ -64,8 +64,9 @@ test('effort follows the model and adapter, and fast mode is scoped to Codex', a
         await fast.check();
         assert.match(await page.locator('[data-save-status]').textContent(), /No unsaved changes/);
         await agent.selectOption('pi-rpc');
-        assert.equal(await fast.isDisabled(), true);
+        assert.equal(await fast.isEnabled(), true);
         assert.equal(await fast.isChecked(), false);
+        await fast.check();
         await model.selectOption(other);
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'high', 'max']);
         await effort.selectOption('max');
@@ -76,7 +77,7 @@ test('effort follows the model and adapter, and fast mode is scoped to Codex', a
         await page.getByRole('button', { name: 'Save settings', exact: true }).click();
         await page.getByText('Saved for all repositories.', { exact: false }).waitFor();
         assert.deepEqual(submitted, {
-            user: 'alice', repository: '', agent: 'pi-rpc', model: astra, effort: 'persistent', fast_mode: false
+            user: 'alice', repository: '', agent: 'pi-rpc', model: astra, effort: 'persistent', fast_mode: true
         });
         await model.selectOption(other);
         assert.equal(await effort.inputValue(), '');
@@ -84,6 +85,8 @@ test('effort follows the model and adapter, and fast mode is scoped to Codex', a
         await model.selectOption('');
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'medium', 'high']);
         await agent.selectOption('claude');
+        assert.equal(await fast.isDisabled(), true);
+        assert.equal(await fast.isChecked(), false);
         assert.deepEqual(await effort.locator('option').allTextContents(), ['Agent default', 'low', 'medium', 'high', 'xhigh']);
         assert.equal(await effort.inputValue(), '');
     } finally {

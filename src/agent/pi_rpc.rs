@@ -175,6 +175,8 @@ pub struct SessionState {
     pub effort: Option<String>,
     /// Whether pi-extension-persistent supports this model and transport.
     pub persistent_model: bool,
+    /// Whether pi-extension-fast can request priority on this transport.
+    pub fast_model: bool,
     /// Model selected by the agent, `provider/id` when the protocol names both.
     pub model: Option<String>,
     /// Exact session id the process is currently on.
@@ -247,20 +249,77 @@ impl PiRpcClient {
 
     /// A slash command without its extension could become an ordinary model
     /// prompt. Require the registered handler, including when bundled in a distro.
-    pub(super) async fn has_persistent_extension(&mut self) -> bool {
-        let Ok(record) = self.command(json!({"type":"get_commands"})).await else {
-            return false;
-        };
-        let Some(commands) = record["data"]["commands"].as_array() else {
-            return false;
-        };
-        commands.iter().any(|cmd| {
-            cmd["name"] == "thinking"
+    async fn has_extension_command(&mut self, name: &str, entry: &str) -> Result<bool> {
+        let record = self.command(json!({"type":"get_commands"})).await?;
+        let commands = record["data"]["commands"]
+            .as_array()
+            .ok_or_else(|| BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: "Pi did not return a list of commands".into(),
+            })?;
+        Ok(commands.iter().any(|cmd| {
+            cmd["name"] == name
                 && cmd["source"] == "extension"
-                && cmd["sourceInfo"]["path"].as_str().is_some_and(|path| {
-                    Path::new(path).ends_with("pi-extension-persistent/index.ts")
-                })
-        })
+                && cmd["sourceInfo"]["path"]
+                    .as_str()
+                    .is_some_and(|path| Path::new(path).ends_with(entry))
+        }))
+    }
+
+    pub(super) async fn has_persistent_extension(&mut self) -> bool {
+        self.has_extension_command("thinking", "pi-extension-persistent/index.ts")
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn apply_fast_mode(&mut self, state: &SessionState, enabled: bool) -> Result<()> {
+        if !state.fast_model
+            || !self
+                .has_extension_command("fast", "pi-extension-fast/index.ts")
+                .await?
+        {
+            if !enabled {
+                return Ok(());
+            }
+            let reason = if state.fast_model {
+                "Pi fast mode requires the pi-extension-fast /fast command"
+            } else {
+                "Pi fast mode requires an openai-codex model using openai-codex-responses"
+            };
+            return Err(BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: reason.into(),
+            });
+        }
+
+        // The preference persists on the session branch. Never toggle it: a
+        // resumed session may already be on, even after an Admin reset.
+        let command = if enabled { "/fast on" } else { "/fast off" };
+        let mut confirmed = false;
+        let response = self
+            .command_with_events(json!({"type":"prompt", "message":command}), |event| {
+                // Only notify is emitted when the preference is unchanged.
+                if event["type"] == "extension_ui_request"
+                    && event["method"] == "notify"
+                    && let Some(message) = event["message"].as_str()
+                    && message.starts_with("Fast: ")
+                {
+                    confirmed = if enabled {
+                        message.starts_with("Fast: on.")
+                    } else {
+                        message == "Fast: off"
+                    };
+                }
+            })
+            .await?;
+        if response["success"] != true || response["data"]["disposition"] != "handled" || !confirmed
+        {
+            return Err(BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: format!("Pi did not confirm {command} for this session"),
+            });
+        }
+        Ok(())
     }
 
     async fn enable_persistent(&mut self) -> Result<()> {
@@ -295,16 +354,26 @@ impl PiRpcClient {
         let record = self.command(json!({ "type": "get_state" })).await?;
         let data = &record["data"];
         let model = &data["model"];
-        let model = match (model["provider"].as_str(), model["id"].as_str()) {
-            (Some(provider), Some(id)) if !provider.is_empty() && !id.is_empty() => {
-                Some(format!("{provider}/{id}"))
-            }
-            (_, Some(id)) if !id.is_empty() => Some(id.to_owned()),
-            _ => None,
-        };
+        let provider = model["provider"].as_str().unwrap_or_default();
+        let api = model["api"].as_str().unwrap_or_default();
+        if record["success"] != true
+            || data["cancelled"] == true
+            || provider.is_empty()
+            || (provider == "openai-codex" && api.is_empty())
+        {
+            return Err(BotError::Agent {
+                name: "pi-rpc".into(),
+                reason: "Pi did not confirm the active model transport in get_state".into(),
+            });
+        }
+        let model = model["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("{provider}/{id}"));
         Ok(SessionState {
             context_window: data["model"]["contextWindow"].as_u64(),
             persistent_model: persistent_model(&data["model"]),
+            fast_model: provider == "openai-codex" && api == "openai-codex-responses",
             effort: data["thinkingLevel"]
                 .as_str()
                 .filter(|value| !value.trim().is_empty())
@@ -1539,11 +1608,9 @@ impl Agent for PiPoolAgent {
             guard.session_ready = true;
         }
 
-        let mut state = guard
-            .client_mut()?
-            .session_state()
-            .await
-            .unwrap_or_default();
+        // A failed lookup does not mean the transport lacks Fast support.
+        // The branch may still need /fast off before it is safe to dispatch.
+        let mut state = guard.client_mut()?.session_state().await?;
         // Remember the exact session the conversation is on so a later process
         // can resume it and a later reuse of this one can switch back to it.
         if let Some(id) = &state.id {
@@ -1586,6 +1653,11 @@ impl Agent for PiPoolAgent {
                 .map_err(|error| effort_error(level, error))?;
             state.effort = Some(level.clone());
         }
+
+        guard
+            .client_mut()?
+            .apply_fast_mode(&state, context.fast_mode)
+            .await?;
 
         // Pi starts with the unshifted launch effort or its session default.
         // After interruption the session may still hold our temporary level.

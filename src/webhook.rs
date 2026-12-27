@@ -815,10 +815,12 @@ fn agent_user_rows(state: &AppState, repository: &str) -> String {
             model_options = model_options(&user),
             effort_disabled = if levels.is_empty() { " disabled" } else { "" },
             effort_options = effort_options(user.effort.as_deref(), levels),
-            fast_mode = match agent {
-                "codex" if user.fast_mode => " checked",
-                "codex" => "",
-                _ => " disabled",
+            fast_mode = if !supports_fast_mode(agent) {
+                " disabled"
+            } else if user.fast_mode {
+                " checked"
+            } else {
+                ""
             },
         ));
     }
@@ -858,6 +860,10 @@ fn model_options(user: &AdminUser) -> String {
     }
     options.push_str("<option data-custom-model>Custom model…</option>");
     options
+}
+
+fn supports_fast_mode(agent: &str) -> bool {
+    matches!(agent, "codex" | "pi-rpc")
 }
 
 fn admin_effort_levels(agents: &AgentRegistry, name: &str) -> &'static [&'static str] {
@@ -1047,8 +1053,12 @@ async fn save_agent_settings(
     })
     .or_else(|| user.agent.clone())
     .unwrap_or_else(|| state.agents.default_name());
-    if request.fast_mode && effective_agent != "codex" {
-        return (StatusCode::BAD_REQUEST, "fast mode requires Codex\n").into_response();
+    if request.fast_mode && !supports_fast_mode(&effective_agent) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "fast mode requires Codex or Pi RPC\n",
+        )
+            .into_response();
     }
     let model = request.model.trim();
     if model.len() > MAX_MODEL_LEN || model.chars().any(|c| c.is_whitespace() || c.is_control()) {

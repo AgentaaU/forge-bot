@@ -50,11 +50,14 @@ session_file = os.environ.get(
 thinking_log = os.environ.get("FAKE_PI_THINKING_LOG")
 levels = os.environ.get("FAKE_PI_LEVELS", "off minimal low medium high xhigh").split()
 extension = os.environ.get("FAKE_PI_PERSISTENT")
+fast = os.environ.get("FAKE_PI_FAST")
 persistent = False
 model = {"provider": "test", "id": "fake-pi"}
-if extension:
+if extension or fast:
     model = {"provider": "openai-codex", "id": "gpt-6.3-astra", "reasoning": True,
              "api": "openai-codex-responses", "thinkingLevelMap": {"max": "max"}}
+    if fast == "other-api":
+        model["api"] = "openai-responses"
     assert "persistent" not in argv
 
 default_level = os.environ.get("FAKE_PI_THINKING", "medium")
@@ -106,6 +109,7 @@ terminal = os.environ.get("FAKE_PI_TERMINAL_ON_STEER")
 waiting = False
 prompt_count = 0
 level_queries = 0
+state_queries = 0
 event_batches = json.loads(os.environ.get("FAKE_PI_EVENT_BATCHES", "null"))
 for line in sys.stdin:
     line = line.strip()
@@ -121,9 +125,29 @@ for line in sys.stdin:
         path = "/agent/pi-shylock-distro/node_modules/pi-extension-persistent/index.ts"
         if extension == "unrelated":
             path = "/agent/other/index.ts"
-        commands = [{"name": "thinking", "source": "extension", "sourceInfo": {"path": path}}]
+        commands = []
+        if extension:
+            commands.append({"name": "thinking", "source": "extension", "sourceInfo": {"path": path}})
+        if fast and fast != "missing":
+            path = "/agent/pi-shylock-distro/node_modules/pi-extension-fast/index.ts"
+            if fast == "unrelated":
+                path = "/agent/other/index.ts"
+            commands.append({"name": "fast", "source": "extension", "sourceInfo": {"path": path}})
         print(json.dumps({"type": "response", "id": request_id, "success": True,
-                          "data": {"commands": commands if extension else []}}), flush=True)
+                          "data": {"commands": commands}}), flush=True)
+    elif kind == "prompt" and message["message"].startswith("/fast"):
+        command = message["message"]
+        log_command(command)
+        assert command in ("/fast on", "/fast off") and "--no-session" not in argv
+        status = "Fast: on. Priority may use more quota or cost more." if command == "/fast on" else "Fast: off"
+        if fast == "inactive":
+            status = "Fast: inactive on this model. Saved for supported Codex models."
+        if fast != "unconfirmed":
+            print(json.dumps({"type": "extension_ui_request", "method": "notify",
+                              "message": status}), flush=True)
+        disposition = "started" if fast == "started" else "handled"
+        print(json.dumps({"type": "response", "id": request_id, "command": "prompt",
+                          "success": True, "data": {"disposition": disposition}}), flush=True)
     elif kind == "prompt" and message["message"] == "/thinking persistent":
         log_command("/thinking persistent")
         assert extension and "--no-session" not in argv
@@ -135,6 +159,8 @@ for line in sys.stdin:
         print(json.dumps({"type": "response", "id": request_id, "command": "prompt",
                           "success": True, "data": {"disposition": disposition}}), flush=True)
     elif kind == "prompt":
+        if fast:
+            log_command("task")
         prompt_id = request_id
         if task_log := os.environ.get("FAKE_PI_TASK_LOG"):
             with open(task_log, "a") as handle:
@@ -243,6 +269,15 @@ for line in sys.stdin:
                 handle.write(level)
         print(json.dumps({"type": "response", "id": request_id, "success": True}), flush=True)
     elif kind == "get_state":
+        state_queries += 1
+        if fast == "fail-second-state" and state_queries == 2:
+            print(json.dumps({"type": "response", "id": request_id, "success": False,
+                              "error": "session state lookup failed"}), flush=True)
+            continue
+        if fast == "incomplete-second-state" and state_queries == 2:
+            print(json.dumps({"type": "response", "id": request_id, "success": True,
+                              "data": {"model": {"provider": "openai-codex"}}}), flush=True)
+            continue
         gate = os.environ.get("FAKE_PI_STATE_GATE")
         if gate and not os.path.exists(gate):
             with open(gate + ".waiting", "w") as handle:
