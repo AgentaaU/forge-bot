@@ -423,8 +423,10 @@ Navigator records the goal issue's dependency and assigns the work before
 posting a single dispatch. It waits for closure and [verifies the
 delivery](WORKFLOW.md#reassessing-a-delivery) before starting the next step
 on the updated project. Blocked or unverified work stops progress.
-After step three, a round with verified changes requires reassessment.
-A satisfied or research-only goal can close after the required rounds.
+Without a maximum, step three can confirm that earlier verified changes
+satisfy the goal and stop with `enough` once the minimum is met. Changes
+delivered after that assessment starts, including work delegated by step
+three, require another round.
 If a report says the goal is unmet but names no implementer, Navigator
 posts a notice and leaves the goal open, even at the round limit.
 A PR can host research and receive a work link. Use an issue for automatic

@@ -19,6 +19,7 @@ pub struct Navigation {
     round: u32,
     step: NavigatorStep,
     issues: Vec<u64>,
+    // Verified changes that still need assessment before the goal can close.
     #[serde(default)]
     round_changed: bool,
     #[serde(default)]
@@ -89,10 +90,14 @@ struct CreatedWork {
 
 // The report remains on its original issue. Reapply its decision to
 // the current verdicts before publishing the outcome on the goal.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct FinalReport {
     sequence: Uuid,
     decision: Decision,
+    // A satisfied assessment covers the closures verified before step three,
+    // not changes verified while the report was being published or later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assessed: Vec<Closure>,
 }
 
 // A work verdict belongs to one closure. A final decision also depends
@@ -115,6 +120,7 @@ enum HandoffProgress {
 pub(super) struct DeliverySnapshot<'a> {
     pub(super) stamp: String,
     closed: &'a [Closure],
+    chain: Vec<&'a Closure>,
 }
 
 // The goal records the next action if a dependency changes after research.
@@ -258,6 +264,35 @@ impl Handoff {
         Self::closure_marker(closure, "acceptance")
     }
 
+    // The current verdict establishes readiness, not the history of changes.
+    // Walk back to the receipt covered by the assessment: a later no-change
+    // verification cannot undo an intervening change to this work issue.
+    fn changed_since(assessed: &Closure, comments: &[IssueComment], login: &str) -> bool {
+        let baseline = Self::receipt(assessed);
+        let work = format!("<!-- forge-bot:navigator:work:{}:", assessed.0);
+        for comment in comments
+            .iter()
+            .rev()
+            .filter(|c| c.author.eq_ignore_ascii_case(login))
+        {
+            let mut lines = comment.body.lines().rev();
+            let Some(marker) = lines.next() else { continue };
+            if marker == baseline {
+                return false;
+            }
+            // Require a matching action and acceptance for the same closure.
+            if let Some(id) = marker.strip_suffix(":acceptance -->")
+                && id.starts_with(&work)
+                && let Some(action) = lines.next().and_then(|line| line.strip_prefix(id))
+                && matches!(action, ":changed -->" | ":reassess -->")
+            {
+                return true;
+            }
+        }
+        // Without the original receipt we cannot establish continuity.
+        true
+    }
+
     fn progress(
         &self,
         comments: &[IssueComment],
@@ -318,13 +353,16 @@ impl Handoff {
         closed: &'a [Closure],
     ) -> Option<DeliverySnapshot<'a>> {
         let mut digest = Sha256::new();
+        let mut chain = Vec::new();
         for h in std::iter::once(self).chain(self.predecessors(handoffs)?) {
             let closure = closed.iter().find(|c| c.0 == h.work)?;
+            chain.push(closure);
             digest.update(Self::receipt(closure));
         }
         Some(DeliverySnapshot {
             stamp: hex::encode(digest.finalize()),
             closed,
+            chain,
         })
     }
 
@@ -477,10 +515,11 @@ impl Handoff {
         let DeliverySnapshot {
             closed: dependencies,
             stamp,
+            chain,
         } = snapshot;
-        let closure = dependencies
-            .iter()
-            .find(|c| c.0 == self.work)
+        let closure = chain
+            .first()
+            .filter(|c| c.0 == self.work)
             .ok_or_else(|| BotError::InvalidPayload("missing Navigator work closure".into()))?;
         let receipt = Self::receipt(closure);
         let verdict = comments.iter().find(|c| {
@@ -510,6 +549,17 @@ impl Handoff {
         if !bounds.valid() || self.round == 0 || bounds.max.is_some_and(|max| max < self.round) {
             return Err(BotError::InvalidPayload("invalid Navigator round".into()));
         }
+        let needs_reassessment = |report: Option<&FinalReport>, round| {
+            let Some(report) = report.filter(|r| !r.assessed.is_empty()) else {
+                return changed && self.round == round;
+            };
+            chain.iter().any(|&current| {
+                let Some(assessed) = report.assessed.iter().find(|c| c.0 == current.0) else {
+                    return true;
+                };
+                current != assessed && Self::changed_since(assessed, comments, login)
+            })
+        };
         let mut nav = Navigation::new(self.sequence, parent.clone(), bounds);
         nav.round = self.round;
         nav.step = self.step;
@@ -552,13 +602,14 @@ impl Handoff {
         let goal = request.mention.message_or_default().to_owned();
         nav.phase = if let Some(HandoffProgress::Final(decision)) = progress {
             // The last delivery itself has already passed. Reuse its evidence
-            // and any final report, applying changes only to their own round.
+            // and check whether the final assessment still applies.
             nav.reassessing = nav.work.take();
             nav.step = NavigatorStep::FeedbackAndExercise;
             nav.round = decision.round;
-            nav.round_changed = changed && self.round == decision.round;
-            if let Some((report, number)) = decision.report {
-                nav.issues.push(number);
+            nav.round_changed =
+                needs_reassessment(decision.report.as_ref().map(|(r, _)| r), decision.round);
+            if let Some((report, number)) = &decision.report {
+                nav.issues.push(*number);
                 if !nav.reports_closed(report.sequence, api, login).await? {
                     return Err(BotError::ForgeApi(
                         "unconfirmed final Navigator report".into(),
@@ -576,7 +627,8 @@ impl Handoff {
             if let Some(HandoffProgress::Waiting(pending, delivery)) = progress {
                 nav.step = pending.step;
                 nav.round = pending.round;
-                nav.round_changed = pending.round_changed || (changed && nav.round == self.round);
+                nav.round_changed = pending.round_changed
+                    || needs_reassessment(pending.final_report.as_ref(), nav.round);
                 nav.more_rounds = pending.more_rounds;
                 if let Some(report) = pending.final_report {
                     nav.issues.push(pending.report);
@@ -984,7 +1036,6 @@ impl Navigation {
             _ => return Ok(()),
         };
         let label = nav.label();
-        let reason = nav.stop_reason(report.decision);
         let child_marker = nav.report_marker("child");
         let parent_marker = nav.report_marker("parent");
         let decision = match report.decision {
@@ -1019,6 +1070,20 @@ impl Navigation {
         let number = child
             .number
             .ok_or_else(|| BotError::InvalidPayload("missing Navigator child number".into()))?;
+        // Only step three can return a decision. Keep its original snapshot
+        // so a resumed report cannot accept changes verified afterwards.
+        let assessed = if nav.max.is_none()
+            && nav.round >= nav.min
+            && matches!(report.goal_status, Some(GoalStatus::Satisfied))
+            && matches!(report.scope, NavigationScope::None)
+            && report.decision == Some(Decision::Enough)
+        {
+            nav.round_changed = false;
+            nav.verified_dependencies.clone()
+        } else {
+            vec![]
+        };
+        let reason = nav.stop_reason(report.decision);
         let findings = preview(&report.findings);
         let actions = preview(&report.next_action);
         let mut progress = format!(
@@ -1057,6 +1122,7 @@ impl Navigation {
         } else if reason.is_some() {
             let final_report = FinalReport {
                 sequence: nav.id,
+                assessed,
                 decision: report
                     .decision
                     .ok_or_else(|| BotError::InvalidPayload("missing final decision".into()))?,
@@ -1172,7 +1238,7 @@ impl Navigation {
             return Ok(());
         }
         if let Continuation::Conclude(report, progress) = continuation {
-            self.phase = Phase::Concluding(*report, progress.clone());
+            self.phase = Phase::Concluding(report.clone(), progress.clone());
             return Ok(());
         }
         if let Continuation::Deliver(delivery) = continuation {
@@ -1213,7 +1279,7 @@ impl Navigation {
         };
         let final_report = if let Phase::Concluding(report, progress) = &self.phase {
             note.push_str(&format!("\n\n{progress}"));
-            Some(*report)
+            Some(report.clone())
         } else {
             None
         };
@@ -1884,7 +1950,7 @@ impl Inner {
                 let marker = nav.progress_marker(marker, "resolved");
                 format!(
                     "Earlier deliveries verified. The final decision still applies.\n\n{}\n{marker}",
-                    nav.decision_marker(decision.report)?
+                    nav.decision_marker(decision.report.clone())?
                 )
             };
             api.post_issue_comment(&nav.parent, &body).await?;
@@ -1992,7 +2058,7 @@ impl Inner {
                 let reason = nav.stop_reason(Some(report.decision)).ok_or_else(|| {
                     BotError::InvalidPayload("Navigator still requires reassessment".into())
                 })?;
-                let body = nav.conclusion(*report, progress, reason)?;
+                let body = nav.conclusion(report.clone(), progress, reason)?;
                 api.post_issue_comment(&nav.parent, &body).await?;
             }
             // A research-only request can also arrive on an existing
@@ -2132,6 +2198,37 @@ mod tests {
         context.user_id = Some("nav".into());
         context.navigator = None;
         assert_ne!(first, conversation_key(&context));
+    }
+
+    #[test]
+    fn navigator_counts_only_matching_change_receipts_after_the_assessed_closure() {
+        let assessed = (102, Some("first".into()));
+        let later = (102, Some("later".into()));
+        let sibling = (103, Some("later".into()));
+        let verdict = |author: &str, closure, action, receipt| IssueComment {
+            id: None,
+            edited: false,
+            author: author.into(),
+            body: format!(
+                "{}\n{}",
+                Handoff::closure_marker(closure, action),
+                Handoff::receipt(receipt)
+            ),
+        };
+        let mut comments = vec![
+            verdict("nav", &assessed, "reassess", &assessed),
+            verdict("nav", &sibling, "changed", &sibling),
+            verdict("other", &later, "changed", &later),
+            verdict("nav", &assessed, "changed", &later),
+            verdict("nav", &later, "resolved", &later),
+        ];
+        assert!(!Handoff::changed_since(&assessed, &comments, "nav"));
+        for action in ["changed", "reassess"] {
+            comments.push(verdict("nav", &later, action, &later));
+            assert!(Handoff::changed_since(&assessed, &comments, "nav"));
+            comments.pop();
+        }
+        assert!(Handoff::changed_since(&assessed, &comments[1..], "nav"));
     }
 
     #[test]

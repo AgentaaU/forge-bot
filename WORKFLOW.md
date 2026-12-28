@@ -427,11 +427,14 @@ evidence on the goal. A closed dependency or an unrelated commit alone
 cannot advance the sequence.
 
 * **Verified changes.** Navigator continues with the next step in the same
-  round. After step three, it starts a new round to reassess the updated
-  project if any step delivered changes, subject to the round limit.
+  round. On an uncapped run, once the minimum is met, step three can finish
+  with `goal_status=satisfied`, `scope=none` and `decision=enough` even if
+  step one or two delivered changes. The assessment covers the work verified
+  before it began. Changes delivered by a step-three handoff or found on
+  later verification require a fresh round.
 * **Satisfied without changes.** Navigator continues with the next step.
   After step three it can close the goal if all deliveries are accepted,
-  the round had no changes and no further round is due.
+  no changes still need assessment and no further round is due.
 * **Blocked or uncertain.** The goal stays open and no further step starts.
   Check the work issue, merge evidence and verification report.
 
@@ -441,10 +444,9 @@ closing the work again with a later closure time triggers fresh verification,
 even after a blocker. Each handoff links back to its preceding work issue.
 Rechecking earlier work can release an existing assignment. Only the last
 handoff in that chain can start the next step, and every preceding delivery
-must have passed verification for its current closure. A change found on
-reverification counts toward reassessment for that round. Navigator defers
-the final verdict until every predecessor passes, so a blocker cannot hide
-a change that requires another round.
+must have passed verification for its current closure. Navigator defers the
+final verdict until every predecessor passes, so a blocker cannot hide a
+change that requires another round.
 
 A published final decision records which closures it relied on. While
 the goal stays open, reopening and closing earlier work invalidates that
@@ -456,10 +458,12 @@ that decision is pending.
 After publishing a report, Navigator checks the goal and dependencies
 again before starting another step or creating work. If a dependency
 reopens during research, the goal records the pending action. After
-verification, Navigator resumes from the completed report without repeating
-the research. This includes the final report when no handoff is needed.
-Navigator applies the report’s decision to the latest verified changes
-before closing the goal, starting another round or reporting a round limit.
+verification, Navigator resumes from the completed report. It checks each
+handoff in the chain for changes verified since the final assessment.
+Any such change requires a fresh round, even if the work then reopens and
+closes without further changes. Otherwise the assessment can be reused.
+Before closing the goal, Navigator rechecks the assignment, closed reports
+and verified dependencies.
 
 The queue also checks dependencies before assignment and dispatch,
 including when recovering an interrupted handoff. If earlier work
@@ -497,10 +501,10 @@ The verified work itself must still have the same closure time.
 Place round options before the request. Without a maximum, step three can
 stop with `enough` once `--min_round` is met (default one), or choose
 `continue`. Setting `--max_round=2` schedules exactly two rounds (six
-research runs plus any delivery checks), even after an early `enough`. The maximum also
-applies after delivery.
-If the limit prevents reassessment, Navigator reports it and leaves the goal
-open. Cancellation, failure, an invalid report or uncertain issue creation
+research runs plus any delivery checks), even after an early `enough`.
+With an explicit maximum, changes in the last round still require another
+round. Navigator reports that the limit prevents reassessment and leaves the
+goal open. Cancellation, failure, an invalid report or uncertain issue creation
 can halt the sequence.
 
 Give the Navigator account permission to list, read and create issues, close

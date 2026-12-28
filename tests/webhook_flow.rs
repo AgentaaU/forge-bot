@@ -12148,13 +12148,13 @@ fn navigator_harness(
             if grep -q '^Verify the delivery for round' "$prompt"; then
                 result=$MODE
                 case $MODE in
-                    game) result=changed;;
-                    steps|three-actions|early-change|early-block|early-satisfied|final-continue)
+                    game|round-eight) result=changed;;
+                    steps|three-actions|early-*|final-continue)
                         result=satisfied
                         if [ -e "$TRACE/change-102" ] && grep -q 'Delegated work #102' "$prompt"; then result=changed; fi
                         if [ -e "$TRACE/change-104" ] && grep -q 'Delegated work #104' "$prompt"; then result=changed; fi
                         if [ -e "$TRACE/block-102" ] && grep -q 'Delegated work #102' "$prompt"; then result=blocked; fi
-                        if [ "$MODE" = early-change ]; then result=changed; fi
+                        case $MODE in early-change|early-continue|early-research) result=changed;; esac
                         if [ "$MODE" = early-block ]; then result=blocked; fi
                         ;;
                     shared*)
@@ -12196,14 +12196,14 @@ fn navigator_harness(
                 game:101)
                     scope=lead-bot
                     next_action='Reduce mandatory mini-games. Add enemies and battles. Verify progression.';;
-                steps:101|steps:103|three-actions:*|early-*:101) scope=shylock-bot;;
+                steps:101|steps:103|three-actions:*|early-*:101|round-eight:123) scope=shylock-bot;;
             esac
             if grep -q 'Include "decision"' "$prompt" && [ "$MODE" != missing ]; then
                 scope=shylock-bot
                 case $MODE in
                     changed|final-continue) if [ "$n" -gt 103 ]; then scope=none; fi;;
                     two-rounds|continue-twice) if [ "$n" = 103 ]; then scope=none; fi;;
-                    steps|early-*|game|conflict|research) scope=none;;
+                    steps|early-*|game|round-eight|conflict|research) scope=none;;
                     twice|shared*) if [ "$n" -gt 107 ]; then scope=none; fi;;
                     planner|fallback) scope=plan-bot;;
                     orchestrator) scope=lead-bot;;
@@ -12215,13 +12215,13 @@ fn navigator_harness(
                 esac
                 decision=',"decision":"enough"'
                 case $MODE:$n in
-                    continue:103|continue-twice:103|final-continue:103) decision=',"decision":"continue"';;
+                    continue:103|continue-twice:103|final-continue:103|early-continue:104) decision=',"decision":"continue"';;
                 esac
             fi
             status=unmet
             if [ "$scope" = none ]; then status=satisfied; fi
             case $MODE:$n in
-                research:*) status=research_only;;
+                research:*|early-research:104) status=research_only;;
                 conflict:103) status=unmet; next_action='Reduce mandatory mini-games. Add enemies and battles.';;
             esac
             decision=$decision',"scope":"'$scope'","goal_status":"'$status'"'
@@ -12356,11 +12356,55 @@ async fn navigator_hands_off_unmet_parent_goal_at_first_assessment() {
             .lines()
             .map(|line| line.split_once(' ').unwrap().0)
             .collect::<Vec<_>>(),
-        ["101", "1", "103", "104", "105", "106", "107"]
+        ["101", "1", "103", "104"]
     );
     let s = db.0.lock().unwrap();
     assert_eq!(s["issues"]["1"]["state"], "closed");
     assert_eq!(s["deps"]["1"], json!([102]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_finishes_round_eight_after_verified_step_two_across_restart() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "round-eight");
+    let h = start();
+    navigator_request(&h, &db, 77, "Improve combat", "--min_round=8").await;
+    // Seven full rounds, then step two delegates #124. Lose the response
+    // after Navigator posts the changed verdict, before it starts step three.
+    assert_eq!(db.0.lock().unwrap()["deps"]["1"], json!([124]));
+    set_navigator_work(&db, 124, Some(20));
+    lose_verdict_response(&h, &db, 124).await;
+    drop(h);
+    let restarted = start();
+    assert_idle(&restarted).await;
+    closed_event(&restarted, 124).await;
+    let s = db.0.lock().unwrap();
+    assert!(
+        s["issues"]["125"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("round 8, step 3")
+    );
+    assert_eq!(s["issues"]["125"]["state"], "closed");
+    assert!(s["issues"]["126"].is_null());
+    let notes = s["comments"]["1"].to_string();
+    assert_eq!(notes.matches("Work #124 —").count(), 1);
+    assert_eq!(
+        notes.matches("Navigator finished after 8 round(s)").count(),
+        1
+    );
+    assert_eq!(s["issues"]["1"]["state"], "closed");
+    assert_eq!(
+        s["closed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|id| **id == "1")
+            .count(),
+        1
+    );
     server.abort();
 }
 
@@ -12501,7 +12545,10 @@ async fn navigator_respects_blockers_and_round_bounds_across_step_handoffs() {
     for (mode, options, work, last, closed) in [
         ("early-block", "", 102, 102, false),
         ("early-change", "--max_round=1", 102, 104, false),
-        ("early-change", "", 102, 107, true),
+        ("early-change", "", 102, 104, true),
+        ("early-change", "--min_round=2", 102, 107, true),
+        ("early-continue", "", 102, 107, true),
+        ("early-research", "", 102, 107, true),
         ("early-satisfied", "--max_round=1", 102, 104, true),
         ("final-continue", "", 104, 107, true),
         ("final-continue", "--max_round=1", 104, 104, true),
@@ -12685,21 +12732,14 @@ async fn changed_navigator_predecessor(capped: bool) {
                 .contains("limit prevents reassessment")
         }));
     } else {
-        assert_eq!(s["issues"]["108"]["state"], "closed");
-        assert!(
-            s["issues"]["108"]["title"]
-                .as_str()
-                .unwrap()
-                .contains("round 2")
-        );
-        assert!(s["issues"]["109"].is_null());
+        assert!(s["issues"]["106"].is_null());
         assert_eq!(s["issues"]["1"]["state"], "closed");
     }
     server.abort();
 }
 
 #[tokio::test]
-async fn navigator_changed_predecessor_requires_another_round() {
+async fn navigator_final_assessment_covers_previously_changed_predecessor() {
     changed_navigator_predecessor(false).await;
 }
 
@@ -12781,6 +12821,10 @@ async fn reopen_during_final_report(changed: bool, capped: bool) {
     navigator_request(&h, &db, 77, "Improve onboarding", options).await;
     set_navigator_work(&db, 102, Some(20));
     closed_event(&h, 102).await;
+    if !capped {
+        // The final report covers #104's changes, not a later change to #102.
+        std::fs::write(dir.path().join("change-104"), "").unwrap();
+    }
     db.0.lock().unwrap()["reopen_on_final"] = json!(true);
     set_navigator_work(&db, 104, Some(21));
     closed_event(&h, 104).await;
@@ -12855,6 +12899,85 @@ async fn navigator_pending_final_report_respects_limit() {
     reopen_during_final_report(true, true).await;
 }
 
+async fn reclose_after_unassessed_change(published: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "steps");
+    navigator_request(&h, &db, 77, "Improve onboarding", "").await;
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    std::fs::write(dir.path().join("change-104"), "").unwrap();
+    if published {
+        db.0.lock().unwrap()["reopen_on_decision"] = json!("Navigator finished");
+    } else {
+        db.0.lock().unwrap()["reopen_on_final"] = json!(true);
+    }
+    set_navigator_work(&db, 104, Some(21));
+    closed_event(&h, 104).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["102"]["state"], "open");
+        assert_eq!(s["issues"]["105"]["state"], "closed");
+        let notes = s["comments"]["1"].to_string();
+        assert_eq!(notes.contains("Navigator finished"), published);
+        assert_eq!(notes.contains("paused after report #105"), !published);
+    }
+
+    // Reopen again after the change receipt but before #104 can resume.
+    std::fs::write(dir.path().join("change-102"), "").unwrap();
+    db.0.lock().unwrap()["reopen_on_decision"] = json!("Work #102 —");
+    set_navigator_work(&db, 102, Some(22));
+    closed_event(&h, 102).await;
+    {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["102"]["state"], "open");
+        assert_eq!(s["issues"]["1"]["state"], "open");
+        assert!(s["comments"]["1"].to_string().contains(":changed -->"));
+        assert!(s["issues"]["106"].is_null());
+    }
+    drop(h);
+
+    // Only the goal comments survive. The new closure has no further changes.
+    let fresh = tempfile::tempdir().unwrap();
+    let restarted = navigator_harness(fresh.path(), workflow_api(&base), "steps");
+    set_navigator_work(&db, 102, Some(23));
+    for work in [102, 104, 102] {
+        closed_event(&restarted, work).await;
+    }
+    let s = db.0.lock().unwrap();
+    assert_eq!(
+        s["comments"]["1"]
+            .to_string()
+            .matches("Work #102 —")
+            .count(),
+        3
+    );
+    assert_eq!(s["comments"]["105"].as_array().unwrap().len(), 1);
+    assert!(
+        s["issues"]["106"]["title"]
+            .as_str()
+            .is_some_and(|t| t.contains("round 2, step 1"))
+    );
+    assert!(s["closed"].as_array().unwrap().ends_with(&[
+        json!("106"),
+        json!("107"),
+        json!("108"),
+        json!("1")
+    ]));
+    assert!(s["issues"]["109"].is_null());
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_pending_report_remembers_change_across_second_reclosure() {
+    reclose_after_unassessed_change(false).await;
+}
+
+#[tokio::test]
+async fn navigator_published_decision_remembers_change_across_second_reclosure() {
+    reclose_after_unassessed_change(true).await;
+}
+
 async fn publish_interrupted_decision(
     h: &Harness,
     db: &Workflow,
@@ -12888,10 +13011,18 @@ async fn reopen_during_final_decision(mode: &str, changed: bool, capped: bool) {
     let dir = tempfile::tempdir().unwrap();
     let h = navigator_harness(dir.path(), workflow_api(&base), mode);
     let options = if capped { "--max_round=1" } else { "" };
-    let (last, decision) = publish_interrupted_decision(&h, &db, mode, options).await;
     let work = mode == "three-actions";
+    let change = dir.path().join("change-102");
+    if !work {
+        // Step two inherits the change from step one. Rechecking the final
+        // assessment must distinguish it from changes on the new closure.
+        std::fs::write(&change, "").unwrap();
+    }
+    let (last, decision) = publish_interrupted_decision(&h, &db, mode, options).await;
     if changed {
-        std::fs::write(dir.path().join("change-102"), "").unwrap();
+        std::fs::write(&change, "").unwrap();
+    } else if !work {
+        std::fs::remove_file(change).unwrap();
     }
     set_navigator_work(&db, 102, Some(21));
     closed_event(&h, 102).await;
@@ -12905,14 +13036,14 @@ async fn reopen_during_final_decision(mode: &str, changed: bool, capped: bool) {
     assert_eq!(comments.matches(&format!("Work #{last} —")).count(), 1);
     assert_eq!(comments.matches("Work #102 —").count(), 2);
     assert_eq!(s["comments"]["105"].as_array().unwrap().len(), 1);
+    let next = if work { "107" } else { "106" };
     if capped {
         assert_eq!(s["issues"]["1"]["state"], "open");
         assert_eq!(comments.matches("prevents reassessment").count(), 1);
-        assert!(s["issues"]["107"].is_null());
+        assert!(s["issues"][next].is_null());
     } else if changed {
-        let first = if work { "107" } else { "106" };
         assert!(
-            s["issues"][first]["title"]
+            s["issues"][next]["title"]
                 .as_str()
                 .unwrap()
                 .contains("round 2, step 1")
@@ -12928,7 +13059,7 @@ async fn reopen_during_final_decision(mode: &str, changed: bool, capped: bool) {
     } else {
         assert_eq!(s["issues"]["1"]["state"], "closed");
         assert_eq!(comments.matches(decision).count(), 1);
-        assert!(s["issues"]["107"].is_null());
+        assert!(s["issues"][next].is_null());
     }
     server.abort();
 }
