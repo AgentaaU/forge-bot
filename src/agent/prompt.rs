@@ -399,8 +399,8 @@ mod tests {
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,397 fixed characters.
-        assert_preset_tokens(&context, 350);
+        // A reviewer replaces the standalone ascension line. 1,127 fixed characters.
+        assert_preset_tokens(&context, 282);
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
         context.title = Some(value.clone());
@@ -408,7 +408,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 350);
+        assert_preset_tokens(&context, 282);
     }
 
     #[test]
@@ -993,7 +993,6 @@ mod tests {
             assert!(handoff.contains("including review fixes. Do not wait for remote CI."));
             assert!(handoff.contains("one new top-level PR conversation comment per head"));
             assert!(handoff.contains("Start with @review-bot and mention no one else"));
-            assert!(handoff.contains("Do not request review again just because CI finishes"));
             assert!(handoff.ends_with("End the turn after dispatch.\n"));
         };
 

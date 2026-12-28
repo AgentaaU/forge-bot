@@ -13,5 +13,5 @@ fix this
 
 Inspect this PR, the request and any linked plan. Make the needed changes and test. Commit and push updates to this PR. Preserve existing issue links and keep detailed validation on the PR.
 Post results or blockers once without mentions on this PR.
-Request review immediately after pushing each locally tested PR head, including review fixes. Do not wait for remote CI. Post one new top-level PR conversation comment per head. Start with @reviewer --ascension=-2 and mention no one else. Include the current head SHA, changes, local validation results and current CI status. Identify pending checks and link the run when available. Do not request review again just because CI finishes. All required checks and approvals must pass for that head before merge. End the turn after dispatch.
+Request review immediately after pushing each locally tested PR head, including review fixes. Do not wait for remote CI. Post one new top-level PR conversation comment per head. Start with @reviewer --ascension=-2 and mention no one else. End the turn after dispatch.
 For inline discussion reply in the same review thread (review id 7, file `src/lib.rs`, line 42). Use top-level PR conversation comments for agent handoffs.
