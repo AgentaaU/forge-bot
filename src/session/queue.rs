@@ -510,22 +510,32 @@ impl Dispatcher {
         }
         let after = bounds.after;
         let invalid_after = bounds.invalid_after;
+        let navigator_follow_up = bounds.follow_up;
         if user.role == UserRole::Navigator
             && let Some(delivery) = &delivery
         {
             id = Navigation::sequence_id(&user.id, delivery);
             if !bounds.valid() {
                 if self.inner.sessions.reject_navigation(id)? {
-                    let error = "Invalid Navigator bounds. Supply each of --min_round and --max_round at most once, as positive integers up to 4294967295, with minimum <= maximum.";
+                    let error = if bounds.follow_up {
+                        "Supply --follow-up once, without a value, round bounds or --after. No job started."
+                    } else {
+                        "Invalid Navigator bounds. Supply each of --min_round and --max_round at most once, as positive integers up to 4294967295, with minimum <= maximum."
+                    };
                     self.inner.reply(&message, error, user_id.as_deref()).await;
                 }
                 return Ok(None);
             }
-            navigator = Some(Box::new(Navigation::new(id, message.clone(), bounds)));
+            // An explicit discussion runs on the requested thread, not on a
+            // fresh research issue. Plain mentions remain independent goals.
+            if !navigator_follow_up {
+                navigator = Some(Box::new(Navigation::new(id, message.clone(), bounds)));
+            }
         }
         let mut job = Job {
             after,
             navigator,
+            navigator_follow_up,
             auto_key,
             recovered_effort: None,
             configured_model_agent: Some(configured_agent),
@@ -550,6 +560,9 @@ impl Dispatcher {
         {
             return Ok(None);
         }
+        // Read the goal before taking admission locks. A concurrent local
+        // selection takes precedence when we commit the discussion below.
+        let history = self.inner.discussion_selection(&job, &user).await?;
         // Resolve and validate under the selection lock before saving a choice:
         // typos must not replace a working conversation preference.
         let permit = self
@@ -563,7 +576,8 @@ impl Dispatcher {
             let _cleanup = self.inner.workspace_cleanup.lock().await;
             let mut accepted = self.inner.accepted.lock().expect("delivery mutex poisoned");
             if delivery.as_ref().is_some_and(|d| accepted.contains(d))
-                || (job.navigator.is_some() && self.inner.sessions.navigation_exists(id)?)
+                || (user.role == UserRole::Navigator
+                    && self.inner.sessions.navigation_exists(id)?)
             {
                 return Ok(None);
             }
@@ -581,16 +595,21 @@ impl Dispatcher {
             job.created_at = Utc::now();
             // History only seeds a fresh conversation. Check under the
             // admission lock so a newer explicit choice always wins.
-            if job.message.event == issues::UPDATE
-                && user.role == UserRole::Navigator
-                && self
+            if user.role == UserRole::Navigator
+                && (job.message.event == issues::UPDATE || history.is_some())
+            {
+                let existing = self
                     .inner
                     .sessions
-                    .conversation_selection(&job.message, job.user_id.as_deref())
-                    .is_some()
-            {
-                job.mention.agent = None;
-                job.mention.model = None;
+                    .conversation_selection(&job.message, job.user_id.as_deref());
+                if existing.is_some() && job.message.event == issues::UPDATE {
+                    job.mention.agent = None;
+                    job.mention.model = None;
+                } else if existing.is_none()
+                    && let Some(history) = history
+                {
+                    history.seed_discussion(&mut job);
+                }
             }
             let saved = self.inner.sessions.accept_job(
                 &mut job,
@@ -1651,6 +1670,14 @@ impl Inner {
         })
     }
 
+    fn job_user(&self, job: &Job) -> Result<Arc<crate::identity::UserRuntime>> {
+        let user = self.user_for(job.user_id.as_deref())?;
+        if job.navigator_follow_up && user.role != UserRole::Navigator {
+            return Err(BotError::Config("Navigator discussion role changed".into()));
+        }
+        Ok(user)
+    }
+
     fn job_workspace(&self, job: &Job) -> Option<PathBuf> {
         let user = self.identities.get(job.user_id.as_deref()?)?;
         Some(self.workspaces.path_for_run(
@@ -1819,6 +1846,7 @@ impl Inner {
             None,
         );
         if context.dependency_action.is_some()
+            || context.navigator.is_some()
             || context.repository != job.message.repository
             || context.workspace != workspace
         {
@@ -1831,7 +1859,7 @@ impl Inner {
         {
             return false;
         }
-        let Ok(user) = self.user_for(job.user_id.as_deref()) else {
+        let Ok(user) = self.job_user(job) else {
             return false;
         };
         let settings = self.run_settings(job, &user);
@@ -1946,7 +1974,7 @@ impl Inner {
         // Resolve the persisted identity before doing any work. A job whose
         // user disappeared from the configuration must not silently run as
         // another account.
-        let user = match self.user_for(user_id.as_deref()) {
+        let user = match self.job_user(&job) {
             Ok(user) => user,
             Err(error) => {
                 self.finish(
@@ -1954,7 +1982,11 @@ impl Inner {
                     &job,
                     &job.agent,
                     &AgentOutcome::failure(error.to_string(), Default::default()),
-                    Some("The configured bot account could not be resolved."),
+                    Some(if job.navigator_follow_up {
+                        "The original Navigator account is no longer available for this discussion."
+                    } else {
+                        "The configured bot account could not be resolved."
+                    }),
                     None,
                 )
                 .await;
@@ -2061,7 +2093,7 @@ impl Inner {
             }
         };
 
-        // Shared follow-ups contain no delegation fields. Resolve all required
+        // Ordinary follow-ups contain no delegation fields. Resolve all required
         // targets before checkout or dispatch, so a failed setup can be retried
         // with the full initial prompt.
         let is_orchestrator = user.role == UserRole::Orchestrator;
@@ -2223,6 +2255,7 @@ impl Inner {
             issue_after_pr_review: reviewer && !job.message.is_pull_request && !first_pr_review,
             planner_target: (user.role == crate::config::UserRole::Planner)
                 .then(|| self.identities.default_user().login.clone()),
+            navigator_follow_up: job.navigator_follow_up,
             navigator: job
                 .navigator
                 .as_deref()
@@ -3402,6 +3435,7 @@ mod tests {
         let job = Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             id: Uuid::new_v4(),
@@ -3760,6 +3794,7 @@ mod tests {
         let job = Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -3791,6 +3826,7 @@ mod tests {
         let job = Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -4141,6 +4177,7 @@ mod tests {
         let job = Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -4563,6 +4600,7 @@ mod tests {
         let mut settings_job = Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: Some("steering".into()),
@@ -4586,6 +4624,9 @@ mod tests {
         settings_job.mention.ascension = Some(1);
         assert!(!dispatcher.inner.try_merge_follow_up(&settings_job).await);
         settings_job.mention.ascension = None;
+        settings_job.navigator_follow_up = true;
+        assert!(!dispatcher.inner.try_merge_follow_up(&settings_job).await);
+        settings_job.navigator_follow_up = false;
         for repository in ["", "o/r"] {
             for (model, effort, fast_mode) in [
                 (Some("new-admin-model"), None, false),
@@ -5005,6 +5046,7 @@ mod tests {
         let auto_job = |event: &str| Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -5088,6 +5130,7 @@ mod tests {
         let job = Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -5769,6 +5812,7 @@ mod tests {
                     let pending = Job {
                         after: None,
                         navigator: None,
+                        navigator_follow_up: false,
                         auto_key: None,
                         recovered_effort: None,
                         id: Uuid::new_v4(),
@@ -5874,6 +5918,7 @@ mod tests {
         let seed = Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: Some("recorder".into()),
@@ -6628,6 +6673,7 @@ mod tests {
             let pending = Job {
                 after: None,
                 navigator: None,
+                navigator_follow_up: false,
                 auto_key: None,
                 recovered_effort: None,
                 id: Uuid::new_v4(),
@@ -10055,6 +10101,7 @@ echo finished
             let job = Job {
                 after: None,
                 navigator: None,
+                navigator_follow_up: false,
                 auto_key: Some(format!("ci:o/r:88:{number}")),
                 recovered_effort: None,
                 model_agent: None,
@@ -10665,6 +10712,7 @@ echo finished
             let mut job = Job {
                 after: None,
                 navigator: None,
+                navigator_follow_up: false,
                 auto_key: None,
                 recovered_effort: None,
                 model_agent: None,
@@ -10850,6 +10898,7 @@ echo finished
                 status_comment: None,
                 waiting: true,
                 navigator: None,
+                navigator_follow_up: false,
                 auto_key: None,
                 recovered_effort: None,
                 configured_model_agent: None,

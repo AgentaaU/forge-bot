@@ -1234,6 +1234,7 @@ mod tests {
         Job {
             after: None,
             navigator: None,
+            navigator_follow_up: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,

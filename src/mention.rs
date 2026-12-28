@@ -72,12 +72,19 @@ pub(crate) struct RequestOptions {
     pub invalid_after: bool,
     pub min: Option<u32>,
     pub max: Option<u32>,
+    pub follow_up: bool,
     invalid: bool,
 }
 
 impl RequestOptions {
     pub fn valid(&self) -> bool {
-        !self.invalid && self.min.unwrap_or(1) <= self.max.unwrap_or(u32::MAX)
+        !self.invalid
+            && self.min.unwrap_or(1) <= self.max.unwrap_or(u32::MAX)
+            && (!self.follow_up
+                || (self.min.is_none()
+                    && self.max.is_none()
+                    && self.after.is_none()
+                    && !self.invalid_after))
     }
 }
 
@@ -127,6 +134,12 @@ pub(crate) fn options_after_handle(
             options.invalid_after |=
                 options.after.is_some() || number.is_none() || value.starts_with('+');
             options.after = number;
+            rest = &argument[end..];
+            continue;
+        }
+        if navigator && key == "--follow-up" {
+            options.invalid |= options.follow_up || token != key;
+            options.follow_up = true;
             rest = &argument[end..];
             continue;
         }
@@ -645,6 +658,34 @@ mod navigator_tests {
                     .message
                     .contains("--max_round=3")
             );
+        }
+    }
+
+    #[test]
+    fn navigator_follow_up_is_a_standalone_mode_in_the_option_prefix() {
+        let body = "@nav --model=m --follow-up --agent=codex explain --follow-up";
+        let mut options = RequestOptions::default();
+        let mention = parse_options(body, 0..4, true, &mut options).unwrap();
+        assert!(options.valid() && options.follow_up);
+        assert_eq!(mention.model.as_deref(), Some("m"));
+        assert_eq!(mention.agent.as_deref(), Some("codex"));
+        assert_eq!(mention.message, "explain --follow-up");
+        assert!(
+            extract_mention_at(body, 0..4)
+                .unwrap()
+                .message
+                .starts_with("--follow-up")
+        );
+        for option in [
+            "--follow-up=1",
+            "--follow-up --follow-up",
+            "--after=2 --follow-up",
+            "--follow-up --max_round=1",
+            "--min_round=2 --follow-up",
+        ] {
+            let mut options = RequestOptions::default();
+            parse_options(&format!("@nav {option} go"), 0..4, true, &mut options);
+            assert!(!options.valid(), "{option}");
         }
     }
 

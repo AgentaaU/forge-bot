@@ -194,6 +194,8 @@ pub struct AgentContext {
     /// Required only by initial and acceptance prompts.
     pub orchestrator_targets: Option<crate::identity::OrchestratorTargets>,
     pub navigator: Option<NavigatorContext>,
+    /// A discussion on the original thread, outside the structured research sequence.
+    pub navigator_follow_up: bool,
     /// Role of the current comment author, when configured.
     pub requester_role: Option<crate::config::UserRole>,
     /// Human logins in configuration order. The first receives requests for help.
@@ -268,8 +270,12 @@ impl LiveOutput {
 }
 
 impl AgentContext {
+    pub(crate) fn is_navigator(&self) -> bool {
+        self.navigator.is_some() || self.navigator_follow_up
+    }
+
     pub(crate) fn effort_offset(&self) -> i8 {
-        if self.navigator.is_some() || self.is_orchestrator {
+        if self.is_navigator() || self.is_orchestrator {
             0
         } else {
             self.ascension
@@ -632,6 +638,7 @@ mod tests {
             is_orchestrator: false,
             orchestrator_targets: None,
             navigator: None,
+            navigator_follow_up: false,
             requester_role: None,
             humans: Vec::new(),
             pull_request_author: None,

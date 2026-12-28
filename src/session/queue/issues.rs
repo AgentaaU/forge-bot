@@ -646,9 +646,24 @@ pub(super) struct RecordedMention<'a> {
 }
 
 #[derive(Clone, Default)]
-struct NavigatorSelection {
+pub(super) struct NavigatorSelection {
     agent: Option<String>,
     model: Option<String>,
+}
+
+impl NavigatorSelection {
+    // Apply history as a fallback, not as an explicit adapter on this comment.
+    pub(super) fn seed_discussion(self, job: &mut Job) {
+        if let Some(agent) = self.agent {
+            if job.mention.agent.as_ref().is_some_and(|new| new != &agent) {
+                return; // A different adapter cannot inherit this model.
+            }
+            job.agent = agent;
+        }
+        if job.mention.model.is_none() {
+            job.mention.model = self.model;
+        }
+    }
 }
 
 struct ParentUpdate {
@@ -673,6 +688,46 @@ impl Inner {
             .prerequisites_met(&task.repository, &blockers)
             .await?
             .then_some(blockers))
+    }
+
+    pub(super) async fn discussion_selection(
+        &self,
+        job: &Job,
+        owner: &UserRuntime,
+    ) -> Result<Option<NavigatorSelection>> {
+        if !job.navigator_follow_up
+            || self
+                .sessions
+                .conversation_selection(&job.message, Some(&owner.id))
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let goal = job.message.conversation_message();
+        if goal.forge != ForgeKind::Forgejo || goal.is_pull_request {
+            return Ok(None);
+        }
+        let Some(goal) = goal
+            .number
+            .and_then(|n| self.issue_message(&goal.repository, n))
+        else {
+            return Ok(None);
+        };
+        let api = self.api_for(Some(&owner.id));
+        let Some(parent) = api.issue(&goal).await? else {
+            return Ok(None);
+        };
+        let request = IssueComment {
+            id: None,
+            edited: false,
+            author: parent.author,
+            body: parent.body,
+        };
+        let comments = api.issue_comments(&goal).await?;
+        let handoffs = navigator::Handoff::all(&comments, &owner.login);
+        Ok(Some(self.navigator_selection(
+            &goal, owner, &request, &comments, &handoffs,
+        )))
     }
 
     // Replay only authorized, explicit selections. Changing adapters
@@ -719,6 +774,11 @@ impl Inner {
             if let Some(model) = recorded.mention.model {
                 selection.model = Some(model);
             }
+        }
+        // Bind a model-only request to the adapter it selected, even when
+        // a discussion names a different adapter before its comment is visible.
+        if selection.model.is_some() && selection.agent.is_none() {
+            selection.agent = Some(initial);
         }
         selection
     }

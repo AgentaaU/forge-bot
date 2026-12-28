@@ -33,6 +33,9 @@ pub struct Job {
     /// One durable cursor for all jobs in a feedback sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigator: Option<Box<queue::navigator::Navigation>>,
+    /// An explicit discussion, never a new task for a replacement role.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub navigator_follow_up: bool,
     /// Durable receipt for Forgejo deliveries and automatic triggers, including across recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_key: Option<String>,

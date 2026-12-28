@@ -4023,12 +4023,10 @@ async fn orchestrator_follow_up_needs_no_targets_but_acceptance_requires_them() 
         .get("user:lead-bot:forgejo:shylock/forge-bot:issue:1")
         .unwrap();
     assert_eq!(session.runs.len(), 3);
-    assert!(
-        session.runs[1]
-            .prompt
-            .as_deref()
-            .unwrap()
-            .starts_with("Apply this follow-up comment")
+    let follow_up = session.runs[1].prompt.as_deref().unwrap();
+    assert_eq!(
+        follow_up,
+        "Apply this follow-up comment to the current task.\nFrom http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-91:\nstatus\n"
     );
     assert!(session.runs[2].prompt.is_none());
     assert_eq!(session.runs[2].success, Some(false));
@@ -6050,7 +6048,17 @@ async fn navigator_acceptance_requires_authorized_parent_and_verified_closed_wor
     }
     closed_event(&h, 2).await;
     assert!(h.sessions.list().is_empty());
-    db.0.lock().unwrap()["reviews"][0]["dismissed"] = json!(false);
+    {
+        let mut s = db.0.lock().unwrap();
+        s["reviews"][0]["dismissed"] = json!(false);
+        s["issues"]["1"]["body"] = json!("@nav --follow-up status?");
+    }
+    closed_event(&h, 2).await;
+    assert!(
+        h.sessions.list().is_empty(),
+        "discussion cannot authorize acceptance"
+    );
+    db.0.lock().unwrap()["issues"]["1"]["body"] = json!("@nav improve setup");
     for _ in 0..2 {
         closed_event(&h, 2).await;
     }
@@ -9788,6 +9796,7 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
     let mut job = Job {
         after: None,
         navigator: None,
+        navigator_follow_up: false,
         auto_key: None,
         recovered_effort: None,
         model_agent: None,
@@ -12665,6 +12674,128 @@ async fn navigator_reclosed_predecessor_cannot_duplicate_a_later_step() {
 }
 
 #[tokio::test]
+async fn navigator_follow_up_discusses_the_goal_without_restarting_or_advancing_research() {
+    check_navigator_discussion(false, "", "chosen").await;
+    check_navigator_discussion(true, "", "chosen").await;
+    check_navigator_discussion(true, "--model=newer", "newer").await;
+}
+
+async fn check_navigator_discussion(fresh: bool, options: &str, expected: &str) {
+    let (db, base, server) = Workflow::start().await;
+    let original = tempfile::tempdir().unwrap();
+    let h = navigator_harness(original.path(), workflow_api(&base), "steps");
+    navigator_command(&h, &db, 77, "@nav --model=chosen Improve onboarding").await;
+    drop(h);
+    let dir = if fresh {
+        tempfile::tempdir().unwrap()
+    } else {
+        original
+    };
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "steps");
+    let h = start();
+    let key = "user:nav:forgejo:shylock/forge-bot:issue:1";
+    assert!(h.sessions.get(key).is_none());
+    for (id, options) in [(78, options), (79, "")] {
+        navigator_command(
+            &h,
+            &db,
+            id,
+            &format!("@nav --follow-up {options} Why is #102 pending?"),
+        )
+        .await;
+        let session = h.sessions.get(key).unwrap();
+        let saved = session.runs.last().unwrap().prompt.as_deref().unwrap();
+        assert_eq!(
+            saved,
+            std::fs::read_to_string(dir.path().join("1")).unwrap()
+        );
+        assert_eq!(
+            saved,
+            format!(
+                "Apply this follow-up comment to the current task.\nFrom http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-{id}:\nWhy is #102 pending?\n"
+            )
+        );
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["deps"]["1"], json!([102]));
+        assert!(s["issues"]["103"].is_null());
+        assert_eq!(s["issues"]["1"]["state"], "open");
+    }
+    drop(h);
+    let h = start();
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    let session = h.sessions.get(key).unwrap();
+    assert_eq!(session.runs.len(), 3);
+    assert!(
+        session.runs[2]
+            .prompt
+            .as_deref()
+            .unwrap()
+            .starts_with("Verify the delivery for round 1, step 1")
+    );
+    assert_eq!(db.0.lock().unwrap()["deps"]["1"], json!([102, 104]));
+    let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+    let goal_runs: Vec<_> = trace
+        .lines()
+        .filter(|line| line.starts_with("1 "))
+        .collect();
+    assert_eq!(
+        goal_runs.len(),
+        3,
+        "two discussions and verification: {trace}"
+    );
+    assert!(
+        goal_runs
+            .iter()
+            .all(|line| line.contains(&format!("--model {expected} "))),
+        "{trace}"
+    );
+    server.abort();
+}
+
+#[test]
+fn recovered_navigator_discussion_cannot_run_as_a_planner() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    runtime().block_on(async {
+        let h = harness_with_sampler(
+            dir.path(),
+            |config| {
+                add_planner(config, "nav");
+                config.users.get_mut("nav").unwrap().role = UserRole::Navigator;
+            },
+            Arc::new(NoopForgeApi),
+            || forge_bot::load::Readings {
+                memory_available: Some(5.),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            accepted(&h.app, "issue_comment", &nav_payload("--follow-up")).await,
+            1
+        );
+        let pending = h.sessions.pending_jobs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].navigator_follow_up);
+        assert!(h.sessions.list().is_empty());
+    });
+    runtime().block_on(async {
+        let h = harness_with(dir.path(), |config| add_planner(config, "nav"));
+        assert_eq!(h.dispatcher.capacity().queued, 1);
+        assert_idle(&h).await;
+        assert!(
+            h.sessions.list().is_empty(),
+            "discussion must not launch a planner"
+        );
+    });
+}
+
+#[tokio::test]
 async fn navigator_identical_requests_on_one_goal_advance_independently() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -14441,6 +14572,9 @@ async fn navigator_invalid_bounds_are_reported_once_and_cancel_halts() {
         assert_eq!(accepted(&h.app, "issue_comment", &invalid).await, 0);
     }
     assert_eq!(api.comments().len(), 1);
+    let conflicting = nav_payload("--follow-up --max_round=1").replace("77", "79");
+    assert_eq!(accepted(&h.app, "issue_comment", &conflicting).await, 0);
+    assert!(api.comments()[1].1.contains("Supply --follow-up once"));
     assert!(api.issues().is_empty());
     assert_eq!(
         accepted(

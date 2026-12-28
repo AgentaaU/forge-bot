@@ -1265,7 +1265,7 @@ impl PoolInner {
             model: context.model.as_deref(),
             effort: context.effort.as_deref(),
         };
-        let share_session = !self.config.session_per_conversation && context.navigator.is_none();
+        let share_session = !self.config.session_per_conversation && !context.is_navigator();
         let deadline = (self.config.timeout_secs != 0)
             .then(|| Instant::now() + Duration::from_secs(self.config.timeout_secs));
         // The conversation's own persisted session, if it has run before. A
@@ -2548,22 +2548,27 @@ mod tests {
                 );
             }
             context.navigator = None;
+            context.navigator_follow_up = true;
+            context.follow_up = true;
+            assert!(agent.run(&request, &context).await.unwrap().success);
+            context.navigator_follow_up = false;
+            context.follow_up = false;
             for issue in [5, 6] {
                 context.issue_number = Some(issue);
                 assert!(agent.run(&request, &context).await.unwrap().success);
             }
 
             let sessions = read_sessions(&log);
-            assert_eq!(sessions.len(), 7);
-            let navigator: HashSet<_> = sessions[1..5].iter().collect();
+            assert_eq!(sessions.len(), 8);
+            let navigator: HashSet<_> = sessions[1..6].iter().collect();
             assert_eq!(
                 navigator.len(),
-                4,
+                5,
                 "session_per_conversation={session_per_conversation}: {sessions:?}"
             );
             assert!(!navigator.contains(&sessions[0]));
-            assert!(!navigator.contains(&sessions[5]));
-            assert_eq!(sessions[5] != sessions[6], session_per_conversation);
+            assert!(!navigator.contains(&sessions[6]));
+            assert_eq!(sessions[6] != sessions[7], session_per_conversation);
         }
     }
 

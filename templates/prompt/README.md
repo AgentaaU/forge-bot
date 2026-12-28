@@ -8,10 +8,10 @@ The filename identifies the scenario. Reuse the same file for optional settings.
 ## Ordinary follow-ups
 
 Use [`follow-up.txt`](follow-up.txt) for comments and automatic events in
-both live and resumed conversations. Workers, planners and orchestrators
-share it across issues and PRs. Reviewers use it for issue assessments
-until the conversation includes a PR review. See [reviewer routes](#reviewer-routes)
-for the exceptions.
+both live and resumed conversations. Workers, planners, orchestrators and
+navigators share it across issues and PRs. Reviewers use it for issue
+assessments until the conversation includes a PR review. See
+[reviewer routes](#reviewer-routes) for the exceptions.
 
 For a follow-up comment from the first configured human, use
 `follow-up-human.txt` to mention that person in the reply. If that comment
@@ -20,7 +20,9 @@ in its review thread and agent handoffs in top-level PR comments.
 For PR reviews and assessments returning to an issue, use the corresponding
 reviewer `-human` template. Automatic events never use this route.
 
-Navigator steps and dependency actions take precedence over ordinary follow-ups.
+Navigator's `--follow-up` uses the shared templates even for the first
+message in the goal's own session. Navigator steps, verification and
+dependency actions take precedence over ordinary follow-ups.
 The planner uses `resume-issue.txt` to dispatch newly ready work. The queue
 handles later orchestrator handoffs directly. Both roles use
 `accept-issue.txt` to verify the integrated result.

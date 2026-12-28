@@ -239,7 +239,8 @@ impl Inner {
             Some(c) => self.recorded_comment(message, c)?,
             None => self.recorded_mention(message, &issue.author, &issue.body)?,
         };
-        if request.target.id != owner.id {
+        // A Navigator discussion cannot authorize acceptance of dependencies.
+        if request.target.id != owner.id || request.bounds.follow_up {
             return None;
         }
         let agent = self.is_agent_author(&message.author);

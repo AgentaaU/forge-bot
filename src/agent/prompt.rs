@@ -77,6 +77,9 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             }
         };
     }
+    // Research runs on separate issues. A discussion can be the first
+    // prompt ever dispatched in the goal's own session.
+    let follow_up = follow_up || context.navigator_follow_up;
     let human_reply = follow_up
         && !context.automatic_event
         && context.humans.first().is_some_and(|login| {
@@ -157,7 +160,7 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         .expect("valid example comment URL"),
         message: "{message}".into(),
     };
-    let context = AgentContext {
+    let mut context = AgentContext {
         forge: request.location.host_str().map(ForgeKind::from_host),
         title: Some("{title}".into()),
         workspace: "{working_directory}".into(),
@@ -188,10 +191,10 @@ pub(crate) fn role_prompts(role: UserRole) -> (String, String) {
         is_pull_request: is_reviewer,
         ..Default::default()
     };
-    (
-        build_prompt(&request, &context),
-        build_follow_up_prompt(&request, &context),
-    )
+    let initial = build_prompt(&request, &context);
+    // The discussion is on the goal, outside the isolated step conversation.
+    context.navigator_follow_up = context.navigator.take().is_some();
+    (initial, build_follow_up_prompt(&request, &context))
 }
 
 // Only scan the template. Values can contain arbitrary braces and newlines.
@@ -748,6 +751,7 @@ mod tests {
     fn delegation_fields_are_required_only_for_orchestrator_handoffs() {
         let (mut request, mut context) = sample();
         request.message = "Keep {{ planner_login }} and {{ orchestrator_login }} literal.".into();
+        context.is_orchestrator = true;
         context.orchestrator_targets = Some(orchestrator_targets());
         let prompt = build_prompt(&request, &context);
         assert!(prompt.contains(&request.message));
@@ -881,6 +885,38 @@ mod tests {
                 if reviewer && pr && role == UserRole::Planner {
                     assert!(live.contains("@planner"));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn coordinator_follow_ups_use_the_shared_templates_without_delegation_targets() {
+        for navigator in [true, false] {
+            let (mut request, mut context) = sample();
+            request.message = "Status?\n{{ human }}".into();
+            context.navigator_follow_up = navigator;
+            context.is_orchestrator = !navigator;
+            context.humans = vec!["alice".into(), "bob".into()];
+            context.ascension = 2;
+            assert_eq!(context.effort_offset(), 0);
+            for (author, automatic, pr, expected) in [
+                ("Alice", false, true, template!("follow-up-inline-human")),
+                ("alice", false, false, template!("follow-up-human")),
+                ("bob", false, true, template!("follow-up")),
+                ("alice", true, true, template!("follow-up")),
+            ] {
+                context.requester = author.into();
+                context.automatic_event = automatic;
+                context.is_pull_request = pr;
+                context.follow_up = false;
+                let live = build_follow_up_prompt(&request, &context);
+                if navigator {
+                    assert_eq!(live, build_prompt(&request, &context));
+                }
+                context.follow_up = true;
+                assert_eq!(live, build_prompt(&request, &context));
+                assert_eq!(select_template(&context, true), expected);
+                assert!(live.contains("Status?\n{{ human }}"));
             }
         }
     }

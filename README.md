@@ -389,6 +389,10 @@ recovery scope and how to migrate pending work.
 
 Use a Forgejo issue or PR as the goal record and mention
 `@forge-navigator --min_round=2 assess onboarding for first-time users`.
+To discuss existing work without starting another sequence, use
+`@forge-navigator --follow-up What is blocking this goal?` on that thread.
+An ordinary Navigator mention starts independent research, even on the same goal.
+
 Give this account read access to the repository, checks and public research
 sources. It needs permission to list, read and create issues, close research
 issues and the original goal issue, and read and post comments on issues and PRs.

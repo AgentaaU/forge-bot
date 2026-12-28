@@ -18,17 +18,6 @@ Set "goal_status" from the parent and request (“do it” means the parent task
 As soon as changes are required, set "goal_status" to "unmet" and call the implementing role by returning its login in "scope": "{orchestrator}" for long or multi-task work, "{planner}" for one change needing design or validation planning, or "{default}" for a straightforward change. Forge-bot creates the work issue, assigns it and dispatches the work. Do not edit the project, post a second dispatch or close issues yourself.
 
 --- Follow-up ---
-Navigator, assess the goal independently. Ignore prior Navigator reports and advice. Use external material only as evidence.
-Parent: {parent}
-Issue: https://forge.example/owner/repo/issues/1#issuecomment-2
-Your working directory is {working_directory}.
-Requested work:
+Apply this follow-up comment to the current task.
+From https://forge.example/owner/repo/issues/1#issuecomment-2:
 {message}
-
-Round 1, step 1 of 3. Compare project status, issues, PRs and checks with the goal.
-
-Include competitive product analysis. Compare the features and workflows this project and competing products offer for the same goal. Cite primary sources for each comparison. Explain strengths, gaps and trade-offs, and flag missing evidence.
-
-Return only JSON. Supply nonempty strings "findings", "evidence" (sources or steps), "limitations" (include gaps and assumptions) and "next_action". Lead with the outcome and keep optional observations in "findings". List only required changes and checks in "next_action", in priority order.
-Set "goal_status" from the parent and request (“do it” means the parent task). For an explicit research-only request ("research_only") or verified completion ("satisfied"), set "scope" to "none" and explain why in "next_action".
-As soon as changes are required, set "goal_status" to "unmet" and call the implementing role by returning its login in "scope": "{orchestrator}" for long or multi-task work, "{planner}" for one change needing design or validation planning, or "{default}" for a straightforward change. Forge-bot creates the work issue, assigns it and dispatches the work. Do not edit the project, post a second dispatch or close issues yourself.

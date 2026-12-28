@@ -321,7 +321,8 @@ Choose an orchestrator for large, long-running tasks that need subagents.
 | Child's PR | The worker records validation on the PR and requests review on each new head when configured. |
 | Child result | The assignee posts checks and links. Verified closure unblocks the next task. |
 
-Explicit follow-ups still reach the orchestrator. Dependency changes resume
+For a follow-up, mention the orchestrator again on the same thread.
+It receives the shared follow-up prompt. Dependency changes resume
 it once for integrated acceptance when every child has closed and required
 merges are verified. It updates the parent checklist against the original
 checks and delegates any gaps as new children. Completing a new child or
@@ -336,6 +337,13 @@ records the goal.
 ```text
 @forge-navigator --max_round=1 Find where first-time users get stuck during setup.
 ```
+
+To ask about existing work, use `@forge-navigator --follow-up What is
+blocking this goal?` on the goal issue or PR. Navigator receives the shared
+follow-up prompt on that thread without starting a research issue or
+advancing the sequence. Use `--follow-up` once in the option prefix,
+without `--after`, `--min_round` or `--max_round`.
+A plain mention starts a separate research request on the same goal.
 
 Forge-bot [schedules each round](src/session/queue/navigator.rs) as three
 sequential steps. Each starts in a fresh checkout and conversation with
@@ -480,14 +488,16 @@ verification passes. If publishing the work link was interrupted, Navigator
 checks the dependency, assignee and issue markers, restores a missing link
 and resumes the existing assignment.
 
-When rebuilding a missing conversation from the goal, forge-bot restores
-the agent and model from authorized Navigator requests in order. A newer
-explicit choice replaces the earlier one. Naming the active adapter keeps
-its explicit model. Switching adapters clears the previous model. An
-existing conversation keeps its saved selection. Examples in prose and
+When a discussion or verification starts without a saved conversation,
+forge-bot restores the agent and model from authorized Navigator requests
+on the goal issue in order. A newer explicit choice replaces the earlier
+one. Naming the active adapter keeps its explicit model. Switching
+adapters clears the previous model. An existing conversation keeps its
+saved selection. Examples in prose and
 commands selecting an unknown adapter cannot replace a valid choice. A
 legacy request with a non-leading handle requires a delivery receipt or a
-matching Navigator handoff.
+matching Navigator handoff. A queued discussion cannot run or steer another
+role if the Navigator account changes roles before recovery.
 
 When several Navigator requests share a goal, each handoff keeps its own
 request and verification. The goal stays open until all deliveries and their
