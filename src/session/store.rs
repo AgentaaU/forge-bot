@@ -221,6 +221,11 @@ pub(super) struct RecoveredJob {
     pub load_recheck: Option<serde::de::IgnoredAny>,
 }
 
+enum JobRead {
+    BestEffort,
+    Complete,
+}
+
 impl SessionStore {
     /// Open (creating if needed) a store and load persisted sessions.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
@@ -1140,8 +1145,17 @@ impl SessionStore {
 
     /// Load jobs that were pending when the process stopped.
     pub fn pending_jobs(&self) -> Result<Vec<Job>> {
+        self.load_pending_jobs(JobRead::BestEffort)
+    }
+
+    /// Scheduling decisions must not infer that an unreadable job has started.
+    pub(super) fn complete_pending_jobs(&self) -> Result<Vec<Job>> {
+        self.load_pending_jobs(JobRead::Complete)
+    }
+
+    fn load_pending_jobs(&self, mode: JobRead) -> Result<Vec<Job>> {
         let mut jobs: Vec<Job> = self
-            .read_pending_jobs()?
+            .read_pending_jobs(mode)?
             .into_iter()
             .map(|(_, record)| record.job)
             .collect();
@@ -1155,7 +1169,7 @@ impl SessionStore {
         &self,
         is_orchestrator: impl Fn(&Job) -> bool,
     ) -> Result<Vec<RecoveredJob>> {
-        let mut pending = self.read_pending_jobs()?;
+        let mut pending = self.read_pending_jobs(JobRead::BestEffort)?;
         pending.sort_by_key(|(_, record)| record.job.created_at);
         // A real update wins even if its file is read after the old checkpoint.
         let mut occupied: HashSet<_> = pending
@@ -1185,9 +1199,21 @@ impl SessionStore {
         Ok(jobs)
     }
 
-    fn read_pending_jobs(&self) -> Result<Vec<(PathBuf, RecoveredJob)>> {
+    fn read_pending_jobs(&self, mode: JobRead) -> Result<Vec<(PathBuf, RecoveredJob)>> {
+        self.scan_pending_jobs(mode, |path| std::fs::read_to_string(path))
+    }
+
+    fn scan_pending_jobs(
+        &self,
+        mode: JobRead,
+        mut read: impl FnMut(&Path) -> std::io::Result<String>,
+    ) -> Result<Vec<(PathBuf, RecoveredJob)>> {
+        use std::io::ErrorKind::NotFound;
+
+        let dir = self.dir.join("jobs");
+        let mut entries = std::fs::read_dir(&dir)?;
         let mut jobs = Vec::new();
-        for entry in std::fs::read_dir(self.dir.join("jobs"))? {
+        while let Some(entry) = entries.next() {
             let entry = entry?;
             let path = entry.path();
             let quarantine = match path.extension().and_then(|e| e.to_str()) {
@@ -1195,7 +1221,7 @@ impl SessionStore {
                 Some("halt") => true,
                 _ => continue,
             };
-            match std::fs::read_to_string(&path)
+            match read(&path)
                 .map_err(crate::error::BotError::from)
                 .and_then(|raw| serde_json::from_str::<RecoveredJob>(&raw).map_err(Into::into))
             {
@@ -1208,8 +1234,22 @@ impl SessionStore {
                     }
                     jobs.push((path, record));
                 }
+                // A worker may remove or archive its job between listing and
+                // opening it. Restart the entire scan, but only if the entry
+                // really disappeared (a dangling symlink is still an error).
+                Err(crate::error::BotError::Io(error))
+                    if matches!(mode, JobRead::Complete)
+                        && error.kind() == NotFound
+                        && path.symlink_metadata().is_err_and(|e| e.kind() == NotFound) =>
+                {
+                    jobs.clear();
+                    entries = std::fs::read_dir(&dir)?;
+                }
                 Err(error) => {
-                    tracing::warn!(file = %path.display(), %error, "skipping unreadable job");
+                    tracing::warn!(file = %path.display(), %error, "unreadable job");
+                    if matches!(mode, JobRead::Complete) {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1827,6 +1867,38 @@ mod tests {
             .select_conversation(&mut plain, |_| Ok(false))
             .unwrap();
         assert_eq!(plain.mention.effort, None);
+    }
+
+    #[test]
+    fn complete_scan_restarts_when_unrelated_jobs_finish_between_listing_and_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut wait = job();
+        wait.after = Some(1);
+        let first = job();
+        let second = job();
+        for pending in [&wait, &first, &second] {
+            store.save_job(pending).unwrap();
+        }
+        let wait_path = dir.path().join("jobs").join(format!("{}.json", wait.id));
+        let mut unrelated = 0;
+        let pending = store
+            .scan_pending_jobs(JobRead::Complete, |path| {
+                if path != wait_path {
+                    unrelated += 1;
+                    // One job was already read; the other is about to be opened.
+                    if unrelated == 2 {
+                        store.remove_job(first.id).unwrap();
+                        store.remove_job(second.id).unwrap();
+                    }
+                }
+                std::fs::read_to_string(path)
+            })
+            .unwrap();
+        assert_eq!(unrelated, 2);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.job.id, wait.id);
+        assert_eq!(pending[0].1.job.after, Some(1));
     }
 
     #[test]

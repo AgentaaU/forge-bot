@@ -953,11 +953,12 @@ repository. Substitute your configured account names.
 | #2 | `@forge-bot --after=1 --ascension=+1 do it` |
 | #3 | `@forge-navigator --effort=xhigh --after=2 do it` |
 
-Forge-bot creates or reuses the native dependency without changing assignments.
-A job can start once Forgejo confirms closure and any required merge checks
-pass. A successful run on an open issue leaves its dependents waiting. An
-already completed prerequisite permits immediate scheduling. Waiting jobs
-show their prerequisite on the status page and leave workers free.
+Forge-bot stores the wait on the queued job. `--after` does not create or
+change Forgejo issue dependencies or assignments. The job can start once
+Forgejo confirms the named issue is closed, any required merge checks pass
+and the requesting issue’s existing prerequisites are met. A successful run
+on an open issue does not release the next job. Waiting jobs show their
+prerequisite on the status page and leave workers free.
 
 Use one positive issue number with `--after=` among the leading options.
 It applies only to that request. Later prose and code stay in the task text.

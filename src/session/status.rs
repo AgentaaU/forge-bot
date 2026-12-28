@@ -82,7 +82,7 @@ pub struct ThreadStatus {
     pub preset_context_percent: Option<f64>,
     /// Follow-up mentions waiting behind the current run.
     pub queued: usize,
-    /// Native prerequisite for a queued sequential delivery.
+    /// Issue this queued delivery is waiting for, independent of native links.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
     /// Total number of runs recorded for the conversation.

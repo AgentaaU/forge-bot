@@ -862,7 +862,7 @@ impl Workflow {
         use axum::extract::{Path, Query, State};
         type Params = Query<std::collections::HashMap<String, String>>;
         let mut state = json!({"issues":{}, "comments":{}, "timeline":{}, "deps":{"1":[2,3],"2":[],"3":[2]},
-            "closed":[], "assigned":[], "fail":false, "reviews":[],
+            "closed":[], "assigned":[], "dependency_posts":[], "fail":false, "reviews":[],
             "pr":{"number":7,"user":{"login":"shylock-bot"},"body":"Implementation issue: #1",
                 "merged":false,"head":{"sha":"a".repeat(40)}, "base":{"repo":{"full_name":"shylock/forge-bot"}}}});
         for (n, user) in [("1", "lead-bot"), ("2", "shylock-bot"), ("3", "")] {
@@ -960,6 +960,9 @@ impl Workflow {
                     get(|State(db): State<Self>, Path(n): Path<String>| async move {
                         let slow = {
                             let mut s = db.0.lock().unwrap();
+                            if s["unreadable_issue"] == n {
+                                return Err(StatusCode::FORBIDDEN);
+                            }
                             let left = s["slow_reads"].as_u64().unwrap_or_default();
                             let slow = n == "1" && left > 0;
                             if slow {
@@ -972,7 +975,7 @@ impl Workflow {
                             tokio::time::advance(Duration::from_secs(16)).await;
                             tokio::time::resume();
                         }
-                        Json(db.0.lock().unwrap()["issues"][&n].clone())
+                        Ok(Json(db.0.lock().unwrap()["issues"][&n].clone()))
                     })
                     .patch(update_issue),
                 )
@@ -1088,11 +1091,9 @@ impl Workflow {
                         ))
                     }).post(|State(db): State<Self>, Path(n): Path<String>, Json(body): Json<Value>| async move {
                         let mut s = db.0.lock().unwrap();
+                        s["dependency_posts"].as_array_mut().unwrap().push(json!([n, body["index"]]));
                         if s["dependency_fault"] == "write" { return StatusCode::FORBIDDEN; }
-                        if s["dependency_fault"] != "unconfirmed" {
-                            s["deps"][n].as_array_mut().unwrap().push(body["index"].clone());
-                        }
-                        if s["dependency_fault"] == "lost" { return StatusCode::BAD_GATEWAY; }
+                        s["deps"][n].as_array_mut().unwrap().push(body["index"].clone());
                         StatusCode::CREATED
                     }),
                 )
@@ -1357,7 +1358,8 @@ async fn sequential_jobs_release_original_requests_once_and_keep_prompts_identic
             }
             {
                 let s = db.0.lock().unwrap();
-                assert_eq!(s["deps"], json!({"1":[],"2":[1],"3":[2]}));
+                assert_eq!(s["deps"], json!({"1":[],"2":[],"3":[]}));
+                assert_eq!(s["dependency_posts"], json!([]));
                 assert_eq!(s["assigned"], json!([]));
                 assert_eq!(s["issues"].as_object().unwrap().len(), 3);
             }
@@ -1408,6 +1410,13 @@ async fn sequential_jobs_release_original_requests_once_and_keep_prompts_identic
             );
         }
         assert_eq!(h.sessions.list().len(), if sequential { 6 } else { 4 });
+        {
+            let s = db.0.lock().unwrap();
+            // Only Navigator's real implementation handoff creates a link.
+            assert_eq!(s["dependency_posts"], json!([["3", 104]]));
+            assert_eq!(s["deps"]["2"], json!([]));
+            assert_eq!(s["deps"]["3"], json!([104]));
+        }
         prompts.push(rendered);
         server.abort();
     }
@@ -1450,7 +1459,12 @@ async fn sequential_jobs_recover_recheck_and_never_inherit_after() {
             Some("new request")
         );
     }
-    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("open");
+    // Removing a coincident native link neither cancels nor releases the job.
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["state"] = json!("open");
+        s["deps"]["2"] = json!([]);
+    }
     let h = workflow_harness(dir.path(), &base, false);
     assert_eq!(accepted(&h.app, "issue_comment", &pending).await, 0);
     let next = review_event(83, 2, "shylock", "@shylock-bot independent");
@@ -1478,11 +1492,179 @@ async fn sequential_jobs_recover_recheck_and_never_inherit_after() {
     assert_idle(&h).await;
     assert_eq!(runs().len(), 3);
     assert_eq!(runs()[2].message.as_deref(), Some("do it"));
+    assert_eq!(db.0.lock().unwrap()["dependency_posts"], json!([]));
     server.abort();
 }
 
 #[tokio::test]
-async fn sequential_jobs_reject_invalid_edges_and_confirm_ambiguous_writes() {
+async fn sequential_jobs_reject_cycles_across_queued_waits_and_native_dependencies() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        add_workflow_issue(&mut s, 2, &[]);
+        add_workflow_issue(&mut s, 3, &[2]);
+    }
+    let first = sequential_event(&db, 2, 81, "@shylock-bot --after=1 wait");
+    {
+        let h = workflow_harness(dir.path(), &base, false);
+        assert_eq!(accepted(&h.app, "issue_comment", &first).await, 1);
+        waiting_for(&h, 1).await;
+    }
+    let h = workflow_harness(dir.path(), &base, false);
+    for after in [2, 3] {
+        let body = format!("@shylock-bot --after={after} cycle");
+        let event = sequential_event(&db, 1, 81 + after, &body);
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    }
+    waiting_for(&h, 1).await;
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(
+            s["comments"]["1"]
+                .to_string()
+                .matches("create a cycle")
+                .count(),
+            2
+        );
+        assert_eq!(s["deps"], json!({"1":[],"2":[],"3":[2]}));
+        assert_eq!(s["dependency_posts"], json!([]));
+        s["issues"]["1"]["state"] = json!("closed");
+    }
+    closed_event(&h, 1).await;
+    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_active_wait_cannot_form_a_cycle_on_restart() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let recovery = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 1, &[]);
+        add_workflow_issue(&mut s, 2, &[]);
+        s["issues"]["1"]["state"] = json!("closed");
+    }
+    let h = close_only_harness(dir.path(), &base, |agent| {
+        agent.command = Some("sh".into());
+        agent
+            .env
+            .insert("GATE".into(), dir.path().display().to_string());
+        agent.args = Some(vec![
+            "-ec".into(),
+            r#"
+            cat >/dev/null
+            touch "$GATE/started"
+            while [ ! -f "$GATE/resume" ]; do sleep 0.01; done
+        "#
+            .into(),
+        ]);
+    });
+    let first = sequential_event(&db, 2, 81, "@shylock-bot --after=1 original");
+    assert_eq!(accepted(&h.app, "issue_comment", &first).await, 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dir.path().join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("open");
+    let reverse = sequential_event(&db, 1, 82, "@shylock-bot --after=2 reverse");
+    let admitted = accepted(&h.app, "issue_comment", &reverse).await;
+    // Snapshot the files that would survive a crash before the worker exits.
+    let snapshot = SessionStore::open(recovery.path()).unwrap();
+    for job in h.sessions.pending_jobs().unwrap() {
+        snapshot.save_job(&job).unwrap();
+    }
+    std::fs::write(dir.path().join("resume"), "").unwrap();
+    assert_eq!(admitted, 0);
+    assert!(
+        db.0.lock().unwrap()["comments"]["1"]
+            .to_string()
+            .contains("create a cycle")
+    );
+    assert_idle(&h).await;
+    let restarted = workflow_harness(recovery.path(), &base, false);
+    waiting_for(&restarted, 1).await;
+    assert!(restarted.sessions.list().is_empty());
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
+    closed_event(&restarted, 1).await;
+    assert_eq!(
+        restarted.sessions.list()[0].runs[0].message.as_deref(),
+        Some("original")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_unreadable_wait_blocks_cycles_and_plan_dispatch() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    {
+        let mut s = db.0.lock().unwrap();
+        add_workflow_issue(&mut s, 4, &[]);
+        s["issues"]["1"]["body"] = json!("Task");
+        s["deps"]["1"] = json!([]);
+    }
+    let body = "@lead-bot --after=4 coordinate setup";
+    let event = sequential_event(&db, 1, 81, body);
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    waiting_for(&h, 1).await;
+    let job = h.sessions.pending_jobs().unwrap().pop().unwrap();
+    let path = dir.path().join("jobs").join(format!("{}.json", job.id));
+    let saved = std::fs::read(&path).unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["1"] = json!([2, 3]);
+        s["issues"]["2"]["state"] = json!("closed");
+        s["timeline"]["1"] = json!([[
+            {"type":"comment","user":{"login":"shylock"},"body":body,"id":81},
+            dependency_event("lead-bot", 2),
+            dependency_event("lead-bot", 3)
+        ]]);
+    }
+    // Exercise both decode and read failures, including when run as root.
+    for id in [82, 83] {
+        if id == 82 {
+            std::fs::write(&path, b"{").unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        wake_issue(&h, 2).await;
+        assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+        let reverse = sequential_event(&db, 4, id, "@shylock-bot --after=1 wait");
+        assert_eq!(accepted(&h.app, "issue_comment", &reverse).await, 0);
+    }
+    assert_eq!(
+        db.0.lock().unwrap()["comments"]["4"]
+            .to_string()
+            .matches("job queue could not be read")
+            .count(),
+        2
+    );
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, saved).unwrap();
+    waiting_for(&h, 1).await;
+    let retry = sequential_event(&db, 4, 84, "@shylock-bot --after=1 wait");
+    assert_eq!(accepted(&h.app, "issue_comment", &retry).await, 0);
+    assert!(
+        db.0.lock().unwrap()["comments"]["4"]
+            .to_string()
+            .contains("create a cycle")
+    );
+    assert_eq!(db.0.lock().unwrap()["comments"]["3"], json!([]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_jobs_reject_invalid_waits_but_need_no_dependency_write_access() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
     let h = workflow_harness(dir.path(), &base, false);
@@ -1491,8 +1673,7 @@ async fn sequential_jobs_reject_invalid_edges_and_confirm_ambiguous_writes() {
         (91, "2", ""),
         (92, "1", "cycle"),
         (93, "1", "read"),
-        (94, "1", "write"),
-        (95, "1", "unconfirmed"),
+        (94, "8", "missing"),
         (96, "7", "pr"),
     ] {
         {
@@ -1524,13 +1705,15 @@ async fn sequential_jobs_reject_invalid_edges_and_confirm_ambiguous_writes() {
     {
         let mut s = db.0.lock().unwrap();
         s["issues"]["1"]["state"] = json!("closed");
-        s["dependency_fault"] = json!("lost");
+        s["dependency_fault"] = json!("write");
     }
     let event = sequential_event(&db, 2, 97, "@shylock-bot --after=1 do it");
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
     assert_idle(&h).await;
     assert_eq!(h.sessions.list()[0].runs.len(), 1);
-    assert_eq!(db.0.lock().unwrap()["deps"]["2"], json!([1]));
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["deps"]["2"], json!([]));
+    assert_eq!(s["dependency_posts"], json!([]));
     server.abort();
 }
 
@@ -1542,6 +1725,7 @@ async fn sequential_jobs_recheck_authority_original_comment_and_reviewed_merge()
         let mut s = db.0.lock().unwrap();
         add_workflow_issue(&mut s, 1, &[]);
         add_workflow_issue(&mut s, 2, &[]);
+        add_workflow_issue(&mut s, 3, &[]);
         reviewed_task(&mut s, 1);
         s["pr"]["merged"] = json!(false);
     }
@@ -1554,7 +1738,7 @@ async fn sequential_jobs_recheck_authority_original_comment_and_reviewed_merge()
     db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
     wake_issue(&h, 1).await;
     let poller = workflow_poller(&h, dir.path(), &base);
-    for (id, fault) in ["merge", "read", "edit", "link"].into_iter().enumerate() {
+    for (id, fault) in ["merge", "read", "edit", "blocker"].into_iter().enumerate() {
         {
             let mut s = db.0.lock().unwrap();
             s["pr"]["merged"] = json!(fault != "merge");
@@ -1564,8 +1748,8 @@ async fn sequential_jobs_recheck_authority_original_comment_and_reviewed_merge()
             } else {
                 json!("shylock")
             };
-            if fault == "link" {
-                s["deps"]["2"] = json!([]);
+            if fault == "blocker" {
+                s["deps"]["2"] = json!([3]);
             }
         }
         poller.tick().await.unwrap();
@@ -1578,7 +1762,7 @@ async fn sequential_jobs_recheck_authority_original_comment_and_reviewed_merge()
                 .is_none()
         );
     }
-    db.0.lock().unwrap()["deps"]["2"] = json!([1]);
+    db.0.lock().unwrap()["issues"]["3"]["state"] = json!("closed");
     poller.tick().await.unwrap();
     assert_idle(&h).await;
     assert_eq!(
@@ -1601,7 +1785,7 @@ async fn sequential_rejected_navigator_cannot_authorize_acceptance() {
         let mut s = db.0.lock().unwrap();
         add_workflow_issue(&mut s, 1, &[]);
         s["issues"]["3"]["assignees"] = json!([{"login":"nav"}]);
-        s["dependency_fault"] = json!("write");
+        s["unreadable_issue"] = json!("1");
     }
     let event = sequential_event(&db, 3, 81, "@nav --after=1 investigate");
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
@@ -1617,9 +1801,10 @@ async fn sequential_rejected_navigator_cannot_authorize_acceptance() {
     }
     closed_event(&h, 2).await;
     assert!(h.sessions.list().is_empty());
-    // Even if someone later adds the rejected edge it is not a delivery.
+    // A native link to the same issue cannot prove admission.
     {
         let mut s = db.0.lock().unwrap();
+        s["unreadable_issue"] = Value::Null;
         s["deps"]["3"] = json!([1, 2]);
         s["issues"]["1"]["state"] = json!("closed");
     }
@@ -1634,6 +1819,111 @@ async fn sequential_rejected_navigator_cannot_authorize_acceptance() {
     closed_event(&h, 2).await;
     assert_eq!(h.sessions.list()[0].runs.len(), 1);
     server.abort();
+}
+
+async fn parked_navigator_wait(
+    h: &Harness,
+    db: &Workflow,
+    linked: bool,
+) -> forge_bot::session::Job {
+    {
+        let mut s = db.0.lock().unwrap();
+        s["navigator"] = json!(true);
+        s["issues"]["3"]["body"] = json!("Goal");
+        s["issues"]["3"]["assignees"] = json!([{"login":"nav"}]);
+        if !linked {
+            s["deps"]["3"] = json!([]);
+        }
+    }
+    let event = sequential_event(db, 3, 81, "@nav --after=2 --max_round=1 investigate");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    waiting_for(h, 1).await;
+    h.sessions.pending_jobs().unwrap().pop().unwrap()
+}
+
+#[tokio::test]
+async fn sequential_navigator_wait_is_not_a_native_child_or_authority_to_accept_one() {
+    for linked in [false, true] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = navigator_harness(dir.path(), workflow_api(&base), "none");
+        let job = parked_navigator_wait(&h, &db, linked).await;
+        assert_eq!(job.after, Some(2));
+        assert!(
+            serde_json::to_value(&job.navigator)
+                .unwrap()
+                .get("after")
+                .is_none()
+        );
+        db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+        closed_event(&h, 2).await;
+        let s = db.0.lock().unwrap();
+        assert_eq!(
+            s["issues"]["3"]["state"],
+            if linked { "open" } else { "closed" }
+        );
+        assert_eq!(s["deps"]["3"], if linked { json!([2]) } else { json!([]) });
+        assert_eq!(s["dependency_posts"], json!([]));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn sequential_navigator_recovers_legacy_wait_with_reused_or_expired_link_receipt() {
+    for (reused, prerequisite, expected_goal) in [
+        (true, "closed", "closed"),
+        (false, "closed", "closed"),
+        (true, "open", "open"),
+    ] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let h = navigator_harness(dir.path(), workflow_api(&base), "none");
+        let job = parked_navigator_wait(&h, &db, true).await;
+        db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+        closed_event(&h, 2).await;
+        drop(h);
+
+        // Replay the saved conclusion as a pre-upgrade crash just before goal
+        // closure. Only the Navigator checkpoint still carries the wait.
+        let done = dir.path().join("jobs").join(format!("{}.done", job.id));
+        let mut checkpoint: Value = serde_json::from_slice(&std::fs::read(&done).unwrap()).unwrap();
+        assert!(checkpoint["navigator"]["phase"]["Concluding"].is_array());
+        assert!(checkpoint.get("after").is_none());
+        let key = job.auto_key.unwrap();
+        let delivery = key.strip_suffix(":queue-only").unwrap();
+        checkpoint["auto_key"] = json!(delivery);
+        checkpoint["navigator"]["after"] = json!(2);
+        let mut receipts = vec![delivery.to_owned()];
+        if reused {
+            receipts.push(format!("reused:2:{delivery}"));
+        }
+        std::fs::write(
+            dir.path().join("auto-triggers.json"),
+            serde_json::to_vec(&receipts).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            done.with_extension("json"),
+            serde_json::to_vec(&checkpoint).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(done).unwrap();
+
+        let comments = {
+            let mut s = db.0.lock().unwrap();
+            assert_eq!(s["issues"]["3"]["state"], "open");
+            s["issues"]["2"]["state"] = json!(prerequisite);
+            s["comments"]["3"].clone()
+        };
+        let recovered = navigator_harness(dir.path(), workflow_api(&base), "none");
+        assert_idle(&recovered).await;
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["issues"]["3"]["state"], expected_goal, "reused={reused}");
+        assert_eq!(s["comments"]["3"], comments);
+        assert_eq!(s["deps"]["3"], json!([2]));
+        assert_eq!(s["dependency_posts"], json!([]));
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -1701,12 +1991,15 @@ async fn check_coordinator_follow_up(after: u64) {
     assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
     db.0.lock().unwrap()["issues"]["3"]["state"] = json!("closed");
     if after == 4 {
-        // An open scheduling prerequisite holds final acceptance, but it
-        // is never assigned or counted among the coordinator's children.
+        // Only the follow-up waits for #4. It cannot hold final acceptance.
         wake_issue(&h, 3).await;
         poller.tick().await.unwrap();
+        waiting_for(&h, 1).await;
         assert_eq!(db.0.lock().unwrap()["assigned"], json!(["3"]));
-        assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
+        assert_eq!(
+            h.sessions.list()[0].runs[0].message.as_deref(),
+            Some("Closed dependencies [2, 3].")
+        );
         db.0.lock().unwrap()["issues"]["4"]["state"] = json!("closed");
     }
     closed_event(&h, after).await;
@@ -1726,28 +2019,42 @@ async fn check_coordinator_follow_up(after: u64) {
 }
 
 #[tokio::test]
-async fn sequential_deleted_request_keeps_scheduling_link_out_of_dispatch() {
+async fn sequential_deleted_request_leaves_native_dispatch_unchanged() {
     check_lost_schedule_evidence(4, LostEvidence::Comment).await;
     check_lost_schedule_evidence(3, LostEvidence::Comment).await;
 }
 
 #[tokio::test]
-async fn sequential_fresh_session_keeps_scheduling_link_out_of_dispatch() {
+async fn sequential_fresh_session_preserves_real_children_regardless_of_link_order() {
     check_lost_schedule_evidence(4, LostEvidence::Session).await;
-    check_lost_schedule_evidence(4, LostEvidence::RecreatedLink).await;
+    check_lost_schedule_evidence(4, LostEvidence::LaterChild).await;
+    check_lost_schedule_evidence(4, LostEvidence::LaterChildRestart).await;
     check_lost_schedule_evidence(3, LostEvidence::Session).await;
+}
+
+#[tokio::test]
+async fn sequential_upgrade_preserves_an_old_scheduling_link_as_a_prerequisite() {
+    check_lost_schedule_evidence(4, LostEvidence::LegacyLink).await;
 }
 
 #[tokio::test]
 async fn sequential_delivery_alone_does_not_prove_a_reused_link() {
     check_lost_schedule_evidence(4, LostEvidence::LinkReceipt).await;
+    check_lost_schedule_evidence(4, LostEvidence::DeliveryOnly).await;
+    check_lost_schedule_evidence(4, LostEvidence::BothReceipts).await;
+    check_lost_schedule_evidence(3, LostEvidence::LinkReceipt).await;
 }
 
+#[derive(PartialEq)]
 enum LostEvidence {
-    Comment,
     LinkReceipt,
+    DeliveryOnly,
+    BothReceipts,
+    LaterChildRestart,
+    Comment,
+    LegacyLink,
     Session,
-    RecreatedLink,
+    LaterChild,
 }
 
 async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
@@ -1759,38 +2066,60 @@ async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
     let body = format!("@lead-bot --after={after} summarize progress");
     let event = sequential_event(&db, 1, 81, &body);
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    assert_eq!(db.0.lock().unwrap()["deps"]["1"], json!([2, 3]));
+    let path = dir.path().join("auto-triggers.json");
+    let mut receipts: Vec<String> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(
+        !receipts
+            .iter()
+            .any(|r| r.starts_with("dependency:") || r.starts_with("reused:"))
+    );
     let h = match lost {
-        LostEvidence::LinkReceipt => {
-            drop(h);
-            let path = dir.path().join("auto-triggers.json");
-            let mut receipts: Vec<String> =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert!(receipts.iter().any(|r| r.starts_with("dependency:")));
-            receipts.retain(|r| !r.starts_with("dependency:"));
-            assert!(receipts.iter().any(|r| r.starts_with("delivery:")));
-            std::fs::write(path, serde_json::to_vec(&receipts).unwrap()).unwrap();
-            close_only_harness(dir.path(), &base, |_| {})
-        }
-        LostEvidence::RecreatedLink => {
-            drop(h);
-            let mut removal = dependency_event("lead-bot", 4);
-            removal["type"] = json!("remove_dependency");
-            db.0.lock().unwrap()["timeline"]["1"] = json!([[
-                dependency_event("lead-bot", 4),
-                {"type":"comment","user":{"login":"shylock"},"body":body,"id":81},
-                removal,
-                dependency_event("lead-bot", 4)
-            ]]);
-            close_only_harness(fresh.path(), &base, |_| {})
-        }
-        LostEvidence::Session => {
+        LostEvidence::LegacyLink
+        | LostEvidence::LinkReceipt
+        | LostEvidence::DeliveryOnly
+        | LostEvidence::BothReceipts => {
+            // Old jobs and deliveries used the same unversioned receipt.
+            let mut job = h.sessions.pending_jobs().unwrap().pop().unwrap();
+            let key = job.auto_key.as_mut().unwrap();
+            let old = key.strip_suffix(":queue-only").unwrap().to_owned();
+            assert!(old.starts_with("delivery:"));
+            receipts.retain(|r| r != key);
+            if lost != LostEvidence::BothReceipts {
+                receipts.push(old.clone());
+            }
+            *key = old;
+            if lost == LostEvidence::DeliveryOnly {
+                h.sessions.remove_job(job.id).unwrap();
+            } else {
+                h.sessions.save_job(&job).unwrap();
+            }
             drop(h);
             if after == 3 {
-                // The native timeline can prove this link predates the request.
                 db.0.lock().unwrap()["timeline"]["1"] = json!([[
                     dependency_event("lead-bot", 3),
                     {"type":"comment","user":{"login":"shylock"},"body":body,"id":81}
                 ]]);
+            } else {
+                db.0.lock().unwrap()["deps"]["1"] = json!([2, 3, 4]);
+            }
+            if lost == LostEvidence::LegacyLink {
+                receipts.push("dependency:shylock/forge-bot:1:4".into());
+            }
+            std::fs::write(path, serde_json::to_vec(&receipts).unwrap()).unwrap();
+            close_only_harness(dir.path(), &base, |_| {})
+        }
+        LostEvidence::LaterChildRestart => {
+            drop(h);
+            db.0.lock().unwrap()["deps"]["1"] = json!([2, 3, 4]);
+            let h = close_only_harness(dir.path(), &base, |_| {});
+            assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+            h
+        }
+        LostEvidence::LaterChild | LostEvidence::Session => {
+            drop(h);
+            if lost == LostEvidence::LaterChild {
+                db.0.lock().unwrap()["deps"]["1"] = json!([2, 3, 4]);
             }
             close_only_harness(fresh.path(), &base, |_| {})
         }
@@ -1805,9 +2134,17 @@ async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
     db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
     wake_issue(&h, 2).await;
     db.handoff_event(3);
-    let s = db.0.lock().unwrap();
-    assert_eq!(s["assigned"], json!(["3"]));
-    assert_eq!(s["comments"]["4"], json!([]));
+    if matches!(
+        lost,
+        LostEvidence::LaterChild | LostEvidence::LaterChildRestart
+    ) {
+        db.handoff_event(4);
+        assert_eq!(db.0.lock().unwrap()["assigned"], json!(["3", "4"]));
+    } else {
+        let s = db.0.lock().unwrap();
+        assert_eq!(s["assigned"], json!(["3"]));
+        assert_eq!(s["comments"]["4"], json!([]));
+    }
     server.abort();
 }
 
@@ -1887,7 +2224,7 @@ async fn sequential_close_before_opening_waits_for_worker_description() {
 
 #[tokio::test]
 async fn sequential_rejected_opening_releases_deferred_worker_without_polling() {
-    check_deferred_description(Opening::WriteDenied).await;
+    check_deferred_description(Opening::MissingIssue).await;
 }
 
 #[tokio::test]
@@ -1899,7 +2236,7 @@ async fn sequential_stale_opening_does_not_dispatch_over_an_edit() {
 #[derive(PartialEq)]
 enum Opening {
     Accepted,
-    WriteDenied,
+    MissingIssue,
     Edited { edit_first: bool },
 }
 
@@ -1907,10 +2244,7 @@ async fn check_deferred_description(opening: Opening) {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
     let h = close_only_harness(dir.path(), &base, |_| {});
-    let body = if opening == Opening::WriteDenied {
-        let mut s = db.0.lock().unwrap();
-        add_workflow_issue(&mut s, 4, &[]);
-        s["dependency_fault"] = json!("write");
+    let body = if opening == Opening::MissingIssue {
         "@shylock-bot --after=4 do it"
     } else {
         "@shylock-bot --after=2 do it"
@@ -1941,7 +2275,7 @@ async fn check_deferred_description(opening: Opening) {
     match opening {
         Opening::Accepted => assert_eq!(task, "do it"),
         Opening::Edited { .. } => assert_eq!(task, "changed"),
-        Opening::WriteDenied => assert!(
+        Opening::MissingIssue => assert!(
             task.starts_with("Implement and validate this issue"),
             "{task}"
         ),
@@ -1978,7 +2312,7 @@ async fn sequential_rejected_worker_edit_allows_coordinator_dispatch() {
             s["issues"]["3"]["body"] = json!("Plain text");
             add_workflow_issue(&mut s, 4, &[]);
             if editor == "shylock" {
-                s["dependency_fault"] = json!("write");
+                s["unreadable_issue"] = json!("4");
             }
         }
         let edit = edit_request(&db, 3, editor, "@shylock-bot --after=4 do it");
@@ -2028,7 +2362,7 @@ async fn sequential_close_before_webhook_rechecks_rejected_worker() {
             s["issues"]["4"]["state"] = json!("closed");
             s["issues"]["2"]["state"] = json!("closed");
             if reject {
-                s["dependency_fault"] = json!("write");
+                s["unreadable_issue"] = json!("4");
             }
         }
         closed_event(&h, 2).await;
@@ -2107,7 +2441,7 @@ async fn check_direct_plan_start(login: &str, description: bool) {
         }
         add_workflow_issue(&mut s, 4, &[]);
         s["issues"]["4"]["state"] = json!("closed");
-        s["deps"]["3"] = json!([2, 1, 4]);
+        s["deps"]["3"] = json!([2, 4]);
         history.push(dependency_event(login, 4));
         s["timeline"]["3"] = json!([history]);
     }
@@ -2126,7 +2460,7 @@ async fn check_direct_plan_start(login: &str, description: bool) {
         let mut s = db.0.lock().unwrap();
         add_workflow_issue(&mut s, 5, &[]);
         s["issues"]["5"]["state"] = json!("closed");
-        s["deps"]["3"] = json!([2, 1, 4, 5]);
+        s["deps"]["3"] = json!([2, 4, 5]);
         s["timeline"]["3"][0].as_array_mut().unwrap().extend([
             json!({"type":"assignees","user":{"login":login},"assignee":{"login":login},"removed_assignee":true}),
             json!({"type":"assignees","user":{"login":login},"assignee":{"login":login},"removed_assignee":false}),
@@ -2162,7 +2496,7 @@ async fn check_polled_worker(close_first: bool, reject: bool) {
         s["issues"]["2"]["state"] = json!("closed");
         s["polled"] = s["comments"]["3"].clone();
         if reject {
-            s["dependency_fault"] = json!("write");
+            s["unreadable_issue"] = json!("4");
         }
     }
     if close_first {
@@ -2232,10 +2566,10 @@ async fn check_scheduled_plan(login: &str) {
     let body = format!("@{login} --after=1 plan this migration");
     // An earlier rejected copy of the same command cannot move the
     // beginning of this plan back before the unrelated link.
-    db.0.lock().unwrap()["dependency_fault"] = json!("write");
+    db.0.lock().unwrap()["unreadable_issue"] = json!("1");
     let rejected = sequential_event(&db, 3, 80, &body);
     assert_eq!(accepted(&h.app, "issue_comment", &rejected).await, 0);
-    db.0.lock().unwrap()["dependency_fault"] = Value::Null;
+    db.0.lock().unwrap()["unreadable_issue"] = Value::Null;
     let event = sequential_event(&db, 3, 81, &body);
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
     {
@@ -2244,8 +2578,7 @@ async fn check_scheduled_plan(login: &str) {
         s["timeline"]["3"] = json!([[
             {"type":"comment","user":{"login":"shylock"},"body":body,"id":80},
             dependency_event(login, 2),
-            {"type":"comment","user":{"login":"shylock"},"body":body,"id":81},
-            dependency_event(login, 1)], []]);
+            {"type":"comment","user":{"login":"shylock"},"body":body,"id":81}], []]);
     }
     closed_event(&h, 1).await;
     closed_event(&h, 2).await;
@@ -2260,7 +2593,7 @@ async fn check_scheduled_plan(login: &str) {
         let mut s = db.0.lock().unwrap();
         add_workflow_issue(&mut s, 4, &[]);
         s["issues"]["4"]["state"] = json!("closed");
-        s["deps"]["3"] = json!([2, 1, 4]);
+        s["deps"]["3"] = json!([2, 4]);
         s["timeline"]["3"][1] = json!([dependency_event(login, 4)]);
     }
     closed_event(&h, 4).await;
@@ -2296,7 +2629,7 @@ async fn check_scheduled_dispatch(author: &str, rejected: bool) {
         let mut s = db.0.lock().unwrap();
         add_workflow_issue(&mut s, 4, &[]);
         if rejected {
-            s["dependency_fault"] = json!("write");
+            s["unreadable_issue"] = json!("4");
         }
     }
     let event = if self_handoff {
@@ -2323,7 +2656,7 @@ async fn check_scheduled_dispatch(author: &str, rejected: bool) {
         if rejected {
             s["issues"]["3"]["assignees"] = json!([]);
         }
-        s["dependency_fault"] = Value::Null;
+        s["unreadable_issue"] = Value::Null;
         s["issues"]["4"]["state"] = json!("closed");
         s["issues"]["2"]["state"] = json!("closed");
     }
@@ -2365,10 +2698,10 @@ async fn check_navigator_selection_after_rejection(options: &str) {
     let h = navigator_harness(dir.path(), workflow_api(&base), "early-satisfied");
     db.0.lock().unwrap()["issues"]["3"]["state"] = json!("closed");
     navigator_request(&h, &db, 77, "Improve onboarding", options).await;
-    db.0.lock().unwrap()["dependency_fault"] = json!("write");
+    db.0.lock().unwrap()["unreadable_issue"] = json!("2");
     let event = sequential_event(&db, 1, 78, "@nav --after=2 --model=sample Check progress");
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
-    db.0.lock().unwrap()["dependency_fault"] = Value::Null;
+    db.0.lock().unwrap()["unreadable_issue"] = Value::Null;
 
     let fresh = tempfile::tempdir().unwrap();
     let restarted = navigator_harness(fresh.path(), workflow_api(&base), "early-satisfied");
@@ -2408,10 +2741,18 @@ async fn sequential_self_handoff_does_not_accept_its_prerequisite() {
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
     {
         let mut s = db.0.lock().unwrap();
-        assert_eq!(s["deps"]["3"], json!([2]));
-        s["timeline"]["3"][1] = json!([dependency_event("lead-bot", 2)]);
-        s["issues"]["2"]["state"] = json!("closed");
+        assert_eq!(s["deps"]["3"], json!([]));
+        assert_eq!(s["dependency_posts"], json!([]));
+        add_workflow_issue(&mut s, 4, &[]);
+        s["issues"]["4"]["state"] = json!("closed");
+        s["deps"]["3"] = json!([4]);
+        s["timeline"]["3"][1] = json!([dependency_event("lead-bot", 4)]);
     }
+    // A parked handoff cannot yet authorize acceptance of a real link.
+    wake_issue(&h, 4).await;
+    waiting_for(&h, 1).await;
+    assert!(h.sessions.list().is_empty());
+    db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
     closed_event(&h, 2).await;
     closed_event(&h, 2).await;
     let key = "user:lead-bot:forgejo:shylock/forge-bot:issue:3";
@@ -2421,14 +2762,7 @@ async fn sequential_self_handoff_does_not_accept_its_prerequisite() {
         session.runs[0].message.as_deref(),
         Some("handle child for #1")
     );
-    // A subsequent genuine child can still trigger acceptance.
-    {
-        let mut s = db.0.lock().unwrap();
-        add_workflow_issue(&mut s, 4, &[]);
-        s["issues"]["4"]["state"] = json!("closed");
-        s["deps"]["3"] = json!([2, 4]);
-        s["timeline"]["3"][2] = json!([dependency_event("lead-bot", 4)]);
-    }
+    // Once the handoff runs, the genuine child can trigger acceptance.
     closed_event(&h, 4).await;
     let session = h.sessions.get(key).unwrap();
     assert_eq!(session.runs.len(), 2);
@@ -4400,7 +4734,7 @@ async fn sequential_nested_follow_up_does_not_block_its_own_prerequisite() {
 }
 
 #[tokio::test]
-async fn sequential_nested_scheduling_link_never_gets_a_worker_on_recovery() {
+async fn sequential_nested_wait_never_gets_a_worker_on_recovery() {
     check_nested_schedule("lead-bot", NestedWait::Independent, true).await;
     check_nested_schedule("shylock", NestedWait::Independent, true).await;
     check_nested_schedule("lead-bot", NestedWait::Independent, false).await;
@@ -4463,13 +4797,8 @@ async fn check_nested_schedule(author: &str, wait: NestedWait, restart: bool) {
     );
     {
         let mut s = db.0.lock().unwrap();
-        if after == 6 {
-            assert!(s["deps"]["3"].as_array().unwrap().contains(&json!(6)));
-            s["timeline"]["3"][0]
-                .as_array_mut()
-                .unwrap()
-                .push(dependency_event("lead-bot", 6));
-        }
+        assert!(!s["deps"]["3"].as_array().unwrap().contains(&json!(6)));
+        assert_eq!(s["dependency_posts"], json!([]));
         s["issues"]["4"]["state"] = json!("closed");
     }
     let h = if restart {
@@ -4495,12 +4824,16 @@ async fn check_nested_schedule(author: &str, wait: NestedWait, restart: bool) {
         usize::from(!restart)
     );
 
-    // A later prerequisite must still gate acceptance of the whole plan.
+    // An independent wait cannot delay acceptance of the native plan.
     db.0.lock().unwrap()["issues"]["5"]["state"] = json!("closed");
     if after == 6 {
         wake_issue(&h, 5).await;
         poller.tick().await.unwrap();
-        assert!(h.sessions.list().is_empty());
+        waiting_for(&h, usize::from(!restart)).await;
+        assert_eq!(
+            h.sessions.list()[0].runs[0].message.as_deref(),
+            Some("Closed dependencies [4, 5].")
+        );
         assert_eq!(db.0.lock().unwrap()["assigned"], json!(["5"]));
         db.0.lock().unwrap()["issues"]["6"]["state"] = json!("closed");
     }

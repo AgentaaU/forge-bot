@@ -208,6 +208,18 @@ fn delivery_receipt(key: &str, author_is_agent: bool) -> String {
     }
 }
 
+// Keep the scheduling protocol on the delivery itself. A separate receipt
+// could be evicted while the delivery (or its parked job) still survives.
+fn queue_only_receipt(key: &str) -> String {
+    format!("{key}:queue-only")
+}
+
+impl Inner {
+    fn delivery_seen(&self, key: &str) -> bool {
+        self.auto.is_seen(key) || self.auto.is_seen(&queue_only_receipt(key))
+    }
+}
+
 impl Dispatcher {
     /// Create the dispatcher and start its worker pool.
     pub fn new(
@@ -555,11 +567,17 @@ impl Dispatcher {
             waiting,
         };
 
-        if (invalid_after || after.is_some())
-            && !self.inner.admit_after(&job, invalid_after).await?
-        {
-            return Ok(None);
-        }
+        // Keep the cycle check and publication of the job file atomic with
+        // respect to other --after admissions, including concurrent webhooks.
+        let sequential_guard = if invalid_after || after.is_some() {
+            let guard = self.inner.reconciliation.lock().await;
+            if !self.inner.admit_after(&job, invalid_after).await? {
+                return Ok(None);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         // Read the goal before taking admission locks. A concurrent local
         // selection takes precedence when we commit the discussion below.
         let history = self.inner.discussion_selection(&job, &user).await?;
@@ -586,7 +604,7 @@ impl Dispatcher {
             if job
                 .auto_key
                 .as_ref()
-                .is_some_and(|key| self.inner.auto.is_seen(key))
+                .is_some_and(|key| self.inner.delivery_seen(key))
             {
                 return Ok(None);
             }
@@ -610,6 +628,15 @@ impl Dispatcher {
                 {
                     history.seed_discussion(&mut job);
                 }
+            }
+            if after.is_some()
+                && matches!(
+                    user.role,
+                    UserRole::Planner | UserRole::Orchestrator | UserRole::Navigator
+                )
+                && let Some(key) = &mut job.auto_key
+            {
+                *key = queue_only_receipt(key);
             }
             let saved = self.inner.sessions.accept_job(
                 &mut job,
@@ -642,6 +669,7 @@ impl Dispatcher {
             }
             saved
         };
+        drop(sequential_guard);
         if let Err(error) = saved {
             if let BotError::UnknownAgent(name) = &error {
                 self.inner

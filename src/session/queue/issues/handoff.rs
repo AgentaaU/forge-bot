@@ -140,7 +140,7 @@ impl Inner {
     }
 
     fn delivered_comment(&self, task: &ForgeMessage, id: i64, agent: bool) -> bool {
-        self.auto.is_seen(&Self::comment_receipt(task, id, agent))
+        self.delivery_seen(&Self::comment_receipt(task, id, agent))
     }
 
     pub(super) fn delivered_request(&self, task: &ForgeMessage, comment: &IssueComment) -> bool {
@@ -148,8 +148,7 @@ impl Inner {
         if let Some(id) = comment.id {
             return self.delivered_comment(task, id, agent);
         }
-        self.auto
-            .is_seen(&Self::description_receipt(task, &comment.body, agent))
+        self.delivery_seen(&Self::description_receipt(task, &comment.body, agent))
     }
 
     // Description keys include the original event, author and body hash.
@@ -201,29 +200,6 @@ impl Inner {
             })
     }
 
-    // Classify the edge even when the command cannot authorize a plan.
-    // In particular a fresh session can still see a scheduling link among
-    // the dependencies added by a previously verified orchestrator.
-    fn admitted_schedule(
-        &self,
-        after: u64,
-        receipt: Option<String>,
-        comment_id: Option<i64>,
-        dependencies: &[Issue],
-        uncertain: &mut HashMap<u64, Option<i64>>,
-    ) -> bool {
-        if !dependencies.iter().any(|d| d.number == after) {
-            return false;
-        }
-        if !receipt.as_ref().is_some_and(|key| {
-            self.auto.is_seen(&format!("reused:{after}:{key}"))
-                || self.auto.is_seen(&format!("rejected:{key}"))
-        }) {
-            uncertain.entry(after).or_insert(comment_id);
-        }
-        receipt.is_some_and(|key| self.auto.is_seen(&key))
-    }
-
     // A direct human request can predate the leading-command rule. Rebuild
     // the original receipt only after checking today's author and recipient.
     fn direct_request(
@@ -232,8 +208,7 @@ impl Inner {
         owner: &UserRuntime,
         issue: &Issue,
         comment: Option<&IssueComment>,
-        dependencies: &[Issue],
-        uncertain: &mut HashMap<u64, Option<i64>>,
+        mut started: impl FnMut(&str, u64, Option<i64>) -> bool,
     ) -> Option<(Mention, Option<u64>)> {
         let request = match comment {
             Some(c) => self.recorded_comment(message, c)?,
@@ -250,13 +225,7 @@ impl Inner {
         };
         if request.leading {
             if let Some(after) = request.bounds.after
-                && !self.admitted_schedule(
-                    after,
-                    receipt(),
-                    comment.and_then(|c| c.id),
-                    dependencies,
-                    uncertain,
-                )
+                && !started(&receipt()?, after, comment.and_then(|c| c.id))
             {
                 return None;
             }
@@ -265,8 +234,7 @@ impl Inner {
         if agent {
             return None;
         }
-        self.auto
-            .is_seen(&receipt()?)
+        self.delivery_seen(&receipt()?)
             .then_some((request.mention, None))
     }
 
@@ -314,20 +282,36 @@ impl Inner {
         dependencies: Vec<Issue>,
     ) -> Result<Option<Plan>> {
         let mut message = task.clone();
-        let mut scheduled: HashSet<_> = dependencies
+        let mut legacy_waits: HashSet<_> = dependencies
             .iter()
             .map(|d| d.number)
-            .filter(|&n| self.auto.is_seen(&sequential::link_receipt(task, n)))
+            .filter(|&n| self.legacy_scheduling_link(task, n))
             .collect();
+        // An old delivery can outlive the receipt for the dependency it
+        // created. Classify its link even while the request is still parked.
         let mut uncertain = HashMap::new();
-        let initial = self.direct_request(
-            &mut message,
-            owner,
-            issue,
-            None,
-            &dependencies,
-            &mut uncertain,
-        );
+        let mut queued = None;
+        let mut started = |receipt: &str, after: u64, id: Option<i64>| {
+            let Ok(jobs) = queued.get_or_insert_with(|| self.queued_waits(&task.repository)) else {
+                return false;
+            };
+            let parked = |key: &str| jobs.iter().any(|job| job.auto_key.as_deref() == Some(key));
+            let queue_only = queue_only_receipt(receipt);
+            if self.auto.is_seen(&queue_only) {
+                return !parked(&queue_only);
+            }
+            let delivered = self.auto.is_seen(receipt);
+            let pending = parked(receipt);
+            if (delivered || pending)
+                && dependencies.iter().any(|d| d.number == after)
+                && !legacy_waits.contains(&after)
+                && !self.auto.is_seen(&format!("reused:{after}:{receipt}"))
+            {
+                uncertain.entry(after).or_insert(id);
+            }
+            delivered && !pending
+        };
+        let initial = self.direct_request(&mut message, owner, issue, None, &mut started);
         let mut direct = initial.as_ref().is_some_and(|(_, after)| after.is_none());
         let opening = initial.as_ref().is_some_and(|(_, after)| after.is_some())
             && owner.role != UserRole::Navigator;
@@ -349,14 +333,9 @@ impl Inner {
                     .by_login(author)
                     .is_some_and(|u| u.role == UserRole::Orchestrator);
             if !delegated {
-                if let Some((request, after)) = self.direct_request(
-                    &mut message,
-                    owner,
-                    issue,
-                    Some(comment),
-                    &dependencies,
-                    &mut uncertain,
-                ) {
+                if let Some((request, after)) =
+                    self.direct_request(&mut message, owner, issue, Some(comment), &mut started)
+                {
                     if after.is_none() {
                         direct = true;
                     } else if owner.role != UserRole::Navigator {
@@ -375,15 +354,9 @@ impl Inner {
                 continue;
             }
             if let Some(after) = recorded.bounds.after
-                && !self.admitted_schedule(
-                    after,
-                    comment
-                        .id
-                        .map(|id| Self::comment_receipt(&message, id, true)),
-                    comment.id,
-                    &dependencies,
-                    &mut uncertain,
-                )
+                && !comment.id.is_some_and(|id| {
+                    started(&Self::comment_receipt(&message, id, true), after, Some(id))
+                })
             {
                 continue;
             }
@@ -431,10 +404,13 @@ impl Inner {
             offset = recorded.mention.ascension.or(offset);
         }
 
-        // Missing receipts cannot promote a possible scheduling link
-        // to a child. Keep independent children actionable even if the
-        // timeline is unavailable.
-        uncertain.retain(|number, _| !scheduled.contains(number));
+        // Incomplete records can hide a parked request or a legacy link
+        // even when another command independently authorized a plan.
+        if let Some(Err(error)) = queued {
+            return Err(error);
+        }
+        // Without proof that the link already belonged to the plan, keep
+        // a possible legacy wait out of dispatch, even if history is down.
         if !uncertain.is_empty() {
             if timeline.is_none() {
                 timeline = api.issue_timeline(task).await.ok();
@@ -443,14 +419,14 @@ impl Inner {
                 if !timeline.as_ref().zip(id).is_some_and(|(history, id)| {
                     history.link_predates_request(&task.repository, number, id)
                 }) {
-                    scheduled.insert(number);
+                    legacy_waits.insert(number);
                 }
             }
         }
 
         let mut links = if handoffs.is_empty() {
             None
-        } else if timeline.is_none() && scheduled.is_empty() {
+        } else if timeline.is_none() && legacy_waits.is_empty() {
             api.dependencies_added_by(task, &owner.login, &handoffs)
                 .await?
         } else {
@@ -479,7 +455,7 @@ impl Inner {
                 &scheduled_requests,
                 opening,
             );
-            if opening {
+            if opening && let Some(links) = &mut links {
                 message.author.clone_from(&issue.author);
                 let key = Self::description_receipt(
                     &message,
@@ -489,7 +465,9 @@ impl Inner {
                 let Some(prior) = self.auto.receipt_suffix(&format!("opening:{key}:")) else {
                     return Ok(None);
                 };
-                scheduled.extend(serde_json::from_str::<Vec<u64>>(&prior)?);
+                for number in serde_json::from_str::<Vec<u64>>(&prior)? {
+                    links.remove(&number);
+                }
             }
         }
         let current = self.sessions.workflow_ascension(task);
@@ -500,7 +478,7 @@ impl Inner {
         }
         let (children, prerequisites): (Vec<_>, Vec<_>) =
             dependencies.into_iter().partition(|issue| {
-                !scheduled.contains(&issue.number)
+                !legacy_waits.contains(&issue.number)
                     && links
                         .as_ref()
                         .is_none_or(|links| links.contains(&issue.number))
@@ -508,18 +486,17 @@ impl Inner {
         if children.is_empty() {
             return Ok(None);
         }
-        // Dispatch must respect the original plan's prerequisites. A
-        // follow-up can wait on work downstream of a child still to be
-        // dispatched. Final acceptance always checks every prerequisite.
+        // An old queue may have linked a follow-up to work downstream of
+        // a child still to be dispatched. Don't deadlock that existing plan.
         let dispatching =
             owner.role == UserRole::Orchestrator && children.iter().any(|child| !child.closed);
         let mut deferred = HashSet::new();
-        if dispatching && !scheduled.is_empty() {
+        if dispatching && !legacy_waits.is_empty() {
             if links.is_none() {
-                deferred = scheduled;
+                deferred = legacy_waits;
             } else if let Some(history) = &timeline {
                 let later = history.links_after_first_child(&task.repository, &children);
-                deferred.extend(scheduled.intersection(&later));
+                deferred.extend(legacy_waits.intersection(&later));
             }
         }
         if !self
@@ -670,7 +647,7 @@ impl Inner {
                 &description.for_author(&issue.author),
                 self.is_agent_author(&issue.author),
             );
-            if self.auto.is_seen(&receipt) {
+            if self.delivery_seen(&receipt) {
                 return Ok(true);
             }
             // A close can beat either an opening or an edit. Only rejection

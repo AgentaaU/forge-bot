@@ -599,7 +599,7 @@ impl IssueTimeline {
         false
     }
 
-    // Locate the first surviving child link. A later scheduling link
+    // Locate the first surviving child link. A later legacy scheduling link
     // cannot have been a prerequisite of that existing plan.
     pub(crate) fn links_after_first_child(&self, repo: &str, children: &[Issue]) -> HashSet<u64> {
         let mut additions = std::collections::HashMap::new();

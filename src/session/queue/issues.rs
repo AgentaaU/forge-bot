@@ -1294,9 +1294,6 @@ impl Inner {
         self.check_assignment_parent(job, user).await?;
         let dependencies = api.issues_for(&job.message, Issues::Dependencies).await?;
         if !issue.assigned_to(&user.login)
-            || job
-                .after
-                .is_some_and(|n| !dependencies.iter().any(|d| d.number == n))
             || !self
                 .prerequisites_met(&job.message.repository, &dependencies)
                 .await?

@@ -1,26 +1,24 @@
-//! A leading --after creates one native prerequisite, never an assignment.
-//! Only admission writes the link. A wake-up is a hint to read it again.
+//! A leading --after belongs to one durable job, not the Forgejo issue graph.
+//! A wake-up is a hint to read the prerequisite issue again.
 use super::*;
 
-// The native edge survives deletion of the comment that created it.
-pub(super) fn link_receipt(task: &ForgeMessage, after: u64) -> String {
-    format!(
-        "dependency:{}:{}:{after}",
-        task.repository.to_lowercase(),
-        task.number.expect("issue")
-    )
-}
-
 impl Inner {
+    // Older queues wrote native links. Don't dispatch those as children on upgrade.
+    pub(super) fn legacy_scheduling_link(&self, task: &ForgeMessage, after: u64) -> bool {
+        self.auto.is_seen(&format!(
+            "dependency:{}:{}:{after}",
+            task.repository.to_lowercase(),
+            task.number.expect("issue")
+        ))
+    }
+
     pub(in crate::session::queue) async fn admit_after(
         &self,
         job: &Job,
         invalid: bool,
     ) -> Result<bool> {
-        // Serialize cycle checks and edge creation with other deliveries.
-        let _guard = self.reconciliation.lock().await;
         if job.auto_key.as_ref().is_some_and(|key| {
-            self.auto.is_seen(key) || self.auto.is_seen(&format!("rejected:{key}"))
+            self.delivery_seen(key) || self.auto.is_seen(&format!("rejected:{key}"))
         }) || (job.navigator.is_some() && self.sessions.navigation_exists(job.id)?)
         {
             return Ok(false);
@@ -39,7 +37,8 @@ impl Inner {
         let detail = match error {
             BotError::InvalidPayload(reason) => reason,
             BotError::UnknownAgent(name) => unknown_agent_message(&name, &self.agents.names()),
-            _ => "Cannot verify --after. Check issue access and dependency permissions.".into(),
+            _ => "Cannot verify --after. Check read access to both issues and their dependencies."
+                .into(),
         };
         if let Some(receipt) = &job.auto_key {
             // Deduplicate the rejection without issuing proof of admission.
@@ -155,8 +154,7 @@ impl Inner {
             ));
         }
 
-        let mut dependencies = api.issues_for(&task, Issues::Dependencies).await?;
-        let linked = dependencies.iter().any(|d| d.number == after);
+        let dependencies = api.issues_for(&task, Issues::Dependencies).await?;
         let source = self
             .issue_message(repo, after)
             .ok_or_else(|| invalid("Invalid prerequisite."))?;
@@ -177,34 +175,12 @@ impl Inner {
                 self.auto
                     .remember(&format!("opening:{key}:{}", serde_json::to_string(&prior)?))?;
             }
-            if !linked {
-                // Even a lost POST response can be resolved by a fresh read.
-                let write = api.add_dependency(&task, after).await;
-                dependencies = api.issues_for(&task, Issues::Dependencies).await?;
-                if !dependencies.iter().any(|d| d.number == after) {
-                    write?;
-                    return Err(invalid("Forgejo did not confirm the requested dependency."));
-                }
-            }
-            if matches!(
-                user.role,
-                UserRole::Planner | UserRole::Orchestrator | UserRole::Navigator
-            ) {
-                let edge = link_receipt(&task, after);
-                if !linked {
-                    self.auto.remember(&edge)?;
-                } else if !self.auto.is_seen(&edge)
-                    && let Some(key) = &job.auto_key
-                {
-                    // A delivery receipt by itself cannot prove reuse if the
-                    // earlier dependency write receipt has been evicted.
-                    self.auto.remember(&format!("reused:{after}:{key}"))?;
-                }
-            }
-        } else if !linked {
-            return Err(invalid("The requested dependency was removed."));
         }
-        if !prerequisite.closed || !self.prerequisites_met(repo, &dependencies).await? {
+        // Verify the requested issue independently of any real dependencies.
+        if !prerequisite.closed
+            || !self.verified_dependency(repo, &prerequisite).await?
+            || !self.prerequisites_met(repo, &dependencies).await?
+        {
             return Ok(false);
         }
         // Keep the final handoff check inside the scheduler probe. Any error
@@ -215,14 +191,43 @@ impl Inner {
         Ok(true)
     }
 
-    // Follow outgoing links only. A shared ancestor is fine, a path back
-    // to the requesting issue would make the new edge cyclic.
+    // Recovery rechecks every wait still on disk, even if its worker was
+    // running when the process stopped. Admission must see that same graph.
+    fn replayable_waits(&self, repo: &str) -> Result<Vec<Job>> {
+        let mut jobs = self.sessions.complete_pending_jobs()?;
+        jobs.retain(|job| {
+            job.after.is_some()
+                && job.message.forge == ForgeKind::Forgejo
+                && job.message.repository.eq_ignore_ascii_case(repo)
+        });
+        Ok(jobs)
+    }
+
+    // Only plan authorization distinguishes an active request from a parked one.
+    pub(super) fn queued_waits(&self, repo: &str) -> Result<Vec<Job>> {
+        let mut jobs = self.replayable_waits(repo)?;
+        let active = self.active.lock().expect("active run mutex poisoned");
+        jobs.retain(|job| {
+            active
+                .get(&job.session_key())
+                .is_none_or(|run| run.job_id != job.id)
+        });
+        Ok(jobs)
+    }
+
+    // A path back to the requesting issue can cross both native dependencies
+    // and other queued waits, including jobs restored after a restart.
     async fn check_cycle(
         &self,
         api: &dyn ForgeApi,
         task: &ForgeMessage,
         source: ForgeMessage,
     ) -> Result<()> {
+        let waits = self.replayable_waits(&task.repository).map_err(|_| {
+            BotError::InvalidPayload(
+                "Cannot verify --after because the job queue could not be read.".into(),
+            )
+        })?;
         let mut pending = vec![source];
         let mut seen = HashSet::new();
         while let Some(node) = pending.pop() {
@@ -234,14 +239,19 @@ impl Inner {
                     "Cannot verify the full prerequisite graph.".into(),
                 ));
             }
-            for child in api.issues_for(&node, Issues::Dependencies).await? {
-                if Some(child.number) == task.number {
+            let dependencies = api.issues_for(&node, Issues::Dependencies).await?;
+            let queued = waits
+                .iter()
+                .filter(|job| job.message.number == node.number)
+                .filter_map(|job| job.after);
+            for number in dependencies.iter().map(|d| d.number).chain(queued) {
+                if Some(number) == task.number {
                     return Err(BotError::InvalidPayload(
-                        "The requested dependency would create a cycle.".into(),
+                        "The requested wait would create a cycle.".into(),
                     ));
                 }
                 pending.push(
-                    self.issue_message(&task.repository, child.number)
+                    self.issue_message(&task.repository, number)
                         .ok_or_else(|| BotError::InvalidPayload("Invalid dependency.".into()))?,
                 );
             }

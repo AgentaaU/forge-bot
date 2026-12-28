@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 pub struct Navigation {
     pub(crate) id: Uuid,
     pub(in crate::session) parent: ForgeMessage,
+    // Legacy checkpoints retain the native prerequisite created or reused
+    // at admission. New requests keep the wait solely on Job.after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<u64>,
     min: u32,
@@ -855,7 +857,7 @@ impl Navigation {
         Self {
             id,
             parent,
-            after: bounds.after,
+            after: None,
             min: bounds.min.unwrap_or(1),
             max: bounds.max,
             round: 1,
@@ -1697,8 +1699,7 @@ impl Inner {
     }
 
     pub(super) async fn drive_navigation(&self, mut job: Job) {
-        // The request has started. Research reports have their own issue
-        // numbers. Only the goal retains the original prerequisite.
+        // The request has started. Its wait does not apply to research reports.
         job.after = None;
         if let Err(error) = self.advance_navigation(&mut job).await {
             tracing::warn!(%error,job=%job.id,"Navigator halted");
@@ -1765,8 +1766,8 @@ impl Inner {
             .issues_for(&nav.parent, crate::forge_api::Issues::Dependencies)
             .await?;
         if nav.verified_dependencies.is_empty() {
-            // A research-only goal can have a scheduling prerequisite. It
-            // grants no authority to accept any other work on this issue.
+            // Research alone can cover only the exact prerequisite recorded
+            // in an old checkpoint, even after its link receipt expires.
             return Ok(dependencies.iter().map(|d| d.number).eq(nav.after)
                 && self
                     .prerequisites_met(&nav.parent.repository, &dependencies)
