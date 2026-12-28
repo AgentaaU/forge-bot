@@ -2878,7 +2878,8 @@ async fn approved_stale_pull_mentions_only_creator_once_per_head_and_base() {
         let body = comments[0]["body"].as_str().unwrap();
         assert!(body.starts_with("@shylock-bot This approved PR"));
         assert_eq!(body.matches('@').count(), 1);
-        assert!(body.contains("request fresh review"));
+        assert!(body.contains("rerun local checks"));
+        assert!(body.contains("request fresh review immediately, without waiting for remote CI"));
         s["pr"]["base"]["sha"] = json!("d".repeat(40));
         s["pr"]["mergeable"] = json!(false);
     }

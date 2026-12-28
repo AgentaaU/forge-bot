@@ -435,7 +435,7 @@ impl Dispatcher {
             return Ok(());
         }
         let body = format!(
-            "@{} This approved PR is behind its target branch. Please rebase it, resolve any conflicts, rerun the checks and request fresh review of the updated head.\n\n{marker}",
+            "@{} This approved PR is behind its target branch. Please rebase it, resolve any conflicts and rerun local checks. Push the updated head and request fresh review immediately, without waiting for remote CI.\n\n{marker}",
             stale.author
         );
         api.post_issue_comment(&message, &body).await

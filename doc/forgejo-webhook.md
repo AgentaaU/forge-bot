@@ -317,8 +317,9 @@ Forgejo reports a clean merge.
 
 When an open, non-draft PR is behind and meets the live approval rules
 above, the reviewer posts a top-level comment mentioning only the PR
-creator. The creator rebases, resolves any conflicts, reruns checks and
-requests review of the updated head. Forge-bot leaves the branch untouched.
+creator. The creator rebases, resolves any conflicts and reruns local checks.
+Immediately after pushing the updated head, the creator requests review
+without waiting for CI. Forge-bot leaves the branch untouched.
 The comment records the head and target commits so redelivery and restart
 do not repeat the request. Normal mention routing handles agent creators.
 Polling alone does not detect stale PRs.

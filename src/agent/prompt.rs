@@ -399,11 +399,8 @@ mod tests {
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,057 fixed characters.
-        assert_eq!(
-            estimate_preset_context_percent(&context, Some(128_000)),
-            Some(0.20703125)
-        );
+        // A reviewer replaces the standalone ascension line. 1,397 fixed characters.
+        assert_preset_tokens(&context, 350);
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
         context.title = Some(value.clone());
@@ -411,7 +408,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 265);
+        assert_preset_tokens(&context, 350);
     }
 
     #[test]
@@ -981,6 +978,35 @@ mod tests {
         insta::assert_snapshot!("linked_pr", build_prompt(&request, &context));
         context.reviewer = Some("reviewer".into());
         insta::assert_snapshot!("linked_pr_reviewed", build_prompt(&request, &context));
+    }
+
+    #[test]
+    fn worker_requests_review_before_ci_finishes_only_with_a_reviewer() {
+        let (request, mut context) = sample();
+        let check = |context: &mut AgentContext, trigger: &str| {
+            context.reviewer = None;
+            let unreviewed = build_prompt(&request, context);
+            context.reviewer = Some("review-bot".into());
+            let reviewed = build_prompt(&request, context);
+            let handoff = added_line(&unreviewed, &reviewed);
+            assert!(handoff.starts_with(trigger));
+            assert!(handoff.contains("including review fixes. Do not wait for remote CI."));
+            assert!(handoff.contains("one new top-level PR conversation comment per head"));
+            assert!(handoff.contains("Start with @review-bot and mention no one else"));
+            assert!(handoff.contains("Do not request review again just because CI finishes"));
+            assert!(handoff.ends_with("End the turn after dispatch.\n"));
+        };
+
+        let update = "Request review immediately after pushing each locally tested PR head";
+        check(&mut context, update); // Inline PR comment.
+        context.reply_target = ReplyTarget::Conversation;
+        check(&mut context, update);
+        context.is_pull_request = false;
+        context.issue_number = Some(4);
+        check(
+            &mut context,
+            "Request review immediately after submitting a locally tested PR and after pushing each new head",
+        );
     }
 
     #[test]

@@ -71,10 +71,14 @@ Never close a PR through the issue API.
 - The coordinator closes a separate parent only after all dependencies
   close and the integrated result passes acceptance checks.
 
-For reviewed work, request review of the current head on PR submission
-and every update. Post a new top-level PR conversation comment mentioning
-only @shylock-reviewer. Include the changes and validation results.
-Address findings on the PR.
+For reviewed work, request review immediately after submitting a locally
+tested PR or pushing a new head, including review fixes. Do not wait for CI.
+Post one new top-level PR conversation comment per head mentioning only
+@shylock-reviewer. Include the head SHA, changes, local validation results
+and current CI status. Identify pending checks and link the run when available.
+End the turn after dispatch. CI completion alone does not warrant another
+request. Address findings on the PR. Keep all required checks and approvals
+for the current head as merge gates.
 
 Post progress, test results and completion reports without mentions,
 even when a human called you. If required verification or action needs

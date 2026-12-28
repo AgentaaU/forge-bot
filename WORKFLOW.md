@@ -199,21 +199,26 @@ On an issue or PR, give the default agent a change and a way to verify it.
 
 1. The default agent inspects the repository, makes the change, runs checks
    and opens or updates a PR as needed.
-2. On submission and **every PR update**, the default agent requests review
-   of the current head in a new top-level PR comment. It includes the changes
-   and validation results and mentions only the selected reviewer. Forge-bot
-   picks the first eligible reviewer in user ID order, excluding the running
-   account. With no reviewer configured, it skips this instruction.
-3. The reviewer inspects the diff and checks automatic CI build and test
-   results for the current head. Run local builds or tests, including the
-   full suite, only to diagnose a CI failure on that head. Post actionable
+2. Request review **immediately** after submitting a locally tested PR or
+   pushing a new head, including fixes after review. Do not wait for remote CI.
+   Post one new top-level PR conversation comment per head, mentioning only
+   the selected reviewer. Include the head SHA, changes, local validation
+   results and current CI status. Identify pending checks and link the run
+   when available. End the turn after dispatch. CI completion alone is not
+   a reason to request another review. Forge-bot selects the first eligible
+   reviewer in user ID order, excluding the running account. With no reviewer
+   configured, it skips this instruction.
+3. The reviewer can inspect the diff while CI runs. Check automatic CI build
+   and test results for the current head. Run local builds or tests, including
+   the full suite, only to diagnose a CI failure on that head. Post actionable
    findings in a top-level PR comment mentioning only the implementing agent
    for fixes. The implementer requests fresh review on the updated head.
    For human submitters, post findings without mentions.
 4. Once clean, the reviewer rebases onto the current base, squashes to one
    commit and rechecks the diff and CI results for that exact commit.
    Formally approve only if both pass. Report approval and checks without
-   mentions.
+   mentions. On every forge, all required checks and approvals must pass for
+   the current head before merge.
 5. Each signed Forgejo approval triggers a fresh check of the PR, base branch
    and formal reviews. The configured reviewer must approve the current head,
    even when the branch requires zero approvals. Once the branch threshold is

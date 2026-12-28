@@ -453,17 +453,22 @@ restart forge-bot to retry the pending close or resume from an already
 closed child. Check the parent and existing children before starting a new
 sequence with a new comment.
 
-When the default agent submits or updates a PR, its prompt asks it to post a
-new top-level PR comment requesting review of the current head, with a summary
-of changes and checks. Forge-bot picks the first `role = "reviewer"` account
-in user ID order, excluding the running account. With no reviewer configured,
-it skips this instruction.
+The default agent requests review immediately after submitting a locally
+tested PR or pushing a new head, including review fixes. It does not wait
+for remote CI. It posts one new top-level PR comment per head, mentioning
+only the selected reviewer, then ends its turn. The comment includes the
+head SHA, changes, local validation results and current CI status, noting
+pending checks and linking the run when available. CI completion alone does
+not call for another review. Forge-bot picks the first `role = "reviewer"`
+account in user ID order, excluding the running account. With no reviewer
+configured, it skips this instruction.
 
-The reviewer checks the diff and automatic CI build and test results for
-the current head. It runs local builds or tests, including the full suite,
-only to diagnose a CI failure on that head. It sends findings to the
-implementing agent for fixes and fresh review. Once clean, it rebases and
-squashes, then formally approves only after the final diff and CI checks pass.
+The reviewer can inspect the diff while CI runs. It checks automatic CI
+build and test results for the current head and runs local builds or tests,
+including the full suite, only to diagnose a CI failure on that head. It
+sends findings to the implementing agent for fixes and fresh review. Once
+clean, it rebases and squashes, then formally approves only after the final
+diff and CI checks pass.
 
 On a signed Forgejo approval webhook, forge-bot uses the reviewer's token
 to request a fast-forward to the approved head once the
