@@ -1719,61 +1719,72 @@ async fn sequential_jobs_reject_invalid_waits_but_need_no_dependency_write_acces
 
 #[tokio::test]
 async fn sequential_jobs_recheck_authority_original_comment_and_reviewed_merge() {
-    let (db, base, server) = Workflow::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let mut s = db.0.lock().unwrap();
-        add_workflow_issue(&mut s, 1, &[]);
-        add_workflow_issue(&mut s, 2, &[]);
-        add_workflow_issue(&mut s, 3, &[]);
-        reviewed_task(&mut s, 1);
-        s["pr"]["merged"] = json!(false);
-    }
-    let pending = sequential_event(&db, 2, 85, "@shylock-bot --after=1 do it");
-    let denied = review_event(86, 2, "stranger", "@shylock-bot --after=1 do it");
-    let h = workflow_harness(dir.path(), &base, true);
-    assert_eq!(accepted(&h.app, "issue_comment", &denied).await, 0);
-    assert_eq!(db.0.lock().unwrap()["deps"]["2"], json!([]));
-    assert_eq!(accepted(&h.app, "issue_comment", &pending).await, 1);
-    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
-    wake_issue(&h, 1).await;
-    let poller = workflow_poller(&h, dir.path(), &base);
-    for (id, fault) in ["merge", "read", "edit", "blocker"].into_iter().enumerate() {
+    // One probe makes several forge reads. Keep the fault stable across
+    // them so a single probe cannot combine two different scenarios.
+    for fault in ["merge", "read", "edit", "blocker"] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
         {
             let mut s = db.0.lock().unwrap();
-            s["pr"]["merged"] = json!(fault != "merge");
-            s["dependency_fault"] = json!(fault);
-            s["comments"]["2"][0]["user"]["login"] = if fault == "edit" {
-                json!("stranger")
-            } else {
-                json!("shylock")
-            };
-            if fault == "blocker" {
-                s["deps"]["2"] = json!([3]);
+            for n in 1..=3 {
+                add_workflow_issue(&mut s, n, &[]);
+            }
+            reviewed_task(&mut s, 1);
+        }
+        let pending = sequential_event(&db, 2, 85, "@shylock-bot --after=1 do it");
+        let denied = review_event(86, 2, "stranger", "@shylock-bot --after=1 do it");
+        // Admit the valid request under a load hold, then install the
+        // fault before the recovered scheduler can start its first probe.
+        let original = {
+            let held = workflow_with_load(dir.path(), &base, true, true);
+            assert_eq!(accepted(&held.app, "issue_comment", &denied).await, 0);
+            assert_eq!(db.0.lock().unwrap()["deps"]["2"], json!([]));
+            assert_eq!(accepted(&held.app, "issue_comment", &pending).await, 1);
+            held.sessions.pending_jobs().unwrap().pop().unwrap()
+        };
+        {
+            let mut s = db.0.lock().unwrap();
+            s["issues"]["1"]["state"] = json!("closed");
+            match fault {
+                "merge" => s["pr"]["merged"] = json!(false),
+                "read" => s["dependency_fault"] = json!("read"),
+                "edit" => s["comments"]["2"][0]["user"]["login"] = json!("stranger"),
+                "blocker" => s["deps"]["2"] = json!([3]),
+                _ => unreachable!(),
             }
         }
+        let h = workflow_harness(dir.path(), &base, true);
+        wake_issue(&h, 1).await;
+        let poller = workflow_poller(&h, dir.path(), &base);
         poller.tick().await.unwrap();
-        let sentinel = review_event(100 + id as u64, 4, "shylock", "@shylock-bot other");
-        accepted(&h.app, "issue_comment", &sentinel).await;
+        // Only a request in the same conversation must wait for the
+        // original probe. An unrelated issue can run concurrently with it.
+        let sentinel = review_event(100, 2, "shylock", "@shylock-bot other");
+        assert_eq!(accepted(&h.app, "issue_comment", &sentinel).await, 1);
         waiting_for(&h, 1).await;
-        assert!(
-            h.sessions
-                .get("user:default:forgejo:shylock/forge-bot:issue:2")
-                .is_none()
+        let runs = || h.sessions.get(&original.session_key()).unwrap().runs;
+        assert_eq!(runs().len(), 1, "{fault}");
+        assert_eq!(runs()[0].message.as_deref(), Some("other"), "{fault}");
+        assert_eq!(
+            h.sessions.pending_jobs().unwrap()[0].id,
+            original.id,
+            "{fault}"
         );
+
+        {
+            let mut s = db.0.lock().unwrap();
+            s["pr"]["merged"] = json!(true);
+            s["dependency_fault"] = Value::Null;
+            s["comments"]["2"][0]["user"]["login"] = json!("shylock");
+            s["issues"]["3"]["state"] = json!("closed");
+        }
+        poller.tick().await.unwrap();
+        assert_idle(&h).await;
+        let runs = runs();
+        assert_eq!(runs.len(), 2, "{fault}");
+        assert_eq!(runs[1].job_id, original.id, "{fault}");
+        server.abort();
     }
-    db.0.lock().unwrap()["issues"]["3"]["state"] = json!("closed");
-    poller.tick().await.unwrap();
-    assert_idle(&h).await;
-    assert_eq!(
-        h.sessions
-            .get("user:default:forgejo:shylock/forge-bot:issue:2")
-            .unwrap()
-            .runs
-            .len(),
-        1
-    );
-    server.abort();
 }
 
 #[tokio::test]
