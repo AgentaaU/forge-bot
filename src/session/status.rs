@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use super::Job;
 use super::store::Session;
-use crate::agent::{ContextUsage, TokenUsage};
+use crate::agent::{ContextUsage, LiveOutput, TokenUsage};
 
 /// What a conversation is doing right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -569,19 +569,34 @@ fn render_row(thread: &ThreadStatus, now: DateTime<Utc>) -> String {
     )
 }
 
-/// How many of the most recent live-output lines the details page shows. The
-/// live buffer can hold up to a megabyte; rendering all of it makes the page
-/// slow and buries the newest activity, so only the tail is shown in a
-/// fixed-height box.
-const LIVE_OUTPUT_LINES: usize = 24;
+fn live_output_html(output: &LiveOutput) -> String {
+    let recent = output.recent();
+    let mut html = String::new();
+    let mut cursor = 0;
+    for (range, at) in recent.times {
+        html.push_str(&escape_html(&String::from_utf8_lossy(
+            &recent.bytes[cursor..range.start],
+        )));
+        html.push_str(&format!(
+            r#"<time datetime="{}">{}</time>"#,
+            at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            at.with_timezone(&chrono::Local).format("%H:%M:%S %:z"),
+        ));
+        cursor = range.end;
+    }
+    html.push_str(&escape_html(&String::from_utf8_lossy(
+        &recent.bytes[cursor..],
+    )));
+    html
+}
 
 /// Keep only the last `max` lines of `text`.
 fn tail_lines(text: &str, max: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max {
+    let start = LiveOutput::tail_start(text.as_bytes(), max);
+    if start == 0 {
         return text.to_owned();
     }
-    lines[lines.len() - max..].join("\n")
+    text[start..].lines().collect::<Vec<_>>().join("\n")
 }
 
 /// Render the persisted conversation history. A queued thread may have no
@@ -590,6 +605,19 @@ pub fn render_details(
     thread: &ThreadStatus,
     session: Option<&Session>,
     live_output: Option<&str>,
+) -> String {
+    let output = live_output.map(|text| {
+        let output = LiveOutput::default();
+        output.append(text.as_bytes());
+        output
+    });
+    render_live_details(thread, session, output.as_ref())
+}
+
+pub(crate) fn render_live_details(
+    thread: &ThreadStatus,
+    session: Option<&Session>,
+    live_output: Option<&LiveOutput>,
 ) -> String {
     let title = format!(
         "{} #{}",
@@ -636,12 +664,13 @@ pub fn render_details(
                 .unwrap_or_else(|| "In progress".to_owned());
             let live = if run.finished_at.is_none() {
                 let output = live_output
+                    .map(live_output_html)
                     .filter(|output| !output.is_empty())
-                    .map(recent_live_output)
                     .unwrap_or_else(|| "Waiting for agent output.".to_owned());
                 format!(
                     include_str!("../../web/details-live.html"),
-                    escape_html(&output)
+                    output,
+                    script = include_str!("../../web/details-live.js"),
                 )
             } else {
                 String::new()
@@ -683,7 +712,7 @@ pub fn render_details(
 }
 
 pub(crate) fn recent_live_output(output: &str) -> String {
-    tail_lines(output, LIVE_OUTPUT_LINES)
+    tail_lines(output, LiveOutput::VISIBLE_LINES)
 }
 
 /// Escape an arbitrary string for safe interpolation into HTML text or a
@@ -1286,21 +1315,52 @@ mod tests {
         assert!(html.contains("<h3>Live output</h3>"));
         assert!(html.contains("class=\"live-output\""));
         assert!(html.contains("&lt;script&gt;live&lt;/script&gt;"));
-        assert!(!html.contains("<script>"));
+        assert_eq!(html.matches("<script>").count(), 1);
+        assert!(html.contains(include_str!("../../web/details-live.js")));
+    }
+
+    #[test]
+    fn details_mark_only_generated_activity_times_in_the_live_tail() {
+        let output = LiveOutput::default();
+        let at = "2026-01-01T06:58:06Z".parse::<DateTime<Utc>>().unwrap();
+        for _ in 0..LiveOutput::VISIBLE_LINES + 1 {
+            output.activity(at, "old activity");
+        }
+        output.append(b"\xff[06:58:06 UTC] Command finished\n");
+        output.activity(at, "Command finished");
+        output.append(b"</pre><script>quoted</script>");
+        let html = live_output_html(&output);
+        assert_eq!(
+            html.matches("<time ").count(),
+            LiveOutput::VISIBLE_LINES - 2
+        );
+        let fallback = at.with_timezone(&chrono::Local).format("%H:%M:%S %:z");
+        assert!(html.contains("\u{fffd}[06:58:06 UTC] Command finished\n"));
+        assert!(html.contains(&format!(
+            r#"[<time datetime="2026-01-01T06:58:06Z">{fallback}</time>] Command finished"#
+        )));
+        assert!(html.ends_with("&lt;/pre&gt;&lt;script&gt;quoted&lt;/script&gt;"));
+        assert_eq!(
+            recent_live_output(&output.text())
+                .matches("[06:58:06 UTC] Command finished")
+                .count(),
+            2
+        );
     }
 
     #[test]
     fn details_show_only_the_latest_live_output_lines() {
         let stored = session("forgejo:owner/repo:issue:1", vec![running()]);
         let threads = snapshot(vec![stored.clone()], vec![]);
-        let output: String = (0..(LIVE_OUTPUT_LINES + 5))
-            .map(|index| format!("line-{index}\n"))
-            .collect();
-        let html = render_details(&threads[0], Some(&stored), Some(&output));
+        let output = LiveOutput::default();
+        for index in 0..LiveOutput::VISIBLE_LINES + 5 {
+            output.append(format!("line-{index}\n").as_bytes());
+        }
+        let html = render_live_details(&threads[0], Some(&stored), Some(&output));
         assert!(!html.contains("line-4\n"), "old lines must be dropped");
         assert!(html.contains("line-5\n"), "the tail must be kept");
         assert!(
-            html.contains(&format!("line-{}", LIVE_OUTPUT_LINES + 4)),
+            html.contains(&format!("line-{}", LiveOutput::VISIBLE_LINES + 4)),
             "the newest line must be kept"
         );
     }
@@ -1308,6 +1368,7 @@ mod tests {
     #[test]
     fn tail_lines_handles_short_and_empty_output() {
         assert_eq!(tail_lines("", 3), "");
+        assert_eq!(tail_lines("one", 0), "");
         assert_eq!(tail_lines("one\ntwo", 3), "one\ntwo");
         assert_eq!(tail_lines("one\ntwo\nthree\nfour", 2), "three\nfour");
     }

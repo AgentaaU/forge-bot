@@ -26,6 +26,22 @@ async function renderGraph(page, cards) {
 }
 
 for (const engine of [chromium, firefox]) {
+    test(engine.name() + ' shows live activity in the browser timezone at the event date', async () => {
+        const browser = await engine.launch();
+        try {
+            const page = await browser.newPage({ timezoneId: 'America/New_York', locale: 'en-GB' });
+            const output = '[<time datetime="2026-01-01T01:02:03Z">09:02:03 +08:00</time>] Command started\n' +
+                '[<time datetime="2026-07-01T01:02:03Z">09:02:03 +08:00</time>] Command finished\n' +
+                '[06:58:06 UTC] quoted output &lt;script&gt;';
+            await page.setContent(asset('details-live.html').replace('{}', output)
+                .replace('{script}', () => asset('details-live.js')));
+            assert.equal(await page.locator('.live-output').textContent(),
+                '[20:02:03] Command started\n[21:02:03] Command finished\n[06:58:06 UTC] quoted output <script>');
+        } finally {
+            await browser.close();
+        }
+    });
+
     test(engine.name() + ' narrow dashboard keeps empty states and settings in view', async () => {
         const browser = await engine.launch();
         try {

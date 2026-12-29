@@ -32,6 +32,8 @@ pub mod session;
 mod steering;
 pub mod wire;
 
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -250,22 +252,88 @@ pub struct AgentContext {
 
 /// Bounded output buffer for a run in progress. It is never persisted.
 #[derive(Debug, Clone, Default)]
-pub struct LiveOutput(Arc<Mutex<Vec<u8>>>);
+pub struct LiveOutput(Arc<Mutex<LiveBuffer>>);
+
+#[derive(Debug, Default)]
+pub(crate) struct LiveBuffer {
+    pub bytes: Vec<u8>,
+    // Absolute stream positions keep time ranges valid when old bytes are drained.
+    dropped: usize,
+    // Only bot-generated timestamps may be localized. Assistant text can
+    // contain identical-looking log lines.
+    pub times: VecDeque<(Range<usize>, chrono::DateTime<chrono::Utc>)>,
+}
+
+impl LiveBuffer {
+    fn append(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+        if self.bytes.len() > LiveOutput::LIMIT {
+            let excess = self.bytes.len() - LiveOutput::LIMIT;
+            self.bytes.drain(..excess);
+            self.dropped += excess;
+        }
+    }
+}
 
 impl LiveOutput {
     const LIMIT: usize = 1024 * 1024;
+    // Each activity ends in a newline, so older timestamps cannot be visible.
+    pub(crate) const VISIBLE_LINES: usize = 24;
 
     pub fn append(&self, bytes: &[u8]) {
+        self.0
+            .lock()
+            .expect("live output mutex poisoned")
+            .append(bytes);
+    }
+
+    pub(crate) fn activity(&self, at: chrono::DateTime<chrono::Utc>, message: &str) {
+        let time = at.format("%H:%M:%S UTC").to_string();
         let mut output = self.0.lock().expect("live output mutex poisoned");
-        output.extend_from_slice(bytes);
-        if output.len() > Self::LIMIT {
-            let excess = output.len() - Self::LIMIT;
-            output.drain(..excess);
+        let start = output.dropped + output.bytes.len() + 1;
+        if output.times.len() == Self::VISIBLE_LINES {
+            output.times.pop_front();
         }
+        output.times.push_back((start..start + time.len(), at));
+        output.append(format!("[{time}] {message}\n").as_bytes());
     }
 
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().expect("live output mutex poisoned")).into_owned()
+        String::from_utf8_lossy(&self.0.lock().expect("live output mutex poisoned").bytes)
+            .into_owned()
+    }
+
+    /// Skip a trailing newline when counting the most recent lines.
+    pub(crate) fn tail_start(bytes: &[u8], max: usize) -> usize {
+        if max == 0 {
+            return bytes.len();
+        }
+        bytes
+            .strip_suffix(b"\n")
+            .unwrap_or(bytes)
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, byte)| **byte == b'\n')
+            .nth(max - 1)
+            .map_or(0, |(index, _)| index + 1)
+    }
+
+    pub(crate) fn recent(&self) -> LiveBuffer {
+        let output = self.0.lock().expect("live output mutex poisoned");
+        let bytes = &output.bytes;
+        let start = Self::tail_start(bytes, Self::VISIBLE_LINES);
+        let offset = output.dropped + start;
+        LiveBuffer {
+            bytes: bytes[start..].to_vec(),
+            dropped: 0,
+            times: output
+                .times
+                .iter()
+                .filter(|(range, _)| range.start >= offset)
+                .map(|(range, time)| (range.start - offset..range.end - offset, *time))
+                .collect(),
+        }
     }
 }
 
@@ -679,5 +747,14 @@ mod tests {
         let text = output.text();
         assert_eq!(text.len(), LiveOutput::LIMIT);
         assert!(text.ends_with("end"));
+
+        output.activity(chrono::Utc::now(), "Command finished");
+        output.append(b"more");
+        let recent = output.recent();
+        let (range, time) = &recent.times[0];
+        assert_eq!(
+            &recent.bytes[range.clone()],
+            time.format("%H:%M:%S UTC").to_string().as_bytes()
+        );
     }
 }

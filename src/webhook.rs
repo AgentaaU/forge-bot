@@ -15,8 +15,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 
-use crate::agent::AgentRegistry;
 use crate::agent::catalog::ModelCatalog;
+use crate::agent::{AgentRegistry, LiveOutput};
 use crate::config::Config;
 use crate::error::BotError;
 use crate::forge::ForgeAdapter;
@@ -1210,10 +1210,10 @@ async fn status_details(
     Query(query): Query<DetailsQuery>,
 ) -> Response {
     match thread_details(&state, &query.key) {
-        Ok((thread, session, live_output)) => fresh_html(status::render_details(
+        Ok((thread, session, live_output)) => fresh_html(status::render_live_details(
             &thread,
             session.as_ref(),
-            live_output.as_deref(),
+            live_output.as_ref(),
         )),
         Err(error) => error.into_response(),
     }
@@ -1245,7 +1245,7 @@ async fn status_details_json(
         Ok((thread, session, live_output)) => fresh(Json(json!({
             "thread": thread,
             "runs": session.map(|session| session.runs).unwrap_or_default(),
-            "live_output": live_output.as_deref().map(status::recent_live_output),
+            "live_output": live_output.map(|output| status::recent_live_output(&output.text())),
         }))),
         Err(error) => error.into_response(),
     }
@@ -1254,7 +1254,7 @@ async fn status_details_json(
 type ThreadDetails = (
     status::ThreadStatus,
     Option<crate::session::Session>,
-    Option<String>,
+    Option<LiveOutput>,
 );
 
 fn status_thread(
@@ -1275,8 +1275,7 @@ fn thread_details(state: &AppState, key: &str) -> Result<ThreadDetails, (StatusC
         .as_ref()
         .and_then(|session| session.runs.last())
         .filter(|run| run.finished_at.is_none())
-        .and_then(|run| state.dispatcher.live_output(run.job_id))
-        .map(|output| output.text());
+        .and_then(|run| state.dispatcher.live_output(run.job_id));
     Ok((thread, session, live_output))
 }
 

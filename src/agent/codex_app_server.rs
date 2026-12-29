@@ -824,8 +824,7 @@ impl TurnProgress {
     }
 
     fn activity(output: &LiveOutput, message: &str) {
-        let time = chrono::Utc::now().format("%H:%M:%S UTC");
-        output.append(format!("[{time}] {message}\n").as_bytes());
+        output.activity(chrono::Utc::now(), message);
     }
 }
 
@@ -1030,6 +1029,7 @@ mod tests {
             } => {}
         }
         let text = output.text();
+        assert_eq!(output.recent().times.len(), 5);
         let lines: Vec<_> = text
             .lines()
             .map(|line| line.split_once("] ").map_or(line, |(_, msg)| msg))

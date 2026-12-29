@@ -1043,9 +1043,11 @@ this run.” The adapter’s result summary may be shorter than the full transcr
 While a run is active, the details page refreshes every two seconds and shows
 recent command output or Pi RPC assistant text as it arrives. For Codex
 app-server runs, it shows assistant messages, plans, and timestamped tool
-activity. Command lines, raw tool output, and reasoning stay private. Live output is
-kept in memory (up to 1 MiB per run) and disappears when the run finishes;
-the final result summary remains in the run history.
+activity. The page shows activity times in your browser’s time zone. Without
+JavaScript, it shows the bot host’s local time and UTC offset. The JSON endpoint
+keeps UTC timestamps. Command lines, raw tool output, and reasoning stay
+private. Live output is kept in memory (up to 1 MiB per run) and disappears
+when the run finishes. The final result summary remains in the run history.
 
 On the details page, **Dependency graph** opens
 `/status/dependencies?key=...` for the thread’s issue. A linked pull request
