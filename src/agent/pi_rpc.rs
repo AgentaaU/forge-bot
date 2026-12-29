@@ -7,16 +7,9 @@
 //! `[session] workers` count caps how many agents may live at once. Idle
 //! agents are evicted after a configurable TTL.
 //!
-//! An idle process is reused for any conversation in the same workspace,
-//! user and model, so the pool size tracks concurrency rather than the number
-//! of threads. When sessions are per-conversation (the default) the pool points
-//! the reused process at the new conversation's own session before prompting:
-//! it switches to the session file that conversation used earlier, or starts a
-//! fresh session (`new_session`) when it is a brand-new thread. This keeps a new
-//! thread from inheriting the previous thread's context while still allowing the
-//! process to be shared. `session_per_conversation = false` allows ordinary
-//! conversations to share a session within a workspace. Navigator tasks always
-//! use their own sessions.
+//! Reuse requires the same mounted thread directory, workspace, user
+//! and model. A process keeps its mount namespace until it exits, even
+//! when session sharing is enabled. Navigator tasks use their own sessions.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1292,7 +1285,9 @@ impl PoolInner {
                         && entry.explicit_model == settings.explicit_model
                         && entry.explicit_effort == settings.explicit_effort
                         && !entry.busy
-                        && entry.client.is_some()
+                        && entry.client.as_ref().is_some_and(|client| {
+                            client.guard.thread_generation() == context.executor.thread_generation()
+                        })
                 };
                 // Check both sides so a Navigator task neither inherits another
                 // conversation's history nor leaves its own for the next one.

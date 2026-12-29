@@ -103,14 +103,10 @@ Implemented:
 - [x] Auto-approve: codex always bypasses its sandbox; agy and claude skip permission
   checks and Pi trusts project files by default. To opt out set
   `dangerously_skip_permissions = false` for AGY or Claude and `approve = false` for Pi RPC.
-- [x] Long-lived Pi RPC agent pool (`pi-rpc`), the default Pi backend: reuses an
-  idle agent for any conversation in the same workspace/user/model, and persists
-  each conversation's `--session-id` so an evicted process resumes it. The pool
-  has no separate size knob: `[session] workers` is the single total agent
-  count. By default a reused process starts the new conversation's own session
-  (`new_session` for a brand-new thread, or a switch back to the session file it
-  used before), so a new conversation never inherits another one's context
-  (`session_per_conversation`)
+- [x] Long-lived Pi RPC agent pool (`pi-rpc`). An idle client can serve another
+  turn with the same thread directory, workspace, user and model. The pool
+  uses the global `[session] workers` limit. Persisted session IDs let an
+  evicted process resume its conversation.
 - [x] Per-thread agent sessions: one conversation per `owner/repo` issue or PR,
   resumed by `pi-rpc`, Codex app-server, and Claude Code so the model context is
   reused across comments. Codex starts a new backend thread for a new forge
@@ -263,7 +259,7 @@ most important options:
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
 | `[agents.<name>]` | Protocol executable (`command`), `enabled`, `timeout_secs`, `env` for Codex, AGY and Claude. Use `[pi_rpc]` for Pi. |
 | `[users.<id>]` | Required agent users: `role` (`default`, `planner`, `orchestrator`, `navigator` or `reviewer`), `host_user`, `token`, `agent`, `agent_model`. A `role = "human"` table is a notification recipient and needs no `host_user`. At least one table is required. |
-| `[executor]` | cgroup executor settings: `cgroup_root`, `passwd_file`. |
+| `[executor]` | Linux account and cgroup settings (`passwd_file`, `cgroup_root`), plus shared `/tmp` retention (`tmp_retention_secs`, default seven days). |
 
 Configuration is loaded from `FORGE_BOT_CONFIG` (or `--config`), falling back to
 `forge-bot.toml`, falling back to defaults. Environment variables override file
@@ -616,20 +612,29 @@ are never materialised as a file at all.
 
 ### Temporary files
 
-Each agent process, Git command and executor helper gets a private directory
-under `/tmp/forge-bot-scratch`. If space or quota runs out during allocation,
-the gateway retries under `/var/tmp/forge-bot-scratch` before launching the
-process. Use `"$TMPDIR"` for temporary files. `TMP` and `TEMP` point to the
-same directory. When the process finishes or is cancelled,
-the gateway stops remaining descendants and removes the scratch tree once
-the cgroup is empty. A pooled Pi process keeps its scratch across requests,
-including reuse by other conversations. It expires after `[pi_rpc] idle_ttl_secs`
-of inactivity even if no further work arrives.
+Each agent user gets a private `/tmp` per conversation. Workspace Git
+commands, agents and their children see that directory at `/tmp`, including
+when tools hard-code the path. `TMPDIR`, `TMP` and `TEMP` all point there.
+A linked PR shares its issue's directory. Other threads get separate
+directories even when they run under the same Linux account.
 
-Keep resumable work in the checkout and commit changes you want to retain.
-Workspace and session retention settings are unchanged. Tools that write
-directly to shared paths such as `/tmp` bypass these variables. The gateway
-does not sweep shared temporary files, home directories or tool caches.
+The gateway checks that the issue or standalone PR has closed before
+removing its directory. It checks after turns, on Forgejo issue closure,
+at startup and every 15 minutes. Queued work, active processes, idle Pi
+clients and uncertain state defer removal. Keep resumable work in the
+checkout and commit changes you want to retain.
+
+For older files and other programs, the gateway checks shared `/tmp` at startup
+and once a day. A file or directory tree qualifies only when every entry
+belongs to the same idle agent account and its access, modification and
+status-change times are all at least seven days old by default. Links,
+special files, mounts and managed storage are excluded.
+
+**Other software using the same Linux account can lose old files in
+`/tmp`.** Set `tmp_retention_secs = 0` under `[executor]` to disable this
+sweep or specify another age in seconds. Private scratch, workspace and
+session cleanup keep their own policies. The sweep does not scan
+`/var/tmp`, home directories or their caches.
 
 ## Wiring a Forgejo webhook
 

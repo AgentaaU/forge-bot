@@ -18,12 +18,14 @@ use crate::workspace::{
     purge_scratch_contents,
 };
 
-const ROOT: &str = "/tmp/forge-bot-scratch";
-const FALLBACK: &str = "/var/tmp/forge-bot-scratch";
+pub(super) const ROOT: &str = "/tmp/forge-bot-scratch";
+pub(super) const FALLBACK: &str = "/var/tmp/forge-bot-scratch";
 
 // A full tmpfs can still allow mkdir and open, but fail the first write to
 // the recovery record. Retry the whole allocation, never a launched command.
-fn with_space_fallback<T>(mut attempt: impl FnMut(&Path) -> io::Result<T>) -> io::Result<T> {
+pub(super) fn with_space_fallback<T>(
+    mut attempt: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<T> {
     attempt(Path::new(ROOT)).or_else(|error| {
         if !matches!(
             error.kind(),
@@ -41,7 +43,7 @@ fn with_space_fallback<T>(mut attempt: impl FnMut(&Path) -> io::Result<T>) -> io
     })
 }
 
-fn verified_root(path: &Path, owner: u32) -> io::Result<File> {
+pub(super) fn verified_root(path: &Path, owner: u32) -> io::Result<File> {
     let parent = open_directory(path.parent().unwrap())?;
     let tmp = parent.metadata()?;
     if tmp.uid() != owner || (tmp.mode() & 0o022 != 0 && tmp.mode() & 0o1000 == 0) {
@@ -660,6 +662,7 @@ mod tests {
         let path = parent.path().join("root").join(&scratch.name);
         let guard = RunGuard {
             cgroup: Some(group.clone()),
+            thread: None,
             scratch: Some(scratch),
         };
         let procs =

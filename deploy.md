@@ -53,14 +53,9 @@ The important fields:
   stay disabled. Forgejo controls where configured agents can mention peers.
 * `[pi_rpc]` TTL, timeout, model/provider, and
   `no_session = false` to persist conversations. The pool has no size limit of
-  its own; `[session] workers` is the single total agent count. An idle process
-  is reused for any conversation in the same workspace/user/model. By default
-  `session_per_conversation = true` keeps one session per conversation: before
-  prompting, a reused process is switched back to the session file that
-  conversation used earlier, or starts a fresh session (`new_session`) for a
-  brand-new thread, so a new thread never inherits another conversation's
-  context; set it to `false` to reuse idle processes across conversations in a
-  workspace and carry their earlier session;
+  its own. `[session] workers` sets the total agent count. Reuse requires the
+  same thread directory, workspace, user and model. Even with
+  `session_per_conversation = false`, a process cannot switch mounts.
 * `[poller]` `enabled = true` for the webhook-less fallback. With an empty
   `repositories` list the bot polls **every repository visible to its token**
   and refreshes that list every `discover_interval_secs`, so repositories
@@ -229,21 +224,68 @@ has identified its contents and arranged to relocate it safely.
 Do not change permissions or ownership to make an unknown entry pass the check.
 Once the path is free, restart the gateway to create its own root.
 
-Each process gets a unique `0700` directory owned by its
-Linux account. `TMPDIR`, `TMP` and `TEMP` point there. Space is charged to
-the selected filesystem, including memory when it is a tmpfs.
+Each agent user's conversation gets a `0700` directory under the selected
+root. A linked PR uses the issue's directory. A thread stays on its original
+filesystem even when space becomes available on the primary. Space is
+charged to that filesystem, including memory when it is a tmpfs.
 
-The gateway removes scratch after the run cgroup empties. Pooled Pi clients
-retain it until exit or eviction, including automatic eviction after
-`[pi_rpc] idle_ttl_secs` idle seconds. At startup the gateway checks both
-locations for interrupted cleanup. It requires an unlocked gateway record,
-a matching directory and a verifiably empty cgroup. It skips uncertain
-entries and nested mounts. Check the logs for cleanup failures before
-investigating leftovers.
+Thread directories are scoped to the configured forge endpoints. For
+Forgejo and Gitea, both the API base and public web base count, including
+installation subpaths. Changing either base starts a separate set of
+directories. The gateway leaves other instances and older records with
+no instance identity untouched. Inspect those separately after migration.
 
-Use the checkout for work needed by later requests. Session and workspace
-retention policies still apply independently. Files written directly to
-shared paths, account homes or caches bypass scratch cleanup.
+Each turn invalidates earlier closure checks. A fresh lease can recover an
+empty marker or a missing directory under an exclusive lock. Unexpected
+contents, ownership changes and replaced directories require inspection.
+
+The gateway needs Linux mount namespaces, `CAP_SYS_ADMIN`, `open_tree` and
+`move_mount`. Before dropping privileges, it mounts the pinned directory at
+`/tmp` in each agent and workspace helper's private namespace. A setup failure
+stops the launch. `TMPDIR`, `TMP` and `TEMP` point to `/tmp`. This isolates
+temporary paths. Processes sharing a UID still share account permissions
+and can access other paths. Keep persistent work in the checkout.
+
+The gateway checks the forge after turns, on Forgejo issue closure, at
+startup and every 15 minutes. Cleanup requires a verified closed issue
+or standalone PR, no queued or active turns, an idle account cgroup and
+an unlocked, matching gateway record. Unavailable state or nested mounts
+defer cleanup. A pooled Pi client holds its directory until exit or eviction
+after `[pi_rpc] idle_ttl_secs` of inactivity. Commands outside conversations
+retain per-process scratch and recovery after the cgroup empties.
+
+### Shared temporary files
+
+At startup and daily thereafter, the gateway separately checks direct
+children of a root-owned sticky `/tmp`. The default `[executor]` setting
+`tmp_retention_secs = 604800` requires seven days since the last access,
+modification and inode status change of **every** entry. Set it to `0` to
+disable only this sweep. Scratch, workspace and session cleanup remain
+independent. The sweep excludes their storage and containing directories
+and does not scan `/var/tmp`, account homes or home caches.
+
+Use dedicated agent accounts. Ownership also covers files that other
+software writes under the same UID. Only regular files and directories
+owned throughout by one configured non-root agent UID qualify. Human
+accounts, ambiguous mappings, links, special files and mounted trees are
+excluded. To bound resource use, the gateway skips trees extending more
+than 128 levels below a direct child. For bind mounts at or below managed
+storage, the sweep protects both the visible path and the backing directory,
+including their top-level containers in `/tmp`. If a mount exposes all of
+`/tmp` under managed storage, the gateway skips the entire sweep.
+The gateway rechecks process UIDs in `/proc` and the account's
+`cgroup.events` before committing each top-level removal. Live agents,
+Git commands, idle pooled Pi clients and unreadable activity information
+defer cleanup.
+
+If a sweep stops partway through, the next sweep checks unlocked private
+`/tmp/.forge-bot-tmp-*` directories. Each move keeps the original filename
+in a directory named with its verification state, parent inode, owner UID,
+device and inode. The gateway retries `verified-*` entries after checking
+identity, remaining contents and account activity again. It retains and
+logs unverified moves (`pending-*`), unknown entries and identity mismatches
+for manual inspection. Check the gateway log for these paths and removal
+counts.
 
 ## 5. Verify
 

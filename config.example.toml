@@ -119,6 +119,11 @@ bot_username = "forge-bot"
 # gateway must be able to create directories here.
 # cgroup_root = "/sys/fs/cgroup/forge-bot"
 # passwd_file = "/etc/passwd"
+# At startup and daily, remove stale files and whole trees in shared /tmp
+# owned by idle agent accounts, including files created by other software
+# using those accounts. Set to 0 to disable only this sweep. Each thread
+# still gets its own /tmp and $TMPDIR until closure and idle cleanup.
+# tmp_retention_secs = 604800
 
 [policy]
 # Forgejo controls where configured agents can mention each other, including
@@ -257,7 +262,7 @@ timeout_secs = 0
 # --- long-lived Pi RPC agent pool -------------------------------------------
 #
 # The `pi-rpc` adapter keeps `pi --mode rpc` processes alive and reuses an idle
-# agent for the same workspace, spawning a new one when all are busy.
+# agent with the same thread directory, workspace, user and model.
 # The global workers limit caps live agents.
 [pi_rpc]
 command = "pi"
@@ -270,13 +275,8 @@ approve = true
 # restarted process resumes the same conversation instead of cold-starting.
 no_session = false
 # Compatible follow-ups use the live Pi RPC steer command.
-# Keep one session per conversation. When true (default) an idle process may
-# serve a different conversation in the same workspace, but the pool first
-# points it at that conversation's own session: it switches back to the session
-# file the conversation used earlier or starts a fresh session (`new_session`)
-# for a brand-new thread. A new thread therefore never inherits the previous
-# thread's context. Set to false to share sessions across ordinary conversations
-# in the workspace. Navigator tasks always use separate sessions.
+# Keep one session per conversation. Turning this off never permits a
+# process to switch thread directories. Navigator sessions stay separate.
 session_per_conversation = true
 # args = []
 

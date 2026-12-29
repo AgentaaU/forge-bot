@@ -50,6 +50,13 @@ pub struct WorkspaceManager {
 }
 
 impl WorkspaceManager {
+    pub(crate) fn with_executor(&self, executor: Arc<Executor>) -> Self {
+        Self {
+            executor,
+            ..self.clone()
+        }
+    }
+
     pub fn new(config: &WorkspaceConfig, executor: Arc<Executor>) -> Self {
         Self {
             enabled: config.enabled,
@@ -690,8 +697,19 @@ fn has_mount_at_or_below(dir: &File, mounts: &[Mount]) -> io::Result<bool> {
 
 struct Mount {
     id: u64,
+    // mountinfo's major:minor field identifies the backing filesystem.
+    device: Vec<u8>,
     root: PathBuf,
     target: PathBuf,
+}
+
+impl Mount {
+    fn filesystem_path(&self, path: &Path) -> io::Result<PathBuf> {
+        let relative = path
+            .strip_prefix(&self.target)
+            .map_err(|_| io::Error::other("path outside its mount"))?;
+        Ok(self.root.join(relative))
+    }
 }
 
 fn read_mounts() -> io::Result<Vec<Mount>> {
@@ -701,8 +719,8 @@ fn read_mounts() -> io::Result<Vec<Mount>> {
         .filter(|line| !line.is_empty())
         .map(|line| {
             let mut fields = line.split(|byte| *byte == b' ');
-            let (Some(id), Some(root), Some(target)) =
-                (fields.next(), fields.nth(2), fields.next())
+            let (Some(id), Some(device), Some(root), Some(target)) =
+                (fields.next(), fields.nth(1), fields.next(), fields.next())
             else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -715,6 +733,7 @@ fn read_mounts() -> io::Result<Vec<Mount>> {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid mount ID"))?;
             Ok(Mount {
                 id,
+                device: device.to_vec(),
                 root: decode_mount_path(root)?,
                 target: decode_mount_path(target)?,
             })
@@ -749,13 +768,22 @@ fn decode_mount_path(field: &[u8]) -> io::Result<PathBuf> {
     Ok(OsString::from_vec(decoded).into())
 }
 
-fn checkout_path_within_root(root: &File, checkout: &File) -> io::Result<Option<PathBuf>> {
+pub(crate) fn checkout_path_within_root(
+    root: &File,
+    checkout: &File,
+) -> io::Result<Option<PathBuf>> {
     let root_path = fs::read_link(directory_path(root))?;
     let checkout_path = fs::read_link(directory_path(checkout))?;
     if let Ok(relative) = checkout_path.strip_prefix(&root_path) {
         return Ok(Some(relative.to_owned()));
     }
 
+    bind_path_within_root(root, checkout)
+}
+
+// The visible path can be inside the root even when a bind mount exposes
+// a different subtree of that same root. A sweep must protect both.
+pub(crate) fn bind_path_within_root(root: &File, checkout: &File) -> io::Result<Option<PathBuf>> {
     let root_mount_id = mount_id(root)?;
     let checkout_mount_id = mount_id(checkout)?;
     if root_mount_id == checkout_mount_id || root.metadata()?.dev() != checkout.metadata()?.dev() {
@@ -763,18 +791,56 @@ fn checkout_path_within_root(root: &File, checkout: &File) -> io::Result<Option<
     }
 
     // For bind aliases, compare paths relative to their filesystem root.
+    let root_path = fs::read_link(directory_path(root))?;
+    let checkout_path = fs::read_link(directory_path(checkout))?;
     let mounts = read_mounts()?;
-    let filesystem_path = |id, path: &Path| {
-        let mount = mounts.iter().find(|mount| mount.id == id)?;
-        Some(mount.root.join(path.strip_prefix(&mount.target).ok()?))
-    };
-    let (Some(root), Some(checkout)) = (
-        filesystem_path(root_mount_id, &root_path),
-        filesystem_path(checkout_mount_id, &checkout_path),
-    ) else {
-        return Ok(None);
-    };
+    let root = find_mount(&mounts, root_mount_id)?.filesystem_path(&root_path)?;
+    let checkout = find_mount(&mounts, checkout_mount_id)?.filesystem_path(&checkout_path)?;
     Ok(checkout.strip_prefix(root).ok().map(Path::to_owned))
+}
+
+fn find_mount(mounts: &[Mount], id: u64) -> io::Result<&Mount> {
+    mounts
+        .iter()
+        .find(|mount| mount.id == id)
+        .ok_or_else(|| io::Error::other("mount missing from mountinfo"))
+}
+
+// A bind target below managed storage may expose an otherwise ordinary
+// subtree of the sweep root. Match the filesystem and its internal path,
+// including when the sweep root itself is reached through a bind mount.
+pub(crate) fn bind_sources_within_root(
+    root: &File,
+    protected: &[PathBuf],
+) -> io::Result<Vec<PathBuf>> {
+    let mounts = read_mounts()?;
+    let path = fs::read_link(directory_path(root))?;
+    bind_sources(&mounts, mount_id(root)?, &path, protected)
+}
+
+fn bind_sources(
+    mounts: &[Mount],
+    root_id: u64,
+    path: &Path,
+    protected: &[PathBuf],
+) -> io::Result<Vec<PathBuf>> {
+    let mount = find_mount(mounts, root_id)?;
+    let root = mount.filesystem_path(path)?;
+    let mut sources = Vec::new();
+    for entry in mounts {
+        if entry.device != mount.device
+            || !protected.iter().any(|path| entry.target.starts_with(path))
+        {
+            continue;
+        }
+        if root.starts_with(&entry.root) {
+            return Err(io::Error::other("sweep root exposed under managed storage"));
+        }
+        if let Ok(relative) = entry.root.strip_prefix(&root) {
+            sources.push(relative.to_owned());
+        }
+    }
+    Ok(sources)
 }
 
 pub(crate) fn directory_identity(metadata: &Metadata) -> (u64, u64) {
@@ -814,7 +880,7 @@ pub(crate) fn open_child_directory(parent: &File, name: &OsStr) -> io::Result<Fi
     Ok(child)
 }
 
-fn mount_id(dir: &File) -> io::Result<u64> {
+pub(crate) fn mount_id(dir: &File) -> io::Result<u64> {
     if let Ok(info) = statx(dir, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
         && info.stx_mask & StatxFlags::MNT_ID.bits() != 0
     {
@@ -1376,6 +1442,31 @@ mod tests {
             .purge()
             .unwrap();
         assert!(!main.exists());
+    }
+
+    #[test]
+    fn nested_bind_sources_use_filesystem_paths_and_device_boundaries() {
+        let mount = |id, device: &str, root: &str, target: &str| Mount {
+            id,
+            device: device.as_bytes().to_vec(),
+            root: root.into(),
+            target: target.into(),
+        };
+        let mut mounts = vec![
+            mount(1, "0:1", "/storage", "/alias"),
+            mount(2, "0:1", "/storage/tmp/data/work", "/managed/a/project"),
+            mount(3, "0:1", "/storage/tmp/other", "/managed-backup/project"),
+            mount(4, "0:2", "/", "/managed/cache"),
+        ];
+        let root = Path::new("/alias/tmp");
+        let protected = [PathBuf::from("/managed")];
+        assert_eq!(
+            bind_sources(&mounts, 1, root, &protected).unwrap(),
+            [PathBuf::from("data/work")]
+        );
+        // An alias exposing the entire sweep root leaves no safe candidates.
+        mounts.push(mount(5, "0:1", "/storage", "/managed/all"));
+        assert!(bind_sources(&mounts, 1, root, &protected).is_err());
     }
 
     #[test]

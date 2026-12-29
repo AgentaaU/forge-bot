@@ -29,8 +29,8 @@ StandardError=append:/var/log/forge-bot/forge-bot.log
 # (ProtectKernelTunables only remounts /sys, not the separate cgroup2 mount).
 # ProtectHome is likewise not set: each account's checkout lives in its own
 # home, and workspace directories are created by a child after dropping to
-# the account. PrivateTmp is not set either, so the agent and the gateway share
-# /tmp for the workspace and the codex `-o` reply file.
+# the account. Leave PrivateTmp off for the gateway's shared /tmp sweep.
+# Child setup uses CAP_SYS_ADMIN to mount each thread's private /tmp.
 NoNewPrivileges=true
 ProtectSystem=full
 # Run useradd in its own transient service so only it can update /etc/passwd.

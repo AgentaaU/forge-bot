@@ -40,6 +40,7 @@ use crate::workspace::WorkspaceManager;
 mod issues;
 pub mod navigator;
 mod pressure;
+mod thread_tmp;
 use navigator::Navigation;
 
 /// Routes jobs from webhooks to agents.
@@ -454,6 +455,14 @@ impl Dispatcher {
         if inner.config.workspace.retention_secs > 0 {
             tokio::spawn(workspace_eviction_loop(inner.clone()));
         }
+
+        if !config.executor.direct {
+            tokio::spawn(thread_tmp::sweep_loop(inner.clone()));
+        }
+        let cleanup = inner.clone();
+        start_tmp_cleanup(&config, move || {
+            crate::executor::tmp::sweep(&cleanup.config, &cleanup.executor, &cleanup.identities)
+        });
 
         let dispatcher = Arc::new(Self { inner });
         if config.session.recover {
@@ -1735,6 +1744,27 @@ fn evict_stale_workspaces(inner: &Inner) -> Result<()> {
     Ok(())
 }
 
+fn start_tmp_cleanup(
+    config: &Config,
+    sweep: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+) {
+    if config.executor.direct || config.executor.tmp_retention_secs == 0 {
+        return;
+    }
+    let sweep = Arc::new(sweep);
+    tokio::spawn(async move {
+        loop {
+            let cleanup = sweep.clone();
+            match tokio::task::spawn_blocking(move || cleanup()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "shared /tmp cleanup failed"),
+                Err(error) => tracing::warn!(%error, "shared /tmp cleanup task failed"),
+            }
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
+}
+
 async fn workspace_eviction_loop(inner: Arc<Inner>) {
     loop {
         let cleanup = inner.clone();
@@ -1834,6 +1864,7 @@ fn spawn_job(
             let report = *reported_context.lock().expect("context mutex poisoned");
             inner.terminated(&terminated, report).await;
         }
+        inner.check_thread_tmp(key.clone());
         if let Some(mut recheck) = recheck
             && let Ok(parent) = recheck.try_recv()
         {
@@ -2455,18 +2486,32 @@ impl Inner {
             .config
             .credentials_for(job.message.forge, token.as_deref());
         let host_user = (!user.host_user.is_empty()).then(|| user.host_user.clone());
-        let workspace = match self
-            .workspaces
-            .prepare_for_run(
-                &job.message,
-                &credentials,
-                host_user.as_deref(),
-                user_id.as_deref(),
-                job.navigator.as_deref().map(Navigation::workspace_round),
-            )
-            .await
-        {
-            Ok(workspace) => workspace,
+        let prepared = async {
+            let executor = self
+                .executor
+                .for_thread(
+                    &key,
+                    &user.host_user,
+                    &self.config.forges,
+                    job.message.forge,
+                )
+                .await?;
+            let workspace = self
+                .workspaces
+                .with_executor(executor.clone())
+                .prepare_for_run(
+                    &job.message,
+                    &credentials,
+                    host_user.as_deref(),
+                    user_id.as_deref(),
+                    job.navigator.as_deref().map(Navigation::workspace_round),
+                )
+                .await?;
+            Ok::<_, BotError>((workspace, executor))
+        }
+        .await;
+        let (workspace, executor) = match prepared {
+            Ok(pair) => pair,
             Err(error) => {
                 if job.status_comment.is_none() {
                     self.flush_status(
@@ -2559,7 +2604,7 @@ impl Inner {
             reported_model: Default::default(),
             reported_effort: Default::default(),
             reported_context: Arc::clone(reported_context),
-            executor: self.executor.clone(),
+            executor,
             host_user,
             user_id: user_id.clone(),
             model: None,
@@ -3714,7 +3759,7 @@ mod tests {
     use crate::location::ForgeKind;
     use url::Url;
 
-    fn test_config(dir: &std::path::Path) -> Config {
+    pub(super) fn test_config(dir: &std::path::Path) -> Config {
         let mut config = Config::default();
         config.session.dir = dir.to_path_buf();
         config.session.workers = 1;
@@ -11285,6 +11330,35 @@ echo finished
             sessions.get(key).is_none(),
             "an idle thread past the retention window is evicted at start"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tmp_cleanup_starts_immediately_and_retries_daily_without_jobs() {
+        let mut config = Config::default();
+        config.workspace.retention_secs = 0;
+        config.executor.tmp_retention_secs = 0;
+        let (tx, rx) = mpsc::unbounded_channel();
+        start_tmp_cleanup(&config, move || {
+            tx.send(()).unwrap();
+            Ok(())
+        });
+        assert!(rx.is_closed());
+
+        config.executor.tmp_retention_secs = 60;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let first = AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        start_tmp_cleanup(&config, move || {
+            tx.send(()).unwrap();
+            if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::other("unreadable fixture"));
+            }
+            Ok(())
+        });
+        rx.recv().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        rx.recv().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(86400));
     }
 
     #[tokio::test]

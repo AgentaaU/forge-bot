@@ -19,6 +19,8 @@
 //! child.
 
 mod scratch;
+pub(crate) mod thread;
+pub(crate) mod tmp;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -98,9 +100,14 @@ impl std::fmt::Debug for Prepared {
 pub struct RunGuard {
     cgroup: Option<PathBuf>,
     scratch: Option<scratch::Scratch>,
+    thread: Option<Arc<thread::Lease>>,
 }
 
 impl RunGuard {
+    pub(crate) fn thread_generation(&self) -> Option<uuid::Uuid> {
+        self.thread.as_ref().map(|lease| lease.record.generation)
+    }
+
     // Most executor unit tests use ordinary directories as mock cgroups.
     fn group(&self) -> Option<&Path> {
         self.cgroup
@@ -125,6 +132,7 @@ fn kill_cgroup(path: &Path) {
 // Keep ownership in the closure so both execution and cancellation run the
 // same cleanup exactly once, even if the closure body never starts.
 struct Cleanup {
+    _thread: Option<Arc<thread::Lease>>,
     group: Option<PathBuf>,
     scratch: Option<scratch::Scratch>,
 }
@@ -141,6 +149,7 @@ impl Drop for RunGuard {
     fn drop(&mut self) {
         self.kill();
         let cleanup = Cleanup {
+            _thread: self.thread.take(),
             group: self.group().map(Path::to_owned),
             scratch: self.scratch.take(),
         };
@@ -170,6 +179,7 @@ pub struct Executor {
     accounts: Arc<BTreeMap<String, HostAccount>>,
     /// Test hook: run directly without cgroup isolation or a privilege drop.
     direct: bool,
+    thread: Option<Arc<thread::Lease>>,
 }
 
 impl Default for Executor {
@@ -187,6 +197,7 @@ impl Executor {
             cgroup_root: PathBuf::from("/sys/fs/cgroup/forge-bot"),
             accounts: Arc::new(BTreeMap::new()),
             direct: true,
+            thread: None,
         }
     }
 
@@ -198,6 +209,7 @@ impl Executor {
             cgroup_root: PathBuf::from("/tmp/forge-bot-cgroups"),
             accounts: Arc::new(accounts),
             direct: true,
+            thread: None,
         }
     }
 
@@ -209,7 +221,38 @@ impl Executor {
             cgroup_root: crate::config::expand_tilde(&config.cgroup_root),
             accounts: Arc::new(load_accounts(&passwd)?),
             direct: config.direct,
+            thread: None,
         })
+    }
+
+    pub(crate) async fn for_thread(
+        self: &Arc<Self>,
+        key: &str,
+        user: &str,
+        forges: &crate::config::Forges,
+        kind: crate::location::ForgeKind,
+    ) -> Result<Arc<Self>> {
+        if self.direct {
+            return Ok(self.clone());
+        }
+        let account = self
+            .account(user)
+            .cloned()
+            .ok_or_else(|| BotError::Config(format!("unknown Linux account {user}")))?;
+        let key = key.to_owned();
+        let instance = thread::instance(forges, kind)
+            .ok_or_else(|| BotError::Config("unknown forge instance for thread scratch".into()))?;
+        let lease = tokio::task::spawn_blocking(move || thread::acquire(instance, &key, &account))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(Arc::new(Self {
+            thread: Some(Arc::new(lease)),
+            ..self.as_ref().clone()
+        }))
+    }
+
+    pub(crate) fn thread_generation(&self) -> Option<uuid::Uuid> {
+        self.thread.as_ref().map(|lease| lease.record.generation)
     }
 
     /// The resolved account for `name`, if the executor loaded a passwd file.
@@ -311,12 +354,18 @@ impl Executor {
     pub fn command(&self, spec: &ExecSpec) -> Result<Prepared> {
         if self.direct {
             let mut command = self.direct_command(spec);
-            let scratch = scratch::Scratch::create(&mut command, None)?;
+            let scratch = if let Some(thread) = &self.thread {
+                thread.isolate(&mut command);
+                None
+            } else {
+                Some(scratch::Scratch::create(&mut command, None)?)
+            };
             return Ok(Prepared {
                 command,
                 guard: RunGuard {
                     cgroup: None,
-                    scratch: Some(scratch),
+                    thread: self.thread.clone(),
+                    scratch,
                 },
             });
         }
@@ -401,6 +450,12 @@ impl Executor {
             command.current_dir(cwd);
         }
         command.kill_on_drop(true);
+        if let Some(thread) = &self.thread {
+            if thread.record.uid != uid {
+                return Err(BotError::Config("thread scratch UID mismatch".into()));
+            }
+            thread.isolate(&mut command);
+        }
         // SAFETY: the closure only calls async-signal-safe libc functions on a
         // pre-built C string and integer credentials.
         unsafe {
@@ -421,10 +476,13 @@ impl Executor {
         std::fs::create_dir(&cgroup)?;
         let mut guard = RunGuard {
             cgroup: Some(cgroup),
+            thread: self.thread.clone(),
             scratch: None,
         };
         let owner = (!cfg!(test)).then(|| (account, guard.cgroup.as_deref().unwrap()));
-        guard.scratch = Some(scratch::Scratch::create(&mut command, owner)?);
+        if self.thread.is_none() {
+            guard.scratch = Some(scratch::Scratch::create(&mut command, owner)?);
+        }
         Ok(Prepared { command, guard })
     }
 
@@ -663,7 +721,7 @@ mod tests {
         let config = ExecutorConfig {
             passwd_file: passwd,
             cgroup_root: dir.path().join("cgroup"),
-            direct: false,
+            ..Default::default()
         };
         let executor = Executor::from_config(&config).unwrap();
         assert_eq!(executor.account("agent").unwrap().uid, 1000);
@@ -688,7 +746,7 @@ mod tests {
         Executor::from_config(&ExecutorConfig {
             passwd_file: passwd,
             cgroup_root,
-            direct: false,
+            ..Default::default()
         })
         .unwrap()
     }
@@ -818,7 +876,7 @@ mod tests {
         let executor = Executor::from_config(&ExecutorConfig {
             passwd_file: passwd,
             cgroup_root: plain,
-            direct: false,
+            ..Default::default()
         })
         .unwrap();
         assert!(executor.ensure_cgroup_root().is_err());
@@ -860,7 +918,7 @@ mod tests {
         let root_executor = Executor::from_config(&ExecutorConfig {
             passwd_file: passwd,
             cgroup_root: dir.path().join("cgroup-root"),
-            direct: false,
+            ..Default::default()
         })
         .unwrap();
         let error = root_executor.command(&spec(Some("root"))).unwrap_err();
@@ -890,7 +948,7 @@ mod tests {
         let executor = Executor::from_config(&ExecutorConfig {
             passwd_file: passwd,
             cgroup_root: blocker.join("sub"),
-            direct: false,
+            ..Default::default()
         })
         .unwrap();
         assert!(executor.ensure_cgroup_root().is_err());

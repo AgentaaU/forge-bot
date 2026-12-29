@@ -671,6 +671,9 @@ pub struct ExecutorConfig {
     /// `passwd` file used to resolve and validate `[users.*].host_user`.
     /// Overridable so tests (and unusual host layouts) can supply a fixture.
     pub passwd_file: PathBuf,
+    /// Age required for agent-owned entries in shared /tmp. Zero disables
+    /// this sweep independently of private scratch and workspace cleanup.
+    pub tmp_retention_secs: u64,
     /// Internal test hook: run directly without cgroup isolation or a
     /// privilege drop. It is never read from configuration; unit tests that
     /// spawn fake CLIs without root set it. Production executors always have
@@ -684,6 +687,7 @@ impl Default for ExecutorConfig {
         Self {
             cgroup_root: PathBuf::from("/sys/fs/cgroup/forge-bot"),
             passwd_file: PathBuf::from("/etc/passwd"),
+            tmp_retention_secs: 7 * 24 * 60 * 60,
             direct: false,
         }
     }
@@ -907,14 +911,8 @@ pub struct PiRpcConfig {
     pub no_session: bool,
     /// Keep one backend session per conversation.
     ///
-    /// When `true` (the default), an idle process may serve a different
-    /// conversation in the same workspace, but the pool points it at that
-    /// conversation's own session first: it switches to the session file the
-    /// conversation used earlier, or starts a fresh session (`new_session`)
-    /// for a brand-new thread. A new thread therefore never inherits the
-    /// previous thread's context. Set to `false` to let ordinary conversations
-    /// in the workspace share a session. Navigator tasks always use separate
-    /// sessions.
+    /// Sharing is limited to compatible clients in the same mount.
+    /// Navigator tasks always use separate sessions.
     pub session_per_conversation: bool,
     /// Extra environment variables for the spawned agents.
     pub env: BTreeMap<String, String>,
@@ -1273,6 +1271,17 @@ role = "default"
     fn session_retention_is_configurable() {
         let config: Config = toml::from_str("[session]\nretention_secs = 120\n").unwrap();
         assert_eq!(config.session.retention_secs, 120);
+    }
+
+    #[test]
+    fn tmp_retention_is_independent_of_workspace_retention() {
+        assert_eq!(Config::default().executor.tmp_retention_secs, 604800);
+        for secs in [0, 120] {
+            let config: Config =
+                toml::from_str(&format!("[executor]\ntmp_retention_secs = {secs}")).unwrap();
+            assert_eq!(config.executor.tmp_retention_secs, secs);
+            assert_eq!(config.workspace.retention_secs, 604800);
+        }
     }
 
     #[test]

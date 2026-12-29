@@ -147,6 +147,17 @@ pub trait ForgeApi: Send + Sync {
         self.has_issue_comment(message, login, marker).await
     }
 
+    /// True only for a verified closed issue or standalone pull request.
+    async fn thread_closed(
+        &self,
+        _forge: ForgeKind,
+        _repo: &str,
+        _number: u64,
+        _pull: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether a repository is visible on a configured forge. Fail closed when
     /// validation is unavailable rather than persisting an unchecked scope.
     async fn repository_exists(&self, _repository: &str) -> Result<bool> {
@@ -307,6 +318,54 @@ pub struct HttpForgeApi {
 }
 
 impl HttpForgeApi {
+    fn repository_requests(
+        &self,
+        repository: &str,
+        suffix: &str,
+    ) -> Vec<(ForgeKind, reqwest::RequestBuilder)> {
+        let mut requests = Vec::new();
+        if let Some(cfg) = &self.config.forges.forgejo {
+            let mut request = self.client.get(format!(
+                "{}/api/v1/repos/{repository}{suffix}",
+                cfg.base_url.trim_end_matches('/')
+            ));
+            if let Some(token) = &self.forgejo_token {
+                request = request.header("Authorization", format!("token {token}"));
+            }
+            requests.push((ForgeKind::Forgejo, request));
+        }
+        if let Some(cfg) = &self.config.forges.github {
+            let base = if cfg.base_url.is_empty() {
+                "https://api.github.com"
+            } else {
+                cfg.base_url.trim_end_matches('/')
+            };
+            let mut request = self
+                .client
+                .get(format!("{base}/repos/{repository}{suffix}"));
+            if let Some(token) = &cfg.token {
+                request = request.bearer_auth(token);
+            }
+            requests.push((ForgeKind::GitHub, request));
+        }
+        if let Some(cfg) = &self.config.forges.gitlab {
+            let base = if cfg.base_url.is_empty() {
+                "https://gitlab.com"
+            } else {
+                cfg.base_url.trim_end_matches('/')
+            };
+            let mut request = self.client.get(format!(
+                "{base}/api/v4/projects/{}{suffix}",
+                urlencoding(repository)
+            ));
+            if let Some(token) = &cfg.token {
+                request = request.header("PRIVATE-TOKEN", token);
+            }
+            requests.push((ForgeKind::GitLab, request));
+        }
+        requests
+    }
+
     async fn pull_details(&self, repository: &str, number: u64) -> Result<serde_json::Value> {
         let cfg = self
             .config
@@ -928,50 +987,79 @@ impl ForgeApi for HttpForgeApi {
         found.ok_or_else(ambiguous)
     }
 
+    async fn thread_closed(
+        &self,
+        forge: ForgeKind,
+        repo: &str,
+        number: u64,
+        pull: bool,
+    ) -> Result<bool> {
+        let endpoint = match (forge, pull) {
+            (_, false) => "issues",
+            (ForgeKind::GitLab, true) => "merge_requests",
+            _ => "pulls",
+        };
+        let target = if forge == ForgeKind::Gitea {
+            ForgeKind::Forgejo
+        } else {
+            forge
+        };
+        let request = self
+            .repository_requests(repo, &format!("/{endpoint}/{number}"))
+            .into_iter()
+            .find(|(kind, _)| *kind == target)
+            .ok_or_else(|| BotError::ForgeApi("thread forge unavailable".into()))?
+            .1;
+        let item: serde_json::Value = request.send().await?.error_for_status()?.json().await?;
+        let (id, link) = if forge == ForgeKind::GitLab {
+            ("iid", "web_url")
+        } else {
+            ("number", "html_url")
+        };
+        let url = item[link].as_str().and_then(|link| Url::parse(link).ok());
+        let matches = if target == ForgeKind::Forgejo {
+            // The API may run on loopback. Check the returned public link
+            // against the configured web origin and installation subpath.
+            self.config
+                .forges
+                .forgejo
+                .as_ref()
+                .and_then(|cfg| Url::parse(cfg.web_base()).ok())
+                .zip(url)
+                .is_some_and(|(base, url)| {
+                    let prefix = base.path().trim_end_matches('/');
+                    url.origin() == base.origin()
+                        && url.path().strip_prefix(prefix).is_some_and(|path| {
+                            path.eq_ignore_ascii_case(&format!("/{repo}/{endpoint}/{number}"))
+                        })
+                })
+        } else {
+            let kind = if pull {
+                crate::location::LocationKind::PullRequest
+            } else {
+                crate::location::LocationKind::Issue
+            };
+            url.and_then(|url| ForgeLocation::parse_for(&url, forge).ok())
+                .is_some_and(|loc| {
+                    loc.number == Some(number)
+                        && loc.kind == kind
+                        && loc.repository().eq_ignore_ascii_case(repo)
+                })
+        };
+        if item[id] != number || !matches {
+            return Err(BotError::ForgeApi("unverified thread identity".into()));
+        }
+        Ok(item["state"] == "closed"
+            || (forge == ForgeKind::GitLab && pull && item["state"] == "merged"))
+    }
+
     async fn repository_exists(&self, repository: &str) -> Result<bool> {
-        let mut requests = Vec::new();
-        if let Some(cfg) = &self.config.forges.forgejo {
-            let mut request = self.client.get(format!(
-                "{}/api/v1/repos/{repository}",
-                cfg.base_url.trim_end_matches('/')
-            ));
-            if let Some(token) = &self.forgejo_token {
-                request = request.header("Authorization", format!("token {token}"));
-            }
-            requests.push(request);
-        }
-        if let Some(cfg) = &self.config.forges.github {
-            let base = if cfg.base_url.is_empty() {
-                "https://api.github.com"
-            } else {
-                cfg.base_url.trim_end_matches('/')
-            };
-            let mut request = self.client.get(format!("{base}/repos/{repository}"));
-            if let Some(token) = &cfg.token {
-                request = request.bearer_auth(token);
-            }
-            requests.push(request);
-        }
-        if let Some(cfg) = &self.config.forges.gitlab {
-            let base = if cfg.base_url.is_empty() {
-                "https://gitlab.com"
-            } else {
-                cfg.base_url.trim_end_matches('/')
-            };
-            let mut request = self.client.get(format!(
-                "{base}/api/v4/projects/{}",
-                urlencoding(repository)
-            ));
-            if let Some(token) = &cfg.token {
-                request = request.header("PRIVATE-TOKEN", token);
-            }
-            requests.push(request);
-        }
+        let requests = self.repository_requests(repository, "");
         if requests.is_empty() {
             return Err(BotError::ForgeApi("no forge is configured".into()));
         }
         let mut failure = None;
-        for request in requests {
+        for (_, request) in requests {
             match request.send().await {
                 Ok(response) if response.status().is_success() => return Ok(true),
                 Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {}
@@ -1616,6 +1704,73 @@ mod tests {
         config.forges.github = github;
         config.forges.gitlab = gitlab;
         config
+    }
+
+    #[tokio::test]
+    async fn thread_closure_checks_the_configured_forge_and_object() {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new()
+            .route("/api/v1/repos/a/b/issues/7", get(|headers: axum::http::HeaderMap| async move {
+                assert_eq!(headers["authorization"], "token agent");
+                Json(serde_json::json!({"number":7,"state":"closed","html_url":"https://forge/site/a/b/issues/7"}))
+            }))
+            .route("/api/v1/repos/a/b/issues/8", get(|| async {
+                Json(serde_json::json!({"number":8,"state":"closed","html_url":"https://other/site/a/b/issues/8"}))
+            }))
+            .route("/repos/a/b/pulls/7", get(|| async {
+                Json(serde_json::json!({"number":7,"state":"closed","html_url":"http://forge/a/b/pull/7"}))
+            }))
+            .route("/repos/a/b/issues/7", get(|| async {
+                Json(serde_json::json!({"number":7,"state":"closed","html_url":"http://forge/a/c/issues/7"}))
+            }))
+            .route("/api/v4/projects/{project}/merge_requests/7", get(|| async {
+                Json(serde_json::json!({"iid":7,"state":"merged","web_url":"http://forge/a/b/c/-/merge_requests/7"}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = config_with(
+            Some(ForgejoConfig {
+                web_url: Some("https://forge/site/".into()),
+                base_url: base_url.clone(),
+                ..Default::default()
+            }),
+            Some(crate::config::GithubConfig {
+                base_url: base_url.clone(),
+                ..Default::default()
+            }),
+            Some(crate::config::GitlabConfig {
+                base_url,
+                ..Default::default()
+            }),
+        );
+        let api = HttpForgeApi::with_forgejo_token(cfg, Some("agent".into())).unwrap();
+        assert!(
+            api.thread_closed(ForgeKind::Gitea, "a/b", 7, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            api.thread_closed(ForgeKind::Forgejo, "a/b", 8, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            api.thread_closed(ForgeKind::GitHub, "a/b", 7, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            api.thread_closed(ForgeKind::GitHub, "a/b", 7, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            api.thread_closed(ForgeKind::GitLab, "a/b/c", 7, true)
+                .await
+                .unwrap()
+        );
+        server.abort();
     }
 
     #[tokio::test]

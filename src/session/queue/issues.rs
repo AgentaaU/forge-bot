@@ -233,6 +233,12 @@ impl Dispatcher {
     }
 
     pub(crate) async fn issue_closed(&self, repo: &str, number: u64) {
+        if let Some(message) = self.inner.agent_message(repo, number) {
+            for user in self.inner.identities.users() {
+                self.inner
+                    .check_thread_tmp(SessionStore::key(&message, Some(&user.id)));
+            }
+        }
         let Some(message) = self.inner.issue_message(repo, number) else {
             return;
         };
