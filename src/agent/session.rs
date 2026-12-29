@@ -6,77 +6,155 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
+use rusqlite::OptionalExtension;
 use uuid::Uuid;
 
-/// File (relative to the gateway state directory) holding the mappings.
-const FILE: &str = "agent-sessions.json";
+use crate::database::Database;
+use crate::error::{BotError, Result};
 
-/// A small, process-wide map of conversation -> backend session id.
-///
-/// Failures to read or write the backing file are deliberately ignored: a lost
-/// session only costs a cold start, it must never fail a job.
+/// Diagnostics and test agents can use a memory-only store. Open the
+/// configured database on first use so `forge-bot check` never migrates state.
 #[derive(Debug, Default)]
 pub struct SessionStore {
-    path: PathBuf,
+    directory: Option<PathBuf>,
+    db: OnceLock<Database>,
+    // In persistent mode keep only IDs whose writes exhausted the retries.
+    // A subsequent turn must flush its ID before it can start.
     ids: Mutex<HashMap<String, String>>,
 }
 
 impl SessionStore {
-    /// Load the store from `state_dir`, treating a missing or corrupt file as
-    /// an empty map.
     pub fn load(state_dir: &Path) -> Self {
-        let path = state_dir.join(FILE);
-        let ids = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
         Self {
-            path,
-            ids: Mutex::new(ids),
+            directory: Some(state_dir.to_owned()),
+            ..Default::default()
         }
+    }
+
+    pub(super) fn database(&self) -> Result<Option<&Database>> {
+        let Some(dir) = &self.directory else {
+            return Ok(None);
+        };
+        if let Some(db) = self.db.get() {
+            return Ok(Some(db));
+        }
+        // Publish only a successful open. A later request can retry after repair.
+        let db = Database::open(dir)?;
+        Ok(Some(self.db.get_or_init(|| db)))
     }
 
     fn slot(agent: &str, key: &str) -> String {
         format!("{agent}\u{1f}{key}")
     }
 
-    /// Backend session id for `agent` in the `key` conversation, if any.
+    /// Inspect a mapping for diagnostics. Adapters must use try_get so an
+    /// unavailable mapping can never be confused with a new conversation.
     pub fn get(&self, agent: &str, key: &str) -> Option<String> {
-        self.ids
-            .lock()
-            .expect("session store poisoned")
-            .get(&Self::slot(agent, key))
-            .cloned()
+        self.try_get(agent, key).unwrap_or_else(|error| {
+            tracing::error!(%error, "cannot inspect backend session");
+            None
+        })
     }
 
-    /// Remember the backend session id for later comments in the conversation.
+    pub fn try_get(&self, agent: &str, key: &str) -> Result<Option<String>> {
+        self.lookup(&Self::slot(agent, key))
+            .map_err(|error| BotError::BackendSession(Box::new(error)))
+    }
+
+    fn lookup(&self, slot: &str) -> Result<Option<String>> {
+        let pending = self
+            .ids
+            .lock()
+            .expect("session store poisoned")
+            .get(slot)
+            .cloned();
+        let Some(db) = self.database()? else {
+            return Ok(pending);
+        };
+        if let Some(id) = pending {
+            self.update(slot, Some(&id))?;
+            return Ok(Some(id));
+        }
+        db.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT value FROM agent_sessions WHERE slot=?1",
+                    [slot],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     pub fn set(&self, agent: &str, key: &str, session: &str) {
+        if let Err(error) = self.try_set(agent, key, session) {
+            tracing::error!(%error, "failed to persist backend session");
+        }
+    }
+
+    pub fn try_set(&self, agent: &str, key: &str, session: &str) -> Result<()> {
+        self.update(&Self::slot(agent, key), Some(session))
+            .map_err(|error| BotError::BackendSession(Box::new(error)))
+    }
+
+    fn update(&self, slot: &str, value: Option<&str>) -> Result<()> {
+        let result = match self.database() {
+            Ok(Some(db)) => Self::persist(db, slot, value),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
         let mut ids = self.ids.lock().expect("session store poisoned");
-        ids.insert(Self::slot(agent, key), session.to_owned());
-        self.persist(&ids);
+        if let Some(value) = value
+            && (self.directory.is_none() || result.is_err())
+        {
+            ids.insert(slot.to_owned(), value.to_owned());
+        } else {
+            ids.remove(slot);
+        }
+        result
+    }
+
+    fn persist(db: &Database, slot: &str, value: Option<&str>) -> Result<()> {
+        let write = || {
+            db.write(|db| {
+                if let Some(value) = value {
+                    if db.execute(
+                        "INSERT OR REPLACE INTO agent_sessions VALUES (?1,?2)",
+                        [slot, value],
+                    )? != 1
+                    {
+                        return Err(
+                            anyhow::anyhow!("backend session mapping was not written").into()
+                        );
+                    }
+                } else {
+                    db.execute("DELETE FROM agent_sessions WHERE slot=?1", [slot])?;
+                }
+                Ok(())
+            })
+        };
+        // Retry the same ID, never the adapter operation that produced it.
+        for _ in 0..2 {
+            match write() {
+                Ok(()) => return Ok(()),
+                Err(error) => tracing::warn!(%error, "retrying backend session transaction"),
+            }
+        }
+        write()
     }
 
     /// Pi can persist a temporary thinking level in the session itself.
     /// Keep the original alongside the session mappings until restoration,
     /// including across cancellation or a gateway restart.
-    pub(super) fn pi_baseline(&self, session: &str) -> Option<String> {
-        self.get("pi-rpc-baseline", session)
+    pub(super) fn pi_baseline(&self, session: &str) -> Result<Option<String>> {
+        self.try_get("pi-rpc-baseline", session)
     }
 
-    pub(super) fn set_pi_baseline(&self, session: &str, baseline: Option<&str>) {
-        let mut ids = self.ids.lock().expect("session store poisoned");
-        let key = Self::slot("pi-rpc-baseline", session);
-        match baseline {
-            Some(level) => {
-                ids.insert(key, level.to_owned());
-            }
-            None => {
-                ids.remove(&key);
-            }
-        }
-        self.persist(&ids);
+    pub(super) fn set_pi_baseline(&self, session: &str, baseline: Option<&str>) -> Result<()> {
+        self.update(&Self::slot("pi-rpc-baseline", session), baseline)
+            .map_err(|error| BotError::BackendSession(Box::new(error)))
     }
 
     /// A stable UUID for a conversation, for CLIs that want to be handed their
@@ -88,29 +166,26 @@ impl SessionStore {
         )
         .to_string()
     }
-
-    fn persist(&self, ids: &HashMap<String, String>) {
-        // A store built with `Default` (tests, diagnostics) has no backing
-        // file; never scatter a relative `.json.tmp` into the working dir.
-        if self.path.as_os_str().is_empty() {
-            return;
-        }
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let Ok(data) = serde_json::to_vec_pretty(ids) else {
-            return;
-        };
-        let tmp = self.path.with_extension("json.tmp");
-        if std::fs::write(&tmp, data).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_backend_open_can_be_retried_after_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::write(&state, "").unwrap();
+        let sessions = SessionStore::load(&state);
+        assert!(sessions.try_get("pi-rpc", "key").is_err());
+        std::fs::remove_file(&state).unwrap();
+        sessions.try_set("pi-rpc", "key", "id").unwrap();
+        assert_eq!(
+            sessions.try_get("pi-rpc", "key").unwrap().as_deref(),
+            Some("id")
+        );
+    }
 
     #[test]
     fn round_trips_ids_through_disk() {

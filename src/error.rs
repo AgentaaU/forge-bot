@@ -32,6 +32,12 @@ pub enum BotError {
     #[error("agent `{name}` failed: {reason}")]
     Agent { name: String, reason: String },
 
+    #[error("cannot access backend session state: {0}")]
+    BackendSession(#[source] Box<BotError>),
+
+    #[error("could not persist agent dispatch: {0}")]
+    Dispatch(#[source] Box<BotError>),
+
     /// An explicit effort could not be verified. Do not retry the task on a
     /// different adapter as if this were an ordinary agent failure.
     #[error("could not apply explicitly requested effort `{level}`: {source}")]
@@ -52,6 +58,9 @@ pub enum BotError {
 
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
+
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
 
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),

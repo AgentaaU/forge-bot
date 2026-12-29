@@ -148,10 +148,9 @@ impl Dispatcher {
             .chain(&config.poller.repositories)
             .cloned()
             .collect();
-        for session in self.inner.sessions.list() {
-            if session.key.contains(":forgejo:") {
-                repos.insert(session.repository);
-            }
+        match self.inner.sessions.forgejo_repositories() {
+            Ok(stored) => repos.extend(stored),
+            Err(error) => tracing::warn!(%error,"could not recover repositories"),
         }
         for repo in repos {
             self.reconcile_repo(&repo).await;
@@ -310,7 +309,7 @@ impl Dispatcher {
             .parent_updates(message, Recheck::Dependencies(changed))
             .await?
         {
-            if !self.inner.auto.is_seen(&update.key)
+            if !self.inner.auto.is_seen(&update.key)?
                 && let Some((mut mention, agent)) = self.route(&update.message)?
             {
                 mention.agent = update.selection.agent;
@@ -337,7 +336,7 @@ impl Dispatcher {
         // Record completion only after the comment is confirmed on the PR.
         let _guard = self.inner.reconciliation.lock().await;
         let key = format!("ci:{repo}:{run_id}:{pr}");
-        if self.inner.auto.is_seen(&key) {
+        if self.inner.auto.is_seen(&key)? {
             return Ok(());
         }
 
@@ -704,7 +703,7 @@ impl Inner {
         if !job.navigator_follow_up
             || self
                 .sessions
-                .conversation_selection(&job.message, Some(&owner.id))
+                .try_conversation_selection(&job.message, Some(&owner.id))?
                 .is_some()
         {
             return Ok(None);
@@ -733,7 +732,7 @@ impl Inner {
         let handoffs = navigator::Handoff::all(&comments, &owner.login);
         Ok(Some(self.navigator_selection(
             &goal, owner, &request, &comments, &handoffs,
-        )))
+        )?))
     }
 
     // Replay only authorized, explicit selections. Changing adapters
@@ -745,10 +744,10 @@ impl Inner {
         request: &IssueComment,
         comments: &[IssueComment],
         handoffs: &[navigator::Handoff],
-    ) -> NavigatorSelection {
+    ) -> Result<NavigatorSelection> {
         // The first request can select a model without naming its adapter.
         // Compare subsequent explicit choices against that effective adapter.
-        let initial = self.initial_agent(&message.repository, owner);
+        let initial = self.initial_agent(&message.repository, owner)?;
         let mut selection = NavigatorSelection::default();
         let mut source = message.clone();
         for comment in std::iter::once(request).chain(comments) {
@@ -762,7 +761,7 @@ impl Inner {
             // of admission before they can change the recovered selection.
             if (!recorded.leading || recorded.bounds.after.is_some())
                 && !handoffs.iter().any(|h| h.matches_request(&comment.body))
-                && !self.delivered_request(&source, comment)
+                && !self.delivered_request(&source, comment)?
             {
                 continue;
             }
@@ -786,7 +785,7 @@ impl Inner {
         if selection.model.is_some() && selection.agent.is_none() {
             selection.agent = Some(initial);
         }
-        selection
+        Ok(selection)
     }
 
     async fn parent_updates(
@@ -860,7 +859,7 @@ impl Inner {
             handoff::Plan {
                 children: dependencies,
                 prerequisites: vec![],
-                ascension: self.sessions.workflow_ascension(&message),
+                ascension: self.sessions.workflow_ascension(&message)?,
             }
         };
         // Closing a prerequisite can unblock the entire nested plan. Recheck
@@ -986,10 +985,10 @@ impl Inner {
             let selection = if refresh.is_none()
                 && self
                     .sessions
-                    .conversation_selection(&message, Some(&owner.id))
+                    .try_conversation_selection(&message, Some(&owner.id))?
                     .is_none()
             {
-                self.navigator_selection(&message, owner, &request, &comments, &handoffs)
+                self.navigator_selection(&message, owner, &request, &comments, &handoffs)?
             } else {
                 NavigatorSelection::default()
             };
@@ -1105,7 +1104,7 @@ impl Inner {
             }
             if self.identities.orchestrator_targets(owner, true).is_err() {
                 // Losing a target after acceptance needs no new report.
-                if refresh.is_none() && self.auto.is_seen(&key) {
+                if refresh.is_none() && self.auto.is_seen(&key)? {
                     return Ok(vec![]);
                 }
                 key.push_str(MISSING_TARGETS);
@@ -1154,15 +1153,14 @@ impl Inner {
             // Serialize the replacement with admission. A poll may already
             // have queued this snapshot, in which case its job wins.
             let _accepted = self.accepted.lock().expect("delivery mutex poisoned");
-            if self.auto.is_seen(&update.key) {
+            if self.auto.is_seen(&update.key)? {
                 return Ok(None);
             }
-            let old = job.auto_key.replace(update.key.clone());
-            self.sessions.save_job(job)?;
-            self.auto.remember(&update.key)?;
-            if let Some(key) = old {
-                self.auto.forget(&key)?;
-            }
+            let mut refreshed = job.clone();
+            refreshed.auto_key = Some(update.key);
+            self.sessions
+                .refresh_job(&refreshed, job.auto_key.as_deref())?;
+            *job = refreshed;
         }
         if let Some(nav) = update.verification {
             nav.attach_verification(job);

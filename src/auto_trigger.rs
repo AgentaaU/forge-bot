@@ -1,13 +1,10 @@
 //! Signed Forgejo events for CI failures and stale pull requests.
 
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::Mutex;
-
 use serde_json::Value;
 use url::Url;
 
 use crate::config::{Config, ForgejoConfig};
+use crate::database::Database;
 use crate::error::{BotError, Result};
 use crate::forge_api::{HttpForgeApi, MergeEvent};
 use crate::session::Dispatcher;
@@ -21,52 +18,32 @@ pub(crate) const AUTO_TRIGGER_AUTHOR: &str = "forgejo-event";
 
 pub(crate) struct AutoTrigger {
     client: reqwest::Client,
-    path: PathBuf,
-    seen: Mutex<Seen>,
+    db: Database,
 }
 
-#[derive(Clone, Default)]
-struct Seen {
-    order: VecDeque<String>,
-    keys: HashSet<String>,
-}
-
-impl Seen {
-    fn insert(&mut self, key: String) -> bool {
-        if !self.keys.insert(key.clone()) {
-            return false;
-        }
-        self.order.push_back(key);
-        while self.order.len() > MAX_SEEN {
-            if let Some(old) = self.order.pop_front() {
-                self.keys.remove(&old);
-            }
-        }
-        true
+pub(crate) fn remember(db: &rusqlite::Connection, key: &str) -> Result<bool> {
+    let inserted = db.execute(
+        "INSERT OR IGNORE INTO auto_triggers(key) VALUES (?1)",
+        [key],
+    )? != 0;
+    if inserted {
+        db.execute(
+            "DELETE FROM auto_triggers WHERE id <=
+            (SELECT id FROM auto_triggers ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+            [MAX_SEEN],
+        )?;
     }
+    Ok(inserted)
 }
 
 impl AutoTrigger {
-    pub(crate) fn new(config: &Config) -> Self {
-        let path = crate::config::expand_tilde(&config.session.dir).join("auto-triggers.json");
-        let mut seen = Seen::default();
-        if let Ok(raw) = std::fs::read(&path) {
-            match serde_json::from_slice::<Vec<String>>(&raw) {
-                Ok(keys) => {
-                    for key in keys {
-                        seen.insert(key);
-                    }
-                }
-                Err(error) => tracing::warn!(%error, "ignoring invalid auto-trigger state"),
-            }
-        }
+    pub(crate) fn new(db: Database) -> Self {
         Self {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
                 .build()
                 .expect("HTTP client configuration is valid"),
-            path,
-            seen: Mutex::new(seen),
+            db,
         }
     }
 
@@ -246,66 +223,29 @@ impl AutoTrigger {
     /// Record `key` as handled and persist the seen set. Returns `false` when
     /// the key was already handled.
     pub(crate) fn remember(&self, key: &str) -> Result<bool> {
-        let mut seen = self.seen.lock().expect("auto-trigger state poisoned");
-        if seen.keys.contains(key) {
-            return Ok(false);
-        }
-        let mut next = seen.clone();
-        next.insert(key.to_owned());
-        self.save(&next)?;
-        *seen = next;
-        Ok(true)
+        self.db.write(|db| remember(db, key))
     }
 
-    /// Change a delivery's disposition atomically. Keeping two independent
-    /// receipts could let one survive eviction of the other.
-    pub(crate) fn replace(&self, old: &str, new: &str) -> Result<()> {
-        let mut seen = self.seen.lock().expect("auto-trigger state poisoned");
-        let mut next = seen.clone();
-        next.keys.remove(old);
-        next.order.retain(|stored| stored != old);
-        next.insert(new.to_owned());
-        self.save(&next)?;
-        *seen = next;
-        Ok(())
+    fn suffixes(&self, prefix: &str) -> Result<Vec<String>> {
+        self.db.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT substr(key,length(?1)+1) FROM auto_triggers
+                WHERE instr(key,?1)=1 ORDER BY id DESC",
+            )?;
+            Ok(stmt
+                .query_map([prefix], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
     }
 
-    /// An obsolete dependency update never ran. Allow that work to become
-    /// actionable again, e.g. when a temporarily revoked assignment returns.
-    pub(crate) fn forget(&self, key: &str) -> Result<()> {
-        let mut seen = self.seen.lock().expect("auto-trigger state poisoned");
-        if seen.keys.contains(key) {
-            let mut next = seen.clone();
-            next.keys.remove(key);
-            next.order.retain(|stored| stored != key);
-            self.save(&next)?;
-            *seen = next;
-        }
-        Ok(())
+    pub(crate) fn receipt_suffix(&self, prefix: &str) -> Result<Option<String>> {
+        Ok(self.suffixes(prefix)?.into_iter().next())
     }
 
-    fn save(&self, next: &Seen) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let bytes = serde_json::to_vec(&next.order)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, &self.path)?;
-        Ok(())
-    }
-
-    pub(crate) fn receipt_suffix(&self, prefix: &str) -> Option<String> {
-        self.seen
-            .lock()
-            .expect("auto-trigger state poisoned")
-            .order
-            .iter()
-            .rev()
-            .find_map(|key| key.strip_prefix(prefix).map(str::to_owned))
-    }
-
-    pub(crate) fn rejected_description(&self, description: &crate::notify::DescriptionKey) -> bool {
+    pub(crate) fn rejected_description(
+        &self,
+        description: &crate::notify::DescriptionKey,
+    ) -> Result<bool> {
         self.description_recorded("rejected:", description)
     }
 
@@ -313,7 +253,7 @@ impl AutoTrigger {
         &self,
         message: &crate::forge::ForgeMessage,
         body: &str,
-    ) -> bool {
+    ) -> Result<bool> {
         let description = crate::notify::DescriptionKey::new(message, "issues", body);
         self.description_recorded("cancelled:", &description)
     }
@@ -324,27 +264,25 @@ impl AutoTrigger {
         &self,
         prefix: &str,
         description: &crate::notify::DescriptionKey,
-    ) -> bool {
-        self.seen
-            .lock()
-            .expect("auto-trigger state poisoned")
-            .order
+    ) -> Result<bool> {
+        Ok(self
+            .suffixes(prefix)?
             .iter()
-            .rev()
-            .filter_map(|key| key.strip_prefix(prefix))
             .filter_map(|key| {
                 key.strip_prefix("delivery:")
                     .or_else(|| key.strip_prefix("handoff:"))
             })
-            .any(|key| description.matches_version(key.strip_suffix(":queue-only").unwrap_or(key)))
+            .any(|key| description.matches_version(key.strip_suffix(":queue-only").unwrap_or(key))))
     }
 
-    pub(crate) fn is_seen(&self, key: &str) -> bool {
-        self.seen
-            .lock()
-            .expect("auto-trigger state poisoned")
-            .keys
-            .contains(key)
+    pub(crate) fn is_seen(&self, key: &str) -> Result<bool> {
+        self.db.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM auto_triggers WHERE key=?1)",
+                [key],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     async fn get_pr(&self, base: &str, token: &str, repo: &str, number: u64) -> Result<Value> {

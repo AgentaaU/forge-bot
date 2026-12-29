@@ -634,6 +634,9 @@ impl SteerReceipt {
     }
 }
 
+/// Commit dispatch metadata after preflight, before sending the prompt.
+pub type Dispatch<'a> = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
 /// A coding agent.
 #[async_trait::async_trait]
 pub trait Agent: Send + Sync {
@@ -654,6 +657,19 @@ pub trait Agent: Send + Sync {
     ) -> Result<AgentOutcome> {
         dispatch();
         self.run(request, context).await
+    }
+
+    /// The queue must commit its checkpoint before an adapter receives input.
+    /// Adapters with preflight work await the checkpoint once validation passes.
+    async fn run_with_checkpoint<'a>(
+        &self,
+        request: &AgentRequest,
+        context: &AgentContext,
+        dispatch: Dispatch<'a>,
+    ) -> Result<AgentOutcome> {
+        dispatch.await?;
+        self.run_with_dispatch(request, context, Box::new(|| {}))
+            .await
     }
 
     /// Deliver a follow-up into a conversation that already has a run in

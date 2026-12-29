@@ -4,7 +4,7 @@ use super::*;
 
 impl Inner {
     // Older queues wrote native links. Don't dispatch those as children on upgrade.
-    pub(super) fn legacy_scheduling_link(&self, task: &ForgeMessage, after: u64) -> bool {
+    pub(super) fn legacy_scheduling_link(&self, task: &ForgeMessage, after: u64) -> Result<bool> {
         self.auto.is_seen(&format!(
             "dependency:{}:{}:{after}",
             task.repository.to_lowercase(),
@@ -17,10 +17,12 @@ impl Inner {
         job: &Job,
         invalid: bool,
     ) -> Result<bool> {
-        if job.auto_key.as_ref().is_some_and(|key| {
-            self.delivery_recorded(key) || self.auto.is_seen(&format!("rejected:{key}"))
-        }) || (job.navigator.is_some() && self.sessions.navigation_exists(job.id)?)
+        if let Some(key) = &job.auto_key
+            && (self.delivery_recorded(key)? || self.auto.is_seen(&format!("rejected:{key}"))?)
         {
+            return Ok(false);
+        }
+        if job.navigator.is_some() && self.sessions.navigation_exists(job.id)? {
             return Ok(false);
         }
         let result = match job.after {

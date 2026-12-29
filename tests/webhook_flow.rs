@@ -23,6 +23,40 @@ use forge_bot::forge::hmac_sha256_hex;
 use forge_bot::forge_api::NoopForgeApi;
 use forge_bot::session::{Dispatcher, SessionStore};
 
+fn database(dir: &std::path::Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.join("forge-bot.db")).unwrap()
+}
+
+fn block_inserts(dir: &std::path::Path, table: &str) {
+    database(dir)
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail BEFORE INSERT ON {table}
+         BEGIN SELECT RAISE(ABORT,'test failure'); END"
+        ))
+        .unwrap();
+}
+
+fn receipts(dir: &std::path::Path) -> Vec<String> {
+    database(dir)
+        .prepare("SELECT key FROM auto_triggers ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn set_receipts(dir: &std::path::Path, keys: &[String]) {
+    let mut conn = database(dir);
+    let tx = conn.transaction().unwrap();
+    tx.execute("DELETE FROM auto_triggers", []).unwrap();
+    for key in keys {
+        tx.execute("INSERT INTO auto_triggers(key) VALUES (?1)", [key])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
 const SECRET: &str = "hush";
 
 const PAYLOAD: &str = r#"{
@@ -987,7 +1021,13 @@ impl Workflow {
                 .route(
                     "/issues/{n}/comments",
                     get(|State(db): State<Self>, Path(n): Path<String>| async move {
-                        Json(db.0.lock().unwrap()["comments"][&n].clone())
+                        let mut state = db.0.lock().unwrap();
+                        if let Some(dir) = state["hide_selections_after_history"].take().as_str() {
+                            database(std::path::Path::new(dir)).execute_batch(
+                                "ALTER TABLE conversation_selections RENAME TO offline"
+                            ).unwrap();
+                        }
+                        Json(state["comments"][&n].clone())
                     })
                     .post(
                         |State(db): State<Self>,
@@ -1616,8 +1656,8 @@ async fn sequential_unreadable_wait_blocks_cycles_and_plan_dispatch() {
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
     waiting_for(&h, 1).await;
     let job = h.sessions.pending_jobs().unwrap().pop().unwrap();
-    let path = dir.path().join("jobs").join(format!("{}.json", job.id));
-    let saved = std::fs::read(&path).unwrap();
+    let conn = database(dir.path());
+    let saved = serde_json::to_string(&job).unwrap();
     {
         let mut s = db.0.lock().unwrap();
         s["deps"]["1"] = json!([2, 3]);
@@ -1631,10 +1671,10 @@ async fn sequential_unreadable_wait_blocks_cycles_and_plan_dispatch() {
     // Exercise both decode and read failures, including when run as root.
     for id in [82, 83] {
         if id == 82 {
-            std::fs::write(&path, b"{").unwrap();
+            conn.execute("UPDATE jobs SET payload='{'", []).unwrap();
         } else {
-            std::fs::remove_file(&path).unwrap();
-            std::fs::create_dir(&path).unwrap();
+            conn.execute_batch("ALTER TABLE jobs RENAME TO unavailable")
+                .unwrap();
         }
         wake_issue(&h, 2).await;
         assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
@@ -1649,8 +1689,9 @@ async fn sequential_unreadable_wait_blocks_cycles_and_plan_dispatch() {
         2
     );
 
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::write(&path, saved).unwrap();
+    conn.execute_batch("ALTER TABLE unavailable RENAME TO jobs")
+        .unwrap();
+    conn.execute("UPDATE jobs SET payload=?1", [saved]).unwrap();
     waiting_for(&h, 1).await;
     let retry = sequential_event(&db, 4, 84, "@shylock-bot --after=1 wait");
     assert_eq!(accepted(&h.app, "issue_comment", &retry).await, 0);
@@ -1896,8 +1937,15 @@ async fn sequential_navigator_recovers_legacy_wait_with_reused_or_expired_link_r
 
         // Replay the saved conclusion as a pre-upgrade crash just before goal
         // closure. Only the Navigator checkpoint still carries the wait.
-        let done = dir.path().join("jobs").join(format!("{}.done", job.id));
-        let mut checkpoint: Value = serde_json::from_slice(&std::fs::read(&done).unwrap()).unwrap();
+        let conn = database(dir.path());
+        let payload: String = conn
+            .query_row(
+                "SELECT payload FROM jobs WHERE state='done' AND id=?1",
+                [job.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut checkpoint: Value = serde_json::from_str(&payload).unwrap();
         assert!(checkpoint["navigator"]["phase"]["Concluding"].is_array());
         assert!(checkpoint.get("after").is_none());
         let key = job.auto_key.unwrap();
@@ -1908,17 +1956,12 @@ async fn sequential_navigator_recovers_legacy_wait_with_reused_or_expired_link_r
         if reused {
             receipts.push(format!("reused:2:{delivery}"));
         }
-        std::fs::write(
-            dir.path().join("auto-triggers.json"),
-            serde_json::to_vec(&receipts).unwrap(),
+        set_receipts(dir.path(), &receipts);
+        conn.execute(
+            "UPDATE jobs SET payload=?1,state='pending' WHERE id=?2",
+            [checkpoint.to_string(), job.id.to_string()],
         )
         .unwrap();
-        std::fs::write(
-            done.with_extension("json"),
-            serde_json::to_vec(&checkpoint).unwrap(),
-        )
-        .unwrap();
-        std::fs::remove_file(done).unwrap();
 
         let comments = {
             let mut s = db.0.lock().unwrap();
@@ -2086,8 +2129,7 @@ async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
     let event = sequential_event(&db, 1, 81, &body);
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
     assert_eq!(db.0.lock().unwrap()["deps"]["1"], json!([2, 3]));
-    let path = dir.path().join("auto-triggers.json");
-    let mut receipts: Vec<String> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut receipts = receipts(dir.path());
     assert!(
         !receipts
             .iter()
@@ -2126,7 +2168,7 @@ async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
             if lost == LostEvidence::LegacyLink {
                 receipts.push("dependency:shylock/forge-bot:1:4".into());
             }
-            std::fs::write(path, serde_json::to_vec(&receipts).unwrap()).unwrap();
+            set_receipts(dir.path(), &receipts);
             if lost == LostEvidence::CancelledLegacy {
                 harness_with_api(
                     dir.path(),
@@ -4150,11 +4192,14 @@ async fn workflow_upgrade_recovers_human_plan_from_description() {
 
     // The old parser routed the same instruction, but the delivery receipt
     // hashes the original description including the text before the handle.
-    let path = dir.path().join("auto-triggers.json");
-    let receipts = std::fs::read_to_string(&path).unwrap();
     let digest = |body: &str| hex::encode(Sha256::digest(body));
-    assert!(receipts.contains(&digest(command)));
-    std::fs::write(path, receipts.replace(&digest(command), &digest(&original))).unwrap();
+    let changed = database(dir.path())
+        .execute(
+            "UPDATE auto_triggers SET key=replace(key,?1,?2) WHERE instr(key,?1)>0",
+            [digest(command), digest(&original)],
+        )
+        .unwrap();
+    assert!(changed > 0);
 
     let restarted = start();
     let edited = format!("{original} again");
@@ -4404,6 +4449,41 @@ fn workflow_poller(h: &Harness, dir: &std::path::Path, base: &str) -> forge_bot:
         ..Default::default()
     });
     forge_bot::poller::Poller::new(Arc::new(cfg), h.dispatcher.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn poller_retries_parent_handoff_after_ascensions_recover() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with_api(
+        dir.path(),
+        |config| {
+            config.session.recover = false;
+            add_orchestration_users(config);
+        },
+        workflow_api(&base),
+    );
+    let poller = workflow_poller(&h, dir.path(), &base);
+    let conn = database(dir.path());
+    conn.execute_batch(
+        "INSERT INTO ascensions VALUES ('forgejo:shylock/forge-bot:issue:1', -2);
+         ALTER TABLE ascensions RENAME TO offline",
+    )
+    .unwrap();
+    db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+    poller.tick().await.unwrap();
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+    assert_eq!(db.0.lock().unwrap()["comments"]["3"], json!([]));
+
+    conn.execute_batch("ALTER TABLE offline RENAME TO ascensions")
+        .unwrap();
+    poller.tick().await.unwrap();
+    assert!(db.handoff_event(3).contains("@shylock-bot --ascension=-2 "));
+    poller.tick().await.unwrap();
+    let state = db.0.lock().unwrap();
+    assert_eq!(state["assigned"], json!(["3"]));
+    assert_eq!(state["comments"]["3"].as_array().unwrap().len(), 1);
+    server.abort();
 }
 
 #[tokio::test]
@@ -5809,6 +5889,55 @@ async fn workflow_releases_only_authorized_linked_children_and_recovers_assignme
 }
 
 #[tokio::test]
+async fn failed_dependency_refresh_releases_the_original_graph_for_reconciliation() {
+    let (db, base, server) = Workflow::start().await;
+    let old = tempfile::tempdir().unwrap();
+    let held = workflow_with_load(old.path(), &base, false, true);
+    for n in ["2", "3"] {
+        db.0.lock().unwrap()["issues"][n]["state"] = json!("closed");
+    }
+    wake_issue(&held, 2).await;
+    let pending = held.sessions.pending_jobs().unwrap();
+    assert_eq!(pending.len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    SessionStore::open(dir.path())
+        .unwrap()
+        .save_job(&pending[0])
+        .unwrap();
+    let original = receipts(old.path());
+    assert_eq!(original.len(), 1);
+    set_receipts(dir.path(), &original);
+    // A restart without a planner switches to a setup-error receipt for this graph.
+    let conn = database(dir.path());
+    conn.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON auto_triggers
+        WHEN NEW.key LIKE '%:missing-targets' BEGIN SELECT RAISE(ABORT,'test failure'); END",
+    )
+    .unwrap();
+    let missing = harness_with_api(
+        dir.path(),
+        |config| {
+            config.policy.allow_all = false;
+            config.policy.allowed_repos = vec!["shylock/forge-bot".into()];
+            config.policy.allowed_users = vec!["shylock".into()];
+            add_orchestration_users(config);
+            config.users.remove("plan-bot");
+        },
+        workflow_api(&base),
+    );
+    assert_idle(&missing).await;
+    assert!(missing.sessions.list().is_empty());
+    assert!(receipts(dir.path()).is_empty());
+    drop(missing);
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+    let restored = workflow_harness(dir.path(), &base, false);
+    closed_event(&restored, 2).await;
+    assert_eq!(restored.sessions.list()[0].runs.len(), 1);
+    assert_eq!(receipts(dir.path()), original);
+    server.abort();
+}
+
+#[tokio::test]
 async fn workflow_recovered_update_requires_current_authorization_and_graph() {
     for change in [
         "reassigned",
@@ -7092,11 +7221,16 @@ fn check_webhook_restart(recovered_role: Option<UserRole>, parent_update: Parent
         raw["load_recheck"] = json!({"checkpoint":job.id});
         raw["id"] = json!(uuid::Uuid::new_v4());
         raw["mention"]["message"] = json!("Resume after a host load hold.");
-        std::fs::write(
-            dir.path().join("jobs").join(format!("{}.json", job.id)),
-            serde_json::to_vec(&raw).unwrap(),
-        )
-        .unwrap();
+        database(dir.path())
+            .execute(
+                "UPDATE jobs SET id=?1,payload=?2 WHERE id=?3",
+                rusqlite::params![
+                    raw["id"].as_str().unwrap(),
+                    raw.to_string(),
+                    job.id.to_string()
+                ],
+            )
+            .unwrap();
     }
     runtime().block_on(async {
         let h = start(true);
@@ -7154,12 +7288,17 @@ fn check_webhook_restart(recovered_role: Option<UserRole>, parent_update: Parent
         assert_eq!(session.runs[0].message.as_deref(), Some(expected));
         assert_eq!(h.dispatcher.capacity().queued, 0);
     });
-    let jobs = dir.path().join("jobs");
-    assert!(std::fs::read_dir(&jobs).unwrap().next().is_none());
+    assert!(
+        SessionStore::open(dir.path())
+            .unwrap()
+            .pending_jobs()
+            .unwrap()
+            .is_empty()
+    );
     runtime().block_on(async {
         let h = start(true);
         assert_eq!(h.dispatcher.capacity().queued, 0);
-        assert!(std::fs::read_dir(jobs).unwrap().next().is_none());
+        assert!(h.sessions.pending_jobs().unwrap().is_empty());
     });
 }
 
@@ -8085,7 +8224,9 @@ async fn webhook_and_poller_accept_one_job_for_the_same_comment() {
         drop(poller);
         drop(harness);
         // A fresh polling cursor sees the same comment again after restart.
-        std::fs::remove_file(dir.path().join("poller.json")).unwrap();
+        database(dir.path())
+            .execute("DELETE FROM poller_cursors", [])
+            .unwrap();
         let harness =
             harness_with_api(dir.path(), |cfg| *cfg = (*poll_config).clone(), api.clone());
         let poller =
@@ -8196,11 +8337,31 @@ async fn identical_reviews_run_once_per_review_across_ingesters() {
 }
 
 #[tokio::test]
+async fn receipt_read_failure_allows_redelivery_after_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness(dir.path());
+    let db = database(dir.path());
+    db.execute_batch("ALTER TABLE auto_triggers RENAME TO unavailable")
+        .unwrap();
+    let failed = h
+        .app
+        .clone()
+        .oneshot(signed_request("issue_comment", PAYLOAD))
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    db.execute_batch("ALTER TABLE unavailable RENAME TO auto_triggers")
+        .unwrap();
+    assert_eq!(accepted(&h.app, "issue_comment", PAYLOAD).await, 1);
+    wait_for_jobs(&h.sessions).await;
+    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+}
+
+#[tokio::test]
 async fn failed_webhook_persistence_allows_concurrent_redelivery() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(dir.path());
-    let jobs = dir.path().join("jobs");
-    std::fs::remove_dir(&jobs).unwrap();
+    block_inserts(dir.path(), "jobs");
     let first = harness
         .app
         .clone()
@@ -8208,7 +8369,9 @@ async fn failed_webhook_persistence_allows_concurrent_redelivery() {
         .await
         .unwrap();
     assert_eq!(first.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    std::fs::create_dir(jobs).unwrap();
+    database(dir.path())
+        .execute_batch("DROP TRIGGER fail")
+        .unwrap();
     let (first, second) = tokio::join!(
         accepted(&harness.app, "issue_comment", PAYLOAD),
         accepted(&harness.app, "issue_comment", PAYLOAD)
@@ -9317,7 +9480,7 @@ async fn status_routes_do_not_change_state() {
 /// Sorted `relative path -> contents` for every file under `dir`, so a test can
 /// assert that reading the status page left persisted state byte-for-byte
 /// unchanged.
-fn state_fingerprint(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+fn state_fingerprint(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut files = std::collections::BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(path) = stack.pop() {
@@ -9332,7 +9495,9 @@ fn state_fingerprint(dir: &std::path::Path) -> std::collections::BTreeMap<String
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                files.insert(relative, std::fs::read_to_string(&path).unwrap());
+                if !relative.ends_with("-shm") {
+                    files.insert(relative, std::fs::read(&path).unwrap());
+                }
             }
         }
     }
@@ -9345,7 +9510,9 @@ async fn status_routes_report_storage_errors() {
     let harness = harness(dir.path());
     // Removing the job queue makes `pending_jobs()` fail, which both routes
     // surface as a 500 rather than panicking.
-    std::fs::remove_dir(dir.path().join("jobs")).unwrap();
+    database(dir.path())
+        .execute_batch("DROP TABLE jobs")
+        .unwrap();
 
     for (uri, marker) in [
         ("/status", "failed to read thread status"),
@@ -10758,7 +10925,13 @@ async fn admin_sets_each_agent_users_model_and_effort() {
         "{html}"
     );
     assert!(html.contains("value=\"review-2\""), "{html}");
-    let saved = std::fs::read_to_string(dir.path().join("agent-settings.json")).unwrap();
+    let saved: String = database(dir.path())
+        .query_row(
+            "SELECT group_concat(payload) FROM agent_settings",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert!(
         saved.contains("gpt-fast") && saved.contains("review-2"),
         "{saved}"
@@ -10796,9 +10969,13 @@ async fn admin_sets_each_agent_users_model_and_effort() {
             .contains("value=\"claude\" selected data-effort-levels=\"low medium high xhigh\"")
     );
     assert!(
-        std::fs::read_to_string(dir.path().join("agent-settings.json"))
+        database(dir.path())
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_settings WHERE payload ->> 'agent'='claude')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
             .unwrap()
-            .contains("claude")
     );
     // The owner of ordinary model/effort settings must never select the adapter.
     assert_eq!(start().dispatcher.user_agent("reviewer"), None);
@@ -10837,8 +11014,7 @@ async fn admin_sets_each_agent_users_model_and_effort() {
     }
 
     // A save that cannot be persisted is reported and changes nothing.
-    let tmp = dir.path().join("agent-settings.json.tmp");
-    std::fs::create_dir(&tmp).unwrap();
+    block_inserts(dir.path(), "agent_settings");
     let response = post(
         h.app.clone(),
         Body::from(
@@ -10852,7 +11028,9 @@ async fn admin_sets_each_agent_users_model_and_effort() {
     assert_eq!(h.dispatcher.user_agent("default"), None);
     assert_eq!(start().dispatcher.user_agent("default"), None);
     assert!(!get_admin(h.app.clone()).await.contains("gpt-lost"));
-    std::fs::remove_dir(&tmp).unwrap();
+    database(dir.path())
+        .execute_batch("DROP TRIGGER fail")
+        .unwrap();
 
     // An empty save restores the configured defaults.
     let response = post(
@@ -12856,6 +13034,7 @@ fn navigator_harness(
                 detail=$(printf '@shylock-bot --agent=custom %07000d end of evidence' 1)
             fi
             if grep -q '^Verify the delivery for round' "$prompt"; then
+                while [ -e "$TRACE/hold-verification" ]; do sleep 0.02; done
                 result=$MODE
                 case $MODE in
                     game|round-eight) result=changed;;
@@ -12896,6 +13075,7 @@ fn navigator_harness(
             esac
             case $MODE in
                 cancel) exec sleep 30;;
+                delayed_failure) while [ ! -f "$TRACE/fail" ]; do sleep 0.02; done; exit 1;;
                 fail) exit 1;;
                 retry) if [ "$n" = 101 ]; then exit 1; fi; MODE=none;;
             esac
@@ -13372,6 +13552,51 @@ async fn navigator_reclosed_predecessor_blocks_later_delivery() {
 #[tokio::test]
 async fn navigator_reclosed_predecessor_cannot_duplicate_a_later_step() {
     reclose_navigator_predecessor(false).await;
+}
+
+#[tokio::test]
+async fn navigator_selection_failure_during_admission_keeps_both_locks_usable() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "steps");
+    let payload = nav_payload("--follow-up");
+    db.0.lock().unwrap()["hide_selections_after_history"] = json!(dir.path());
+    // The first lookup succeeds. Fetching the history makes the recheck
+    // fail with both admission locks held.
+    let response = h
+        .app
+        .clone()
+        .oneshot(signed_request("issue_comment", &payload))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(db.0.lock().unwrap()["hide_selections_after_history"].is_null());
+    let plain = PAYLOAD.replace("--agent=custom ", "");
+    let response = h
+        .app
+        .clone()
+        .oneshot(signed_request("issue_comment", &plain))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    database(dir.path())
+        .execute_batch("ALTER TABLE offline RENAME TO conversation_selections")
+        .unwrap();
+    assert_eq!(accepted(&h.app, "issue_comment", &payload).await, 1);
+    assert_idle(&h).await;
+    let mut other: Value = serde_json::from_str(PAYLOAD).unwrap();
+    other["issue"]["number"] = json!(3);
+    other["issue"]["html_url"] = json!("http://forge.local:3000/shylock/forge-bot/issues/3");
+    other["comment"]["id"] = json!(78);
+    other["comment"]["html_url"] =
+        json!("http://forge.local:3000/shylock/forge-bot/issues/3#issuecomment-78");
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &other.to_string()).await,
+        1
+    );
+    assert_idle(&h).await;
+    assert_eq!(h.sessions.list().len(), 2);
+    server.abort();
 }
 
 #[tokio::test]
@@ -15315,25 +15540,22 @@ async fn navigator_invalid_bounds_are_reported_once_and_cancel_halts() {
     );
 }
 
-fn block_navigation_writes(dir: &std::path::Path, block_halt: bool) -> std::path::PathBuf {
-    let cursor = std::fs::read_dir(dir.join("jobs"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+fn block_navigation_writes(dir: &std::path::Path, block_halt: bool) {
+    let condition = if block_halt {
+        "1"
+    } else {
+        "old.state='pending'"
+    };
+    database(dir)
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail BEFORE UPDATE OF payload ON jobs WHEN {condition}
+         BEGIN SELECT RAISE(ABORT,'cursor write failure'); END"
+        ))
         .unwrap();
-    std::fs::create_dir(cursor.with_extension("json.tmp")).unwrap();
-    if block_halt {
-        std::fs::create_dir(cursor.with_extension("halt.tmp")).unwrap();
-    }
-    cursor.with_extension("halt")
 }
 
-fn restore_navigation_writes(cursor: &std::path::Path) {
-    std::fs::remove_dir(cursor.with_extension("json.tmp")).unwrap();
-    let halt = cursor.with_extension("halt.tmp");
-    if halt.exists() {
-        std::fs::remove_dir(halt).unwrap();
-    }
+fn restore_navigation_writes(dir: &std::path::Path) {
+    database(dir).execute_batch("DROP TRIGGER fail").unwrap();
 }
 
 #[tokio::test]
@@ -15389,19 +15611,19 @@ async fn navigator_recovers_created_child_from_quarantine_without_starting_resea
     tokio::time::timeout(Duration::from_secs(5), interrupted.lookup.notified())
         .await
         .unwrap();
-    let cursor = std::fs::read_dir(dir.path().join("jobs"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "halt"))
+    let cursor: String = database(dir.path())
+        .query_row("SELECT payload FROM jobs WHERE state='halt'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
-    let raw: Value = serde_json::from_slice(&std::fs::read(&cursor).unwrap()).unwrap();
+    let raw: Value = serde_json::from_str(&cursor).unwrap();
     assert_eq!(raw["navigator"]["phase"], "Creating");
     assert_eq!(raw["message"]["number"], 1);
 
     // The original quarantine is sufficient even with writes still blocked.
     let restarted = navigator_harness(dir.path(), api.clone(), "enough");
     wait_for_jobs(&restarted.sessions).await;
-    restore_navigation_writes(&cursor);
+    restore_navigation_writes(dir.path());
     assert!(!dir.path().join("sequence").exists());
     assert_eq!(api.issues().len(), 1);
     assert!(api.closed_issues().is_empty());
@@ -15415,6 +15637,237 @@ async fn navigator_recovers_created_child_from_quarantine_without_starting_resea
             .iter()
             .all(|(_, body)| body.contains("halted") && !body.contains('@'))
     );
+}
+
+fn verification_calls(dir: &std::path::Path) -> usize {
+    std::fs::read_to_string(dir.join("sequence"))
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("1 "))
+        .count()
+}
+
+async fn hold_verification(
+    h: &Harness,
+    db: &Workflow,
+    dir: &std::path::Path,
+) -> std::path::PathBuf {
+    navigator_request(h, db, 77, "Improve onboarding", "").await;
+    set_navigator_work(db, 102, Some(20));
+    let gate = dir.join("hold-verification");
+    std::fs::write(&gate, "").unwrap();
+    wake_issue(h, 102).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while verification_calls(dir) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gate
+}
+
+#[tokio::test]
+async fn poller_retries_navigator_verification_after_ascensions_recover() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "three-actions");
+    navigator_request(&h, &db, 77, "Improve onboarding", "").await;
+    let poller = workflow_poller(&h, dir.path(), &base);
+    let conn = database(dir.path());
+    conn.execute_batch("ALTER TABLE ascensions RENAME TO offline")
+        .unwrap();
+    set_navigator_work(&db, 102, Some(20));
+    poller.tick().await.unwrap();
+    assert_idle(&h).await;
+    assert_eq!(verification_calls(dir.path()), 0);
+
+    conn.execute_batch("ALTER TABLE offline RENAME TO ascensions")
+        .unwrap();
+    poller.tick().await.unwrap();
+    assert_idle(&h).await;
+    assert_eq!(verification_calls(dir.path()), 1);
+    poller.tick().await.unwrap();
+    assert_idle(&h).await;
+    assert_eq!(verification_calls(dir.path()), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelling_live_verification_retires_the_refreshed_cursor_before_restart() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "three-actions");
+    let h = start();
+    let gate = hold_verification(&h, &db, dir.path()).await;
+    assert!(
+        h.dispatcher
+            .terminate("user:nav:forgejo:shylock/forge-bot:issue:1")
+    );
+    assert_idle(&h).await;
+    let halts = || {
+        db.0.lock().unwrap()["comments"]["1"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|comment| comment["body"].as_str().unwrap().contains("halted"))
+            .count()
+    };
+    assert_eq!(halts(), 1);
+    drop(h);
+    std::fs::remove_file(gate).unwrap();
+    let restarted = start();
+    assert_idle(&restarted).await;
+    closed_event(&restarted, 102).await;
+    assert_eq!(verification_calls(dir.path()), 1);
+    assert_eq!(halts(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_verification_recovers_a_terminal_closure_without_replaying() {
+    for (block_all, legacy) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (db, base, server) = Workflow::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let start = || navigator_harness(dir.path(), workflow_api(&base), "three-actions");
+        let h = start();
+        let gate = hold_verification(&h, &db, dir.path()).await;
+        let conn = database(dir.path());
+        if block_all {
+            conn.execute_batch(
+                "CREATE TRIGGER fail BEFORE UPDATE ON jobs
+                BEGIN SELECT RAISE(ABORT, 'cursor unavailable'); END;
+                CREATE TRIGGER fail_result BEFORE UPDATE ON runs
+                BEGIN SELECT RAISE(ABORT, 'result unavailable'); END",
+            )
+            .unwrap();
+        } else {
+            block_navigation_writes(dir.path(), true);
+            // Keep the exact state left by a crash before archival.
+            conn.execute_batch(
+                "CREATE TRIGGER fail_archive BEFORE UPDATE OF state ON jobs
+                WHEN NEW.state = 'done' BEGIN SELECT RAISE(ABORT, 'archive unavailable'); END",
+            )
+            .unwrap();
+        }
+        std::fs::remove_file(gate).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h.dispatcher.capacity().busy > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let state: String = conn
+            .query_row("SELECT state FROM jobs WHERE state != 'done'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, if block_all { "pending" } else { "halt" });
+        conn.execute_batch("DROP TRIGGER fail; DROP TRIGGER IF EXISTS fail_archive; DROP TRIGGER IF EXISTS fail_result;").unwrap();
+        if legacy {
+            // Before the cursor was checkpointed at start, the same failure
+            // left a plain dependency delivery in either state.
+            conn.execute(
+                "UPDATE jobs SET payload=json_remove(payload, '$.navigator') WHERE state != 'done'",
+                [],
+            )
+            .unwrap();
+        }
+        drop(h);
+        let restarted = start();
+        assert_idle(&restarted).await;
+        closed_event(&restarted, 102).await;
+        assert_eq!(verification_calls(dir.path()), 1);
+        assert!(restarted.sessions.pending_jobs().unwrap().is_empty());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn navigator_terminal_attempt_prevents_replay_when_all_cursor_updates_fail() {
+    for (mode, block_result) in [
+        ("cancel", false),
+        ("delayed_failure", false),
+        ("cancel", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
+        let h = navigator_harness(dir.path(), api.clone(), mode);
+        assert_eq!(accepted(&h.app, "issue_comment", &nav_payload("")).await, 1);
+        let trace = dir.path().join("sequence");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !trace.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        database(dir.path())
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE UPDATE ON jobs
+             BEGIN SELECT RAISE(ABORT, 'cursor and quarantine unavailable'); END",
+            )
+            .unwrap();
+        if block_result {
+            database(dir.path())
+                .execute_batch(
+                    "CREATE TRIGGER fail_result BEFORE UPDATE ON runs
+                 BEGIN SELECT RAISE(ABORT, 'result unavailable'); END",
+                )
+                .unwrap();
+        }
+        if mode == "cancel" {
+            assert!(
+                h.dispatcher
+                    .terminate("user:nav:forgejo:shylock/forge-bot:issue:101")
+            );
+        } else {
+            std::fs::write(dir.path().join("fail"), "").unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h.dispatcher.capacity().busy > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(h.sessions.list()[0].runs[0].success, Some(false));
+        assert!(
+            api.comments()
+                .iter()
+                .any(|(url, body)| url.path().ends_with("/issues/101")
+                    && body.contains("Reconcile the cursor"))
+        );
+        assert_eq!(
+            database(dir.path())
+                .query_row(
+                    "SELECT payload ->> '$.navigator.phase' FROM jobs WHERE state='pending'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "Active"
+        );
+        if block_result {
+            database(dir.path())
+                .execute_batch("DROP TRIGGER fail_result")
+                .unwrap();
+        }
+        restore_navigation_writes(dir.path());
+        let restarted = navigator_harness(dir.path(), api.clone(), "enough");
+        wait_for_jobs(&restarted.sessions).await;
+        assert_eq!(std::fs::read_to_string(trace).unwrap().lines().count(), 1);
+        assert_eq!(restarted.sessions.list()[0].runs.len(), 1);
+        assert_eq!(
+            api.comments()
+                .iter()
+                .filter(|(_, body)| body.contains("halted"))
+                .count(),
+            2
+        );
+        assert!(api.closed_issues().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -15431,7 +15884,7 @@ async fn navigator_cancel_with_failed_checkpoint_cannot_restart_research() {
         })
         .await
         .unwrap();
-        let cursor = block_navigation_writes(dir.path(), block_halt);
+        block_navigation_writes(dir.path(), block_halt);
         assert!(
             h.dispatcher
                 .terminate("user:nav:forgejo:shylock/forge-bot:issue:101")
@@ -15443,13 +15896,22 @@ async fn navigator_cancel_with_failed_checkpoint_cannot_restart_research() {
         })
         .await
         .unwrap();
-        assert_eq!(cursor.exists(), block_halt);
+        assert_eq!(
+            database(dir.path())
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='halt')",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap(),
+            block_halt
+        );
         assert!(api.closed_issues().is_empty());
         let before = api.comments();
         assert_eq!(before.len(), 2);
         assert!(before[0].0.path().ends_with("/issues/1"));
         assert!(before[1].0.path().ends_with("/issues/101"));
-        restore_navigation_writes(&cursor);
+        restore_navigation_writes(dir.path());
         let restarted = navigator_harness(dir.path(), api.clone(), "enough");
         wait_for_jobs(&restarted.sessions).await;
         let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
@@ -16477,11 +16939,14 @@ async fn pi_mention_navigator_settles_the_original_parent_choice() {
             assert_eq!(run.effort.as_deref(), Some("max"), "{run:?}");
         }
     }
-    let selections: Value = serde_json::from_slice(
-        &std::fs::read(dir.path().join("conversation-selections.json")).unwrap(),
-    )
-    .unwrap();
-    let parent = &selections["user:nav:forgejo:shylock/forge-bot:issue:1"];
+    let raw: String = database(dir.path())
+        .query_row(
+            "SELECT payload FROM conversation_selections WHERE key=?1",
+            ["user:nav:forgejo:shylock/forge-bot:issue:1"],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let parent: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(parent["effort"], "max");
     assert!(parent.get("pending_pi_efforts").is_none());
 }
@@ -16652,6 +17117,64 @@ async fn pi_mention_does_not_prompt_or_fall_back_after_a_silent_downgrade() {
             .unwrap()
             .contains("agent `claude` does not support the explicitly requested effort `max`")
     );
+}
+
+#[tokio::test]
+async fn pi_session_read_failure_retires_attempt_and_allows_repair_without_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = pi_effort_harness(dir.path(), "medium high", None);
+    pi_prompt(&h, dir.path(), 1, "", "medium").await;
+    let conn = database(dir.path());
+    conn.execute_batch("ALTER TABLE agent_sessions RENAME TO offline")
+        .unwrap();
+    let failed = pi_mention(&h, 2, "").await;
+    assert_idle(&h).await;
+    assert_eq!(failed.success, Some(false));
+    assert!(failed.summary.unwrap().contains("backend session"));
+    assert!(failed.finished_at.is_some());
+    assert!(failed.prompt.is_none());
+    assert!(h.sessions.live_output(failed.job_id).is_none());
+    assert!(
+        !h.dispatcher
+            .terminate("user:default:forgejo:shylock/forge-bot:issue:1")
+    );
+    conn.execute_batch("ALTER TABLE offline RENAME TO agent_sessions")
+        .unwrap();
+    let next = pi_mention(&h, 3, "").await;
+    assert_eq!(next.success, Some(true));
+    let trace = std::fs::read_to_string(dir.path().join("thinking")).unwrap();
+    let calls = trace.lines().collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+}
+
+#[tokio::test]
+async fn pi_rejected_dispatch_recovers_the_native_thinking_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || pi_effort_harness(dir.path(), "medium high", None);
+    let h = start();
+    pi_prompt(&h, dir.path(), 1, "", "medium").await;
+    let conn = database(dir.path());
+    conn.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON conversation_selections
+         WHEN NEW.payload ->> 'effort' = 'high'
+         BEGIN SELECT RAISE(ABORT, 'cannot confirm'); END",
+    )
+    .unwrap();
+    let rejected = pi_mention(&h, 2, "--effort=high").await;
+    assert_eq!(rejected.success, Some(false));
+    assert!(rejected.summary.unwrap().contains("cannot confirm"));
+    assert!(rejected.prompt.is_none());
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+    drop(h);
+    let h = start();
+    let next = pi_mention(&h, 3, "").await;
+    assert_eq!(next.success, Some(true));
+    assert_eq!(next.effort.as_deref(), Some("medium"));
+    let trace = std::fs::read_to_string(dir.path().join("thinking")).unwrap();
+    let calls = trace.lines().collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
 }
 
 #[tokio::test]

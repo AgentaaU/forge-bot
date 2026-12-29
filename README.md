@@ -877,7 +877,7 @@ on the page at an unsaved-changes warning after resetting, the reset row shows
 that bot defaults are active and stays disabled until reload; other rows keep
 their edits.
 Repository overrides (including adapter-only choices) persist in
-`repository-agent-settings.json` under the session directory. They apply to future
+the SQLite database in the session directory. They apply to future
 runs, without changing a running process. A follow-up with different agent, model,
 effort or fast mode settings waits for a new run instead of steering the existing process.
 The JSON settings endpoint also accepts
@@ -943,7 +943,7 @@ choice. An empty `agent` restores configuration. Include `"persist":true`
 to save or clear the bot-wide adapter choice across restarts. Ordinary saves
 leave the previously saved adapter choice intact. Unknown adapters
 return 400. Unknown or human users return 404, and an invalid model or effort
-returns 400. Model, effort and fast mode overrides are written to `agent-settings.json`
+returns 400. Model, effort and fast mode overrides are stored in SQLite
 in the session directory together with their owning adapter, so they survive
 restarts. Settings owned by another adapter are ignored, including after the
 runtime agent choice resets on restart. Older settings without an owner are
@@ -1107,9 +1107,16 @@ The [Emacs package](forge-bot.el/README.md) provides thread status and run
 history, token statistics, role templates, a notification inbox, and operator
 controls in Emacs.
 
-An idle thread is kept for `[session] retention_secs` (default seven days)
-and then evicted from memory and disk, so a bot that runs for a long time does
-not accumulate status until it runs out of memory. A thread with a run in
+### Runtime state
+
+The gateway creates `forge-bot.db` in `[session].dir` (overridden by
+`FORGE_BOT_SESSION_DIR`). On first startup it imports legacy JSON state in
+one transaction and preserves the original files. Subsequent changes go to
+SQLite. See [upgrade, backup, restore and rollback](deploy.md#state-upgrades-and-recovery)
+before replacing an older installation.
+
+An idle thread is kept for `[session] retention_secs` (default seven days).
+Eviction removes its history and token statistics. A thread with a run in
 flight or a mention waiting is never evicted. Set `retention_secs = 0` to keep
 every thread forever.
 
@@ -1142,7 +1149,7 @@ key is derived automatically; no push-service account registration is needed.
 A subscribed browser receives encrypted notifications through its push service
 even when the page is closed. The worker opens the forge comment on click.
 Subscriptions are stored with mode `0600` in
-`[session].dir/push-subscriptions.json`; persist that directory across deployments.
+`[session].dir/forge-bot.db`; persist that directory across deployments.
 Changing the selected human rebinds that browser subscription. **Disable web
 push** removes it from the server and browser; **Enable notifications** subscribes
 again. After replacing the VAPID key, disable and re-enable existing subscriptions.

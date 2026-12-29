@@ -737,7 +737,7 @@ impl Default for ReplyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
-    /// Directory used to persist jobs and sessions.
+    /// Directory holding the embedded SQLite database (`forge-bot.db`).
     pub dir: PathBuf,
     /// Maximum number of agent runs that may be in flight at once. A worker
     /// slot is held for the whole job (workspace preparation, agent run and
@@ -751,8 +751,7 @@ pub struct SessionConfig {
     /// Requeue persisted (unfinished) jobs on startup.
     pub recover: bool,
     /// How long an idle thread keeps its status and run history. A thread
-    /// untouched for longer is evicted from memory and disk, which bounds the
-    /// memory a long-running process uses. A thread with a run in flight or a
+    /// untouched for longer loses its history. A thread with a run in flight or a
     /// mention waiting is never evicted. `0` disables eviction and keeps every
     /// thread forever.
     pub retention_secs: u64,

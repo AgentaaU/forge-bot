@@ -34,7 +34,7 @@ use crate::notify::{Notifier, RecentComments, delivery_key};
 use crate::pet::PetService;
 use crate::policy::Policy;
 use crate::session::status::{self, ThreadStatus};
-use crate::session::{Job, SessionStore, UserAgentSettings};
+use crate::session::{Job, SessionStore, UserAgentSettings, store::Receipt};
 use crate::workspace::WorkspaceManager;
 
 mod issues;
@@ -203,7 +203,7 @@ impl Drop for RunningGuard<'_> {
 }
 
 impl Job {
-    fn delivery_to_cancel(&self) -> Option<&str> {
+    pub(super) fn delivery_to_cancel(&self) -> Option<&str> {
         // Navigator steps reuse the original delivery after it has started.
         self.auto_key.as_deref().filter(|key| {
             (key.starts_with("delivery:") || key.starts_with("handoff:"))
@@ -242,24 +242,24 @@ fn queue_only_receipt(key: &str) -> String {
     format!("{key}:queue-only")
 }
 
-fn cancelled_receipt(key: &str) -> String {
+pub(super) fn cancelled_receipt(key: &str) -> String {
     // Retain the protocol so a cancelled legacy wait still identifies a
     // possible scheduling link, while a queue-only wait never creates one.
     format!("cancelled:{key}")
 }
 
 impl Inner {
-    fn delivery_recorded(&self, key: &str) -> bool {
-        self.delivery_seen(key) || self.delivery_cancelled(key)
+    fn delivery_recorded(&self, key: &str) -> Result<bool> {
+        Ok(self.delivery_seen(key)? || self.delivery_cancelled(key)?)
     }
 
-    fn delivery_cancelled(&self, key: &str) -> bool {
+    fn delivery_cancelled(&self, key: &str) -> Result<bool> {
         let base = key.strip_suffix(":queue-only").unwrap_or(key);
         self.delivery_seen(&cancelled_receipt(base))
     }
 
-    fn delivery_seen(&self, key: &str) -> bool {
-        self.auto.is_seen(key) || self.auto.is_seen(&queue_only_receipt(key))
+    fn delivery_seen(&self, key: &str) -> Result<bool> {
+        Ok(self.auto.is_seen(key)? || self.auto.is_seen(&queue_only_receipt(key))?)
     }
 }
 
@@ -330,7 +330,7 @@ impl Dispatcher {
             }
         }
 
-        let mut user_agents = sessions.persistent_agents();
+        let mut user_agents = sessions.persistent_agents()?;
         user_agents.retain(|id, agent| {
             config
                 .users
@@ -339,7 +339,7 @@ impl Dispatcher {
                 && agents.get(agent).is_ok()
         });
         let inner = Arc::new(Inner {
-            auto: AutoTrigger::new(&config),
+            auto: AutoTrigger::new(sessions.db.clone()),
             workspaces: WorkspaceManager::new(&config.workspace, executor.clone())
                 .with_users(&identities),
             workspace_cleanup: tokio::sync::Mutex::new(()),
@@ -393,14 +393,13 @@ impl Dispatcher {
                         for record in records {
                             let job = &record.job;
                             // Complete a cancellation interrupted after replacing
-                            // the receipt but before retiring the job file.
+                            // the legacy receipt but before retiring its job.
                             let cleanup = job.navigator.as_deref().is_some_and(Navigation::halting);
                             if !cleanup
-                                && job
-                                    .delivery_to_cancel()
-                                    .is_some_and(|key| inner.delivery_cancelled(key))
+                                && let Some(key) = job.delivery_to_cancel()
+                                && inner.delivery_cancelled(key)?
                             {
-                                inner.remove_waiting(job, false)?;
+                                inner.remove_waiting(job, false, Receipt::Keep)?;
                                 continue;
                             }
                             let key = job.session_key();
@@ -438,7 +437,7 @@ impl Dispatcher {
                     });
                 }
                 Ok(_) => {}
-                Err(error) => tracing::warn!(%error, "failed to load pending jobs"),
+                Err(error) => return Err(error),
             }
         }
         // Thread status is rebuilt from the persisted sessions, so an
@@ -470,6 +469,10 @@ impl Dispatcher {
             tokio::spawn(async move { recovery.recover_issues().await });
         }
         Ok(dispatcher)
+    }
+
+    pub(crate) fn database(&self) -> &crate::database::Database {
+        &self.inner.sessions.db
     }
 
     pub(crate) fn auto(&self) -> &AutoTrigger {
@@ -553,12 +556,13 @@ impl Dispatcher {
         auto_key: Option<String>,
     ) -> Result<Option<Uuid>> {
         let user = self.inner.recipient_for(&message);
-        let override_agent = self.repository_agent(&message.repository, &user.id);
+        let settings = self
+            .inner
+            .sessions
+            .try_repository_settings(&message.repository, &user.id)?;
+        let override_agent = self.inner.agent_override(&user.id, settings.as_ref());
         let agent_name = if mention.agent.as_deref().is_none_or(str::is_empty)
-            && (!is_auto_trigger(&message)
-                || self
-                    .repository_settings(&message.repository, &user.id)
-                    .is_some())
+            && (!is_auto_trigger(&message) || settings.is_some())
         {
             override_agent.as_deref().unwrap_or(agent_name)
         } else {
@@ -640,7 +644,7 @@ impl Dispatcher {
             waiting,
         };
 
-        // Keep the cycle check and publication of the job file atomic with
+        // Keep the cycle check and publication of the job atomic with
         // respect to other --after admissions, including concurrent webhooks.
         let sequential_guard = if invalid_after || after.is_some() {
             let guard = self.inner.reconciliation.lock().await;
@@ -679,15 +683,16 @@ impl Dispatcher {
                 && message.event == "issues"
                 && message.comment_id.is_none()
                 && message.review_id.is_none();
-            if job
-                .auto_key
-                .as_ref()
-                .is_some_and(|key| self.inner.delivery_recorded(key))
-                || (description
-                    && self
-                        .inner
-                        .auto
-                        .cancelled_description(message, &message.body))
+            if let Some(key) = &job.auto_key
+                && self.inner.delivery_recorded(key)?
+            {
+                return Ok(None);
+            }
+            if description
+                && self
+                    .inner
+                    .auto
+                    .cancelled_description(message, &message.body)?
             {
                 return Ok(None);
             }
@@ -702,7 +707,7 @@ impl Dispatcher {
                 let existing = self
                     .inner
                     .sessions
-                    .conversation_selection(&job.message, job.user_id.as_deref());
+                    .try_conversation_selection(&job.message, job.user_id.as_deref())?;
                 if existing.is_some() && job.message.event == issues::UPDATE {
                     job.mention.agent = None;
                     job.mention.model = None;
@@ -721,16 +726,20 @@ impl Dispatcher {
             {
                 *key = queue_only_receipt(key);
             }
-            let saved = self.inner.sessions.accept_job(
-                &mut job,
-                |name| {
+            let superseded = admissions
+                .rechecks
+                .get(&key)
+                .filter(|r| !r.superseded)
+                .map(|r| r.id);
+            let saved = self
+                .inner
+                .sessions
+                .accept_job(&mut job, superseded, |name| {
                     self.inner
                         .agents
                         .get(name)
                         .map(|agent| agent.supports_effort())
-                },
-                |key| self.inner.auto.remember(key).map(|_| ()),
-            );
+                });
             if saved.is_ok() {
                 // Replace a held checkpoint at durable acceptance, before the
                 // forge acknowledgement can block. Its queue slot transfers
@@ -739,9 +748,6 @@ impl Dispatcher {
                     && !check.superseded
                 {
                     check.superseded = true;
-                    if let Err(error) = self.inner.sessions.remove_job(check.id) {
-                        tracing::error!(%error, job = %check.id, "could not remove superseded recheck");
-                    }
                     let superseded = check.id;
                     admissions.waiting.remove(&superseded);
                 }
@@ -890,6 +896,13 @@ impl Dispatcher {
             );
         }
     }
+
+    /// Check the command syntax before a polled PR's conversation is known.
+    /// Only route the request after resolving the PR's issue link.
+    pub(crate) fn has_agent_request(&self, body: &str) -> bool {
+        matches!(self.inner.parse_recipient(body), Ok(Some(_)))
+    }
+
     /// Resolve the mention and adapter for a message.
     ///
     /// A configured user is addressed by its derived login; the adapter
@@ -902,17 +915,17 @@ impl Dispatcher {
         let Some((recipient, mention, _)) = self.inner.parse_recipient(&message.body)? else {
             return Ok(None);
         };
-        let agent = mention
-            .agent
-            .clone()
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                self.inner
-                    .sessions
-                    .conversation_selection(message, Some(&recipient.id))
-                    .map(|selection| selection.agent)
-            })
-            .unwrap_or_else(|| self.inner.initial_agent(&message.repository, recipient));
+        let agent = if let Some(name) = mention.agent.as_ref().filter(|name| !name.is_empty()) {
+            name.clone()
+        } else if let Some(selection) = self
+            .inner
+            .sessions
+            .try_conversation_selection(message, Some(&recipient.id))?
+        {
+            selection.agent
+        } else {
+            self.inner.initial_agent(&message.repository, recipient)?
+        };
         Ok(Some((mention, agent)))
     }
 
@@ -953,8 +966,11 @@ impl Dispatcher {
     }
 
     fn thread_snapshot(&self, admin: bool) -> Result<Vec<ThreadStatus>> {
-        let mut sessions = self.inner.sessions.list();
-        let mut pending = self.inner.sessions.pending_jobs()?;
+        let super::store::StatusSnapshot {
+            mut sessions,
+            counts,
+            mut pending,
+        } = self.inner.sessions.status_snapshot()?;
         let mut starting = HashMap::new();
         if admin {
             let admissions = self.inner.admissions.lock().unwrap();
@@ -1026,6 +1042,7 @@ impl Dispatcher {
         drop(running);
         let mut threads = status::snapshot(sessions, pending);
         for thread in &mut threads {
+            thread.runs = counts.get(&thread.key).copied().unwrap_or(0);
             if let Some((since, agent)) = starting.remove(&thread.key) {
                 thread.state = status::ThreadState::Running;
                 thread.running_since = Some(since);
@@ -1067,14 +1084,11 @@ impl Dispatcher {
     /// snapshots may name a queued adapter while retaining a previous model,
     /// so they cannot supply this association.
     pub fn reported_models(&self) -> Vec<(String, String)> {
-        let mut models: Vec<_> = self
+        let mut models = self
             .inner
             .sessions
-            .list()
-            .into_iter()
-            .flat_map(|session| session.runs)
-            .filter_map(|run| run.model.map(|model| (run.agent, model)))
-            .collect();
+            .reported_models()
+            .expect("read reported models");
         let running = self
             .inner
             .running
@@ -1188,7 +1202,8 @@ impl Dispatcher {
     }
 
     pub fn repository_agent(&self, repository: &str, user: &str) -> Option<String> {
-        self.inner.repository_agent(repository, user)
+        self.inner
+            .agent_override(user, self.repository_settings(repository, user).as_ref())
     }
 
     /// Runtime adapter override for a configured user.
@@ -1301,13 +1316,12 @@ fn object_has_work(
 ) -> bool {
     running.contains(key)
         || queues.get(key).is_some_and(|queue| !queue.is_empty())
-        || inner
-            .sessions
-            .get(key)
-            .is_some_and(|session| session.is_running())
-        // Includes parked work and slow acknowledgements. A cancelled
-        // Navigator cursor can remain on disk while its halt reply is sent.
+        // Includes parked work and slow acknowledgements.
         || inner.admissions.lock().unwrap().waiting.values().any(|k| k == key)
+        || inner.sessions.has_active_run(key).unwrap_or_else(|error| {
+            tracing::warn!(%error, key, "deferring linked work until activity can be checked");
+            true
+        })
 }
 
 /// Release linked conversations whose old object key just settled.
@@ -1320,7 +1334,9 @@ fn settle_dependencies(
     blocked: &mut HashMap<String, HashSet<String>>,
 ) {
     // The old key may still have queued jobs; wait for all of them.
-    if object_has_work(inner, settled, running, queues) {
+    if !blocked.values().any(|keys| keys.contains(settled))
+        || object_has_work(inner, settled, running, queues)
+    {
         return;
     }
     let waiting: Vec<String> = blocked
@@ -1338,6 +1354,7 @@ fn settle_dependencies(
             .reconcile_linked_session(&job.message, job.user_id.as_deref())
         {
             tracing::warn!(%error, key, "failed to reconcile linked session");
+            continue;
         }
         let Some(dependencies) = blocked.get_mut(&key) else {
             continue;
@@ -1398,7 +1415,7 @@ impl OrderedInbox {
         }
     }
 
-    /// Cancel only jobs owned by this scheduler. A pending file alone may
+    /// Cancel only jobs owned by this scheduler. A pending row alone may
     /// belong to a completed run, a disabled recovery or a Navigator cleanup.
     fn cancel(
         &mut self,
@@ -1498,13 +1515,13 @@ impl OrderedInbox {
 async fn scheduler_loop(
     inner: Arc<Inner>,
     mut rx: mpsc::Receiver<Job>,
-    done_tx: mpsc::UnboundedSender<String>,
-    mut done_rx: mpsc::UnboundedReceiver<String>,
+    done_tx: mpsc::UnboundedSender<Completion>,
+    mut done_rx: mpsc::UnboundedReceiver<Completion>,
     mut wake_rx: mpsc::UnboundedReceiver<String>,
     mut cancel_rx: mpsc::Receiver<CancelQueue>,
 ) {
     let mut inbox = OrderedInbox::default();
-    // A parked delivery still owns its job file and receipt, but no worker
+    // A parked delivery still owns its queue entry and receipt, but no worker
     // or place at the head of an otherwise runnable conversation.
     let mut parked: HashMap<String, Vec<Job>> = HashMap::new();
     let mut probes = tokio::task::JoinSet::new();
@@ -1524,6 +1541,10 @@ async fn scheduler_loop(
     // every job under the old key has finished.
     let mut blocked: HashMap<String, HashSet<String>> = HashMap::new();
 
+    // A failed start stays at the front of its conversation. The retry
+    // timer makes it eligible again without reserving a worker.
+    let mut retry_at = HashMap::new();
+
     // Keep the same sampling future alive across incoming jobs and completions.
     // No checkout or worker is needed to wait out a hold.
     let mut check = Box::pin(inner.pressure.wait());
@@ -1541,7 +1562,9 @@ async fn scheduler_loop(
                     .filter(|key| running.contains(*key) && !blocked.contains_key(*key))
                     .cloned().collect();
                 while running.len() < concurrency {
-                    let Some(position) = ready.iter().position(|key| !running.contains(key) && !blocked.contains_key(key)) else {
+                    let Some(position) = ready.iter().position(|key| !running.contains(key)
+                        && !blocked.contains_key(key)
+                        && retry_at.get(key).is_none_or(|until| *until <= tokio::time::Instant::now())) else {
                         break;
                     };
                     let key = ready.remove(position).expect("ready key");
@@ -1585,7 +1608,8 @@ async fn scheduler_loop(
                     }
                     let Some(job) = job else { continue };
                     running.insert(key.clone());
-                    spawn_job(&inner, &mut admissions, job, key, &done_tx);
+                    let retrying = retry_at.contains_key(&key);
+                    spawn_job(&inner, &mut admissions, job, key, &done_tx, retrying);
                 }
                 for key in steer {
                     if !inner.pressure.recently_clear() {
@@ -1602,7 +1626,14 @@ async fn scheduler_loop(
                 continue;
             }
             // A queued head can join a live turn once its adapter is ready.
-            _ = retry.tick(), if !checking && !queues.is_empty() => {}
+            _ = retry.tick(), if !checking && !queues.is_empty() => {
+                // A failed activity read or reconciliation has no worker
+                // completion to wake it once storage recovers.
+                let dependencies: HashSet<_> = blocked.values().flatten().cloned().collect();
+                for old in dependencies {
+                    settle_dependencies(&inner, &old, &running, &queues, &mut ready, &mut blocked);
+                }
+            }
             incoming = inbox.recv(&inner, &mut rx) => {
                 let Some(job) = incoming else { break };
                 let key = job.session_key();
@@ -1629,6 +1660,7 @@ async fn scheduler_loop(
                 let head = queues.get(&key).and_then(|q| q.front()).map(|job| job.id);
                 let result = inbox.cancel(&inner, &key, &mut queues, &mut parked);
                 if head != queues.get(&key).and_then(|q| q.front()).map(|job| job.id) {
+                    retry_at.remove(&key);
                     if let Some(probe) = probing.remove(&key) {
                         probe.abort();
                     }
@@ -1660,7 +1692,7 @@ async fn scheduler_loop(
                     {
                         let job = queue.pop_front().expect("checked job");
                         running.insert(key.clone());
-                        spawn_job(&inner, &mut inner.admissions.lock().unwrap(), job, key.clone(), &done_tx);
+                        spawn_job(&inner, &mut inner.admissions.lock().unwrap(), job, key.clone(), &done_tx, retry_at.contains_key(&key));
                     }
                 } else {
                     let job = queue.pop_front().expect("checked job");
@@ -1687,8 +1719,26 @@ async fn scheduler_loop(
                     queue.push_back(job);
                 }
             }
-            Some(key) = done_rx.recv() => {
+            Some(Completion {key, retry}) = done_rx.recv() => {
                 running.remove(&key);
+                if let Some(job) = retry {
+                    // Restore ownership before considering any old-PR dependents
+                    // or later arrivals. Normal queue cancellation still applies.
+                    inner.admissions.lock().unwrap().waiting.insert(job.id, key.clone());
+                    let until = tokio::time::Instant::now() + Duration::from_secs(1);
+                    if retry_at.insert(key.clone(), until).is_none() {
+                        let inner = inner.clone();
+                        let job = job.clone();
+                        tokio::spawn(async move {
+                            inner.reply(&job.message, &format!(
+                                "⚠ Could not record the start of job {}. No agent ran. The job is queued for automatic retry. Do not resend it.",
+                                job.id), job.user_id.as_deref()).await;
+                        });
+                    }
+                    queues.entry(key.clone()).or_default().push_front(*job);
+                } else {
+                    retry_at.remove(&key);
+                }
                 // A PR may have been linked while its old key was busy. Only
                 // release linked work once every job under that old key has
                 // settled, then fold the old history into the issue session.
@@ -1702,7 +1752,12 @@ async fn scheduler_loop(
         }
 
         checking |= (running.len() < concurrency
-            && ready.iter().any(|key| !blocked.contains_key(key)))
+            && ready.iter().any(|key| {
+                !blocked.contains_key(key)
+                    && retry_at
+                        .get(key)
+                        .is_none_or(|until| *until <= tokio::time::Instant::now())
+            }))
             || queues
                 .keys()
                 .any(|key| running.contains(key) && !blocked.contains_key(key));
@@ -1800,7 +1855,8 @@ fn spawn_job(
     admissions: &mut Admissions,
     job: Job,
     key: String,
-    done_tx: &mpsc::UnboundedSender<String>,
+    done_tx: &mpsc::UnboundedSender<Completion>,
+    retrying: bool,
 ) {
     let inner = inner.clone();
     let job_id = job.id;
@@ -1824,18 +1880,19 @@ fn spawn_job(
                 recheck_parent,
             },
         );
-    // The job leaves the waiting count exactly once, here, as it starts. The
-    // slot is freed by `DoneGuard` when the task ends, even on a panic.
+    // A failed start returns to the waiting set when the scheduler takes
+    // ownership again. DoneGuard frees the worker even on a panic.
     admissions.waiting.remove(&job.id);
     inner.busy_workers.fetch_add(1, Ordering::SeqCst);
     let done = DoneGuard {
-        key: Some(key.clone()),
+        key: key.clone(),
+        retry: None,
         tx: done_tx.clone(),
         busy_workers: inner.clone(),
     };
     tokio::spawn(async move {
-        let _done = done;
-        let terminated = job.clone();
+        let mut done = done;
+        let mut job = job;
         // A dropped sender means the outcome was committed (or the entry was
         // removed), not that the run was terminated: keep running the handler.
         let cancel = async {
@@ -1847,7 +1904,7 @@ fn spawn_job(
         // outcome. Keep the current attempt's readings alive across that drop.
         let mut reported_context = Default::default();
         let finished = tokio::select! {
-            () = inner.handle(job, &mut reported_context) => true,
+            () = inner.handle(&mut job, &mut reported_context, retrying, &mut done.retry) => true,
             () = cancel => false,
         };
         // Settle under the lock that `terminate` uses. Removing our entry here
@@ -1861,8 +1918,9 @@ fn spawn_job(
             !finished || cancel_rx.try_recv().is_ok()
         };
         if cancelled {
+            done.retry = None;
             let report = *reported_context.lock().expect("context mutex poisoned");
-            inner.terminated(&terminated, report).await;
+            inner.terminated(&job, report).await;
         }
         inner.check_thread_tmp(key.clone());
         if let Some(mut recheck) = recheck
@@ -1879,11 +1937,17 @@ fn spawn_job(
     });
 }
 
+struct Completion {
+    key: String,
+    retry: Option<Box<Job>>,
+}
+
 /// Releases a conversation back to the scheduler even if its job panics, so a
 /// panicking run cannot permanently occupy a worker slot.
 struct DoneGuard {
-    key: Option<String>,
-    tx: mpsc::UnboundedSender<String>,
+    key: String,
+    retry: Option<Box<Job>>,
+    tx: mpsc::UnboundedSender<Completion>,
     /// Frees this job's worker slot as soon as the job ends, without waiting
     /// for the scheduler to process `tx`.
     busy_workers: Arc<Inner>,
@@ -1894,9 +1958,10 @@ impl Drop for DoneGuard {
         self.busy_workers
             .busy_workers
             .fetch_sub(1, Ordering::SeqCst);
-        if let Some(key) = self.key.take() {
-            let _ = self.tx.send(key);
-        }
+        let _ = self.tx.send(Completion {
+            key: std::mem::take(&mut self.key),
+            retry: self.retry.take(),
+        });
     }
 }
 
@@ -1909,17 +1974,24 @@ impl Inner {
             .cloned()
     }
 
-    fn repository_agent(&self, repository: &str, user: &str) -> Option<String> {
-        self.sessions
-            .repository_settings(repository, user)
-            .and_then(|settings| settings.agent)
+    fn agent_override(&self, user: &str, settings: Option<&UserAgentSettings>) -> Option<String> {
+        settings
+            .and_then(|s| s.agent.clone())
             .or_else(|| self.user_agent(user))
     }
 
-    fn initial_agent(&self, repository: &str, user: &crate::identity::UserRuntime) -> String {
-        self.repository_agent(repository, &user.id)
+    fn initial_agent(
+        &self,
+        repository: &str,
+        user: &crate::identity::UserRuntime,
+    ) -> Result<String> {
+        let settings = self
+            .sessions
+            .try_repository_settings(repository, &user.id)?;
+        Ok(self
+            .agent_override(&user.id, settings.as_ref())
             .or_else(|| user.agent.clone())
-            .unwrap_or_else(|| self.agents.default_name())
+            .unwrap_or_else(|| self.agents.default_name()))
     }
 
     /// New plans and live deliveries require the same leading command.
@@ -2039,54 +2111,33 @@ impl Inner {
     /// queue. `submit` uses this to acknowledge a queued mention honestly
     /// instead of claiming the agent is already running.
     fn thread_is_busy(&self, key: &str) -> bool {
-        // A run in flight for this conversation.
-        if let Some(session) = self.sessions.get(key)
-            && session.is_running()
-        {
-            return true;
-        }
-        // A mention already waiting behind that run.
-        if self
-            .sessions
-            .pending_jobs()
-            .map(|jobs| jobs.iter().any(|job| job.session_key() == key))
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        // Every worker is busy, so even an idle conversation must wait.
-        let workers = self.config.session.workers.max(1);
         self.sessions
-            .list()
-            .iter()
-            .filter(|session| session.is_running())
-            .count()
-            >= workers
+            .busy(key, self.config.session.workers.max(1))
+            .unwrap_or(true)
     }
 
     /// Resolve adapter-owned admin/configuration defaults for this job.
-    fn run_settings(&self, job: &Job, user: &crate::identity::UserRuntime) -> UserAgentSettings {
+    fn run_settings(
+        &self,
+        job: &Job,
+        user: &crate::identity::UserRuntime,
+    ) -> Result<UserAgentSettings> {
         let agent = job
             .model_agent
             .clone()
             .or_else(|| user.agent.clone())
             .unwrap_or_else(|| self.agents.configured_default_name().to_owned());
         let configured = job.configured_model_agent.as_ref().unwrap_or(&agent);
-        let overrides = job
-            .user_id
-            .as_deref()
-            .map(|id| {
-                self.sessions
-                    .repository_settings(&job.message.repository, id)
-                    .unwrap_or_else(|| self.sessions.user_settings(id))
-            })
-            .unwrap_or_default();
+        let overrides = match job.user_id.as_deref() {
+            Some(id) => self.sessions.run_settings(&job.message.repository, id)?,
+            None => UserAgentSettings::default(),
+        };
         let overrides = if overrides.agent.as_ref() == Some(&agent) {
             overrides
         } else {
             UserAgentSettings::default()
         };
-        UserAgentSettings {
+        Ok(UserAgentSettings {
             model: overrides.model.or_else(|| {
                 (configured == &agent)
                     .then(|| user.agent_model.clone())
@@ -2094,7 +2145,7 @@ impl Inner {
             }),
             agent: Some(agent),
             ..overrides
-        }
+        })
     }
 
     /// Effective model, effort and fast mode for launching `name`.
@@ -2153,16 +2204,23 @@ impl Inner {
     /// queue the job. An adapter with no live process
     /// returns `None`, keeping the existing "queue the next turn" behaviour.
     async fn try_merge_follow_up(&self, job: &Job) -> bool {
+        self.merge_follow_up(job).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, job=%job.id, "deferring live follow-up");
+            false
+        })
+    }
+
+    async fn merge_follow_up(&self, job: &Job) -> Result<bool> {
         if job.after.is_some()
             || job.navigator.is_some()
             || job.message.event == issues::UPDATE
             || job.is_assignment()
         {
-            return false;
+            return Ok(false);
         }
         // Steering an existing turn cannot change its launch settings.
         if job.mention.model.is_some() || job.mention.effort.is_some() {
-            return false;
+            return Ok(false);
         }
         let key = job.session_key();
         let running = self
@@ -2179,7 +2237,7 @@ impl Inner {
             mut context,
         }) = running
         else {
-            return false;
+            return Ok(false);
         };
 
         // A linked PR in another repository has the same conversation key as
@@ -2197,19 +2255,19 @@ impl Inner {
             || context.repository != job.message.repository
             || context.workspace != workspace
         {
-            return false;
+            return Ok(false);
         }
 
         if context.explicit_model
             || context.explicit_effort
             || context.ascension != job.mention.ascension.unwrap_or_default()
         {
-            return false;
+            return Ok(false);
         }
         let Ok(user) = self.job_user(job) else {
-            return false;
+            return Ok(false);
         };
-        let settings = self.run_settings(job, &user);
+        let settings = self.run_settings(job, &user)?;
         let (model, effort, fast_mode) =
             self.launch_settings(job, &settings, &name, context.effort_offset());
         // A live process cannot adopt another adapter or launch settings.
@@ -2223,7 +2281,7 @@ impl Inner {
             || context.effort != effort
             || context.fast_mode != fast_mode
         {
-            return false;
+            return Ok(false);
         }
 
         let request = AgentRequest {
@@ -2237,7 +2295,7 @@ impl Inner {
         }
         context.is_pull_request = job.message.is_pull_request;
         if context.is_reviewer {
-            let first = self.sessions.is_first_pr_review(&key, job.id);
+            let first = self.sessions.is_first_pr_review(&key, job.id)?;
             context.first_pr_review = context.is_pull_request && first;
             context.issue_after_pr_review = context.is_issue() && !first;
         }
@@ -2248,40 +2306,37 @@ impl Inner {
         context.requester = job.message.author.clone();
         context.requester_role = self.requester_role(&job.message);
         context.follow_up = true;
-        match agent.follow_up(&request, &context).await {
-            Ok(Some(receipt)) => {
-                if let Err(error) = self.sessions.record_follow_up(
+        let Some(receipt) = agent.follow_up(&request, &context).await? else {
+            return Ok(false);
+        };
+        let prompt = build_follow_up_prompt(&request, &context);
+        let tokens = estimate_preset_tokens(&context);
+        let saved = self
+            .persist_delivery(job, || {
+                self.sessions.record_follow_up(
                     &key,
                     job_id,
-                    build_follow_up_prompt(&request, &context),
-                    estimate_preset_tokens(&context),
-                    context.first_pr_review.then_some(job.id),
-                ) {
-                    tracing::warn!(%error, %job_id, "failed to persist follow-up prompt");
-                }
-                tracing::info!(
-                    job = %job.id,
-                    agent = %agent.name(),
-                    key,
-                    "merged follow-up into the running agent"
-                );
-                // The follow-up is now part of the run in flight, so it stops
-                // waiting. This is the only path that merges a job, so it is
-                // released exactly once.
-                self.admissions.lock().unwrap().waiting.remove(&job.id);
-                self.ack_merged(job, &receipt.notice).await;
-                // Drop its persisted job instead of replaying it after a restart.
-                if let Err(error) = self.sessions.remove_job(job.id) {
-                    tracing::warn!(%error, job = %job.id, "failed to remove merged follow-up job");
-                }
-                true
-            }
-            Ok(None) => false,
-            Err(error) => {
-                tracing::warn!(job = %job.id, %error, "could not merge follow-up; queueing it");
-                false
-            }
+                    prompt.clone(),
+                    tokens,
+                    job.id,
+                    context.first_pr_review,
+                )
+            })
+            .await;
+        // The adapter has accepted this delivery even if we cannot
+        // record its prompt. Never fall back to a second dispatch.
+        self.admissions.lock().unwrap().waiting.remove(&job.id);
+        if !saved {
+            return Ok(true);
         }
+        tracing::info!(
+            job = %job.id,
+            agent = %agent.name(),
+            key,
+            "merged follow-up into the running agent"
+        );
+        self.ack_merged(job, &receipt.notice).await;
+        Ok(true)
     }
 
     /// Tell the thread that a follow-up was merged into a run already in
@@ -2315,8 +2370,10 @@ impl Inner {
 
     async fn handle(
         self: &Arc<Self>,
-        mut job: Job,
+        job: &mut Job,
         reported_context: &mut Arc<Mutex<ContextReport>>,
+        retrying: bool,
+        retry: &mut Option<Box<Job>>,
     ) {
         let key = job.session_key();
         let user_id = job.user_id.clone();
@@ -2324,22 +2381,18 @@ impl Inner {
         // Resolve the persisted identity before doing any work. A job whose
         // user disappeared from the configuration must not silently run as
         // another account.
-        let user = match self.job_user(&job) {
+        let user = match self.job_user(job) {
             Ok(user) => user,
             Err(error) => {
-                self.finish(
-                    &key,
-                    &job,
-                    &job.agent,
-                    &AgentOutcome::failure(error.to_string(), Default::default()),
-                    Some(if job.navigator_follow_up {
+                tracing::warn!(%error, job=%job.id, "cannot resolve queued identity");
+                if self.claim_outcome(job) {
+                    let reason = if job.navigator_follow_up {
                         "The original Navigator account is no longer available for this discussion."
                     } else {
                         "The configured bot account could not be resolved."
-                    }),
-                    None,
-                )
-                .await;
+                    };
+                    self.retire_before_start(job, reason).await;
+                }
                 return;
             }
         };
@@ -2352,20 +2405,20 @@ impl Inner {
             drop(self.reconciliation.lock().await);
         }
 
-        let dependency_action = if job.message.event == issues::UPDATE && job.navigator.is_none() {
-            let current = self.refresh_update(&mut job).await;
+        // An interrupted verifier must revalidate the same closure before
+        // dispatch. Completed verifiers recover in a cleanup phase instead.
+        let dependency_action = if job.message.event == issues::UPDATE
+            && job.navigator.as_deref().is_none_or(Navigation::verifying)
+        {
+            let current = self.refresh_update(job).await;
             let Ok(Some(action)) = current else {
                 if let Err(error) = current {
                     tracing::warn!(%error, job=%job.id, "cannot refresh dependency update");
                 }
-                if self.claim_outcome(&job) {
-                    if let Err(error) = self.remove_finished_job(&job) {
-                        tracing::warn!(%error, "could not remove obsolete update");
-                    } else if let Some(key) = &job.auto_key
-                        && let Err(error) = self.auto.forget(key)
-                    {
-                        tracing::warn!(%error, "could not release obsolete update receipt");
-                    }
+                if self.claim_outcome(job)
+                    && let Err(error) = self.sessions.discard_job(job, Receipt::Release)
+                {
+                    tracing::warn!(%error,"could not remove obsolete update");
                 }
                 return;
             };
@@ -2373,6 +2426,9 @@ impl Inner {
         } else {
             None
         };
+        // Keep the refreshed receipt and verification cursor available to
+        // cancellation even if the handler hands ownership to Navigator.
+        let job = job.clone();
         // Sequential handoffs complete this check in the retryable probe.
         if job.after.is_none() && job.needs_assignment_check(&user) {
             match self.assignment_ready(&job, &user).await {
@@ -2387,7 +2443,7 @@ impl Inner {
                                 user_id.as_deref(),
                             ).await;
                         }
-                        if let Err(error) = self.remove_finished_job(&job) {
+                        if let Err(error) = self.sessions.discard_job(&job, Receipt::Keep) {
                             tracing::warn!(%error,"could not remove obsolete delivery");
                         }
                     }
@@ -2402,7 +2458,7 @@ impl Inner {
                 if user.role == UserRole::Navigator {
                     self.drive_navigation(job).await;
                 } else {
-                    self.stop_navigation(&job, "Navigator identity changed")
+                    self.retire_before_start(&job, "Navigator identity changed")
                         .await;
                 }
             }
@@ -2433,13 +2489,23 @@ impl Inner {
             .await;
         }
 
-        let follow_up = match self.sessions.begin(&job) {
-            Ok(session) => session.is_follow_up(job.id),
+        let reviewer = user.role == UserRole::Reviewer;
+        let start = || {
+            let settings = self.run_settings(&job, &user)?;
+            let (follow_up, first_pr_review) = self.sessions.begin_dispatch(&job, reviewer)?;
+            Ok((settings, follow_up, first_pr_review))
+        };
+        let started = if retrying {
+            start()
+        } else {
+            Self::retry_run_write(&job, start).await
+        };
+        let (settings, follow_up, first_pr_review) = match started {
+            Ok(started) => started,
             Err(error) => {
-                tracing::warn!(%error, "failed to persist session start");
-                self.sessions
-                    .get(&key)
-                    .is_some_and(|session| session.is_follow_up(job.id))
+                tracing::warn!(%error, job=%job.id, "deferring failed run start");
+                *retry = Some(Box::new(job));
+                return;
             }
         };
 
@@ -2571,7 +2637,6 @@ impl Inner {
             location: job.message.location.clone(),
             message: job.mention.message_or_default().to_owned(),
         };
-        let reviewer = user.role == UserRole::Reviewer;
         let pull_request_author = if reviewer && job.message.is_pull_request {
             match self
                 .api_for(user_id.as_deref())
@@ -2587,7 +2652,6 @@ impl Inner {
         } else {
             None
         };
-        let first_pr_review = reviewer && self.sessions.is_first_pr_review(&key, job.id);
         let mut context = AgentContext {
             follow_up,
             dependency_action,
@@ -2661,8 +2725,6 @@ impl Inner {
         let mut unavailable_hits = 0usize;
         // Why the last candidate stopped, for a fallback or terminal reply.
         let mut previous_reason: Option<UnavailableReason> = None;
-
-        let settings = self.run_settings(&job, &user);
 
         for (index, name) in candidates.iter().enumerate() {
             if index > 0 {
@@ -2767,36 +2829,36 @@ impl Inner {
             }
             // A rejected preflight still gets a run record and diagnostics,
             // but must not consume the initial prompt or first PR review.
-            let dispatch = || {
-                if name == "pi-rpc" {
-                    self.settle_pi_effort(&job, true);
-                }
-                if let Err(error) = self.sessions.set_running_agent(
-                    &key,
-                    job.id,
-                    name,
-                    build_prompt(&request, &context),
-                    estimate_preset_tokens(&context),
-                    context.first_pr_review,
-                ) {
-                    tracing::warn!(%error, "failed to persist running agent");
-                }
-            };
+            let mut running_guard = None;
+            let dispatch = async {
+                let prompt = build_prompt(&request, &context);
+                let tokens = estimate_preset_tokens(&context);
+                Self::retry_run_write(&job, || {
+                    self.sessions.record_dispatch(
+                        &job,
+                        name,
+                        &prompt,
+                        tokens,
+                        context.first_pr_review,
+                    )
+                })
+                .await
+                .map_err(|error| BotError::Dispatch(Box::new(error)))?;
 
-            // Publish the running agent so a same-thread follow-up can be
-            // delivered into it while it works. The guard clears the entry
-            // when this candidate finishes (including on a fallback).
-            let _running = RunningGuard::enter(
-                &self.running,
-                key.clone(),
-                RunningAgent {
-                    job_id: job.id,
-                    name: name.clone(),
-                    requested_agent: job.agent.clone(),
-                    agent: agent.clone(),
-                    context: context.clone(),
-                },
-            );
+                // Only a committed candidate can accept live follow-ups.
+                running_guard = Some(RunningGuard::enter(
+                    &self.running,
+                    key.clone(),
+                    RunningAgent {
+                        job_id: job.id,
+                        name: name.clone(),
+                        requested_agent: job.agent.clone(),
+                        agent: agent.clone(),
+                        context: context.clone(),
+                    },
+                ));
+                Ok(())
+            };
 
             // An RPC error can arrive after the adapter has resolved its model.
             // Keep that metadata on this candidate's failure; the next candidate
@@ -2817,7 +2879,7 @@ impl Inner {
                 outcome
             };
 
-            let run = agent.run_with_dispatch(&request, &context, Box::new(dispatch));
+            let run = agent.run_with_checkpoint(&request, &context, Box::pin(dispatch));
             tokio::pin!(run);
             let mut refresh = tokio::time::interval(Duration::from_millis(100));
             let mut last_settings = execution_settings_notice(None, None);
@@ -2854,7 +2916,11 @@ impl Inner {
             }
             let mut outcome = match result {
                 Ok(outcome) => outcome,
-                Err(error @ BotError::RequestedEffort { .. }) => {
+                Err(
+                    error @ (BotError::RequestedEffort { .. }
+                    | BotError::Dispatch(_)
+                    | BotError::BackendSession(_)),
+                ) => {
                     let outcome = agent_failure(&error);
                     failures.push(format!("**{name}**: {}", truncate(&outcome.summary, 1000)));
                     last_outcome = Some(outcome);
@@ -3155,7 +3221,9 @@ impl Inner {
             self.finish_navigation(job, agent, outcome).await;
             return;
         }
-        self.persist_outcome(key, job, agent, outcome);
+        if !self.persist_outcome(key, job, agent, outcome).await {
+            return;
+        }
 
         if let Some(failure) = outcome.follow_up_failure {
             let notice = match failure {
@@ -3262,7 +3330,9 @@ impl Inner {
             self.finish_navigation(job, agent, &outcome).await;
             return;
         }
-        self.persist_outcome(key, job, agent, &outcome);
+        if !self.persist_outcome(key, job, agent, &outcome).await {
+            return;
+        }
         self.reply(&job.message, &message, job.user_id.as_deref())
             .await;
     }
@@ -3276,20 +3346,84 @@ impl Inner {
         }
     }
 
-    fn remove_finished_job(&self, job: &Job) -> Result<()> {
-        // Cancellation and setup errors may bypass the adapter altogether.
-        // Already settled choices no longer have a pending entry.
-        self.settle_pi_effort(job, false);
-        self.sessions.remove_job(job.id)
+    // A rejection or cancellation before dispatch has no run to finish.
+    async fn retire_before_start(&self, job: &Job, reason: &str) {
+        if job.navigator.is_some() {
+            if let Err(error) = self.stop_navigation(job, reason).await {
+                self.warn_unsafe_cursor(job, error).await;
+            }
+            return;
+        }
+        if let Err(error) =
+            Self::retry_run_write(job, || self.sessions.discard_job(job, Receipt::Keep)).await
+        {
+            tracing::error!(%error, job=%job.id, "failed to retire unstarted job");
+            self.reply(
+                &job.message,
+                &format!(
+                    "{reason} Could not retire pending job {}. Reconcile it before restarting.",
+                    job.id
+                ),
+                job.user_id.as_deref(),
+            )
+            .await;
+            return;
+        }
+        self.reply(&job.message, reason, job.user_id.as_deref())
+            .await;
     }
 
-    fn persist_outcome(
-        self: &Arc<Self>,
+    // Retry only the transaction, never the adapter call.
+    async fn retry_run_write<T>(job: &Job, mut write: impl FnMut() -> Result<T>) -> Result<T> {
+        for delay in [25, 100] {
+            match write() {
+                Ok(value) => return Ok(value),
+                Err(error) => tracing::warn!(%error, job = %job.id, "retrying run transaction"),
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        write()
+    }
+
+    async fn persist_delivery(&self, job: &Job, write: impl FnMut() -> Result<()>) -> bool {
+        let Err(error) = Self::retry_run_write(job, write).await else {
+            return true;
+        };
+        tracing::error!(%error, job = %job.id, "run history requires manual reconciliation");
+        // Keep the payload and receipt, but prevent automatic replay even
+        // when the runs table remains unwritable. Navigator owns its cursor
+        // separately and handles its own halt failures.
+        let mut warning = format!(
+            "⚠ Could not save the run history for job {}. Check the agent's work and reconcile the database before resending.",
+            job.id
+        );
+        if let Err(error) = self.sessions.archive_delivery(job) {
+            tracing::error!(%error, job = %job.id, "cannot prevent replay on restart");
+            warning.push_str(" Job retirement also failed. Reconcile the pending job before restarting the gateway to prevent duplicate execution.");
+        }
+        self.reply(&job.message, &warning, job.user_id.as_deref())
+            .await;
+        false
+    }
+
+    async fn persist_outcome(
+        &self,
         key: &str,
         job: &Job,
         agent: &str,
         outcome: &AgentOutcome,
-    ) {
+    ) -> bool {
+        if !self
+            .persist_delivery(job, || self.sessions.finish(key, job.id, agent, outcome))
+            .await
+        {
+            return false;
+        }
+        self.report_outcome(job, agent, outcome);
+        true
+    }
+
+    fn report_outcome(&self, job: &Job, agent: &str, outcome: &AgentOutcome) {
         if !outcome.success {
             tracing::warn!(job = %job.id, agent, summary = %outcome.summary, "agent run failed");
         }
@@ -3313,46 +3447,30 @@ impl Inner {
                 ),
             }
         }
-        if let Err(error) = self.sessions.finish(key, job.id, agent, outcome) {
-            tracing::warn!(%error, "failed to persist session result");
-        }
         if self.config.workspace.retention_secs > 0
             && let Some(workspace) = self.job_workspace(job)
         {
             self.workspaces.record_use(&workspace);
-        }
-        if job.navigator.is_none()
-            && let Err(error) = self.remove_finished_job(job)
-        {
-            tracing::warn!(%error, "failed to remove persisted job");
         }
     }
 
     /// Commit the cancellation before releasing the queue slot. Forge I/O
     /// must not hold up the scheduler or create a run for an unstarted job.
     fn cancel_waiting(self: &Arc<Self>, job: &Job, acknowledging: bool) -> Result<()> {
-        // Once the pending file disappears, a delivery receipt would imply
-        // that the request started. Replace it before that can be observed.
-        let receipt = job.delivery_to_cancel();
-        if let Some(key) = receipt {
-            self.auto.replace(key, &cancelled_receipt(key))?;
-        }
-        let result = self.remove_waiting(job, acknowledging);
-        if result.is_err()
-            && let Some(key) = receipt
-        {
-            self.auto.replace(&cancelled_receipt(key), key)?;
-        }
-        result
+        self.remove_waiting(job, acknowledging, Receipt::Cancel)
     }
 
-    fn remove_waiting(self: &Arc<Self>, job: &Job, acknowledging: bool) -> Result<()> {
+    fn remove_waiting(
+        self: &Arc<Self>,
+        job: &Job,
+        acknowledging: bool,
+        receipt: Receipt,
+    ) -> Result<()> {
         if job.navigator.is_some() {
-            self.cancel_queued_navigation(job.clone())?;
+            self.cancel_queued_navigation(job.clone(), receipt)?;
         } else {
             let inner = self.clone();
-            self.sessions.remove_job(job.id)?;
-            self.settle_pi_effort(job, false);
+            self.sessions.discard_job(job, receipt)?;
             if acknowledging {
                 return Ok(());
             }
@@ -3368,30 +3486,26 @@ impl Inner {
     /// agent process is already gone when this runs.
     async fn terminated(self: &Arc<Self>, job: &Job, report: ContextReport) {
         let key = job.session_key();
-        let agent = self
-            .sessions
-            .get(&key)
-            .and_then(|session| {
-                session
-                    .runs
-                    .iter()
-                    .rev()
-                    .find(|run| run.job_id == job.id)
-                    .map(|run| run.agent.clone())
-            })
-            .unwrap_or_else(|| job.agent.clone());
+        if self.sessions.live_output(job.id).is_none() {
+            self.retire_before_start(job, "Cancelled by administrator before dispatch.")
+                .await;
+            return;
+        }
+        let agent = self.sessions.attempt_agent(job.id).unwrap_or_else(|error| {
+            tracing::warn!(%error, job=%job.id, "cannot read terminated attempt");
+            job.agent.clone()
+        });
         let outcome = AgentOutcome {
             context_usage: report.usage,
             context_compressions: report.compressions,
             ..AgentOutcome::failure("terminated by an administrator", Default::default())
         };
         if job.navigator.is_some() {
-            self.stop_navigation(job, "cancelled by administrator")
+            self.stop_navigation_with_outcome(job, "cancelled by administrator", &agent, &outcome)
                 .await;
+            return;
         }
-        self.persist_outcome(&key, job, &agent, &outcome);
-        if job.navigator.is_some() {
-            // stop_navigation already recorded the cancellation on the child.
+        if !self.persist_outcome(&key, job, &agent, &outcome).await {
             return;
         }
         let body = format!("🛑 Run terminated by an administrator. Agent **{agent}** was stopped.");
@@ -3465,7 +3579,11 @@ fn failure_cause(summary: &str) -> Option<&'static str> {
     let lower = summary.to_ascii_lowercase();
     let has = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
     Some(
-        if has(&["stream disconnected", "responsestreamdisconnected"]) {
+        if lower.starts_with("claude completed but its session could not be saved") {
+            "Claude completed the turn. Repair session storage before continuing or restarting the gateway."
+        } else if lower.starts_with("cannot access backend session state") {
+            "The gateway could not load or save the agent session. Check session storage."
+        } else if has(&["stream disconnected", "responsestreamdisconnected"]) {
             "The response stream disconnected before the turn completed."
         } else if has(&[
             "responsestreamconnectionfailed",
@@ -4951,6 +5069,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_run_updates_retry_only_storage_and_never_replay_deliveries() {
+        use rusqlite::functions::FunctionFlags;
+
+        for persistent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config(dir.path());
+            config.policy.allow_all = true;
+            config.reply.ack = true;
+            config.agent_sequence = vec!["steering".into()];
+            let config = Arc::new(config);
+            let steering = Arc::new(SteeringAgent::new());
+            let mut registry = crate::agent::fixtures::registry(&config);
+            registry.insert_for_test("steering", steering.clone());
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let api = Arc::new(RecordingForgeApi::new());
+            let dispatcher = Dispatcher::new(
+                config.clone(),
+                Arc::new(registry),
+                sessions.clone(),
+                api.clone(),
+                Policy::new(&config.policy),
+            )
+            .unwrap();
+            let submit = |body: &str| {
+                let mention = crate::mention::extract_mention(
+                    &format!("@agent --agent=steering {body}"),
+                    "@agent",
+                )
+                .unwrap();
+                dispatcher.submit(message("o/r"), mention, "steering")
+            };
+            submit("first").await.unwrap();
+            wait_for_counter(&steering.runs, 1).await;
+
+            let run_id = sessions.list()[0].runs[0].job_id;
+            assert!(sessions.live_output(run_id).is_some());
+
+            // State outside the transaction survives RAISE(ABORT). Fail the
+            // first attempt at each update regardless of which arrives first.
+            let attempts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+            let counters = attempts.clone();
+            sessions
+                .db
+                .read(|db| {
+                    db.create_scalar_function(
+                        "fail_update",
+                        1,
+                        FunctionFlags::SQLITE_UTF8,
+                        move |ctx| {
+                            let index = usize::from(ctx.get::<bool>(0)?);
+                            Ok(counters[index].fetch_add(1, Ordering::SeqCst) == 0 || persistent)
+                        },
+                    )?;
+                    db.execute_batch(
+                        "CREATE TEMP TRIGGER fail BEFORE UPDATE ON runs
+                    WHEN fail_update(OLD.finished_at IS NULL AND NEW.finished_at IS NOT NULL)
+                    BEGIN SELECT RAISE(ABORT, 'run update failure'); END",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            submit("second").await.unwrap();
+            wait_for_drain(&sessions).await;
+            wait_for_capacity(&dispatcher, |c| c.busy == 0 && c.queued == 0).await;
+            assert_eq!(steering.runs(), 1);
+            assert_eq!(steering.steers(), ["second"]);
+            assert!(sessions.live_output(run_id).is_none());
+            for counter in attempts.iter() {
+                assert_eq!(
+                    counter.load(Ordering::SeqCst),
+                    if persistent { 3 } else { 2 }
+                );
+            }
+
+            let reopened = SessionStore::open(dir.path()).unwrap();
+            assert!(reopened.recover_jobs(|_| false).unwrap().is_empty());
+            let comments = api.comments();
+            let warnings = comments
+                .iter()
+                .filter(|(_, body)| body.contains("reconcile the database"))
+                .count();
+            if persistent {
+                assert_eq!(warnings, 2);
+                assert!(
+                    !comments
+                        .iter()
+                        .any(|(_, body)| body.contains("Merged into"))
+                );
+            } else {
+                assert_eq!(warnings, 0);
+                let history = reopened.list();
+                assert_eq!(history[0].runs.len(), 1);
+                assert_eq!(history[0].runs[0].success, Some(true));
+                assert_eq!(history[0].runs[0].follow_up_prompts.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn same_thread_follow_up_is_merged_into_the_running_agent() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config(dir.path());
@@ -5258,13 +5475,13 @@ mod tests {
             );
             assert!(dispatcher.inner.sessions.pending_jobs().unwrap().is_empty());
             assert!(dispatcher.sessions().is_empty());
-            assert!(!dispatcher.auto().is_seen("ci:o/r:88:1"));
+            assert!(!dispatcher.auto().is_seen("ci:o/r:88:1").unwrap());
         };
         check(&dispatcher);
         let agent = dispatcher.auto_trigger_agent(&event);
         assert_eq!(agent, "custom");
-        let blocked = dir.path().join("auto-triggers.json.tmp");
-        std::fs::create_dir(&blocked).unwrap();
+        let blocked = dispatcher.database();
+        blocked.block_inserts("auto_triggers");
         let mention = Mention {
             ascension: None,
             model: None,
@@ -5279,7 +5496,7 @@ mod tests {
                 .is_err()
         );
         check(&dispatcher);
-        std::fs::remove_dir(blocked).unwrap();
+        blocked.unblock_inserts();
         drop(dispatcher);
         check(&dispatcher_for(config, dir.path()));
     }
@@ -5340,9 +5557,9 @@ mod tests {
             agent: Some("steering".into()),
             message: "first".into(),
         };
-        let blocked = dir.path().join("auto-triggers.json.tmp");
+        let blocked = dispatcher.database();
         if fresh_auto {
-            std::fs::create_dir(&blocked).unwrap();
+            blocked.block_inserts("auto_triggers");
             assert!(
                 dispatcher
                     .submit_auto(
@@ -5356,8 +5573,8 @@ mod tests {
                     .is_err()
             );
             assert!(sessions.pending_jobs().unwrap().is_empty());
-            assert!(!dispatcher.auto().is_seen("initial"));
-            std::fs::remove_dir(&blocked).unwrap();
+            assert!(!dispatcher.auto().is_seen("initial").unwrap());
+            blocked.unblock_inserts();
             dispatcher
                 .submit_auto(first, mention, "steering", "trusted", "initial".into())
                 .await
@@ -5389,7 +5606,7 @@ mod tests {
             agent: Some("steering".into()),
             message: "resolve".into(),
         };
-        std::fs::create_dir(&blocked).unwrap();
+        blocked.block_inserts("auto_triggers");
         assert!(
             dispatcher
                 .submit_auto(
@@ -5403,17 +5620,18 @@ mod tests {
                 .is_err()
         );
         assert_eq!(sessions.pending_jobs().unwrap().len(), 1);
-        assert!(!dispatcher.auto().is_seen("event"));
-        std::fs::remove_dir(&blocked).unwrap();
+        assert!(!dispatcher.auto().is_seen("event").unwrap());
+        blocked.unblock_inserts();
         dispatcher
             .submit_auto(auto, resolve, "steering", "trusted", "event".into())
             .await
             .unwrap();
 
         wait_for_drain(&sessions).await;
-        let restarted = AutoTrigger::new(&config);
-        assert!(restarted.is_seen("event"));
-        assert_eq!(restarted.is_seen("initial"), fresh_auto);
+        let restarted =
+            AutoTrigger::new(crate::database::Database::open(&config.session.dir).unwrap());
+        assert!(restarted.is_seen("event").unwrap());
+        assert_eq!(restarted.is_seen("initial").unwrap(), fresh_auto);
 
         assert_eq!(
             *steering.recipients.lock().unwrap(),
@@ -6239,11 +6457,16 @@ mod tests {
                     };
                     let mut old_json = serde_json::to_value(&pending).unwrap();
                     old_json.as_object_mut().unwrap().remove("model_agent");
-                    std::fs::write(
-                        dir.path().join("jobs").join(format!("{}.json", pending.id)),
-                        serde_json::to_vec(&old_json).unwrap(),
-                    )
-                    .unwrap();
+                    store.save_job(&pending).unwrap();
+                    store
+                        .db
+                        .write(|db| {
+                            Ok(db.execute(
+                                "UPDATE jobs SET payload=?1 WHERE id=?2",
+                                [old_json.to_string(), pending.id.to_string()],
+                            )?)
+                        })
+                        .unwrap();
                 }
                 drop(store);
                 let primary = Arc::new(Probe {
@@ -6350,14 +6573,16 @@ mod tests {
             .finish(&seed.session_key(), seed.id, "recorder", &outcome)
             .unwrap();
         let key = SessionStore::key(&seed.message, Some("default"));
+        sessions
+            .db
+            .write(|db| {
+                Ok(db.execute(
+                    "INSERT INTO conversation_selections VALUES (?1,?2)",
+                    [key, serde_json::json!({"agent":"recorder"}).to_string()],
+                )?)
+            })
+            .unwrap();
         drop(sessions);
-        let selections =
-            std::collections::BTreeMap::from([(key, serde_json::json!({"agent": "recorder"}))]);
-        std::fs::write(
-            dir.path().join("conversation-selections.json"),
-            serde_json::to_vec_pretty(&selections).unwrap(),
-        )
-        .unwrap();
 
         // Shift recovered high down one, then explicit low up two. The
         // explicit mention clears the shared recovered value, but it must not
@@ -7260,18 +7485,16 @@ mod tests {
             &(Some("configured-model".into()), Some("high".into()))
         );
 
-        // Simulate a selection file written by current main: no effort and no
-        // migration marker. The next admin change must still take effect.
-        let path = dir.path().join("conversation-selections.json");
-        let mut selections: std::collections::BTreeMap<String, serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for selection in selections.values_mut() {
-            let selection = selection.as_object_mut().unwrap();
-            selection.remove("effort");
-            selection.remove("recovered_effort");
-            selection.remove("effort_checked");
-        }
-        std::fs::write(&path, serde_json::to_vec_pretty(&selections).unwrap()).unwrap();
+        // Simulate a selection from before effort inheritance.
+        sessions
+            .db
+            .write(|db| {
+                Ok(db.execute_batch(
+                    "UPDATE conversation_selections
+            SET payload=json_remove(payload,'$.effort','$.recovered_effort','$.effort_checked')",
+                )?)
+            })
+            .unwrap();
         drop(dispatcher);
         drop(sessions);
 
@@ -7985,9 +8208,14 @@ mod tests {
         if name == "claude" {
             let id = std::fs::read_to_string(root.join("session")).unwrap();
             assert!(
-                std::fs::read_to_string(root.join("agent-sessions.json"))
+                rusqlite::Connection::open(root.join("forge-bot.db"))
                     .unwrap()
-                    .contains(&id)
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE value=?1)",
+                        [id],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap()
             );
         }
         if mode == "after_limit" {
@@ -9143,14 +9371,7 @@ echo finished
         wait_for_log(&log, "start:TOKEN_A").await;
 
         let snapshot = dispatcher.threads().unwrap();
-        let path = std::fs::read_dir(dir.path().join("sessions"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let persisted: super::super::store::Session =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let persisted = sessions.list().pop().unwrap();
         // Release the process before asserting, including on test failure.
         release_token(&release, "TOKEN_A");
         assert_eq!(snapshot.len(), 1);
@@ -9917,6 +10138,170 @@ echo finished
     }
 
     #[tokio::test]
+    async fn live_review_waits_for_settings_and_history_reads_without_stopping_scheduler() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dispatcher, steering) = live_dispatcher(explicit_config(dir.path()), 1);
+        let sessions = &dispatcher.inner.sessions;
+        steering.ready.store(false, Ordering::SeqCst);
+        let submit = |number, text: &str| {
+            let mut msg = message_at("o/r", number);
+            msg.body = format!("@shylock-reviewer --agent=steering {text}");
+            msg.is_pull_request = true;
+            msg.location = format!("http://forge.local/o/r/pulls/{number}")
+                .parse()
+                .unwrap();
+            let (mention, agent) = dispatcher.route(&msg).unwrap().unwrap();
+            let dispatcher = &dispatcher;
+            async move { dispatcher.submit(msg, mention, &agent).await.unwrap() }
+        };
+        submit(4, "first").await;
+        wait_for_counter(&steering.runs, 1).await;
+        submit(4, "second").await;
+        let sql = |statement: &str| {
+            sessions
+                .db
+                .read(|db| Ok(db.execute_batch(statement)?))
+                .unwrap()
+        };
+        for table in ["repository_agent_settings", "agent_settings", "runs"] {
+            sql(&format!("ALTER TABLE {table} RENAME TO offline"));
+            steering.ready.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(steering.steers().is_empty(), "{table}");
+            assert!(!dispatcher.terminate_queued("unrelated").await.unwrap());
+            steering.ready.store(false, Ordering::SeqCst);
+            sql(&format!("ALTER TABLE offline RENAME TO {table}"));
+        }
+        steering.ready.store(true, Ordering::SeqCst);
+        wait_for_drain(sessions).await;
+        assert_eq!(steering.steers(), ["second"]);
+        steering.release.notify_one();
+        submit(9, "unrelated").await;
+        wait_for_drain(sessions).await;
+        assert_eq!(steering.runs(), 2);
+        assert_eq!(sessions.list().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dispatch_retries_prompt_and_pi_confirmation_before_sending_a_review() {
+        use rusqlite::functions::FunctionFlags;
+
+        #[derive(Default)]
+        struct PiReviewer(Mutex<Vec<(bool, bool, Option<String>)>>);
+
+        #[async_trait::async_trait]
+        impl Agent for PiReviewer {
+            fn name(&self) -> &str {
+                "pi-rpc"
+            }
+            fn supports_effort(&self) -> bool {
+                true
+            }
+            async fn run(&self, _: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
+                self.0.lock().unwrap().push((
+                    context.follow_up,
+                    context.first_pr_review,
+                    context.effort.clone(),
+                ));
+                Ok(AgentOutcome::success("done", Duration::ZERO))
+            }
+        }
+
+        let prompt = "UPDATE ON runs WHEN OLD.payload ->> 'prompt' IS NULL AND NEW.payload ->> 'prompt' IS NOT NULL";
+        let confirmation =
+            "INSERT ON conversation_selections WHEN NEW.payload ->> 'effort' = 'high'";
+        for (target, persistent) in [(prompt, false), (confirmation, false), (confirmation, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = explicit_config(dir.path());
+            config.policy.allow_all = true;
+            config.agent_sequence = vec!["pi-rpc".into()];
+            let config = Arc::new(config);
+            let pi = Arc::new(PiReviewer::default());
+            let mut registry = crate::agent::fixtures::registry(&config);
+            registry.insert_for_test("pi-rpc", pi.clone());
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let dispatcher = Dispatcher::new(
+                config.clone(),
+                Arc::new(registry),
+                sessions.clone(),
+                Arc::new(NoopForgeApi),
+                Policy::new(&config.policy),
+            )
+            .unwrap();
+
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            sessions
+                .db
+                .read(|db| {
+                    db.create_scalar_function(
+                        "fail_dispatch",
+                        0,
+                        FunctionFlags::SQLITE_UTF8,
+                        move |_| Ok(count.fetch_add(1, Ordering::SeqCst) == 0 || persistent),
+                    )?;
+                    db.execute_batch(&format!(
+                        "CREATE TEMP TRIGGER fail BEFORE {target} AND fail_dispatch()
+                     BEGIN SELECT RAISE(ABORT, 'dispatch unavailable'); END"
+                    ))?;
+                    Ok(())
+                })
+                .unwrap();
+            for request in ["--agent=pi-rpc --effort=high assess", "check again"] {
+                let mut msg = message_at("o/r", 4);
+                msg.is_pull_request = true;
+                msg.location = "http://forge.local/o/r/pulls/4".parse().unwrap();
+                msg.body = format!("@shylock-reviewer {request}");
+                let (mention, agent) = dispatcher.route(&msg).unwrap().unwrap();
+                assert!(
+                    dispatcher
+                        .submit(msg.clone(), mention, &agent)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                wait_for_drain(&sessions).await;
+                let selection = sessions
+                    .conversation_selection(&msg, Some("shylock-reviewer"))
+                    .unwrap();
+                if persistent {
+                    // A rejected confirmation must roll back the prompt and
+                    // review marker too, without sending anything to Pi.
+                    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+                    assert!(pi.0.lock().unwrap().is_empty());
+                    assert!(selection.effort.is_none());
+                    let history = sessions.list();
+                    let run = &history[0].runs[0];
+                    assert_eq!(run.success, Some(false));
+                    assert!(run.prompt.is_none() && run.pr_review_job.is_none());
+                    break;
+                }
+                assert_eq!(selection.effort.as_deref(), Some("high"));
+            }
+            if persistent {
+                continue;
+            }
+            assert!(attempts.load(Ordering::SeqCst) >= 2);
+            assert_eq!(
+                *pi.0.lock().unwrap(),
+                [
+                    (false, true, Some("high".into())),
+                    (true, false, Some("high".into())),
+                ]
+            );
+            let history = sessions.list();
+            let runs = &history[0].runs;
+            assert_eq!(runs.len(), 2);
+            assert!(
+                runs.iter()
+                    .all(|run| run.prompt.is_some() && run.success == Some(true))
+            );
+            assert_eq!(runs[0].pr_review_job, Some(runs[0].job_id));
+            assert_eq!(runs[1].pr_review_job, None);
+        }
+    }
+
+    #[tokio::test]
     async fn live_reviewer_follows_the_incoming_issue_or_linked_pr() {
         for pr_first in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -10059,6 +10444,238 @@ echo finished
         );
         steering.release.notify_one();
         wait_for_drain(&sessions).await;
+    }
+
+    #[tokio::test]
+    async fn failed_start_retries_before_later_and_linked_work_without_holding_worker() {
+        for linked in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let api = Arc::new(RecordingForgeApi::new());
+            let (dispatcher, sessions, log, release) =
+                gated_dispatcher_with_api(dir.path(), 1, api.clone(), false);
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            sessions
+                .db
+                .read(|db| {
+                    db.create_scalar_function(
+                        "fail_start",
+                        0,
+                        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                        move |_| Ok(count.fetch_add(1, Ordering::SeqCst) < 3),
+                    )?;
+                    db.execute_batch(
+                        "CREATE TEMP TRIGGER fail BEFORE INSERT ON runs
+                    WHEN NEW.finished_at IS NULL AND NEW.payload ->> 'message' = 'TOKEN_A' AND fail_start()
+                    BEGIN SELECT RAISE(ABORT, 'start unavailable'); END",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let mut msg = message_at("o/r", 7);
+            if linked {
+                msg.is_pull_request = true;
+                msg.location = Url::parse("http://forge.local/o/r/pulls/7").unwrap();
+            }
+            let mention = |token: &str| {
+                crate::mention::extract_mention(&format!("@agent --agent=gate {token}"), "@agent")
+                    .unwrap()
+            };
+            dispatcher
+                .submit(msg.clone(), mention("TOKEN_A"), "gate")
+                .await
+                .unwrap();
+            wait_for_counter(&attempts, 1).await;
+            msg.comment_id = Some(43);
+            if linked {
+                msg.linked_issue = Some(crate::forge::IssueRef {
+                    repository: None,
+                    number: 3,
+                });
+            }
+            dispatcher
+                .submit(msg.clone(), mention("TOKEN_B"), "gate")
+                .await
+                .unwrap();
+            submit_token(&dispatcher, "o/r", 8, "TOKEN_C").await;
+            wait_for_log(&log, "start:TOKEN_C").await;
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(dispatcher.capacity().queued, 2);
+            for token in ["TOKEN_C", "TOKEN_A", "TOKEN_B"] {
+                wait_for_log(&log, &format!("start:{token}")).await;
+                release_token(&release, token);
+            }
+            wait_for_drain(&sessions).await;
+            assert_eq!(started_count(&log), 3);
+            assert_eq!(attempts.load(Ordering::SeqCst), 4);
+            let session = sessions
+                .get(&SessionStore::key(&msg, Some("default")))
+                .unwrap();
+            assert_eq!(session.runs.len(), 2);
+            assert_eq!(session.runs[0].message.as_deref(), Some("TOKEN_A"));
+            assert_eq!(session.runs[1].message.as_deref(), Some("TOKEN_B"));
+            assert_eq!(session.initial_job_id(), Some(session.runs[0].job_id));
+            assert_eq!(
+                api.comments()
+                    .iter()
+                    .filter(|(_, body)| body.contains("automatic retry"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_dispatch_insert_preserves_pending_work_and_interrupted_attempts() {
+        for replay in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let api = Arc::new(RecordingForgeApi::new());
+            let (dispatcher, sessions, log, _) =
+                gated_dispatcher_with_api(dir.path(), 1, api.clone(), false);
+            sessions.db.block_inserts("runs");
+            submit_token(&dispatcher, "o/r", 7, "TOKEN_A").await;
+            wait_for_capacity(&dispatcher, |c| {
+                c.busy == 0 && c.queued == 1 && !api.comments().is_empty()
+            })
+            .await;
+            assert_eq!(started_count(&log), 0);
+            assert!(
+                api.comments()
+                    .iter()
+                    .any(|(_, body)| body.contains("No agent ran"))
+            );
+            assert!(sessions.list().is_empty());
+            let job = sessions.pending_jobs().unwrap().pop().unwrap();
+            assert!(
+                dispatcher
+                    .terminate_queued(&job.session_key())
+                    .await
+                    .unwrap()
+            );
+            sessions.db.unblock_inserts();
+            assert!(sessions.pending_jobs().unwrap().is_empty());
+            let dir = tempfile::tempdir().unwrap();
+            let sessions = SessionStore::open(dir.path()).unwrap();
+            sessions.save_job(&job).unwrap();
+            if replay {
+                sessions.begin(&job).unwrap();
+            }
+            drop(dispatcher);
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            sessions
+                .db
+                .read(|db| {
+                    db.create_scalar_function(
+                        "fail_once",
+                        0,
+                        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                        move |_| Ok(count.fetch_add(1, Ordering::SeqCst) == 0),
+                    )?;
+                    db.execute_batch(
+                        "CREATE TEMP TRIGGER fail BEFORE INSERT ON runs WHEN fail_once()
+                    BEGIN SELECT RAISE(ABORT, 'start unavailable'); END",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let (config, log, release) = gated_config(dir.path(), 1);
+            release_token(&release, "TOKEN_A");
+            let config = Arc::new(config);
+            let _dispatcher = Dispatcher::new(
+                config.clone(),
+                isolated_registry(&config, &["gate"]),
+                sessions.clone(),
+                api,
+                Policy::new(&config.policy),
+            )
+            .unwrap();
+            wait_for_drain(&sessions).await;
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(started_count(&log), 1);
+            let session = sessions.get(&job.session_key()).unwrap();
+            assert_eq!(session.runs.len(), if replay { 2 } else { 1 });
+            if replay {
+                assert!(
+                    session.runs[0]
+                        .summary
+                        .as_deref()
+                        .unwrap()
+                        .contains("interrupted")
+                );
+            }
+            assert_eq!(session.runs.last().unwrap().success, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_work_resumes_after_archive_or_activity_read_failure_without_restart() {
+        for read_failure in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (dispatcher, sessions, log, release) = gated_dispatcher(dir.path(), 1);
+            let mut pr = message_at("o/r", 4);
+            pr.is_pull_request = true;
+            pr.location = Url::parse("http://forge.local/o/r/pulls/4").unwrap();
+            let key = SessionStore::key(&pr, Some("default"));
+            let mention = |token: &str| {
+                crate::mention::extract_mention(&format!("@agent --agent=gate {token}"), "@agent")
+                    .unwrap()
+            };
+            dispatcher
+                .submit(pr.clone(), mention("TOKEN_A"), "gate")
+                .await
+                .unwrap();
+            wait_for_log(&log, "start:TOKEN_A").await;
+            pr.comment_id = Some(43);
+            pr.linked_issue = Some(crate::forge::IssueRef {
+                repository: None,
+                number: 3,
+            });
+            dispatcher
+                .submit(pr.clone(), mention("TOKEN_B"), "gate")
+                .await
+                .unwrap();
+            let sql = |statement: &str| {
+                sessions
+                    .db
+                    .read(|db| Ok(db.execute_batch(statement)?))
+                    .unwrap()
+            };
+            if read_failure {
+                sql("CREATE TEMP VIEW active_runs AS SELECT * FROM missing_activity");
+                assert!(sessions.has_active_run(&key).is_err());
+            } else {
+                sql("CREATE TEMP TRIGGER fail BEFORE UPDATE ON runs WHEN NEW.finished_at IS NOT NULL
+                    BEGIN SELECT RAISE(ABORT, 'cannot update result'); END");
+            }
+            release_token(&release, "TOKEN_A");
+            if read_failure {
+                wait_for_capacity(&dispatcher, |c| c.busy == 0 && c.queued == 1).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                assert_eq!(started_count(&log), 1);
+                sql("DROP VIEW temp.active_runs");
+                submit_token(&dispatcher, "o/r", 8, "TOKEN_C").await;
+                release_token(&release, "TOKEN_C");
+            } else {
+                wait_for_log(&log, "start:TOKEN_B").await;
+                sql("DROP TRIGGER fail");
+            }
+            wait_for_log(&log, "start:TOKEN_B").await;
+            release_token(&release, "TOKEN_B");
+            wait_for_drain(&sessions).await;
+            if read_failure {
+                wait_for_log(&log, "start:TOKEN_C").await;
+            }
+            let linked = sessions
+                .get(&SessionStore::key(&pr, Some("default")))
+                .unwrap();
+            assert_eq!(linked.runs.len(), 2);
+            assert!(linked.runs[0].finished_at.is_some());
+            assert_eq!(linked.runs[0].success, Some(read_failure));
+            assert_eq!(linked.runs[1].success, Some(true));
+            assert!(!sessions.has_active_run(&key).unwrap());
+        }
     }
 
     #[tokio::test]
@@ -10641,8 +11258,12 @@ echo finished
         wait_for_log(&log, "start:TOKEN_A").await;
         // A crash after saving the job but before checkpointing dedupe state
         // must not allow a second delivery to start the same work.
-        assert!(dispatcher.auto().is_seen("ci:o/r:88:1"));
-        assert!(AutoTrigger::new(&config).is_seen("ci:o/r:88:1"));
+        assert!(dispatcher.auto().is_seen("ci:o/r:88:1").unwrap());
+        assert!(
+            AutoTrigger::new(crate::database::Database::open(&config.session.dir).unwrap())
+                .is_seen("ci:o/r:88:1")
+                .unwrap()
+        );
         assert_eq!(
             dispatcher.capacity(),
             Capacity {
@@ -10722,6 +11343,38 @@ echo finished
             self.replies.lock().unwrap().push(body.to_owned());
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn unrelated_work_survives_unavailable_history_at_worker_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(BlockingResultApi::default());
+        let (dispatcher, sessions, log, release) =
+            gated_dispatcher_with_api(dir.path(), 1, api.clone(), true);
+        release_token(&release, "TOKEN_A");
+        submit_token(&dispatcher, "o/r", 7, "TOKEN_A").await;
+        tokio::time::timeout(Duration::from_secs(5), api.reached.notified())
+            .await
+            .unwrap();
+        // The result is committed, but the worker has not notified the scheduler.
+        let sql = |statement: &str| {
+            sessions
+                .db
+                .read(|db| Ok(db.execute_batch(statement)?))
+                .unwrap()
+        };
+        sql("ALTER TABLE sessions RENAME TO offline");
+        api.release.notify_one();
+        wait_for_capacity(&dispatcher, |c| c.busy == 0).await;
+        // Synchronize with the scheduler while history is still unavailable.
+        assert!(!dispatcher.terminate_queued("unrelated").await.unwrap());
+        sql("ALTER TABLE offline RENAME TO sessions");
+        submit_token(&dispatcher, "o/r", 8, "TOKEN_B").await;
+        wait_for_log(&log, "start:TOKEN_B").await;
+        api.release.notify_one();
+        release_token(&release, "TOKEN_B");
+        wait_for_drain(&sessions).await;
+        assert_eq!(sessions.list().len(), 2);
     }
 
     /// Once a successful run has committed its outcome, a terminate request
@@ -11017,7 +11670,7 @@ echo finished
             .submit_auto(pr, mention, "codex", "agent", "ci:o/r:88:1".into())
             .await;
         assert!(matches!(result, Err(BotError::Unauthorized(_))));
-        assert!(!dispatcher.auto().is_seen("ci:o/r:88:1"));
+        assert!(!dispatcher.auto().is_seen("ci:o/r:88:1").unwrap());
     }
 
     /// A signed forge event states what triggered the run instead of implying

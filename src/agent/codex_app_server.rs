@@ -78,6 +78,14 @@ impl super::Agent for CodexAppServerAgent {
     async fn run(&self, request: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
         self.run(request, context).await
     }
+    async fn run_with_checkpoint<'a>(
+        &self,
+        request: &AgentRequest,
+        context: &AgentContext,
+        dispatch: super::Dispatch<'a>,
+    ) -> Result<AgentOutcome> {
+        self.run_checked(request, context, dispatch).await
+    }
     async fn follow_up(
         &self,
         request: &AgentRequest,
@@ -145,6 +153,16 @@ impl CodexAppServerAgent {
         request: &AgentRequest,
         context: &AgentContext,
     ) -> Result<AgentOutcome> {
+        self.run_checked(request, context, Box::pin(async { Ok(()) }))
+            .await
+    }
+
+    async fn run_checked(
+        &self,
+        request: &AgentRequest,
+        context: &AgentContext,
+        dispatch: super::Dispatch<'_>,
+    ) -> Result<AgentOutcome> {
         let started = Instant::now();
         if !context.workspace.as_os_str().is_empty() {
             context
@@ -153,7 +171,6 @@ impl CodexAppServerAgent {
                 .await?;
         }
         let prompt = build_prompt(request, context);
-        let key = conversation_key(context);
         let map_key = self.map_key(context);
 
         // Drop a stale process for this exact run identity, if any.
@@ -183,7 +200,7 @@ impl CodexAppServerAgent {
                 Arc::clone(&live),
                 Arc::clone(&process),
             );
-            self.run_turn(&process, &live, &prompt, &key, context, started)
+            self.run_turn(&process, &live, &prompt, dispatch, context, started)
                 .await
         };
         if let Ok(outcome) = &mut result {
@@ -207,7 +224,7 @@ impl CodexAppServerAgent {
         process: &WireProcess,
         live: &LiveSession,
         prompt: &str,
-        key: &str,
+        dispatch: super::Dispatch<'_>,
         context: &AgentContext,
         started: Instant,
     ) -> Result<AgentOutcome> {
@@ -226,8 +243,9 @@ impl CodexAppServerAgent {
             .await
             .map_err(|error| wire::unsupported("codex", error))?;
 
+        let key = conversation_key(context);
         let thread_id = self
-            .open_thread(process, live, key, context, deadline)
+            .open_thread(process, live, &key, context, deadline)
             .await?;
         let effort = turn_effort(process, context, deadline).await;
         *context
@@ -235,6 +253,9 @@ impl CodexAppServerAgent {
             .lock()
             .expect("effort mutex poisoned") = effort.clone();
 
+        // Opening and saving the thread must succeed before consuming the
+        // initial prompt or the first review for this conversation.
+        dispatch.await?;
         context.start_compression_tracking();
         let mut attempt = 0;
         loop {
@@ -465,7 +486,7 @@ impl CodexAppServerAgent {
     ) -> Result<String> {
         let cwd = context.workspace.display().to_string();
         let model = context.model.clone();
-        if let Some(id) = self.sessions.get("codex", key) {
+        if let Some(id) = self.sessions.try_get("codex", key)? {
             let mut params = json!({
                 "threadId": id,
                 "cwd": cwd,
@@ -507,7 +528,7 @@ impl CodexAppServerAgent {
             .ok_or_else(|| wire::unsupported("codex", "thread/start returned no thread id"))?
             .to_owned();
         report_model(context, &result);
-        self.sessions.set("codex", key, &thread);
+        self.sessions.try_set("codex", key, &thread)?;
         *live.thread_id.lock().expect("codex thread mutex poisoned") = Some(thread.clone());
         Ok(thread)
     }
@@ -966,6 +987,60 @@ mod tests {
             assert_eq!(outcome.context_compressions, Some(1));
             assert_eq!(ctx.context_report().compressions, Some(1));
             assert_eq!(outcome.usage.unwrap().hit_rate(), Some(75.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn mapping_retry_resumes_the_original_codex_thread_even_after_reopen() {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for persistent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("log.jsonl");
+            let sessions = Arc::new(SessionStore::load(dir.path()));
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            sessions
+                .database()
+                .unwrap()
+                .unwrap()
+                .read(|db| {
+                    db.create_scalar_function(
+                        "fail_mapping",
+                        0,
+                        FunctionFlags::SQLITE_UTF8,
+                        move |_| Ok(count.fetch_add(1, Ordering::SeqCst) == 0 || persistent),
+                    )?;
+                    db.execute_batch(
+                        "CREATE TEMP TRIGGER fail BEFORE INSERT ON agent_sessions
+                    WHEN fail_mapping() BEGIN SELECT RAISE(ABORT, 'mapping unavailable'); END",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let mut ctx = context(dir.path());
+            let first = agent(base_config(&log), sessions);
+            let result = first.run(&request(), &ctx).await;
+            if persistent {
+                assert!(matches!(result, Err(BotError::BackendSession(_))));
+                assert_eq!(attempts.load(Ordering::SeqCst), 3);
+                assert!(turn_params(&log).is_empty());
+                continue;
+            }
+            assert!(result.unwrap().success);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            ctx.follow_up = true;
+            assert!(first.run(&request(), &ctx).await.unwrap().success);
+            drop(first);
+            let reopened = agent(base_config(&log), Arc::new(SessionStore::load(dir.path())));
+            assert!(reopened.run(&request(), &ctx).await.unwrap().success);
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(calls.matches("thread/start").count(), 1);
+            assert_eq!(calls.matches("thread/resume").count(), 2);
+            let turns = turn_params(&log);
+            assert_eq!(turns.len(), 3);
+            assert!(turns.iter().all(|t| t["threadId"] == "thread-1"));
         }
     }
 

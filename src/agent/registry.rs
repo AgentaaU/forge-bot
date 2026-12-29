@@ -96,7 +96,7 @@ impl AgentRegistry {
         // One backend session per `(agent, conversation)` so a later comment
         // in the same thread resumes the same context instead of cold-starting.
         let sessions = Arc::new(crate::agent::session::SessionStore::load(
-            &crate::config::expand_tilde(&config.session.dir),
+            &config.session.dir,
         ));
 
         let enabled = |name: &str| -> bool {

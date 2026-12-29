@@ -1,11 +1,8 @@
 //! Persistent browser subscriptions and bounded, asynchronous Web Push delivery.
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use crate::database::{Database, legacy};
+use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -20,6 +17,50 @@ use crate::{
 struct Subscription {
     recipient: String,
     subscription: SubscriptionInfo,
+}
+
+pub(crate) fn import_subscriptions(
+    db: &rusqlite::Connection,
+    dir: &std::path::Path,
+    configured_dir: &std::path::Path,
+) -> crate::error::Result<()> {
+    // The old push service used the literal session.dir, including a leading "~".
+    let expanded = dir.join("push-subscriptions.json");
+    let literal = configured_dir.join("push-subscriptions.json");
+    let path = if literal != expanded && (literal.try_exists()? || literal.is_symlink()) {
+        if (expanded.try_exists()? || expanded.is_symlink())
+            && std::fs::read(&literal)? != std::fs::read(&expanded)?
+        {
+            return Err(anyhow::anyhow!(
+                "conflicting Web Push subscriptions in {} and {}",
+                literal.display(),
+                expanded.display()
+            )
+            .into());
+        }
+        literal
+    } else {
+        expanded
+    };
+    for entry in legacy::<Vec<Subscription>>(&path)? {
+        insert_subscription(db, &entry)?;
+    }
+    Ok(())
+}
+
+fn insert_subscription(
+    db: &rusqlite::Connection,
+    entry: &Subscription,
+) -> crate::error::Result<()> {
+    db.execute(
+        "INSERT INTO push_subscriptions VALUES (?1,?2,?3)",
+        [
+            &entry.subscription.endpoint,
+            &entry.recipient,
+            &serde_json::to_string(entry)?,
+        ],
+    )?;
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -51,8 +92,7 @@ pub struct PushService {
     pub public_key: String,
     subject: String,
     hosts: Vec<String>,
-    path: PathBuf,
-    subscriptions: Mutex<Vec<Subscription>>,
+    db: Database,
     client: Arc<dyn PushClient>,
     sender: mpsc::Sender<Notification>,
 }
@@ -90,19 +130,13 @@ impl PushService {
         let key = std::fs::read(path).context("read VAPID private key")?;
         let public_key = URL_SAFE_NO_PAD
             .encode(VapidSignatureBuilder::from_pem_no_sub(key.as_slice())?.get_public_key());
-        let path = config.session.dir.join("push-subscriptions.json");
-        let subscriptions = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("read push subscriptions")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
-        };
+        let db = Database::open(&config.session.dir)?;
         let (sender, mut receiver) = mpsc::channel::<Notification>(256);
         let service = Arc::new(Self {
             key,
             public_key,
             subject,
-            path,
-            subscriptions: Mutex::new(subscriptions),
+            db,
             hosts: if options.push_hosts.is_empty() {
                 vec![
                     "fcm.googleapis.com".into(),
@@ -150,52 +184,50 @@ impl PushService {
         self.validate_endpoint(&subscription.endpoint)?;
         // Validate the browser's encryption material before persisting it.
         self.message(&subscription, b"{}")?;
-        let mut entries = self
-            .subscriptions
-            .lock()
-            .expect("push subscriptions mutex poisoned");
-        let mut updated = entries.clone();
-        updated.retain(|entry| entry.subscription.endpoint != subscription.endpoint);
-        if updated.len() >= 1024 {
-            bail!("push subscription limit reached")
-        }
-        updated.push(Subscription {
+        let entry = Subscription {
             recipient: recipient.to_ascii_lowercase(),
             subscription,
-        });
-        self.persist(&updated)?;
-        *entries = updated;
+        };
+        self.db.write(|db| {
+            db.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint=?1",
+                [&entry.subscription.endpoint],
+            )?;
+            if db.query_row("SELECT count(*) FROM push_subscriptions", [], |r| {
+                r.get::<_, usize>(0)
+            })? >= 1024
+            {
+                return Err(anyhow::anyhow!("push subscription limit reached").into());
+            }
+            insert_subscription(db, &entry)
+        })?;
         Ok(())
     }
 
     pub fn unsubscribe(&self, endpoint: &str) -> Result<()> {
-        let mut entries = self
-            .subscriptions
-            .lock()
-            .expect("push subscriptions mutex poisoned");
-        let mut updated = entries.clone();
-        updated.retain(|entry| entry.subscription.endpoint != endpoint);
-        self.persist(&updated)?;
-        *entries = updated;
+        self.db.write(|db| {
+            db.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint=?1",
+                [endpoint],
+            )?;
+            Ok(())
+        })?;
         Ok(())
     }
 
-    fn persist(&self, entries: &[Subscription]) -> Result<()> {
-        let parent = self.path.parent().context("subscription directory")?;
-        std::fs::create_dir_all(parent)?;
-        let temporary = self.path.with_extension("json.tmp");
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&serde_json::to_vec(entries)?)?;
-        file.sync_all()?;
-        std::fs::rename(temporary, &self.path)?;
-        Ok(())
+    fn subscriptions(&self, recipient: Option<&str>) -> Result<Vec<Subscription>> {
+        Ok(self.db.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT payload FROM push_subscriptions
+                 WHERE ?1 IS NULL OR recipient=?1 COLLATE NOCASE",
+            )?;
+            let mut rows = stmt.query([recipient])?;
+            let mut entries = vec![];
+            while let Some(row) = rows.next()? {
+                entries.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+            }
+            Ok(entries)
+        })?)
     }
 
     fn message(
@@ -219,18 +251,10 @@ impl PushService {
     }
 
     async fn deliver(&self, notification: &Notification) {
-        let entries: Vec<_> = self
-            .subscriptions
-            .lock()
-            .expect("push subscriptions mutex poisoned")
-            .iter()
-            .filter(|entry| {
-                entry
-                    .recipient
-                    .eq_ignore_ascii_case(&notification.recipient)
-            })
-            .cloned()
-            .collect();
+        let Ok(entries) = self.subscriptions(Some(&notification.recipient)) else {
+            tracing::warn!("could not read push subscriptions");
+            return;
+        };
         let payload = serde_json::to_vec(notification).expect("serialize notification");
         for entry in entries {
             let result = self.send(&entry.subscription, &payload).await;
@@ -259,6 +283,7 @@ impl PushService {
 mod tests {
     use super::*;
     use crate::config::NotificationsConfig;
+    use std::sync::Mutex;
 
     fn config(dir: &std::path::Path) -> Config {
         let key = dir.join("vapid.pem");
@@ -279,6 +304,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrates_literal_tilde_subscriptions_without_overwriting_conflicts() {
+        // Isolate the old working directory and HOME from concurrent tests.
+        const CHILD: &str = "FORGE_BOT_TEST_PUSH_MIGRATION";
+        if std::env::var_os(CHILD).is_none() {
+            let cwd = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "web_push::tests::migrates_literal_tilde_subscriptions_without_overwriting_conflicts"])
+                .current_dir(cwd.path()).env("HOME", cwd.path().join("home")).env(CHILD, "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut config = config(std::path::Path::new("."));
+        config.session.dir = "~/.local/state/forge-bot/state".into();
+        let literal = config.session.dir.join("push-subscriptions.json");
+        let expanded = crate::config::expand_tilde(&literal);
+        let endpoint = "https://fcm.googleapis.com/old";
+        let raw = serde_json::to_vec(&[Subscription {
+            recipient: "alice".into(),
+            subscription: subscription(endpoint),
+        }])
+        .unwrap();
+        std::fs::create_dir_all(literal.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(expanded.parent().unwrap()).unwrap();
+        std::fs::write(&literal, &raw).unwrap();
+        std::fs::write(&expanded, "[]").unwrap();
+        let error = crate::session::SessionStore::open(&config.session.dir)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("conflicting Web Push"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&expanded).unwrap(), "[]");
+        std::fs::remove_file(&expanded).unwrap();
+        crate::session::SessionStore::open(&config.session.dir).unwrap();
+        for _ in 0..2 {
+            let service = PushService::new(&config).unwrap().unwrap();
+            assert_eq!(
+                service.subscriptions(Some("alice")).unwrap()[0]
+                    .subscription
+                    .endpoint,
+                endpoint
+            );
+            assert_eq!(std::fs::read(&literal).unwrap(), raw);
+        }
+    }
+
+    #[tokio::test]
+    async fn migrates_private_subscriptions_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let root = &config.session.dir;
+        std::fs::create_dir(root).unwrap();
+        let path = root.join("push-subscriptions.json");
+        let endpoint = "https://fcm.googleapis.com/test";
+        let entries = [Subscription {
+            recipient: "alice".into(),
+            subscription: subscription(endpoint),
+        }];
+        let raw = serde_json::to_vec(&entries).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        let service = PushService::new(&config).unwrap().unwrap();
+        assert_eq!(
+            service.subscriptions(Some("Alice")).unwrap()[0]
+                .subscription
+                .endpoint,
+            endpoint
+        );
+        service.unsubscribe(endpoint).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        assert!(
+            PushService::new(&config)
+                .unwrap()
+                .unwrap()
+                .subscriptions(None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn persists_rebinds_and_removes_subscriptions_across_restarts() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
@@ -288,13 +395,13 @@ mod tests {
         service.subscribe("Bob", subscription(endpoint)).unwrap();
         let loaded = PushService::new(&config).unwrap().unwrap();
         assert_eq!(loaded.public_key, service.public_key);
-        let entries = loaded.subscriptions.lock().unwrap();
+        let entries = loaded.subscriptions(None).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].recipient, "bob");
         drop(entries);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            std::fs::metadata(&loaded.path)
+            std::fs::metadata(config.session.dir.join("forge-bot.db"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -306,8 +413,7 @@ mod tests {
             PushService::new(&config)
                 .unwrap()
                 .unwrap()
-                .subscriptions
-                .lock()
+                .subscriptions(None)
                 .unwrap()
                 .is_empty()
         );
@@ -334,7 +440,7 @@ mod tests {
         let mut invalid = subscription("https://fcm.googleapis.com/test");
         invalid.keys.auth = "invalid".into();
         assert!(service.subscribe("alice", invalid).is_err());
-        assert!(service.subscriptions.lock().unwrap().is_empty());
+        assert!(service.subscriptions(None).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -392,13 +498,16 @@ mod tests {
     async fn persistence_failure_does_not_change_live_subscriptions() {
         let dir = tempfile::tempdir().unwrap();
         let service = PushService::new(&config(dir.path())).unwrap().unwrap();
-        std::fs::write(service.path.parent().unwrap(), "not a directory").unwrap();
+        service
+            .db
+            .read(|db| Ok(db.execute_batch("PRAGMA query_only=ON")?))
+            .unwrap();
         assert!(
             service
                 .subscribe("alice", subscription("https://fcm.googleapis.com/test"))
                 .is_err()
         );
-        assert!(service.subscriptions.lock().unwrap().is_empty());
+        assert!(service.subscriptions(None).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -483,13 +592,12 @@ mod tests {
             assert_eq!(sent.len(), 2);
             assert!(sent.iter().all(|endpoint| endpoint.contains("alice")));
             let expected = if matches!(status, 404 | 410) { 1 } else { 3 };
-            assert_eq!(service.subscriptions.lock().unwrap().len(), expected);
+            assert_eq!(service.subscriptions(None).unwrap().len(), expected);
             assert_eq!(
                 PushService::new(&config)
                     .unwrap()
                     .unwrap()
-                    .subscriptions
-                    .lock()
+                    .subscriptions(None)
                     .unwrap()
                     .len(),
                 expected

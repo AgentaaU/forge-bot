@@ -192,7 +192,7 @@ fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
         ),
     };
 
-    // While a run is in flight its own job file is still pending, so it must
+    // While a run is in flight its own job is still pending, so it must
     // not be counted as a follow-up waiting behind it.
     let queued = waiting.len().saturating_sub(usize::from(running.is_some()));
 

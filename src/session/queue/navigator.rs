@@ -1,4 +1,4 @@
-//! A Navigator delivery owns one pending file. Replacing it advances the
+//! A Navigator delivery owns one pending job. Updating it advances the
 //! cursor without a gap between removing one job and persisting the next.
 use super::issues::{Closure, RecordedMention};
 use super::*;
@@ -901,7 +901,11 @@ impl Navigation {
         )
     }
 
-    pub(super) fn active(&self) -> bool {
+    pub(crate) fn verifying(&self) -> bool {
+        matches!(self.phase, Phase::Verifying(_))
+    }
+
+    pub(crate) fn active(&self) -> bool {
         matches!(self.phase, Phase::Active | Phase::Verifying(_))
     }
 
@@ -1173,7 +1177,7 @@ impl Navigation {
     }
 
     // A crash between quarantine and rewriting the reason leaves the old
-    // cursor in the halt file. It may only finish cleanup, never run again.
+    // cursor in the quarantined row. It may only finish cleanup, never run again.
     pub(crate) fn recover_halt(&mut self) {
         match self.phase {
             Phase::Creating => self.phase = Phase::RecoveringHalt,
@@ -1584,16 +1588,44 @@ impl Navigation {
 }
 
 impl Inner {
-    pub(super) async fn stop_navigation(&self, job: &Job, reason: &str) {
-        match self.checkpoint_navigation_stop(job.clone(), reason) {
-            Ok(stopped) => self.complete_navigation_stop(stopped, reason).await,
-            Err(error) => {
-                tracing::error!(%error, job=%job.id, "could not quarantine Navigator cursor")
-            }
+    pub(super) async fn stop_navigation(&self, job: &Job, reason: &str) -> Result<()> {
+        let stopped = Self::retry_run_write(job, || {
+            self.checkpoint_navigation_stop(job.clone(), reason, super::Receipt::Keep)
+        })
+        .await?;
+        self.complete_navigation_stop(stopped, reason).await;
+        Ok(())
+    }
+
+    pub(super) async fn warn_unsafe_cursor(&self, job: &Job, error: BotError) {
+        tracing::error!(%error, job=%job.id, "could not quarantine Navigator cursor");
+        self.reply(&job.message, &format!(
+            "⚠ Could not save the Navigator halt for job {}. Reconcile the cursor and run history before restarting. Cleanup is still pending.", job.id
+        ), job.user_id.as_deref()).await;
+    }
+
+    pub(super) async fn stop_navigation_with_outcome(
+        &self,
+        job: &Job,
+        reason: &str,
+        agent: &str,
+        outcome: &AgentOutcome,
+    ) {
+        let halt = self.stop_navigation(job, reason).await;
+        // If both cursor writes failed, the terminal run is the durable
+        // evidence that startup must convert the cursor to cleanup only.
+        self.persist_outcome(&job.session_key(), job, agent, outcome)
+            .await;
+        if let Err(error) = halt {
+            self.warn_unsafe_cursor(job, error).await;
         }
     }
 
-    pub(super) fn cancel_queued_navigation(self: &Arc<Self>, mut job: Job) -> Result<()> {
+    pub(super) fn cancel_queued_navigation(
+        self: &Arc<Self>,
+        mut job: Job,
+        receipt: super::Receipt,
+    ) -> Result<()> {
         const REASON: &str = "cancelled by administrator";
         // A recovered creation may have reached the forge before its child
         // number was saved. Persist lookup-only cleanup before returning.
@@ -1601,7 +1633,7 @@ impl Inner {
         if matches!(nav.phase, Phase::Creating) {
             nav.phase = Phase::RecoveringHalt;
         }
-        let stopped = self.checkpoint_navigation_stop(job, REASON)?;
+        let stopped = self.checkpoint_navigation_stop(job, REASON, receipt)?;
         let inner = self.clone();
         tokio::spawn(async move {
             if matches!(
@@ -1616,12 +1648,15 @@ impl Inner {
         Ok(())
     }
 
-    fn checkpoint_navigation_stop(&self, mut stopped: Job, reason: &str) -> Result<Job> {
-        self.settle_pi_effort(&stopped, false);
+    fn checkpoint_navigation_stop(
+        &self,
+        mut stopped: Job,
+        reason: &str,
+        receipt: super::Receipt,
+    ) -> Result<Job> {
         stopped.after = None;
         let nav = stopped.navigator.as_mut().unwrap();
         let user = self.user_for(stopped.user_id.as_deref()).ok();
-        let id = nav.id;
         if user
             .as_ref()
             .is_some_and(|user| user.role == UserRole::Navigator)
@@ -1630,15 +1665,7 @@ impl Inner {
         } else {
             nav.phase = Phase::Stopped(reason.into());
         }
-        if let Err(error) = self.sessions.save_job(&stopped) {
-            tracing::warn!(%error, %id, "quarantining stale Navigator cursor");
-            self.sessions.quarantine_navigation(id)?;
-            // Preserve the exact reason when only the normal temporary path
-            // was unavailable. The rename alone already prevents replay.
-            if let Err(error) = self.sessions.save_job(&stopped) {
-                tracing::error!(%error, %id, "could not save Navigator halt reason");
-            }
-        }
+        self.sessions.stop_navigation(&stopped, receipt)?;
         Ok(stopped)
     }
 
@@ -1724,23 +1751,33 @@ impl Inner {
                     failed.success = false;
                     failed.summary.clone_from(&reason);
                 }
-                self.stop_navigation(job, &reason).await;
-                self.persist_outcome(&job.session_key(), job, agent, &failed);
+                self.stop_navigation_with_outcome(job, &reason, agent, &failed)
+                    .await;
                 return;
             }
         };
-        if let Err(error) = self.sessions.save_job(&next) {
-            tracing::error!(%error,"could not checkpoint Navigator result");
-            self.stop_navigation(job, "Could not save result").await;
-            self.persist_outcome(
+        if let Err(error) = Self::retry_run_write(job, || {
+            self.sessions.finish_with_cursor(
                 &job.session_key(),
+                job.id,
+                agent,
+                outcome,
+                Some(&next),
+            )
+        })
+        .await
+        {
+            tracing::error!(%error,"could not checkpoint Navigator result");
+            self.stop_navigation_with_outcome(
                 job,
+                "Could not save result",
                 agent,
                 &AgentOutcome::failure("Could not save result", outcome.duration),
-            );
+            )
+            .await;
             return;
         }
-        self.persist_outcome(&job.session_key(), job, agent, outcome);
+        self.report_outcome(job, agent, outcome);
         self.drive_navigation(next).await;
     }
 
@@ -1798,7 +1835,9 @@ impl Inner {
             } else {
                 "Could not save or publish Navigator progress. Check forge access and server logs"
             };
-            self.stop_navigation(&job, reason).await;
+            if let Err(error) = self.stop_navigation(&job, reason).await {
+                self.warn_unsafe_cursor(&job, error).await;
+            }
         }
     }
 
@@ -1964,13 +2003,8 @@ impl Inner {
     }
 
     fn release_verification(&self, job: &Job) -> Result<()> {
-        // Release before archiving. On a crash the pending job restores
-        // the reservation, while a completed release allows reconciliation.
-        if let Some(key) = &job.auto_key {
-            self.auto.forget(key)?;
-        }
         self.sessions
-            .archive_navigation(job.navigator.as_ref().unwrap().id)
+            .archive_job(job.navigator.as_ref().unwrap().id, job.auto_key.as_deref())
     }
 
     async fn recheck_decision(
@@ -2799,10 +2833,13 @@ mod tests {
         let (job, api) = pending_child(user, Phase::Active).await;
         let id = job.navigator.as_ref().unwrap().id;
 
-        // Simulate a crash after rename but before the reason can be written.
+        // Upgrade after a crash between quarantine and saving the reason.
+        let jobs = dir.path().join("jobs");
+        std::fs::create_dir(&jobs).unwrap();
+        let path = jobs.join(format!("{id}.halt"));
+        std::fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
-        store.save_job(&job).unwrap();
-        store.quarantine_navigation(id).unwrap();
+        assert!(path.exists());
         assert!(store.navigation_exists(id).unwrap());
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let _dispatcher = Dispatcher::new(

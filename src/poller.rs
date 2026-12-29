@@ -7,7 +7,6 @@
 //! shared.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +16,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::config::Config;
+use crate::database::{Database, legacy};
 use crate::error::{BotError, Result};
 use crate::forge::ForgeMessage;
 use crate::location::ForgeKind;
@@ -35,6 +35,37 @@ struct Cursor {
     seen_review_comments: HashMap<i64, String>,
 }
 
+pub(crate) fn import_cursors(db: &rusqlite::Connection, dir: &std::path::Path) -> Result<()> {
+    save_cursors(db, &legacy(&dir.join("poller.json"))?)
+}
+
+fn save_cursors(db: &rusqlite::Connection, cursors: &HashMap<String, Cursor>) -> Result<()> {
+    let mut stmt = db.prepare(
+        "INSERT INTO poller_cursors VALUES (?1,?2)
+         ON CONFLICT(repository) DO UPDATE SET payload=excluded.payload
+         WHERE poller_cursors.payload != excluded.payload",
+    )?;
+    for (repo, cursor) in cursors {
+        stmt.execute([repo, &serde_json::to_string(cursor)?])?;
+    }
+    Ok(())
+}
+
+fn load_cursors(db: &Database) -> Result<HashMap<String, Cursor>> {
+    db.read(|db| {
+        let mut stmt = db.prepare("SELECT repository,payload FROM poller_cursors")?;
+        let mut rows = stmt.query([])?;
+        let mut cursors = HashMap::new();
+        while let Some(row) = rows.next()? {
+            cursors.insert(
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            );
+        }
+        Ok(cursors)
+    })
+}
+
 /// Cached list of repositories to poll.
 #[derive(Default)]
 struct RepoCache {
@@ -47,25 +78,15 @@ pub struct Poller {
     config: Arc<Config>,
     dispatcher: Arc<Dispatcher>,
     client: reqwest::Client,
-    state_path: PathBuf,
+    db: Database,
     cursors: Mutex<HashMap<String, Cursor>>,
     repos: Mutex<RepoCache>,
 }
 
 impl Poller {
     pub fn new(config: Arc<Config>, dispatcher: Arc<Dispatcher>) -> Result<Self> {
-        let state_dir = crate::config::expand_tilde(&config.session.dir);
-        std::fs::create_dir_all(&state_dir)?;
-        let state_path = state_dir.join("poller.json");
-
-        let cursors = match std::fs::read_to_string(&state_path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|error| {
-                tracing::warn!(%error, "ignoring unreadable poller state");
-                HashMap::new()
-            }),
-            Err(_) => HashMap::new(),
-        };
-
+        let db = dispatcher.database().clone();
+        let cursors = load_cursors(&db)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("forge-bot/", env!("CARGO_PKG_VERSION")))
@@ -75,7 +96,7 @@ impl Poller {
             config,
             dispatcher,
             client,
-            state_path,
+            db,
             cursors: Mutex::new(cursors),
             repos: Mutex::new(RepoCache::default()),
         })
@@ -290,7 +311,7 @@ impl Poller {
             if message.is_pull_request
                 && let Some(number) = message.number
                 && !self.dispatcher.policy().is_ignored(&message.author)
-                && matches!(self.dispatcher.route(&message), Ok(Some(_)))
+                && self.dispatcher.has_agent_request(&message.body)
             {
                 let mut request = self
                     .client
@@ -512,17 +533,8 @@ impl Poller {
 
     fn persist(&self) {
         let cursors = self.cursors.lock().expect("poller mutex poisoned");
-        match serde_json::to_vec_pretty(&*cursors) {
-            Ok(raw) => {
-                let tmp = self.state_path.with_extension("json.tmp");
-                if std::fs::write(&tmp, raw)
-                    .and_then(|_| std::fs::rename(&tmp, &self.state_path))
-                    .is_err()
-                {
-                    tracing::warn!(path = %self.state_path.display(), "failed to persist poller state");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "failed to serialize poller state"),
+        if let Err(error) = self.db.write(|db| save_cursors(db, &cursors)) {
+            tracing::warn!(%error, "failed to persist poller state");
         }
     }
 }
@@ -1493,6 +1505,18 @@ mod tests {
         assert_eq!(poller.since_for("o/r:reviews"), initial);
     }
 
+    async fn drain(sessions: &SessionStore) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sessions.pending_jobs().unwrap().is_empty()
+                || sessions.list().iter().any(|session| session.is_running())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn polled_pr_comments_inherit_isolate_and_retry_without_replaying_work() {
         type SeenChoices = Arc<Mutex<Vec<(&'static str, Option<u64>, Option<String>)>>>;
@@ -1517,17 +1541,6 @@ mod tests {
                 ));
                 Ok(crate::agent::AgentOutcome::success("done", Duration::ZERO))
             }
-        }
-        async fn drain(sessions: &SessionStore) {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !sessions.pending_jobs().unwrap().is_empty()
-                    || sessions.list().iter().any(|session| session.is_running())
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
         }
         // Both real Forgejo shapes must resolve a PR independently of issue_url.
         for omit_issue_url in [false, true] {
@@ -1619,8 +1632,39 @@ mod tests {
                     "number": 556, "title": "research", "body": "Addresses #555."
                 })),
             );
+            // Fail just the next selection read. A premature route would
+            // swallow it and then dispatch under the unlinked PR.
+            poller
+                .db
+                .read(|db| {
+                    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                    let mut fail_once = true;
+                    db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                        AuthAction::Read {
+                            table_name: "conversation_selections",
+                            ..
+                        } if fail_once => {
+                            fail_once = false;
+                            Authorization::Deny
+                        }
+                        _ => Authorization::Allow,
+                    }));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(matches!(
+                poller.poll_repo(&base, Some("tok"), "o/r").await,
+                Err(BotError::Sqlite(_))
+            ));
+            assert_eq!(poller.cursor("o/r").last_id, 1);
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            assert!(sessions.pending_jobs().unwrap().is_empty());
+
             poller.poll_repo(&base, Some("tok"), "o/r").await.unwrap();
             drain(&sessions).await;
+            let linked = sessions.get("user:default:forgejo:o/r:issue:555").unwrap();
+            assert_eq!(linked.runs.len(), 2);
+            assert!(sessions.get("user:default:forgejo:o/r:pr:556").is_none());
             assert_eq!(poller.cursor("o/r").last_id, 5);
             assert_eq!(
                 *seen.lock().unwrap(),
@@ -1647,7 +1691,7 @@ mod tests {
                     .iter()
                     .filter(|r| r.as_str() == "GET /api/v1/repos/o/r/pulls/556")
                     .count(),
-                3
+                4
             );
             assert!(
                 requests
@@ -1710,13 +1754,51 @@ mod tests {
                 .any(|request| request.starts_with("GET /api/v1/repos/o/r/issues/comments?"))
         );
 
-        let raw = std::fs::read_to_string(poller.state_path.clone()).unwrap();
-        let cursors: HashMap<String, Cursor> = serde_json::from_str(&raw).unwrap();
+        let cursors = load_cursors(&poller.db).unwrap();
         assert_eq!(cursors["o/r"].last_id, 1);
         assert_eq!(
             cursors["o/r"].last_time.as_deref(),
             Some("2026-09-24T12:49:34Z")
         );
+    }
+
+    #[tokio::test]
+    async fn poller_retries_routing_and_admission_after_repository_settings_recover() {
+        for body in ["@shylock-bot go", "@shylock-bot --agent=custom go"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(MockState::default());
+            state.comments.lock().unwrap().insert(
+                "o/r".into(),
+                MockReply::Json(json!([comment(42, body, "alice")])),
+            );
+            let base = start_mock(state).await;
+            let mut config = test_config(dir.path(), &base);
+            config.session.recover = false;
+            config.poller.repositories = vec!["o/r".into()];
+            let (poller, sessions) = build_poller(config);
+            let sql = |statement: &str| {
+                poller
+                    .db
+                    .read(|db| Ok(db.execute_batch(statement)?))
+                    .unwrap()
+            };
+
+            sql("ALTER TABLE repository_agent_settings RENAME TO offline");
+            poller.tick().await.unwrap();
+            assert_eq!(load_cursors(&poller.db).unwrap()["o/r"].last_id, 0);
+            assert!(sessions.pending_jobs().unwrap().is_empty());
+            assert!(sessions.list().is_empty());
+
+            sql("ALTER TABLE offline RENAME TO repository_agent_settings");
+            poller.tick().await.unwrap();
+            drain(&sessions).await;
+            assert_eq!(load_cursors(&poller.db).unwrap()["o/r"].last_id, 42);
+            poller.tick().await.unwrap();
+            drain(&sessions).await;
+            let session = sessions.get("user:default:forgejo:o/r:issue:3").unwrap();
+            assert_eq!(session.runs.len(), 1);
+            assert_eq!(session.runs[0].success, Some(true));
+        }
     }
 
     #[tokio::test]
@@ -1729,11 +1811,10 @@ mod tests {
         );
         let base = start_mock(state).await;
         let (poller, sessions) = build_poller(test_config(dir.path(), &base));
-        let jobs = dir.path().join("jobs");
-        std::fs::remove_dir(&jobs).unwrap();
+        poller.db.block_inserts("jobs");
         assert!(poller.poll_repo(&base, None, "o/r").await.is_err());
         assert_eq!(poller.cursor("o/r").last_id, 0);
-        std::fs::create_dir(jobs).unwrap();
+        poller.db.unblock_inserts();
         poller.poll_repo(&base, None, "o/r").await.unwrap();
         assert_eq!(poller.cursor("o/r").last_id, 42);
         for _ in 0..400 {
@@ -2063,8 +2144,11 @@ mod tests {
 
         let mut config = test_config(dir.path(), &base);
         config.poller.repositories = vec!["o/r".into()];
-        let (mut poller, _sessions) = build_poller(config);
-        poller.state_path = PathBuf::from("/proc/does-not-exist/poller.json");
+        let (poller, _sessions) = build_poller(config);
+        poller
+            .db
+            .read(|db| Ok(db.execute_batch("DROP TABLE poller_cursors")?))
+            .unwrap();
         poller.tick().await.unwrap();
     }
 

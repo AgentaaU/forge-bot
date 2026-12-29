@@ -42,6 +42,13 @@ impl Usage {
         }
     }
 
+    fn merge(&mut self, other: &Usage) {
+        self.runs += other.runs;
+        self.reported_runs += other.reported_runs;
+        self.prompt_tokens += other.prompt_tokens;
+        self.cached_tokens += other.cached_tokens;
+    }
+
     /// Percentage of prompt tokens served from cache, if any were reported.
     pub fn hit_rate(&self) -> Option<f64> {
         (self.prompt_tokens > 0)
@@ -80,41 +87,74 @@ pub struct Statistics {
 /// `location_of` maps a session's stored location to the URL shown to the
 /// operator, so public links match the status page.
 pub fn build(sessions: &[Session], location_of: impl Fn(&str) -> String) -> Statistics {
+    let mut threads = BTreeMap::new();
+    for session in sessions {
+        for run in &session.runs {
+            let model = run.model.as_deref().unwrap_or(UNKNOWN_MODEL);
+            let row = threads.entry((&session.key, model)).or_insert_with(|| Row {
+                key: session.key.clone(),
+                repository: session.repository.clone(),
+                location: Some(location_of(&session.location)),
+                model: model.to_owned(),
+                usage: Usage::default(),
+            });
+            row.usage.add(run);
+        }
+    }
+    aggregate(threads.into_values().collect())
+}
+
+/// Use the covering usage index. Prompts and summaries never have to be
+/// loaded to serve statistics, regardless of the length of a thread.
+pub(crate) fn from_database(
+    db: &crate::database::Database,
+    location_of: impl Fn(&str) -> String,
+) -> crate::error::Result<Statistics> {
+    let threads = db.read(|db| {
+        let mut query = db.prepare(
+            "SELECT s.key, s.repository, s.location, r.usage_model,
+                    r.attempts, r.reported, r.prompt, r.cached
+             FROM (
+                SELECT session_key, usage_model, count(*) AS attempts,
+                       count(prompt_tokens) AS reported, coalesce(sum(prompt_tokens), 0) AS prompt,
+                       coalesce(sum(cached_tokens), 0) AS cached
+                FROM runs GROUP BY session_key, usage_model
+             ) r JOIN sessions s ON s.key = r.session_key",
+        )?;
+        let rows = query.query_map([], |r| {
+            Ok(Row {
+                key: r.get(0)?,
+                repository: r.get(1)?,
+                location: Some(location_of(&r.get::<_, String>(2)?)),
+                model: r.get(3)?,
+                usage: Usage {
+                    runs: r.get(4)?,
+                    reported_runs: r.get(5)?,
+                    prompt_tokens: r.get(6)?,
+                    cached_tokens: r.get(7)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    Ok(aggregate(threads))
+}
+
+fn aggregate(threads: Vec<Row>) -> Statistics {
     let mut models: BTreeMap<String, Usage> = BTreeMap::new();
     let mut agent_users: BTreeMap<Option<String>, Usage> = BTreeMap::new();
     let mut repos: BTreeMap<(String, String), Usage> = BTreeMap::new();
-    let mut threads: BTreeMap<(String, String), (String, String, Usage)> = BTreeMap::new();
-
-    for session in sessions {
-        if session.runs.is_empty() {
-            continue;
-        }
-        let user = split_user_key(&session.key).map(|(user, _)| user.to_owned());
-        let user_usage = agent_users.entry(user).or_default();
-        let thread_location = location_of(&session.location);
-        for run in &session.runs {
-            user_usage.add(run);
-            let model = run
-                .model
-                .clone()
-                .unwrap_or_else(|| UNKNOWN_MODEL.to_owned());
-            models.entry(model.clone()).or_default().add(run);
-            repos
-                .entry((session.repository.clone(), model.clone()))
-                .or_default()
-                .add(run);
-            threads
-                .entry((session.key.clone(), model))
-                .or_insert_with(|| {
-                    (
-                        session.repository.clone(),
-                        thread_location.clone(),
-                        Usage::default(),
-                    )
-                })
-                .2
-                .add(run);
-        }
+    for row in &threads {
+        let user = split_user_key(&row.key).map(|(user, _)| user.to_owned());
+        agent_users.entry(user).or_default().merge(&row.usage);
+        models
+            .entry(row.model.clone())
+            .or_default()
+            .merge(&row.usage);
+        repos
+            .entry((row.repository.clone(), row.model.clone()))
+            .or_default()
+            .merge(&row.usage);
     }
 
     let mut statistics = Statistics {
@@ -130,16 +170,7 @@ pub fn build(sessions: &[Session], location_of: impl Fn(&str) -> String) -> Stat
                 usage,
             })
             .collect(),
-        threads: threads
-            .into_iter()
-            .map(|((key, model), (repository, location, usage))| Row {
-                key,
-                repository,
-                location: Some(location),
-                model,
-                usage,
-            })
-            .collect(),
+        threads,
     };
     sort_rows(&mut statistics.repositories);
     sort_rows(&mut statistics.threads);

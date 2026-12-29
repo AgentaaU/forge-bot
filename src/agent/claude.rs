@@ -88,6 +88,16 @@ impl Agent for ClaudeAgent {
     }
 
     async fn run(&self, request: &AgentRequest, ctx: &AgentContext) -> Result<AgentOutcome> {
+        self.run_with_checkpoint(request, ctx, Box::pin(async { Ok(()) }))
+            .await
+    }
+
+    async fn run_with_checkpoint<'a>(
+        &self,
+        request: &AgentRequest,
+        ctx: &AgentContext,
+        dispatch: super::Dispatch<'a>,
+    ) -> Result<AgentOutcome> {
         let start = Instant::now();
         if !ctx.workspace.as_os_str().is_empty() {
             ctx.executor
@@ -95,7 +105,8 @@ impl Agent for ClaudeAgent {
                 .await?;
         }
         let key = conversation_key(ctx);
-        let previous = self.sessions.get(self.name(), &key);
+        let previous = self.sessions.try_get(self.name(), &key)?;
+        dispatch.await?;
         let resume = previous.is_some();
         let id = previous.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut env: Vec<_> = self.env.clone().into_iter().collect();
@@ -211,12 +222,23 @@ impl Agent for ClaudeAgent {
             ),
             other => other?,
         };
-        if !resume && (original_completed || outcome.success) {
-            self.sessions.set(self.name(), &key, &id);
-        }
         if original_completed && !outcome.success {
             outcome.original_turn = OriginalTurn::Completed;
             outcome.follow_up_failure = Some(failure);
+        }
+        if !resume
+            && (original_completed || outcome.success)
+            && let Err(error) = self.sessions.try_set(self.name(), &key, &id)
+        {
+            // The turn has already completed. Never invoke a fallback to
+            // recover a failed checkpoint.
+            outcome.success = false;
+            outcome.replay_unsafe = true;
+            outcome.original_turn = OriginalTurn::Completed;
+            outcome.summary = format!(
+                "Claude completed but its session could not be saved. Reconcile before continuing. {error}\n{}",
+                outcome.summary
+            );
         }
         let home = self.env.get("CLAUDE_CONFIG_DIR").map(Path::new);
         outcome.model = model_from_session(&id, home);
@@ -507,6 +529,29 @@ echo '{"type":"result","result":"ok"}'
         let retry = lines[1].strip_prefix("--session-id ").unwrap();
         assert_ne!(first, retry);
         assert_eq!(lines[2], format!("--resume {retry}"));
+
+        // Claude issues its first usable ID only after completing a turn.
+        // A failed checkpoint must not allow fallback or a fresh session.
+        let other = AgentContext {
+            issue_number: Some(3),
+            ..context
+        };
+        let db = agent.sessions.database().unwrap().unwrap();
+        db.block_inserts("agent_sessions");
+        let outcome = agent.run(&request, &other).await.unwrap();
+        assert!(!outcome.success && outcome.replay_unsafe);
+        assert_eq!(outcome.original_turn, OriginalTurn::Completed);
+        assert!(matches!(
+            agent.run(&request, &other).await,
+            Err(BotError::BackendSession(_))
+        ));
+        db.unblock_inserts();
+        assert!(agent.run(&request, &other).await.unwrap().success);
+        let log = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
+        let lines: Vec<_> = log.lines().skip(3).collect();
+        let id = lines[0].strip_prefix("--session-id ").unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1], format!("--resume {id}"));
     }
 
     #[test]

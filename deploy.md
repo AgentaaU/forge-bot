@@ -302,9 +302,94 @@ mentions reuse it while it is idle.
 
 * **Logs**: `journalctl -u forge-bot -f`, or the mirrored file
   `/var/log/forge-bot/forge-bot.log`.
-* **State**: `/var/lib/forge-bot/state/` (`jobs/`, `sessions/`, `poller.json`).
-* **Upgrade**: rebuild, reinstall the binary, restart the service.
+* **State** is in `/var/lib/forge-bot/state/forge-bot.db` by default.
+* **Upgrade** using the steps below.
 * **Uninstall**: stop and remove the unit/binary/config/state.
+
+### State, upgrades and recovery
+
+The gateway stores sessions, individual run attempts, pending jobs, Navigator
+checkpoints, conversation preferences, adapter session IDs, operator settings,
+polling cursors, event receipts and push subscriptions in `forge-bot.db`.
+`FORGE_BOT_SESSION_DIR` overrides `[session].dir`. The packaged unit uses
+`/var/lib/forge-bot/state`. Use persistent local storage with SQLite locking
+and enough free space for the database, its write-ahead log (WAL) and any
+legacy files. SQLite is embedded. Run one gateway per state directory.
+
+Keep the directory private and writable by the service account. The database
+is created with mode `0600` and can contain prompts and push credentials.
+Treat backups as secrets. Live output and running agent processes are
+transient. Back up the configuration, VAPID key and any required agent-native
+data separately.
+
+**Upgrade from JSON**
+
+1. Pause incoming deliveries and let active jobs finish if possible. Stop the
+   old gateway, including any standalone poller. Save the old binary, configuration
+   and a private copy of the entire state directory, including recovery markers.
+   If Web Push was enabled with a `~/` path, also back up the literal
+   `~/…/push-subscriptions.json` under the old gateway's working directory.
+   The old push service treated `~` as a directory name. Use the same working
+   directory for migration. If the literal and expanded files differ, the
+   import stops until you reconcile them.
+2. Install the new binary with the same state directory. Start the service.
+   The first `serve` or `poll` creates the schema and imports the legacy state
+   in one transaction. A fresh directory starts empty. Existing JSON files
+   are left untouched. The committed schema version prevents a second import.
+3. Check the service log, pending work, `/status`, `/statistics` and the admin
+   settings before resuming deliveries. With recovery enabled, unfinished jobs
+   can start immediately. If import fails, the log identifies the failing
+   input. Stop the service, repair or restore the input and restart. An
+   interrupted migration can be retried without removing the database.
+
+**Failed run updates**
+
+After three failed attempts to record a run start, the gateway queues the
+job at the front of its conversation and retries automatically. Other
+conversations can use the worker while it waits. Repair the database or
+cancel the queued work. Do not resend the request.
+
+After a run finishes or an agent accepts a follow-up, the gateway retries a
+failed database transaction twice. If all attempts fail, it logs the job ID
+and warns the thread. For an ordinary job it tries to archive the queue row
+as `done` while retaining its receipt. A separate retirement timestamp keeps
+that attempt out of active work even when its result could not be saved.
+If both Navigator halt checkpoints fail, a terminal run record limits
+recovery to cleanup. Check the agent's actual work before
+resending anything. If archival also failed, pause deliveries and reconcile
+the pending job with the gateway stopped before restarting with recovery
+enabled. A pending row can run again.
+
+**Backup and restore**
+
+For an offline backup stop the gateway and copy the whole directory, including
+any `forge-bot.db-wal` and `forge-bot.db-shm` files. For a live database backup,
+use the SQLite backup API. For example, run these commands as the service
+account with a recent SQLite CLI and a new path in a private backup directory.
+
+```sh
+umask 077
+sqlite3 /var/lib/forge-bot/state/forge-bot.db ".backup '/secure/backup/forge-bot.db'"
+sqlite3 /secure/backup/forge-bot.db 'PRAGMA integrity_check;'
+```
+
+Expect `ok`. Copying just the main database during operation can omit committed
+transactions. To restore, stop the gateway, set the current directory aside
+and restore the complete offline copy or the standalone backup into a clean
+state directory. Restore ownership and permissions. Never mix a restored
+database with another snapshot's WAL or shared memory files. Check queued
+jobs and forge activity since the snapshot before restarting. Older snapshots
+can replay work completed after the backup.
+
+**Rollback**
+
+Stop the new gateway and save its current state separately. Restore the old
+binary, configuration and pre-upgrade directory together. The preserved JSON
+represents the upgrade point. Changes since migration exist only in SQLite.
+Reconcile completed work, event receipts and outstanding jobs with the forge
+before allowing the old queue to run. For a later upgrade, start from the
+current legacy directory without the previous SQLite snapshot. Removing the
+database from a running installation risks importing stale JSON again.
 
 ## 7. Troubleshooting
 
@@ -313,7 +398,7 @@ mentions reuse it while it is idle.
 | Hook creation says *"owner or admin write"* | Token is only a collaborator. Use an owner token or the poller. |
 | Webhook `401` | Secret mismatch or missing `X-Forgejo-Signature`. |
 | Forgejo cannot deliver to `127.0.0.1` | Allow loopback in `[webhook] ALLOWED_HOST_LIST`, or use the poller. |
-| Poller never triggers | `poller.enabled = false`, or the token cannot see the repository. Reset `state/poller.json` if a cursor ran ahead. |
+| Poller never triggers | `poller.enabled = false`, or the token cannot see the repository. Check the repository in `poller_cursors` if a cursor ran ahead. |
 | `failed to spawn pi` (or `agy`) | The agent's `~/.local/bin` is not on the unit `PATH`. The executor prepends it; otherwise set `[pi_rpc] command` to an absolute path. |
 | `No available agent` | The agent binary is missing or the account cannot execute it; check `journalctl -u forge-bot`. |
 | No reply comment | `[reply] result = false`, or the token lacks `write:issue`. |

@@ -139,18 +139,24 @@ impl Inner {
         delivery_receipt(&delivery_key(&comment), agent)
     }
 
-    fn cancelled_comment(&self, task: &ForgeMessage, comment: &IssueComment) -> bool {
-        comment.id.is_some_and(|id| {
+    fn cancelled_comment(&self, task: &ForgeMessage, comment: &IssueComment) -> Result<bool> {
+        if let Some(id) = comment.id {
             let receipt = Self::comment_receipt(task, id, self.is_agent_author(&comment.author));
             self.delivery_cancelled(&receipt)
-        })
+        } else {
+            Ok(false)
+        }
     }
 
-    fn delivered_comment(&self, task: &ForgeMessage, id: i64, agent: bool) -> bool {
+    fn delivered_comment(&self, task: &ForgeMessage, id: i64, agent: bool) -> Result<bool> {
         self.delivery_seen(&Self::comment_receipt(task, id, agent))
     }
 
-    pub(super) fn delivered_request(&self, task: &ForgeMessage, comment: &IssueComment) -> bool {
+    pub(super) fn delivered_request(
+        &self,
+        task: &ForgeMessage,
+        comment: &IssueComment,
+    ) -> Result<bool> {
         let agent = self.is_agent_author(&comment.author);
         if let Some(id) = comment.id {
             return self.delivered_comment(task, id, agent);
@@ -200,12 +206,16 @@ impl Inner {
         message: &mut ForgeMessage,
         owner: &UserRuntime,
         comment: &IssueComment,
-    ) -> Option<RecordedMention<'_>> {
-        self.handoff_request(message, owner, comment)
-            .filter(|request| {
-                !self.cancelled_comment(message, comment)
-                    && (request.bounds.after.is_none() || self.delivered_request(message, comment))
-            })
+    ) -> Result<Option<RecordedMention<'_>>> {
+        let Some(request) = self.handoff_request(message, owner, comment) else {
+            return Ok(None);
+        };
+        if self.cancelled_comment(message, comment)?
+            || (request.bounds.after.is_some() && !self.delivered_request(message, comment)?)
+        {
+            return Ok(None);
+        }
+        Ok(Some(request))
     }
 
     // A direct human request can predate the leading-command rule. Rebuild
@@ -216,15 +226,17 @@ impl Inner {
         owner: &UserRuntime,
         issue: &Issue,
         comment: Option<&IssueComment>,
-        mut started: impl FnMut(&str, u64, Option<i64>) -> bool,
-    ) -> Option<(Mention, Option<u64>)> {
-        let request = match comment {
-            Some(c) => self.recorded_comment(message, c)?,
-            None => self.recorded_mention(message, &issue.author, &issue.body)?,
+        mut started: impl FnMut(&str, u64, Option<i64>) -> Result<bool>,
+    ) -> Result<Option<(Mention, Option<u64>)>> {
+        let Some(request) = (match comment {
+            Some(c) => self.recorded_comment(message, c),
+            None => self.recorded_mention(message, &issue.author, &issue.body),
+        }) else {
+            return Ok(None);
         };
         // A Navigator discussion cannot authorize acceptance of dependencies.
         if request.target.id != owner.id || request.bounds.follow_up {
-            return None;
+            return Ok(None);
         }
         let agent = self.is_agent_author(&message.author);
         let receipt = || match comment {
@@ -235,25 +247,31 @@ impl Inner {
         // the request itself from authorizing this plan.
         if request.leading
             && let Some(after) = request.bounds.after
-            && !started(&receipt()?, after, comment.and_then(|c| c.id))
         {
-            return None;
+            let Some(key) = receipt() else {
+                return Ok(None);
+            };
+            if !started(&key, after, comment.and_then(|c| c.id))? {
+                return Ok(None);
+            }
         }
         let cancelled = match comment {
             Some(c) => self.cancelled_comment(message, c),
             None => self.auto.cancelled_description(message, &issue.body),
         };
-        if cancelled {
-            return None;
+        if cancelled? {
+            return Ok(None);
         }
         if request.leading {
-            return Some((request.mention, request.bounds.after));
+            return Ok(Some((request.mention, request.bounds.after)));
         }
         if agent {
-            return None;
+            return Ok(None);
         }
-        self.delivery_seen(&receipt()?)
-            .then_some((request.mention, None))
+        let Some(key) = receipt() else {
+            return Ok(None);
+        };
+        Ok(self.delivery_seen(&key)?.then_some((request.mention, None)))
     }
 
     /// With no local receipt, an established plan needs a second, independent
@@ -277,7 +295,7 @@ impl Inner {
             for comment in api.issue_comments(&message).await? {
                 if comment.author.eq_ignore_ascii_case(&owner.login)
                     && self
-                        .recorded_handoff(&mut message, owner, &comment)
+                        .recorded_handoff(&mut message, owner, &comment)?
                         .is_some_and(|r| r.leading && r.target.id == worker.id)
                     && links_parent(&comment.body, task)
                 {
@@ -300,37 +318,39 @@ impl Inner {
         dependencies: Vec<Issue>,
     ) -> Result<Option<Plan>> {
         let mut message = task.clone();
-        let mut legacy_waits: HashSet<_> = dependencies
-            .iter()
-            .map(|d| d.number)
-            .filter(|&n| self.legacy_scheduling_link(task, n))
-            .collect();
+        let mut legacy_waits = HashSet::new();
+        for dependency in &dependencies {
+            if self.legacy_scheduling_link(task, dependency.number)? {
+                legacy_waits.insert(dependency.number);
+            }
+        }
         // An old delivery can outlive the receipt for the dependency it
         // created. Classify its link even while the request is still parked.
         let mut uncertain = HashMap::new();
         let mut queued = None;
         let mut started = |receipt: &str, after: u64, id: Option<i64>| {
-            let Ok(jobs) = queued.get_or_insert_with(|| self.queued_waits(&task.repository)) else {
-                return false;
+            let jobs = match &queued {
+                Some(jobs) => jobs,
+                None => queued.insert(self.queued_waits(&task.repository)?),
             };
             let parked = |key: &str| jobs.iter().any(|job| job.auto_key.as_deref() == Some(key));
             let queue_only = queue_only_receipt(receipt);
-            if self.auto.is_seen(&queue_only) {
-                return !parked(&queue_only);
+            if self.auto.is_seen(&queue_only)? {
+                return Ok(!parked(&queue_only));
             }
-            let delivered = self.auto.is_seen(receipt);
+            let delivered = self.auto.is_seen(receipt)?;
             let pending = parked(receipt);
-            let cancelled_legacy = self.auto.is_seen(&cancelled_receipt(receipt));
+            let cancelled_legacy = self.auto.is_seen(&cancelled_receipt(receipt))?;
             if (delivered || pending || cancelled_legacy)
                 && dependencies.iter().any(|d| d.number == after)
                 && !legacy_waits.contains(&after)
-                && !self.auto.is_seen(&format!("reused:{after}:{receipt}"))
+                && !self.auto.is_seen(&format!("reused:{after}:{receipt}"))?
             {
                 uncertain.entry(after).or_insert(id);
             }
-            delivered && !pending
+            Ok(delivered && !pending)
         };
-        let initial = self.direct_request(&mut message, owner, issue, None, &mut started);
+        let initial = self.direct_request(&mut message, owner, issue, None, &mut started)?;
         let mut direct = initial.as_ref().is_some_and(|(_, after)| after.is_none());
         let opening = initial.as_ref().is_some_and(|(_, after)| after.is_some())
             && owner.role != UserRole::Navigator;
@@ -353,7 +373,7 @@ impl Inner {
                     .is_some_and(|u| u.role == UserRole::Orchestrator);
             if !delegated {
                 if let Some((request, after)) =
-                    self.direct_request(&mut message, owner, issue, Some(comment), &mut started)
+                    self.direct_request(&mut message, owner, issue, Some(comment), &mut started)?
                 {
                     if after.is_none() {
                         direct = true;
@@ -372,14 +392,13 @@ impl Inner {
             if recorded.target.id != owner.id {
                 continue;
             }
-            if let Some(after) = recorded.bounds.after
-                && !comment.id.is_some_and(|id| {
-                    started(&Self::comment_receipt(&message, id, true), after, Some(id))
-                })
-            {
-                continue;
+            if let Some(after) = recorded.bounds.after {
+                let Some(id) = comment.id else { continue };
+                if !started(&Self::comment_receipt(&message, id, true), after, Some(id))? {
+                    continue;
+                }
             }
-            if self.cancelled_comment(&message, comment) {
+            if self.cancelled_comment(&message, comment)? {
                 continue;
             }
             // Apply the same parent check as live assignment delivery.
@@ -400,9 +419,13 @@ impl Inner {
                     Some(history) => history,
                     None => timeline.insert(api.issue_timeline(task).await?),
                 };
-                let source = history
-                    .handoff_ids(author, &owner.login, comment)
-                    .find(|&id| self.delivered_comment(task, id, true));
+                let mut source = None;
+                for id in history.handoff_ids(author, &owner.login, comment) {
+                    if self.delivered_comment(task, id, true)? {
+                        source = Some(id);
+                        break;
+                    }
+                }
                 let Some(links) =
                     history.delegated_links(&task.repository, author, &owner.login, body, source)
                 else {
@@ -426,11 +449,6 @@ impl Inner {
             offset = recorded.mention.ascension.or(offset);
         }
 
-        // Incomplete records can hide a parked request or a legacy link
-        // even when another command independently authorized a plan.
-        if let Some(Err(error)) = queued {
-            return Err(error);
-        }
         // Without proof that the link already belonged to the plan, keep
         // a possible legacy wait out of dispatch, even if history is down.
         if !uncertain.is_empty() {
@@ -484,7 +502,7 @@ impl Inner {
                     &issue.body,
                     self.is_agent_author(&issue.author),
                 );
-                let Some(prior) = self.auto.receipt_suffix(&format!("opening:{key}:")) else {
+                let Some(prior) = self.auto.receipt_suffix(&format!("opening:{key}:"))? else {
                     return Ok(None);
                 };
                 for number in serde_json::from_str::<Vec<u64>>(&prior)? {
@@ -492,7 +510,7 @@ impl Inner {
                 }
             }
         }
-        let current = self.sessions.workflow_ascension(task);
+        let current = self.sessions.workflow_ascension(task)?;
         // A previous assignment cannot authorize or suppress a direct plan.
         // A current handoff with no children must still wait for its own links.
         if links.is_none() && !direct {
@@ -669,7 +687,7 @@ impl Inner {
                 &description.for_author(&issue.author),
                 self.is_agent_author(&issue.author),
             );
-            if self.delivery_seen(&receipt) {
+            if self.delivery_seen(&receipt)? {
                 return Ok(true);
             }
             // A close can beat either an opening or an edit. Only rejection
@@ -677,7 +695,7 @@ impl Inner {
             // editor on the webhook but the creator on the issue.
             if request.leading
                 && request.bounds.after.is_some()
-                && !self.auto.rejected_description(&description)
+                && !self.auto.rejected_description(&description)?
             {
                 return Ok(true);
             }
@@ -708,7 +726,7 @@ impl Inner {
                 if recorded.bounds.after.is_some() {
                     let Some(id) = comment.id else { continue };
                     let receipt = Self::comment_receipt(task, id, self.is_agent_author(author));
-                    if self.auto.is_seen(&format!("rejected:{receipt}")) {
+                    if self.auto.is_seen(&format!("rejected:{receipt}"))? {
                         continue;
                     }
                 }
@@ -724,11 +742,10 @@ impl Inner {
                 Some(history) => history,
                 None => timeline.insert(api.issue_timeline(task).await?),
             };
-            if history
-                .handoff_ids(&owner.login, &target.login, comment)
-                .any(|id| self.delivered_comment(task, id, agent))
-            {
-                return Ok(true);
+            for id in history.handoff_ids(&owner.login, &target.login, comment) {
+                if self.delivered_comment(task, id, agent)? {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)

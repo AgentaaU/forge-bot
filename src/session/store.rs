@@ -1,19 +1,24 @@
 //! On-disk session and job persistence.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+
 use uuid::Uuid;
 
 use crate::agent::{AgentOutcome, ContextUsage, LiveOutput, TokenUsage};
+use crate::database::Database;
 use crate::error::Result;
 use crate::forge::ForgeMessage;
 use crate::session::Job;
+
+mod migration;
+pub(crate) use migration::import_legacy;
 
 /// One execution of an agent inside a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +97,7 @@ impl Session {
             .map(|first| first.job_id)
     }
 
+    #[cfg(test)]
     pub(super) fn is_follow_up(&self, job_id: Uuid) -> bool {
         self.initial_job_id().is_some_and(|first| first != job_id)
     }
@@ -108,10 +114,6 @@ impl Session {
             .is_some_and(|run| run.finished_at.is_none())
     }
 }
-
-/// File (under the store directory) holding the operator's per-user agent
-/// overrides set from `/admin`.
-const USER_SETTINGS_FILE: &str = "agent-settings.json";
 
 /// Operator overrides for one configured agent user, set from `/admin`. A
 /// `None` field falls back to the user's configuration (`agent_model`) or to
@@ -179,38 +181,15 @@ struct PendingPiEffort {
     level: String,
 }
 
-const CONVERSATION_SELECTIONS_FILE: &str = "conversation-selections.json";
-
-/// Keep offsets in the same atomic snapshot as the per-user selections.
-/// Flattening preserves the existing on-disk keys and reads older snapshots.
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct Selections {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    ascensions: BTreeMap<String, i8>,
-    #[serde(flatten)]
-    users: BTreeMap<String, ConversationSelection>,
-}
-
-/// Persists sessions and pending jobs under a directory.
 pub struct SessionStore {
-    dir: PathBuf,
-    sessions: Mutex<HashMap<String, Session>>,
+    pub(crate) db: Database,
     live_output: Mutex<HashMap<Uuid, LiveOutput>>,
-    user_settings: Mutex<BTreeMap<String, StoredUserSettings>>,
-    repository_settings: Mutex<BTreeMap<String, UserAgentSettings>>,
-    conversation_selections: Mutex<Selections>,
 }
 
-/// Read the saved overrides. A missing file means none; an unreadable one is
-/// logged and ignored so a bad file cannot stop the bot from starting.
-fn load_user_settings<T: serde::de::DeserializeOwned>(path: &Path) -> BTreeMap<String, T> {
-    match std::fs::read(path) {
-        Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|error| {
-            tracing::warn!(file = %path.display(), %error, "ignoring unreadable agent settings");
-            BTreeMap::new()
-        }),
-        Err(_) => BTreeMap::new(),
-    }
+pub(super) struct StatusSnapshot {
+    pub sessions: Vec<Session>,
+    pub counts: HashMap<String, usize>,
+    pub pending: Vec<Job>,
 }
 
 /// Retain the legacy marker until the scheduler takes ownership of the job.
@@ -221,81 +200,294 @@ pub(super) struct RecoveredJob {
     pub load_recheck: Option<serde::de::IgnoredAny>,
 }
 
-enum JobRead {
-    BestEffort,
-    Complete,
+fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+fn insert_session(db: &Connection, session: &Session) -> Result<()> {
+    db.execute(
+        "INSERT INTO sessions(key,repository,location,agent,created_at,updated_at)
+        VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            session.key,
+            session.repository,
+            session.location,
+            session.agent,
+            timestamp(session.created_at),
+            timestamp(session.updated_at)
+        ],
+    )?;
+    for run in &session.runs {
+        insert_run(db, &session.key, run)?;
+    }
+    Ok(())
+}
+
+fn insert_run(db: &Connection, key: &str, run: &RunRecord) -> Result<()> {
+    if db.execute(
+        "INSERT INTO runs(session_key,payload) VALUES (?1,?2)",
+        [key, &serde_json::to_string(run)?],
+    )? != 1
+    {
+        return Err(anyhow::anyhow!("missing run insert for job {}", run.job_id).into());
+    }
+    Ok(())
+}
+
+// One statement gives a consistent snapshot even with a concurrent writer.
+fn history(db: &Connection, key: Option<&str>) -> Result<Vec<Session>> {
+    read_sessions(db, key, "")
+}
+
+fn read_sessions(db: &Connection, key: Option<&str>, join_filter: &str) -> Result<Vec<Session>> {
+    let select = "SELECT s.key,s.repository,s.location,s.agent,s.created_at,s.updated_at,r.payload,t.retired_at
+        FROM sessions s LEFT JOIN runs r ON s.key=r.session_key";
+    let filter = if key.is_some() { " WHERE s.key=?1" } else { "" };
+    let mut stmt = db.prepare(&format!(
+        "{select}{join_filter} LEFT JOIN retired_runs t ON t.run_id=r.id{filter} ORDER BY s.key,r.id"
+    ))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(key))?;
+    let mut sessions = Vec::<Session>::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        if sessions.last().is_none_or(|s| s.key != key) {
+            sessions.push(Session {
+                key,
+                repository: row.get(1)?,
+                location: row.get(2)?,
+                agent: row.get(3)?,
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+                runs: vec![],
+            });
+        }
+        if let Some(raw) = row.get::<_, Option<String>>(6)? {
+            let mut run: RunRecord = serde_json::from_str(&raw)?;
+            if let Some(at) = row.get(7)? {
+                run.finished_at = Some(at);
+                run.success = Some(false);
+                run.summary = Some(
+                    "Run result could not be saved. Reconcile the agent's work before retrying."
+                        .into(),
+                );
+            }
+            sessions.last_mut().unwrap().runs.push(run);
+        }
+    }
+    Ok(sessions)
+}
+
+fn update_run(
+    db: &Connection,
+    key: &str,
+    job_id: Uuid,
+    mutate: impl FnOnce(&mut RunRecord) -> Result<()>,
+) -> Result<()> {
+    let (id, raw): (i64, String) = db.query_row(
+        "SELECT id,payload FROM runs WHERE job_id=?1 AND session_key=?2
+         ORDER BY id DESC LIMIT 1",
+        params![job_id.to_string(), key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut run: RunRecord = serde_json::from_str(&raw)?;
+    if run.summary.as_deref() == Some(INTERRUPTED_SUMMARY) {
+        return Err(anyhow::anyhow!("cannot update interrupted attempt for job {job_id}").into());
+    }
+    mutate(&mut run)?;
+    if db.execute(
+        "UPDATE runs SET payload=?1 WHERE id=?2",
+        params![serde_json::to_string(&run)?, id],
+    )? != 1
+    {
+        return Err(anyhow::anyhow!("missing run update for job {job_id}").into());
+    }
+    Ok(())
+}
+
+fn terminal_attempt(db: &Connection, id: Uuid) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT t.run_id IS NOT NULL OR
+                    (r.finished_at IS NOT NULL AND (r.payload ->> 'summary') IS NOT ?2)
+             FROM runs r LEFT JOIN retired_runs t ON t.run_id=r.id
+             WHERE r.job_id=?1 ORDER BY r.id DESC LIMIT 1",
+            params![id.to_string(), INTERRUPTED_SUMMARY],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn interrupt(db: &Connection, key: Option<&str>) -> Result<()> {
+    let now = Utc::now();
+    let mut stmt =
+        db.prepare("SELECT id,payload FROM active_runs WHERE (?1 IS NULL OR session_key=?1)")?;
+    let stale = stmt
+        .query_map([key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, raw) in stale {
+        let mut run: RunRecord = serde_json::from_str(&raw)?;
+        run.interrupt(now);
+        db.execute(
+            "UPDATE runs SET payload=?1 WHERE id=?2",
+            params![serde_json::to_string(&run)?, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn selection(db: &Connection, key: &str) -> Result<Option<ConversationSelection>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload FROM conversation_selections WHERE key=?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(None) };
+    let mut choice: ConversationSelection = serde_json::from_str(&raw)?;
+    // An archived job is also a durable rejection of its unconfirmed Pi
+    // choice. Honor that decision even if the selection table was unwritable
+    // during archival. The next selection write drops the stale entries.
+    if !choice.pending_pi_efforts.is_empty() {
+        let mut stmt = db.prepare(
+            "SELECT j.id FROM json_each(?1, '$.pending_pi_efforts') p
+             JOIN jobs j ON j.id = p.value ->> 'job_id' WHERE j.state IN ('done','halt')",
+        )?;
+        let rejected = stmt
+            .query_map([raw], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        choice
+            .pending_pi_efforts
+            .retain(|p| !rejected.contains(&p.job_id.to_string()));
+    }
+    Ok(Some(choice))
+}
+
+fn save_selection(db: &Connection, key: &str, choice: &ConversationSelection) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO conversation_selections VALUES (?1,?2)",
+        [key, &serde_json::to_string(choice)?],
+    )?;
+    Ok(())
+}
+
+fn ascension(db: &Connection, key: &str) -> Result<Option<i8>> {
+    Ok(db
+        .query_row("SELECT offset FROM ascensions WHERE key=?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+fn write_dispatch(
+    db: &Connection,
+    key: &str,
+    job_id: Uuid,
+    agent: &str,
+    prompt: String,
+    preset_tokens: u64,
+    first_pr_review: bool,
+) -> Result<()> {
+    update_run(db, key, job_id, |run| {
+        if run.finished_at.is_some() {
+            return Err(anyhow::anyhow!("cannot dispatch a finished run").into());
+        }
+        run.prompt = Some(prompt);
+        run.preset_tokens = Some(preset_tokens);
+        if first_pr_review {
+            run.pr_review_job = Some(job_id);
+        }
+        run.agent = agent.to_owned();
+        Ok(())
+    })?;
+    touch(db, key, agent)
+}
+
+fn first_pr_review(db: &Connection, key: &str, job_id: Uuid) -> Result<bool> {
+    let first: Option<String> = db
+        .query_row(
+            "SELECT payload ->> 'pr_review_job' FROM runs
+                WHERE session_key=?1 AND payload ->> 'pr_review_job' IS NOT NULL
+                ORDER BY id LIMIT 1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(first.is_none_or(|id| id == job_id.to_string()))
+}
+
+fn repository_entry(
+    db: &Connection,
+    repository: &str,
+    user: &str,
+) -> Result<Option<UserAgentSettings>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload FROM repository_agent_settings
+                 WHERE repository=?1 AND user=?2",
+            [repository, user],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|v| serde_json::from_str(&v)).transpose()?)
+}
+
+fn user_entry(db: &Connection, id: &str) -> Result<Option<StoredUserSettings>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload FROM agent_settings WHERE user=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|v| serde_json::from_str(&v)).transpose()?)
 }
 
 impl SessionStore {
-    /// Open (creating if needed) a store and load persisted sessions.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(dir.join("sessions"))?;
-        std::fs::create_dir_all(dir.join("jobs"))?;
-
-        let mut sessions = HashMap::new();
-        for entry in std::fs::read_dir(dir.join("sessions"))? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            match std::fs::read_to_string(&path)
-                .map_err(crate::error::BotError::from)
-                .and_then(|raw| serde_json::from_str::<Session>(&raw).map_err(Into::into))
-            {
-                Ok(session) => {
-                    let canonical = path.with_file_name(format!("{}.json", file_key(&session.key)));
-                    if path != canonical {
-                        std::fs::rename(&path, canonical)?;
+        let db = Database::open(dir.as_ref())?;
+        db.write(|tx| {
+            interrupt(tx, None)?;
+            // Older verification attempts persisted only the dependency
+            // update. A state-only halt has no child issue left to clean up.
+            tx.execute(
+                "UPDATE jobs SET state='done'
+                        WHERE state='halt' AND payload ->> 'navigator' IS NULL
+                          AND payload ->> 'auto_key' GLOB 'navigator:*'",
+                [],
+            )?;
+            for record in pending(tx)? {
+                let job = record.job;
+                // A halt and its state-only fallback can both fail while
+                // the terminal run record still commits. Recover the child
+                // for cleanup only, without replaying the adapter call.
+                let plain_verification = job.navigator.is_none()
+                    && job
+                        .auto_key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("navigator:"));
+                if (plain_verification || job.navigator.as_ref().is_some_and(|nav| nav.active()))
+                    && terminal_attempt(tx, job.id)?
+                {
+                    if let Some(nav) = &job.navigator {
+                        quarantine_navigation(tx, nav.id)?;
+                    } else {
+                        tx.execute(
+                            "UPDATE jobs SET state='done' WHERE id=?1",
+                            [job.id.to_string()],
+                        )?;
                     }
-                    sessions.insert(session.key.clone(), session);
+                    Self::settle_effort(tx, &job, false)?;
                 }
-                Err(error) => {
-                    tracing::warn!(file = %path.display(), %error, "skipping unreadable session");
-                }
+                Self::reconcile(tx, &job.message, job.user_id.as_deref())?;
             }
-        }
-
-        let user_settings = load_user_settings(&dir.join(USER_SETTINGS_FILE));
-        let repository_settings = load_user_settings(&dir.join("repository-agent-settings.json"));
-        let selection_path = dir.join(CONVERSATION_SELECTIONS_FILE);
-        // A selection write is serialized until rename consumes its staged
-        // file. Only an interrupted transaction has both files on restart.
-        // Ordinary queued jobs may have older choices and must never restore them.
-        for entry in std::fs::read_dir(dir.join("jobs"))? {
-            let staged = entry?.path();
-            if staged.extension().and_then(|ext| ext.to_str()) != Some("selection") {
-                continue;
-            }
-            if staged.with_extension("json").try_exists()? {
-                std::fs::rename(staged, &selection_path)?;
-            } else {
-                std::fs::remove_file(staged)?;
-            }
-        }
-        let conversation_selections = match std::fs::read(&selection_path) {
-            Ok(raw) => serde_json::from_slice(&raw)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Selections::default(),
-            Err(error) => return Err(error.into()),
-        };
-        let store = Self {
-            dir,
-            sessions: Mutex::new(sessions),
-            live_output: Mutex::new(HashMap::new()),
-            user_settings: Mutex::new(user_settings),
-            repository_settings: Mutex::new(repository_settings),
-            conversation_selections: Mutex::new(conversation_selections),
-        };
-        // A run can only be executing in the process that started it, so any
-        // run persisted without an end time when the store opens is stale.
-        // Close it now so the status page does not report a phantom running
-        // thread after a restart (issue #110).
-        store.interrupt_stale_runs();
-        for job in store.pending_jobs()? {
-            store.reconcile_linked_session(&job.message, job.user_id.as_deref())?;
-        }
-        Ok(store)
+            Ok(())
+        })?;
+        Ok(Self {
+            db,
+            live_output: Mutex::default(),
+        })
     }
 
     /// Stable key for the conversation a message belongs to.
@@ -330,22 +522,27 @@ impl SessionStore {
         Self::key(message, user_id)
     }
 
-    /// Fold old PR run history into its issue when an event supplies the link.
-    /// Old session files do not contain that link, so migration is lazy. Write
-    /// the merged history before deleting the old file and deduplicate job IDs
-    /// so a restart between those writes is safe.
+    /// A PR link may be discovered long after its first run. Move both
+    /// histories in one transaction, deduplicating pre-upgrade copies.
     pub fn reconcile_linked_session(
         &self,
         message: &ForgeMessage,
         user_id: Option<&str>,
     ) -> Result<()> {
+        if message.linked_issue.is_none() {
+            return Ok(());
+        }
+        self.db.write(|tx| Self::reconcile(tx, message, user_id))
+    }
+
+    fn reconcile(db: &Connection, message: &ForgeMessage, user_id: Option<&str>) -> Result<()> {
         let old_key = Self::object_key(message, user_id);
         let key = Self::key(message, user_id);
         if old_key == key {
             return Ok(());
         }
-        let mut sessions = self.sessions.lock().expect("session mutex poisoned");
-        let Some(old) = sessions.get(&old_key) else {
+
+        let Some(old) = history(db, Some(&old_key))?.pop() else {
             return Ok(());
         };
         // A PR newly linked while executing must finish under its original key.
@@ -353,7 +550,7 @@ impl SessionStore {
         if old.is_running() {
             return Ok(());
         }
-        let mut merged = sessions.get(&key).cloned().unwrap_or_else(|| {
+        let mut merged = history(db, Some(&key))?.pop().unwrap_or_else(|| {
             let mut session = old.clone();
             session.key = key.clone();
             session.runs.clear();
@@ -367,11 +564,13 @@ impl SessionStore {
             merged.agent = old.agent.clone();
         }
         merged.updated_at = merged.updated_at.max(old.updated_at);
-        let mut ids: HashSet<_> = merged.runs.iter().map(|run| run.job_id).collect();
+        // Replays share a job ID but each attempt has its own start time.
+        let attempt = |run: &RunRecord| (run.job_id, run.started_at);
+        let mut attempts: HashSet<_> = merged.runs.iter().map(attempt).collect();
         merged.runs.extend(
             old.runs
                 .iter()
-                .filter(|run| ids.insert(run.job_id))
+                .filter(|run| attempts.insert(attempt(run)))
                 // Import history, but the PR's separate agent conversation
                 // cannot supply review instructions to the issue thread.
                 .map(|run| RunRecord {
@@ -382,42 +581,36 @@ impl SessionStore {
         merged
             .runs
             .sort_by_key(|run| (run.finished_at.is_none(), run.started_at));
-        self.persist_locked(&merged)?;
-        sessions.insert(key, merged);
-        std::fs::remove_file(
-            self.dir
-                .join("sessions")
-                .join(format!("{}.json", file_key(&old_key))),
+
+        db.execute(
+            "DELETE FROM sessions WHERE key IN (?1,?2)",
+            [&key, &old_key],
         )?;
-        sessions.remove(&old_key);
+        insert_session(db, &merged)
+    }
+
+    pub(super) fn workflow_ascension(&self, message: &ForgeMessage) -> Result<Option<i8>> {
+        self.db.read(|db| ascension(db, &Self::key(message, None)))
+    }
+
+    pub(super) fn inherit_ascension(&self, job: &Job) -> Result<()> {
+        if let Some(offset) = job.mention.ascension {
+            self.db.write(|db| {
+                db.execute(
+                    "INSERT OR REPLACE INTO ascensions VALUES (?1,?2)",
+                    params![Self::key(&job.message, None), offset],
+                )?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 
-    pub(super) fn workflow_ascension(&self, message: &ForgeMessage) -> Option<i8> {
-        self.conversation_selections
-            .lock()
-            .expect("selection mutex poisoned")
-            .ascensions
-            .get(&Self::key(message, None))
-            .copied()
-    }
-
-    /// Navigator creates fresh conversations without a worker mention.
-    pub(super) fn inherit_ascension(&self, job: &Job) -> Result<()> {
-        let Some(offset) = job.mention.ascension else {
-            return Ok(());
-        };
-        let mut selections = self
-            .conversation_selections
-            .lock()
-            .expect("selection mutex poisoned");
-        let mut next = selections.clone();
-        next.ascensions
-            .insert(Self::key(&job.message, None), offset);
-        self.save_selections(&mut selections, next)
-    }
-
     pub(super) fn finish_pi_effort(&self, job: &Job, confirmed: bool) -> Result<()> {
+        self.db.write(|db| Self::settle_effort(db, job, confirmed))
+    }
+
+    fn settle_effort(db: &Connection, job: &Job, confirmed: bool) -> Result<()> {
         // Navigator admits a parent sequence, then runs each research step
         // under a new job ID on a separate child issue.
         let (message, id) = job
@@ -425,20 +618,17 @@ impl SessionStore {
             .as_ref()
             .map_or((&job.message, job.id), |nav| (&nav.parent, nav.id));
         let key = Self::selection_key(message, job.user_id.as_deref());
-        let mut selections = self
-            .conversation_selections
-            .lock()
-            .expect("selection mutex poisoned");
-        let Some(index) = selections.users.get(&key).and_then(|selection| {
-            selection
-                .pending_pi_efforts
-                .iter()
-                .position(|p| p.job_id == id)
-        }) else {
+
+        let Some(mut selection) = selection(db, &key)? else {
             return Ok(());
         };
-        let mut next = selections.clone();
-        let selection = next.users.get_mut(&key).unwrap();
+        let Some(index) = selection
+            .pending_pi_efforts
+            .iter()
+            .position(|p| p.job_id == id)
+        else {
+            return Ok(());
+        };
         // Navigator children can finish out of order. Confirmation supersedes
         // only earlier choices; rejection retires just this request.
         let pending = selection.pending_pi_efforts.remove(index);
@@ -447,16 +637,8 @@ impl SessionStore {
             selection.effort = Some(pending.level);
             selection.recovered_effort = None;
         }
-        self.save_selections(&mut selections, next)
-    }
 
-    fn save_selections(&self, selections: &mut Selections, next: Selections) -> Result<()> {
-        let path = self.dir.join(CONVERSATION_SELECTIONS_FILE);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
-        std::fs::rename(tmp, path)?;
-        *selections = next;
-        Ok(())
+        save_selection(db, &key, &selection)
     }
 
     pub fn conversation_selection(
@@ -464,30 +646,17 @@ impl SessionStore {
         message: &ForgeMessage,
         user_id: Option<&str>,
     ) -> Option<ConversationSelection> {
-        self.conversation_selections
-            .lock()
-            .expect("selection mutex poisoned")
-            .users
-            .get(&Self::selection_key(message, user_id))
-            .cloned()
+        self.try_conversation_selection(message, user_id)
+            .expect("read conversation selection")
     }
 
-    /// Effort recorded by the newest run of `agent` in this conversation.
-    ///
-    /// Used only to migrate a conversation whose saved selection predates
-    /// effort inheritance. Runs from another adapter are ignored so switching
-    /// adapters still clears the old adapter's effort.
-    fn last_run_effort(&self, key: &str, agent: &str) -> Option<String> {
-        self.sessions
-            .lock()
-            .expect("session mutex poisoned")
-            .get(key)?
-            .runs
-            .iter()
-            .rev()
-            .find(|run| run.agent == agent)?
-            .effort
-            .clone()
+    pub(super) fn try_conversation_selection(
+        &self,
+        message: &ForgeMessage,
+        user_id: Option<&str>,
+    ) -> Result<Option<ConversationSelection>> {
+        self.db
+            .read(|db| selection(db, &Self::selection_key(message, user_id)))
     }
 
     /// Apply the last explicit choice and save any new one before enqueueing.
@@ -498,33 +667,39 @@ impl SessionStore {
         job: &mut Job,
         agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
     ) -> Result<()> {
-        self.resolve_selection(job, agent_supports_effort, false, |_| Ok(()))
+        self.db
+            .write(|db| Self::resolve_selection(db, job, agent_supports_effort))
     }
 
     pub(crate) fn accept_job(
         &self,
         job: &mut Job,
+        superseded: Option<Uuid>,
         agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
-        checkpoint: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
-        self.resolve_selection(job, agent_supports_effort, true, checkpoint)
+        self.db.write(|db| {
+            Self::resolve_selection(db, job, agent_supports_effort)?;
+            if let Some(id) = superseded {
+                delete_job(db, id)?;
+            }
+            save_job(db, job)?;
+            if let Some(key) = &job.auto_key {
+                crate::auto_trigger::remember(db, key)?;
+            }
+            Ok(())
+        })
     }
 
     fn resolve_selection(
-        &self,
+        db: &Connection,
         job: &mut Job,
         agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
-        persist_job: bool,
-        checkpoint: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
         let key = Self::selection_key(&job.message, job.user_id.as_deref());
-        let mut selections = self
-            .conversation_selections
-            .lock()
-            .expect("selection mutex poisoned");
-        let previous = selections.users.get(&key);
+        let prior = selection(db, &key)?;
+        let previous = prior.as_ref();
         let workflow = Self::key(&job.message, None);
-        let offset = selections.ascensions.get(&workflow).copied();
+        let offset = ascension(db, &workflow)?;
         // Preserve an explicit reset in the conversation settings so replay
         // cannot resurrect a previous offset from forge history.
         let selected_offset = job.mention.ascension.or(offset);
@@ -567,14 +742,19 @@ impl SessionStore {
         // migration even when the matching history has no effort.
         let recovered_effort = if switched_agent || effort.is_some() {
             None
+        } else if legacy_selection
+            && previous_for_agent.is_some_and(|s| s.recovered_effort.is_none())
+        {
+            db.query_row(
+                "SELECT payload ->> 'effort' FROM runs
+                 WHERE session_key=?1 AND payload ->> 'agent'=?2 ORDER BY id DESC LIMIT 1",
+                [&key, &agent],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
         } else {
-            previous_for_agent
-                .and_then(|selection| selection.recovered_effort.clone())
-                .or_else(|| {
-                    legacy_selection
-                        .then(|| self.last_run_effort(&key, &agent))
-                        .flatten()
-                })
+            previous_for_agent.and_then(|s| s.recovered_effort.clone())
         };
         let selection = ConversationSelection {
             agent,
@@ -598,145 +778,101 @@ impl SessionStore {
             .or_else(|| selection.effort.clone());
         job.recovered_effort = selection.recovered_effort.clone();
 
-        let path = self.dir.join(CONVERSATION_SELECTIONS_FILE);
-        let staged = self.dir.join("jobs").join(format!("{}.selection", job.id));
-        let auto_key = job.auto_key.as_deref().filter(|_| persist_job);
-        let mut rollback = None;
-        let next = if previous != Some(&selection) || offset != selected_offset {
-            // Prepare the previous snapshot before admission. A failed event
-            // checkpoint may mean there is no space left to write one.
-            if auto_key.is_some() && path.try_exists()? {
-                let mut backup = tempfile::NamedTempFile::new_in(&self.dir)?;
-                serde_json::to_writer_pretty(backup.as_file_mut(), &*selections)?;
-                rollback = Some(backup);
-            }
-            let mut next = selections.clone();
-            next.users.insert(key, selection);
-            if let Some(n) = selected_offset {
-                next.ascensions.insert(workflow, n);
-            } else {
-                next.ascensions.remove(&workflow);
-            }
-            let tmp = if persist_job {
-                staged.clone()
-            } else {
-                path.with_extension("json.tmp")
-            };
-            std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
-            if persist_job && let Err(error) = self.save_job(job) {
-                let _ = std::fs::remove_file(tmp);
-                return Err(error);
-            }
-            if let Err(error) = std::fs::rename(tmp, &path) {
-                if persist_job {
-                    self.remove_job(job.id)?;
-                }
-                return Err(error.into());
-            }
-            Some(next)
-        } else {
-            if persist_job {
-                self.save_job(job)?;
-            }
-            None
-        };
-
-        // Hold the selection lock through admission so no later mention can
-        // observe a rejected choice. Restore the disk snapshot on failure.
-        if let Some(key) = auto_key
-            && let Err(error) = checkpoint(key)
-        {
-            if next.is_some() {
-                // Re-arm crash recovery before restoring the old selection.
-                // Until job removal, a restart must still recover both files.
-                if let Some(backup) = rollback {
-                    std::fs::hard_link(&path, &staged)?;
-                    backup.persist(&path).map_err(|error| error.error)?;
-                } else {
-                    std::fs::rename(&path, &staged)?;
-                }
-            }
-            self.remove_job(job.id)?;
-            if next.is_some() {
-                let _ = std::fs::remove_file(staged);
-            }
-            return Err(error);
+        if previous != Some(&selection) {
+            save_selection(db, &key, &selection)?;
         }
-        if let Some(next) = next {
-            *selections = next;
+        if selected_offset != offset
+            && let Some(n) = selected_offset
+        {
+            db.execute(
+                "INSERT OR REPLACE INTO ascensions VALUES (?1,?2)",
+                params![workflow, n],
+            )?;
         }
         Ok(())
     }
 
-    /// Start (or continue) a session for a job.
+    /// Start a new attempt without rewriting prior records.
     pub fn begin(&self, job: &Job) -> Result<Session> {
-        self.reconcile_linked_session(&job.message, job.user_id.as_deref())?;
-        let canonical = job.message.conversation_message();
+        self.start(job, |db, key| Ok(history(db, Some(key))?.pop().unwrap()))
+    }
+
+    /// Read prompt history after reconciling linked issues, in the start transaction.
+    pub(super) fn begin_dispatch(&self, job: &Job, reviewer: bool) -> Result<(bool, bool)> {
+        self.start(job, |db, key| {
+            let first: Option<String> = db
+                .query_row(
+                    "SELECT job_id FROM runs WHERE session_key=?1
+                 AND payload ->> 'prompt' IS NOT NULL ORDER BY id LIMIT 1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok((
+                first.is_some_and(|id| id != job.id.to_string()),
+                reviewer && first_pr_review(db, key, job.id)?,
+            ))
+        })
+    }
+
+    fn start<T>(&self, job: &Job, read: impl FnOnce(&Connection, &str) -> Result<T>) -> Result<T> {
         let key = job.session_key();
-        let mut sessions = self.sessions.lock().expect("session mutex poisoned");
-
-        let session = sessions.entry(key.clone()).or_insert_with(|| Session {
-            key: key.clone(),
-            repository: canonical.repository.clone(),
-            location: canonical.location.to_string(),
-            agent: job.agent.clone(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            runs: Vec::new(),
-        });
-
-        let now = Utc::now();
-        session.agent = job.agent.clone();
-        session.location = canonical.location.to_string();
-        session.updated_at = now;
-
-        // A session runs at most one job at a time, so any run still marked
-        // unfinished here cannot belong to a live process: the store was just
-        // reopened, or a replayed job reached `begin` a second time. Close it
-        // so `finish` cannot close this older record and leave the new run
-        // unfinished forever (issue #110).
-        for run in &mut session.runs {
-            if run.finished_at.is_none() {
-                run.interrupt(now);
+        let result = self.db.write(|db| {
+            Self::reconcile(db, &job.message, job.user_id.as_deref())?;
+            let canonical = job.message.conversation_message();
+            let now = Utc::now();
+            db.execute(
+                "INSERT INTO sessions VALUES (?1,?2,?3,?4,?5,?5)
+                ON CONFLICT(key) DO UPDATE SET location=excluded.location,
+                    agent=excluded.agent, updated_at=excluded.updated_at",
+                params![
+                    key,
+                    canonical.repository,
+                    canonical.location.as_str(),
+                    job.agent,
+                    timestamp(now)
+                ],
+            )?;
+            interrupt(db, Some(&key))?;
+            // Dependency admissions are plain jobs until the live closure
+            // is verified. Publish the attached cursor with the attempt so
+            // even a state-only halt has everything needed for cleanup.
+            if job.navigator.as_ref().is_some_and(|nav| nav.verifying()) {
+                save_job(db, job)?;
             }
-        }
-
-        session.runs.push(RunRecord {
-            job_id: job.id,
-            agent: job.agent.clone(),
-            message: Some(job.mention.message.clone()),
-            prompt: None,
-            follow_up_prompts: Vec::new(),
-            preset_tokens: None,
-            pr_review_job: None,
-            started_at: now,
-            finished_at: None,
-            success: None,
-            summary: None,
-            model: None,
-            effort: None,
-            cache: None,
-            context_usage: None,
-            context_compressions: None,
-        });
-
-        self.persist_locked(session)?;
+            insert_run(
+                db,
+                &key,
+                &RunRecord {
+                    job_id: job.id,
+                    agent: job.agent.clone(),
+                    message: Some(job.mention.message.clone()),
+                    prompt: None,
+                    follow_up_prompts: Vec::new(),
+                    preset_tokens: None,
+                    pr_review_job: None,
+                    started_at: now,
+                    finished_at: None,
+                    success: None,
+                    summary: None,
+                    model: None,
+                    effort: None,
+                    cache: None,
+                    context_usage: None,
+                    context_compressions: None,
+                },
+            )?;
+            read(db, &key)
+        })?;
         self.live_output
             .lock()
             .expect("live output map poisoned")
             .insert(job.id, LiveOutput::default());
-        Ok(session.clone())
+        Ok(result)
     }
 
-    /// A linked issue may have used the initial prompt for assessment alone.
-    /// As with the initial prompt, replay the guidance for the same job.
-    pub(super) fn is_first_pr_review(&self, key: &str, job_id: Uuid) -> bool {
-        self.sessions
-            .lock()
-            .expect("session mutex poisoned")
-            .get(key)
-            .and_then(|session| session.runs.iter().find_map(|run| run.pr_review_job))
-            .is_none_or(|first| first == job_id)
+    pub(super) fn is_first_pr_review(&self, key: &str, job_id: Uuid) -> Result<bool> {
+        self.db.read(|db| first_pr_review(db, key, job_id))
     }
 
     /// Snapshot the adapter and its rendered input together, including on fallback.
@@ -749,56 +885,67 @@ impl SessionStore {
         preset_tokens: u64,
         first_pr_review: bool,
     ) -> Result<()> {
-        let mut sessions = self.sessions.lock().expect("session mutex poisoned");
-        let Some(session) = sessions.get_mut(key) else {
-            return Ok(());
-        };
-        let Some(run) = session
-            .runs
-            .iter_mut()
-            .rev()
-            .find(|run| run.job_id == job_id && run.finished_at.is_none())
-        else {
-            return Ok(());
-        };
-        run.prompt = Some(prompt);
-        run.preset_tokens = Some(preset_tokens);
-        if first_pr_review {
-            run.pr_review_job = Some(job_id);
-        }
-        run.agent = agent.to_owned();
-        session.agent = agent.to_owned();
-        session.updated_at = Utc::now();
-        self.persist_locked(session)
+        self.db.write(|db| {
+            write_dispatch(
+                db,
+                key,
+                job_id,
+                agent,
+                prompt,
+                preset_tokens,
+                first_pr_review,
+            )
+        })
     }
 
-    /// The run may have finished while the adapter acknowledged the follow-up.
+    /// Commit the rendered input and any preflight-confirmed Pi choice together.
+    pub(super) fn record_dispatch(
+        &self,
+        job: &Job,
+        agent: &str,
+        prompt: &str,
+        preset_tokens: u64,
+        first_pr_review: bool,
+    ) -> Result<()> {
+        let key = job.session_key();
+        self.db.write(|db| {
+            write_dispatch(
+                db,
+                &key,
+                job.id,
+                agent,
+                prompt.to_owned(),
+                preset_tokens,
+                first_pr_review,
+            )?;
+            if agent == "pi-rpc" && job.agent == "pi-rpc" && job.mention.effort.is_some() {
+                Self::settle_effort(db, job, true)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Commit the merged prompt and retire its queue entry before forge I/O.
     pub(super) fn record_follow_up(
         &self,
         key: &str,
         job_id: Uuid,
         prompt: String,
         preset_tokens: u64,
-        pr_review_job: Option<Uuid>,
+        merged: Uuid,
+        first_pr_review: bool,
     ) -> Result<()> {
-        let mut sessions = self.sessions.lock().expect("session mutex poisoned");
-        let Some(session) = sessions.get_mut(key) else {
-            return Ok(());
-        };
-        if let Some(run) = session
-            .runs
-            .iter_mut()
-            .rev()
-            .find(|run| run.job_id == job_id)
-        {
-            run.follow_up_prompts.push(prompt);
-            run.preset_tokens = Some(preset_tokens);
-            if let Some(id) = pr_review_job {
-                run.pr_review_job = Some(id);
-            }
-            self.persist_locked(session)?;
-        }
-        Ok(())
+        self.db.write(|db| {
+            update_run(db, key, job_id, |run| {
+                run.follow_up_prompts.push(prompt);
+                run.preset_tokens = Some(preset_tokens);
+                if first_pr_review {
+                    run.pr_review_job = Some(merged);
+                }
+                Ok(())
+            })?;
+            delete_job(db, merged)
+        })
     }
 
     /// Record the outcome of a run. `agent` is the adapter that actually ran,
@@ -811,38 +958,68 @@ impl SessionStore {
         agent: &str,
         outcome: &AgentOutcome,
     ) -> Result<()> {
-        let mut sessions = self.sessions.lock().expect("session mutex poisoned");
-        let Some(session) = sessions.get_mut(key) else {
-            return Ok(());
-        };
-        if let Some(run) = session.runs.iter_mut().rev().find(|r| r.job_id == job_id) {
-            run.agent = agent.to_owned();
-            run.finished_at = Some(Utc::now());
-            run.success = Some(outcome.success);
-            run.summary = Some(outcome.summary.clone());
-            run.model = outcome.model.clone();
-            run.effort = outcome.effort.clone();
-            run.cache = outcome.usage;
-            run.context_usage = outcome.context_usage;
-            run.context_compressions = outcome.context_compressions;
-        }
-        session.agent = agent.to_owned();
-        session.updated_at = Utc::now();
-        self.persist_locked(session)?;
+        self.finish_with_cursor(key, job_id, agent, outcome, None)
+    }
+
+    pub(super) fn finish_with_cursor(
+        &self,
+        key: &str,
+        job_id: Uuid,
+        agent: &str,
+        outcome: &AgentOutcome,
+        next: Option<&Job>,
+    ) -> Result<()> {
+        // The adapter has stopped producing output even if history needs
+        // a retry or manual reconciliation.
         self.live_output
             .lock()
             .expect("live output map poisoned")
             .remove(&job_id);
-        Ok(())
+        self.db.write(|db| {
+            update_run(db, key, job_id, |run| {
+                if run.finished_at.is_some() {
+                    return Err(anyhow::anyhow!("attempt for job {job_id} already finished").into());
+                }
+                run.agent = agent.to_owned();
+                run.finished_at = Some(Utc::now());
+                run.success = Some(outcome.success);
+                run.summary = Some(outcome.summary.clone());
+                run.model = outcome.model.clone();
+                run.effort = outcome.effort.clone();
+                run.cache = outcome.usage;
+                run.context_usage = outcome.context_usage;
+                run.context_compressions = outcome.context_compressions;
+                Ok(())
+            })?;
+            touch(db, key, agent)?;
+            if let Some(next) = next {
+                save_job(db, next)?;
+            } else {
+                let retired: Option<String> = db
+                    .query_row(
+                        "DELETE FROM jobs
+                         WHERE id=?1 AND state='pending' AND payload ->> 'navigator' IS NULL
+                         RETURNING payload",
+                        [job_id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(raw) = retired {
+                    let job: Job = serde_json::from_str(&raw)?;
+                    if job.agent == "pi-rpc" {
+                        Self::settle_effort(db, &job, false)?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
-    /// Fetch a stored session.
     pub fn get(&self, key: &str) -> Option<Session> {
-        self.sessions
-            .lock()
-            .expect("session mutex poisoned")
-            .get(key)
-            .cloned()
+        self.db
+            .read(|db| history(db, Some(key)))
+            .expect("read session")
+            .pop()
     }
 
     pub fn live_output(&self, job_id: Uuid) -> Option<LiveOutput> {
@@ -853,122 +1030,126 @@ impl SessionStore {
             .cloned()
     }
 
-    /// All stored sessions, in no particular order. Used by the status page.
     pub fn list(&self) -> Vec<Session> {
-        self.sessions
-            .lock()
-            .expect("session mutex poisoned")
-            .values()
-            .cloned()
-            .collect()
+        self.db.read(|db| history(db, None)).expect("read sessions")
     }
 
-    /// Evict idle sessions whose last activity is older than `retention`.
-    ///
-    /// The status page is rebuilt from the persisted sessions, so dropping the
-    /// stale ones bounds both the memory the store holds and the size of the
-    /// page. A session with a run in flight or a pending job is kept: a
-    /// follow-up that is about to continue the conversation must not lose the
-    /// history it resumes. Evicted sessions are removed from memory and disk so
-    /// a restart does not load them again.
-    ///
-    /// A zero `retention` disables eviction. Returns how many sessions were
-    /// evicted.
+    /// Only the current and most recently finished attempts are displayed.
+    /// Read these, the full counts and pending jobs in the same snapshot.
+    pub(super) fn status_snapshot(&self) -> Result<StatusSnapshot> {
+        self.db.read(|db| {
+            let tx = db.unchecked_transaction()?;
+            let sessions = read_sessions(
+                &tx,
+                None,
+                " AND r.id IN (SELECT id FROM runs WHERE session_key=s.key
+                              ORDER BY id DESC LIMIT 2)",
+            )?;
+            let counts = tx
+                .prepare("SELECT session_key,count(*) FROM runs GROUP BY session_key")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let pending = pending(&tx)?.into_iter().map(|r| r.job).collect();
+            tx.commit()?;
+            Ok(StatusSnapshot {
+                sessions,
+                counts,
+                pending,
+            })
+        })
+    }
+
+    pub(super) fn attempt_agent(&self, id: Uuid) -> Result<String> {
+        self.db.read(|db| {
+            Ok(db.query_row(
+                "SELECT payload ->> 'agent' FROM runs WHERE job_id=?1 ORDER BY id DESC LIMIT 1",
+                [id.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub(super) fn has_active_run(&self, key: &str) -> Result<bool> {
+        self.db.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM active_runs WHERE session_key=?1)",
+                [key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub(super) fn busy(&self, key: &str, workers: usize) -> Result<bool> {
+        self.db.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM active_runs WHERE session_key=?1)
+             OR EXISTS(SELECT 1 FROM jobs WHERE session_key=?1 AND state IN ('pending','halt'))
+             OR (SELECT count(*) FROM active_runs) >= ?2",
+                params![key, workers],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub(super) fn reported_models(&self) -> Result<Vec<(String, String)>> {
+        self.db.read(|db| {
+            let mut stmt =
+                db.prepare("SELECT payload ->> 'agent',model FROM runs WHERE model IS NOT NULL")?;
+            Ok(stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub(super) fn forgejo_repositories(&self) -> Result<Vec<String>> {
+        self.db.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT DISTINCT repository FROM sessions WHERE instr(key,':forgejo:')>0",
+            )?;
+            Ok(stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn evict_stale(&self, retention: Duration) -> Result<usize> {
         if retention.is_zero() {
             return Ok(0);
         }
-        // A running job's own file is still pending until it finishes, so this
-        // also protects the run in flight even if its session record was lost.
-        let protected: HashSet<String> = self
-            .pending_jobs()?
-            .into_iter()
-            .map(|job| job.session_key())
-            .collect();
-
-        let now = Utc::now();
-        let mut sessions = self.sessions.lock().expect("session mutex poisoned");
-        let stale: Vec<String> = sessions
-            .values()
-            .filter(|session| {
-                !session.is_running()
-                    && !protected.contains(&session.key)
-                    && now
-                        .signed_duration_since(session.updated_at)
-                        .to_std()
-                        .is_ok_and(|age| age >= retention)
-            })
-            .map(|session| session.key.clone())
-            .collect();
-
-        for key in &stale {
-            sessions.remove(key);
-            let path = self
-                .dir
-                .join("sessions")
-                .join(format!("{}.json", file_key(key)));
-            if let Err(error) = std::fs::remove_file(&path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(key = %key, %error, "failed to remove evicted session");
-            }
-        }
-        Ok(stale.len())
+        let Some(cutoff) = chrono::Duration::from_std(retention)
+            .ok()
+            .and_then(|age| Utc::now().checked_sub_signed(age))
+        else {
+            return Ok(0);
+        };
+        self.db.write(|db| {
+            Ok(db.execute(
+                "DELETE FROM sessions WHERE updated_at<=?1
+            AND NOT EXISTS (SELECT 1 FROM active_runs WHERE session_key=sessions.key)
+            AND NOT EXISTS (SELECT 1 FROM jobs WHERE session_key=sessions.key
+                            AND state IN ('pending','halt'))",
+                [timestamp(cutoff)],
+            )?)
+        })
     }
 
-    /// Close every run left in flight by a previous process.
-    ///
-    /// The store is opened once when the bot starts. Any run persisted without
-    /// an end time belonged to a process that is gone, so it can never
-    /// complete; leaving it open would make the status page report a phantom
-    /// running thread forever (issue #110).
-    fn interrupt_stale_runs(&self) {
-        let now = Utc::now();
-        let mut sessions = self.sessions.lock().expect("session mutex poisoned");
-        for session in sessions.values_mut() {
-            let mut interrupted = false;
-            for run in &mut session.runs {
-                if run.finished_at.is_none() {
-                    run.interrupt(now);
-                    interrupted = true;
-                }
-            }
-            if interrupted && let Err(error) = self.persist_locked(session) {
-                tracing::warn!(key = %session.key, %error, "failed to persist interrupted run");
-            }
-        }
+    pub(super) fn persistent_agents(&self) -> Result<HashMap<String, String>> {
+        self.db.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT user,payload ->> 'persistent_agent' FROM agent_settings
+                 WHERE payload ->> 'persistent_agent' IS NOT NULL",
+            )?;
+            Ok(stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
     }
 
-    fn persist_locked(&self, session: &Session) -> Result<()> {
-        let path = self
-            .dir
-            .join("sessions")
-            .join(format!("{}.json", file_key(&session.key)));
-        let raw = serde_json::to_vec_pretty(session)?;
-        // Write to a temporary file then rename so readers never see a partial
-        // document.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    }
-
-    pub(super) fn persistent_agents(&self) -> HashMap<String, String> {
-        self.user_settings
-            .lock()
-            .expect("user settings mutex poisoned")
-            .iter()
-            .filter_map(|(id, entry)| Some((id.clone(), entry.persistent_agent.clone()?)))
-            .collect()
-    }
-
-    /// The operator's overrides for `user_id`; empty when none were set.
     pub fn user_settings(&self, user_id: &str) -> UserAgentSettings {
-        self.user_settings
-            .lock()
-            .expect("user settings mutex poisoned")
-            .get(user_id)
-            .map(|entry| entry.settings.clone())
+        self.db
+            .read(|db| user_entry(db, user_id))
+            .expect("read user settings")
+            .map(|row| row.settings)
             .unwrap_or_default()
     }
 
@@ -985,57 +1166,50 @@ impl SessionStore {
         settings: UserAgentSettings,
         persistent_agent: Option<&str>,
     ) -> Result<()> {
-        let mut all = self
-            .user_settings
-            .lock()
-            .expect("user settings mutex poisoned");
-        let previous = all.get(user_id).cloned();
-        let persistent_agent = match persistent_agent {
-            Some("") => None,
-            Some(agent) => Some(agent.to_owned()),
-            None => previous
-                .as_ref()
-                .and_then(|entry| entry.persistent_agent.clone()),
-        };
-        if settings.is_empty() && persistent_agent.is_none() {
-            all.remove(user_id);
-        } else {
-            all.insert(
-                user_id.to_owned(),
-                StoredUserSettings {
+        self.db.write(|db| {
+            let persistent_agent = match persistent_agent {
+                Some("") => None,
+                Some(agent) => Some(agent.to_owned()),
+                None => user_entry(db, user_id)?.and_then(|entry| entry.persistent_agent),
+            };
+            if settings.is_empty() && persistent_agent.is_none() {
+                db.execute("DELETE FROM agent_settings WHERE user=?1", [user_id])?;
+            } else {
+                let entry = StoredUserSettings {
                     settings,
                     persistent_agent,
-                },
-            );
-        }
-        if let Err(error) = self.persist_user_settings(&all) {
-            // Keep memory and disk in agreement: a failed write must not leave
-            // an override that a restart would silently lose.
-            match previous {
-                Some(previous) => all.insert(user_id.to_owned(), previous),
-                None => all.remove(user_id),
-            };
-            return Err(error);
-        }
-        Ok(())
+                };
+                db.execute(
+                    "INSERT OR REPLACE INTO agent_settings VALUES (?1,?2)",
+                    [user_id, &serde_json::to_string(&entry)?],
+                )?;
+            }
+            Ok(())
+        })
     }
 
-    fn persist_user_settings(&self, all: &BTreeMap<String, StoredUserSettings>) -> Result<()> {
-        let path = self.dir.join(USER_SETTINGS_FILE);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(all)?)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    }
-
-    /// Repository overrides are isolated by repository and configured user.
     pub fn repository_settings(&self, repository: &str, user: &str) -> Option<UserAgentSettings> {
-        let key = serde_json::to_string(&(repository, user)).expect("string tuple");
-        self.repository_settings
-            .lock()
-            .expect("repository settings mutex poisoned")
-            .get(&key)
-            .cloned()
+        self.try_repository_settings(repository, user)
+            .expect("read repository settings")
+    }
+
+    pub(super) fn try_repository_settings(
+        &self,
+        repository: &str,
+        user: &str,
+    ) -> Result<Option<UserAgentSettings>> {
+        self.db.read(|db| repository_entry(db, repository, user))
+    }
+
+    pub(super) fn run_settings(&self, repository: &str, user: &str) -> Result<UserAgentSettings> {
+        self.db.read(|db| {
+            if let Some(settings) = repository_entry(db, repository, user)? {
+                return Ok(settings);
+            }
+            Ok(user_entry(db, user)?
+                .map(|row| row.settings)
+                .unwrap_or_default())
+        })
     }
 
     pub fn set_repository_settings(
@@ -1044,233 +1218,301 @@ impl SessionStore {
         user: &str,
         settings: Option<UserAgentSettings>,
     ) -> Result<()> {
-        let key = serde_json::to_string(&(repository, user)).expect("string tuple");
-        self.update_repository_settings(|next| {
+        self.db.write(|db| {
             if let Some(settings) = settings {
-                next.insert(key, settings);
+                db.execute(
+                    "INSERT OR REPLACE INTO repository_agent_settings VALUES (?1,?2,?3)",
+                    [repository, user, &serde_json::to_string(&settings)?],
+                )?;
             } else {
-                next.remove(&key);
+                db.execute(
+                    "DELETE FROM repository_agent_settings WHERE repository=?1 AND user=?2",
+                    [repository, user],
+                )?;
             }
+            Ok(())
         })
     }
 
     pub fn clear_repository_settings(&self, repository: &str) -> Result<()> {
-        self.update_repository_settings(|next| {
-            next.retain(|key, _| {
-                !matches!(serde_json::from_str::<(String, String)>(key), Ok((repo, _)) if repo == repository)
-            });
+        self.db.write(|db| {
+            db.execute(
+                "DELETE FROM repository_agent_settings WHERE repository=?1",
+                [repository],
+            )?;
+            Ok(())
         })
     }
 
-    fn update_repository_settings(
-        &self,
-        update: impl FnOnce(&mut BTreeMap<String, UserAgentSettings>),
-    ) -> Result<()> {
-        let mut all = self
-            .repository_settings
-            .lock()
-            .expect("repository settings mutex poisoned");
-        let mut next = all.clone();
-        update(&mut next);
-        let path = self.dir.join("repository-agent-settings.json");
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
-        std::fs::rename(&tmp, &path)?;
-        *all = next;
-        Ok(())
+    /// The receipt, pending preference and queue entry have one lifetime.
+    pub(super) fn discard_job(&self, job: &Job, receipt: Receipt) -> Result<()> {
+        self.db.write(|db| {
+            receipt.apply(db, job)?;
+            Self::settle_effort(db, job, false)?;
+            delete_job(db, job.id)
+        })
     }
 
-    // If a halt cannot replace the active cursor, moving it out of the
-    // runnable namespace needs no new file. Never read it as ordinary work.
-    pub(crate) fn quarantine_navigation(&self, id: Uuid) -> Result<()> {
-        let path = self.dir.join("jobs").join(format!("{id}.json"));
-        std::fs::rename(&path, path.with_extension("halt"))?;
-        Ok(())
-    }
-
-    fn navigation_path(&self, id: Uuid) -> Result<PathBuf> {
-        let path = self.dir.join("jobs").join(format!("{id}.halt"));
-        if path.try_exists()? {
-            Ok(path)
-        } else {
-            Ok(path.with_extension("json"))
+    pub(super) fn stop_navigation(&self, job: &Job, receipt: Receipt) -> Result<()> {
+        let id = job.navigator.as_ref().unwrap().id;
+        let checkpoint = |quarantine: bool| {
+            self.db.write(|db| {
+                receipt.apply(db, job)?;
+                Self::settle_effort(db, job, false)?;
+                if quarantine {
+                    quarantine_navigation(db, id)
+                } else {
+                    save_job(db, job)
+                }
+            })
+        };
+        if let Err(error) = checkpoint(false) {
+            tracing::warn!(%error,%id,"quarantining stale Navigator cursor");
+            checkpoint(true)?;
+            // The halt flag prevents replay even if the detailed payload
+            // still cannot be written.
+            if let Err(error) = self.save_job(job) {
+                tracing::error!(%error,%id,"could not save Navigator halt reason");
+            }
         }
+        Ok(())
     }
 
-    /// Includes completed sequences and rejected deliveries across restarts.
+    #[cfg(test)]
+    pub(crate) fn quarantine_navigation(&self, id: Uuid) -> Result<()> {
+        self.db.write(|db| quarantine_navigation(db, id))
+    }
+
     pub(crate) fn navigation_exists(&self, id: Uuid) -> Result<bool> {
-        let path = self.dir.join("jobs").join(format!("{id}.json"));
-        Ok(path.try_exists()?
-            || path.with_extension("halt").try_exists()?
-            || path.with_extension("waiting").try_exists()?
-            || path.with_extension("done").try_exists()?)
+        self.db.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1)",
+                [id.to_string()],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     pub(crate) fn reject_navigation(&self, id: Uuid) -> Result<bool> {
-        let path = self.dir.join("jobs").join(format!("{id}.done"));
-        match std::fs::File::create_new(path) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(e.into()),
+        self.db.write(|db| {
+            Ok(db.execute(
+                "INSERT OR IGNORE INTO jobs(id,state) VALUES (?1,'done')",
+                [id.to_string()],
+            )? != 0)
+        })
+    }
+
+    pub(super) fn archive_delivery(&self, job: &Job) -> Result<()> {
+        let archive = |settle| {
+            self.db.write(|db| {
+                if settle {
+                    Self::settle_effort(db, job, false)?;
+                }
+                // A Navigator cursor may still own cleanup, so only retire
+                // its attempt here. The halt path owns the cursor state.
+                if job.navigator.is_none() {
+                    db.execute(
+                        "UPDATE jobs SET state='done' WHERE id=?1",
+                        [job.id.to_string()],
+                    )?;
+                }
+                // Merged deliveries have no attempt of their own.
+                db.execute(
+                    "INSERT INTO retired_runs SELECT id, ?2 FROM runs
+                 WHERE job_id=?1 AND finished_at IS NULL ORDER BY id DESC LIMIT 1",
+                    params![job.id.to_string(), timestamp(Utc::now())],
+                )?;
+                Ok(())
+            })
+        };
+        if job.agent == "pi-rpc" && job.mention.effort.is_some() {
+            match archive(true) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(%error, job=%job.id, "using job retirement to reject pending Pi effort")
+                }
+            }
         }
+        archive(false)
     }
 
     pub(crate) fn archive_navigation(&self, id: Uuid) -> Result<()> {
-        let path = self.navigation_path(id)?;
-        std::fs::rename(&path, path.with_extension("done"))?;
-        Ok(())
+        self.archive_job(id, None)
     }
 
-    // Replace the sequence cursor atomically. Individual agent runs still
-    // have distinct IDs, but only one step can ever be pending on disk.
+    pub(super) fn archive_job(&self, id: Uuid, release: Option<&str>) -> Result<()> {
+        self.db.write(|db| {
+            if let Some(key) = release {
+                forget(db, key)?;
+            }
+            db.execute("UPDATE jobs SET state='done' WHERE id=?1", [id.to_string()])?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn refresh_job(&self, job: &Job, old: Option<&str>) -> Result<()> {
+        self.db.write(|db| {
+            save_job(db, job)?;
+            if let Some(old) = old {
+                forget(db, old)?;
+            }
+            if let Some(key) = &job.auto_key {
+                crate::auto_trigger::remember(db, key)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn save_job(&self, job: &Job) -> Result<()> {
-        let path = match &job.navigator {
-            Some(nav) => self.navigation_path(nav.id)?,
-            None => self.dir.join("jobs").join(format!("{}.json", job.id)),
-        };
-        let tmp = path.with_added_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(job)?)?;
-        std::fs::rename(tmp, path)?;
-        Ok(())
+        self.db.write(|db| save_job(db, job))
     }
 
-    /// Remove a completed job.
     pub fn remove_job(&self, id: Uuid) -> Result<()> {
-        let path = self.dir.join("jobs").join(format!("{id}.json"));
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        self.db.write(|db| delete_job(db, id))
     }
 
-    /// Load jobs that were pending when the process stopped.
     pub fn pending_jobs(&self) -> Result<Vec<Job>> {
-        self.load_pending_jobs(JobRead::BestEffort)
+        self.db
+            .read(|db| Ok(pending(db)?.into_iter().map(|r| r.job).collect()))
     }
 
-    /// Scheduling decisions must not infer that an unreadable job has started.
     pub(super) fn complete_pending_jobs(&self) -> Result<Vec<Job>> {
-        self.load_pending_jobs(JobRead::Complete)
+        self.pending_jobs()
     }
 
-    fn load_pending_jobs(&self, mode: JobRead) -> Result<Vec<Job>> {
-        let mut jobs: Vec<Job> = self
-            .read_pending_jobs(mode)?
-            .into_iter()
-            .map(|(_, record)| record.job)
-            .collect();
-        jobs.sort_by_key(|j| j.created_at);
-        Ok(jobs)
-    }
-
-    /// Discard superseded Orchestrator timers
-    /// before admitting the remaining jobs in their original order.
     pub(super) fn recover_jobs(
         &self,
         is_orchestrator: impl Fn(&Job) -> bool,
     ) -> Result<Vec<RecoveredJob>> {
-        let mut pending = self.read_pending_jobs(JobRead::BestEffort)?;
-        pending.sort_by_key(|(_, record)| record.job.created_at);
-        // A real update wins even if its file is read after the old checkpoint.
-        let mut occupied: HashSet<_> = pending
-            .iter()
-            .filter(|(_, record)| record.load_recheck.is_none())
-            .map(|(_, record)| record.job.session_key())
-            .collect();
-        let mut jobs = Vec::new();
-        for (path, record) in pending {
-            let job = &record.job;
-            if record.load_recheck.is_some()
-                && (!is_orchestrator(job) || !occupied.insert(job.session_key()))
-            {
-                std::fs::remove_file(path)?;
-                continue;
-            }
-            // Older deferred turns used the previous job's filename. Normalize
-            // before admission so completion removes the recovered record.
-            if job.navigator.is_none() {
-                let canonical = path.with_file_name(format!("{}.json", job.id));
-                if path != canonical && !canonical.try_exists()? {
-                    std::fs::rename(path, canonical)?;
-                }
-            }
-            jobs.push(record);
-        }
-        Ok(jobs)
-    }
-
-    fn read_pending_jobs(&self, mode: JobRead) -> Result<Vec<(PathBuf, RecoveredJob)>> {
-        self.scan_pending_jobs(mode, |path| std::fs::read_to_string(path))
-    }
-
-    fn scan_pending_jobs(
-        &self,
-        mode: JobRead,
-        mut read: impl FnMut(&Path) -> std::io::Result<String>,
-    ) -> Result<Vec<(PathBuf, RecoveredJob)>> {
-        use std::io::ErrorKind::NotFound;
-
-        let dir = self.dir.join("jobs");
-        let mut entries = std::fs::read_dir(&dir)?;
-        let mut jobs = Vec::new();
-        while let Some(entry) = entries.next() {
-            let entry = entry?;
-            let path = entry.path();
-            let quarantine = match path.extension().and_then(|e| e.to_str()) {
-                Some("json") => false,
-                Some("halt") => true,
-                _ => continue,
-            };
-            match read(&path)
-                .map_err(crate::error::BotError::from)
-                .and_then(|raw| serde_json::from_str::<RecoveredJob>(&raw).map_err(Into::into))
-            {
-                Ok(mut record) => {
-                    if quarantine {
-                        let Some(nav) = record.job.navigator.as_mut() else {
-                            continue;
-                        };
-                        nav.recover_halt();
-                    }
-                    // Old halt checkpoints, including quarantined creations,
-                    // may still carry a wait that only applied to research.
-                    if record
-                        .job
-                        .navigator
-                        .as_ref()
-                        .is_some_and(|nav| nav.halting())
-                    {
-                        record.job.after = None;
-                    }
-                    jobs.push((path, record));
-                }
-                // A worker may remove or archive its job between listing and
-                // opening it. Restart the entire scan, but only if the entry
-                // really disappeared (a dangling symlink is still an error).
-                Err(crate::error::BotError::Io(error))
-                    if matches!(mode, JobRead::Complete)
-                        && error.kind() == NotFound
-                        && path.symlink_metadata().is_err_and(|e| e.kind() == NotFound) =>
+        self.db.write(|db| {
+            let pending = pending(db)?;
+            let mut occupied: HashSet<_> = pending
+                .iter()
+                .filter(|record| record.load_recheck.is_none())
+                .map(|record| record.job.session_key())
+                .collect();
+            let mut jobs = Vec::new();
+            for record in pending {
+                let job = &record.job;
+                if record.load_recheck.is_some()
+                    && (!is_orchestrator(job) || !occupied.insert(job.session_key()))
                 {
-                    jobs.clear();
-                    entries = std::fs::read_dir(&dir)?;
-                }
-                Err(error) => {
-                    tracing::warn!(file = %path.display(), %error, "unreadable job");
-                    if matches!(mode, JobRead::Complete) {
-                        return Err(error);
-                    }
+                    delete_job(db, job.id)?;
+                } else {
+                    jobs.push(record);
                 }
             }
-        }
-        Ok(jobs)
+            Ok(jobs)
+        })
     }
 }
 
-/// Turn a session key into something safe for a filename.
-fn file_key(key: &str) -> String {
-    hex::encode(Sha256::digest(key.as_bytes()))
+pub(super) enum Receipt {
+    Keep,
+    Cancel,
+    Release,
+}
+
+impl Receipt {
+    fn apply(&self, db: &Connection, job: &Job) -> Result<()> {
+        match self {
+            Self::Keep => {}
+            Self::Cancel => {
+                if let Some(key) = job.delivery_to_cancel() {
+                    forget(db, key)?;
+                    crate::auto_trigger::remember(db, &super::queue::cancelled_receipt(key))?;
+                }
+            }
+            Self::Release => {
+                if let Some(key) = &job.auto_key {
+                    forget(db, key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn forget(db: &Connection, key: &str) -> Result<()> {
+    db.execute("DELETE FROM auto_triggers WHERE key=?1", [key])?;
+    Ok(())
+}
+
+fn quarantine_navigation(db: &Connection, id: Uuid) -> Result<()> {
+    if db.execute(
+        "UPDATE jobs SET state='halt' WHERE id=?1 AND state='pending'",
+        [id.to_string()],
+    )? == 0
+    {
+        return Err(anyhow::anyhow!("missing active Navigator cursor {id}").into());
+    }
+    Ok(())
+}
+
+fn touch(db: &Connection, key: &str, agent: &str) -> Result<()> {
+    db.execute(
+        "UPDATE sessions SET updated_at=?1,agent=?2 WHERE key=?3",
+        [&timestamp(Utc::now()), agent, key],
+    )?;
+    Ok(())
+}
+
+fn delete_job(db: &Connection, id: Uuid) -> Result<()> {
+    db.execute(
+        "DELETE FROM jobs WHERE id=?1 AND state='pending'",
+        [id.to_string()],
+    )?;
+    Ok(())
+}
+
+fn save_job(db: &Connection, job: &Job) -> Result<()> {
+    let id = job.navigator.as_ref().map_or(job.id, |nav| nav.id);
+    let changed = db.execute(
+        "INSERT INTO jobs(id,session_key,created_at,state,payload) VALUES (?1,?2,?3,'pending',?4)
+        ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,
+            session_key=excluded.session_key, created_at=excluded.created_at
+        WHERE jobs.state IN ('pending','halt')",
+        params![
+            id.to_string(),
+            job.session_key(),
+            timestamp(job.created_at),
+            serde_json::to_string(job)?
+        ],
+    )?;
+    if changed == 0 {
+        return Err(anyhow::anyhow!("inactive Navigator sequence {id}").into());
+    }
+    Ok(())
+}
+
+fn pending(db: &Connection) -> Result<Vec<RecoveredJob>> {
+    let mut stmt = db.prepare(
+        "SELECT state,payload FROM jobs WHERE state IN ('pending','halt')
+         ORDER BY created_at,rowid",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut jobs = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut record: RecoveredJob = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if row.get::<_, String>(0)? == "halt" {
+            record
+                .job
+                .navigator
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("halt without navigation"))?
+                .recover_halt();
+        }
+        if record
+            .job
+            .navigator
+            .as_ref()
+            .is_some_and(|nav| nav.halting())
+        {
+            record.job.after = None;
+        }
+        jobs.push(record);
+    }
+    Ok(jobs)
 }
 
 #[cfg(test)]
@@ -1322,33 +1564,370 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_selection_publish_recovers_once_without_reverting_newer_choices() {
+    fn legacy_plain_verification_halt_preserves_its_receipt_without_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = dir.path().join("jobs");
+        std::fs::create_dir(&jobs).unwrap();
+        let mut verification = job();
+        verification.message.event = "issue_dependencies".into();
+        let key = "navigator:a/b:2:nav:104:closure";
+        verification.auto_key = Some(key.into());
+        let path = jobs.join(format!("{}.halt", verification.id));
+        let raw = serde_json::to_vec(&verification).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        for _ in 0..2 {
+            let store = SessionStore::open(dir.path()).unwrap();
+            assert!(store.pending_jobs().unwrap().is_empty());
+            assert!(
+                crate::auto_trigger::AutoTrigger::new(store.db.clone())
+                    .is_seen(key)
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn migrates_live_review_only_when_the_receiving_run_was_interrupted() {
+        for interrupted in [true, false] {
+            let source = tempfile::tempdir().unwrap();
+            let old = SessionStore::open(source.path()).unwrap();
+            let original = job();
+            let mut review = job();
+            review.auto_key = Some("delivery:review".into());
+            let key = original.session_key();
+            let mut session = old.begin(&original).unwrap();
+            session.runs[0].pr_review_job = Some(review.id);
+            if interrupted {
+                session.runs[0].interrupt(Utc::now());
+            } else {
+                session.runs[0].finished_at = Some(Utc::now());
+                session.runs[0].summary = Some("completed".into());
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir(root.join("sessions")).unwrap();
+            std::fs::create_dir(root.join("jobs")).unwrap();
+            std::fs::write(
+                root.join("sessions/run.json"),
+                serde_json::to_vec(&session).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join(format!("jobs/{}.json", review.id)),
+                serde_json::to_vec(&review).unwrap(),
+            )
+            .unwrap();
+            let migrated = SessionStore::open(root).unwrap();
+            assert_eq!(
+                migrated.get(&key).unwrap().runs[0].pr_review_job,
+                Some(review.id)
+            );
+            let pending = migrated.pending_jobs().unwrap();
+            if interrupted {
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].id, review.id);
+            } else {
+                assert!(pending.is_empty());
+                assert!(
+                    crate::auto_trigger::AutoTrigger::new(migrated.db.clone())
+                        .is_seen("delivery:review")
+                        .unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn migration_retires_only_the_failed_pi_choice_from_the_committed_snapshot() {
+        let source = tempfile::tempdir().unwrap();
+        let old = SessionStore::open(source.path()).unwrap();
+        let mut failed = job();
+        failed.agent = "pi-rpc".into();
+        let mut queued = failed.clone();
+        queued.id = Uuid::new_v4();
+        let key = failed.session_key();
+        old.begin(&failed).unwrap();
+        old.finish(
+            &key,
+            failed.id,
+            "pi-rpc",
+            &AgentOutcome::failure("setup", Duration::ZERO),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("sessions")).unwrap();
+        std::fs::create_dir(root.join("jobs")).unwrap();
+        std::fs::write(
+            root.join("sessions/run.json"),
+            serde_json::to_vec(&old.get(&key).unwrap()).unwrap(),
+        )
+        .unwrap();
+        for entry in [&failed, &queued] {
+            std::fs::write(
+                root.join(format!("jobs/{}.json", entry.id)),
+                serde_json::to_vec(entry).unwrap(),
+            )
+            .unwrap();
+        }
+        let snapshot = serde_json::json!({(key): {
+            "agent": "pi-rpc", "effort": "low", "effort_checked": true,
+            "pending_pi_efforts": [
+                {"job_id":queued.id, "level":"medium"},
+                {"job_id":failed.id, "level":"high"}
+            ]
+        }});
+        std::fs::write(
+            root.join(format!("jobs/{}.selection", failed.id)),
+            snapshot.to_string(),
+        )
+        .unwrap();
+        let migrated = SessionStore::open(root).unwrap();
+        assert_eq!(migrated.pending_jobs().unwrap()[0].id, queued.id);
+        let inherited = || {
+            let mut follow = job();
+            migrated
+                .select_conversation(&mut follow, |_| Ok(true))
+                .unwrap();
+            follow.mention.effort
+        };
+        assert_eq!(inherited().as_deref(), Some("medium"));
+        migrated.finish_pi_effort(&queued, false).unwrap();
+        assert_eq!(inherited().as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn migrates_interrupted_attempts_but_never_replays_finished_jobs_or_receipts() {
+        let source = tempfile::tempdir().unwrap();
+        let old = SessionStore::open(source.path()).unwrap();
+        let mut done = job();
+        done.auto_key = Some("delivery:finished".into());
+        let active = job();
+        old.begin(&done).unwrap();
+        old.finish(
+            &done.session_key(),
+            done.id,
+            "codex",
+            &AgentOutcome::success("ok", Duration::ZERO),
+        )
+        .unwrap();
+        let session = old.begin(&active).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let jobs = root.join("jobs");
+        std::fs::create_dir(&jobs).unwrap();
+        std::fs::create_dir(root.join("sessions")).unwrap();
+        let history = root.join("sessions/old.json");
+        let raw = serde_json::to_vec(&session).unwrap();
+        std::fs::write(&history, &raw).unwrap();
+        for entry in [&done, &active] {
+            std::fs::write(
+                jobs.join(format!("{}.json", entry.id)),
+                serde_json::to_vec(entry).unwrap(),
+            )
+            .unwrap();
+        }
+        let archived = Uuid::new_v4();
+        let waiting = Uuid::new_v4();
+        std::fs::write(jobs.join(format!("{archived}.done")), "").unwrap();
+        std::fs::write(jobs.join(format!("{waiting}.waiting")), "legacy").unwrap();
+        std::fs::write(jobs.join("unpublished.selection"), "partial").unwrap();
+        std::fs::write(
+            root.join("poller.json"),
+            r#"{"a/b":{"last_id":45,"last_time":null,"seen_review_comments":{"42":"v1"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("auto-triggers.json"), r#"["delivery:prior"]"#).unwrap();
+        std::fs::write(
+            root.join("repository-agent-settings.json"),
+            r#"{"[\"a/b\",\"worker\"]":{"agent":"codex","model":"saved"}}"#,
+        )
+        .unwrap();
+
+        let store = SessionStore::open(root).unwrap();
+        let pending = store.pending_jobs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, active.id);
+        for id in [archived, waiting] {
+            assert!(store.navigation_exists(id).unwrap());
+            assert!(!store.reject_navigation(id).unwrap());
+        }
+        let auto = crate::auto_trigger::AutoTrigger::new(store.db.clone());
+        assert!(!auto.remember("delivery:prior").unwrap());
+        assert!(!auto.remember("delivery:finished").unwrap());
+        let conn = Connection::open(root.join("forge-bot.db")).unwrap();
+        let seen: String = conn
+            .query_row(
+                "SELECT payload FROM poller_cursors WHERE repository='a/b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let cursor: serde_json::Value = serde_json::from_str(&seen).unwrap();
+        assert_eq!(cursor["last_id"], 45);
+        assert_eq!(cursor["seen_review_comments"]["42"], "v1");
+        assert_eq!(
+            store
+                .repository_settings("a/b", "worker")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("saved")
+        );
+        let runs = store.get(&session.key).unwrap().runs;
+        assert_eq!(runs[0].success, Some(true));
+        assert_eq!(runs[1].summary.as_deref(), Some(INTERRUPTED_SUMMARY));
+        store.begin_dispatch(&active, false).unwrap();
+        store
+            .finish(
+                &session.key,
+                active.id,
+                "codex",
+                &AgentOutcome::success("resumed", Duration::ZERO),
+            )
+            .unwrap();
+        drop(store);
+        let reopened = SessionStore::open(root).unwrap();
+        assert!(reopened.pending_jobs().unwrap().is_empty());
+        assert_eq!(reopened.get(&session.key).unwrap().runs.len(), 3);
+        assert_eq!(std::fs::read(history).unwrap(), raw);
+        assert!(jobs.join(format!("{}.json", active.id)).exists());
+        assert_eq!(reopened.evict_stale(Duration::from_nanos(1)).unwrap(), 1);
+        assert!(SessionStore::open(root).unwrap().list().is_empty());
+    }
+
+    #[test]
+    fn retired_attempt_is_idle_for_status_retention_and_scheduling() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
-        let path = dir.path().join(CONVERSATION_SELECTIONS_FILE);
+        let work = job();
+        store.save_job(&work).unwrap();
+        store.begin_dispatch(&work, false).unwrap();
+        store.archive_delivery(&work).unwrap();
+        let status = store.status_snapshot().unwrap();
+        assert!(status.pending.is_empty());
+        assert!(!status.sessions[0].is_running());
+        assert_eq!(status.sessions[0].runs[0].success, Some(false));
+        assert!(!store.busy(&work.session_key(), 1).unwrap());
+        assert_eq!(store.evict_stale(Duration::from_nanos(1)).unwrap(), 1);
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn version_one_upgrade_preserves_history_and_skips_legacy_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("forge-bot.db")).unwrap();
+        db.execute_batch(include_str!("../schema/001.sql")).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute("INSERT INTO auto_triggers(key) VALUES ('receipt')", [])
+            .unwrap();
+        drop(db);
+        std::fs::write(dir.path().join("auto-triggers.json"), "invalid").unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert!(!store.has_active_run("new").unwrap());
+        assert!(
+            crate::auto_trigger::AutoTrigger::new(store.db)
+                .is_seen("receipt")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn finish_requires_an_attempt_and_cannot_overwrite_a_previous_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = job();
+        let key = work.session_key();
+        let outcome = AgentOutcome::success("done", Duration::ZERO);
+        let store = SessionStore::open(dir.path()).unwrap();
+        store.save_job(&work).unwrap();
+        assert!(store.finish(&key, work.id, "codex", &outcome).is_err());
+        assert_eq!(store.pending_jobs().unwrap().len(), 1);
+        store.begin_dispatch(&work, false).unwrap();
+        drop(store);
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert!(store.finish(&key, work.id, "codex", &outcome).is_err());
+        assert_eq!(
+            store.get(&key).unwrap().runs[0].summary.as_deref(),
+            Some(INTERRUPTED_SUMMARY)
+        );
+        assert_eq!(store.pending_jobs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fresh_store_uses_only_versioned_wal_and_rejects_future_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut work = job();
+        work.auto_key = Some("delivery:fresh".into());
+        store.accept_job(&mut work, None, |_| Ok(true)).unwrap();
+        store.begin_dispatch(&work, false).unwrap();
+        store
+            .finish(
+                &work.session_key(),
+                work.id,
+                "codex",
+                &AgentOutcome::success("ok", Duration::ZERO),
+            )
+            .unwrap();
+        let conn = Connection::open(dir.path().join("forge-bot.db")).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))
+                .unwrap(),
+            2
+        );
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            assert!(
+                file.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("forge-bot.db")
+            );
+        }
+        conn.pragma_update(None, "user_version", 999).unwrap();
+        assert!(SessionStore::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn interrupted_selection_publish_recovers_once_without_reverting_newer_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = dir.path().join("jobs");
+        std::fs::create_dir(&jobs).unwrap();
         let mut older = job();
         older.mention.ascension = Some(-2);
         older.mention.model = Some("older".into());
-        store
-            .accept_job(&mut older, |_| Ok(true), |_| Ok(()))
-            .unwrap();
-        let before = std::fs::read(&path).unwrap();
         let mut current = job();
         current.mention.ascension = Some(1);
         current.mention.model = Some("current".into());
-        store
-            .accept_job(&mut current, |_| Ok(true), |_| Ok(()))
+        let key = current.session_key();
+        for job in [&older, &current] {
+            std::fs::write(
+                jobs.join(format!("{}.json", job.id)),
+                serde_json::to_vec(job).unwrap(),
+            )
             .unwrap();
-        // Recreate the instant after job publication but before selection rename.
-        let staged = dir
-            .path()
-            .join("jobs")
-            .join(format!("{}.selection", current.id));
-        std::fs::rename(&path, &staged).unwrap();
-        std::fs::write(&path, before).unwrap();
-        drop(store);
+        }
+        let snapshot = |job: &Job| {
+            serde_json::json!({
+                (key.clone()): {"agent":"codex","model":job.mention.model},
+                "ascensions": {(key.clone()):job.mention.ascension}
+            })
+            .to_string()
+        };
+        let staged = jobs.join(format!("{}.selection", current.id));
+        std::fs::write(&staged, snapshot(&current)).unwrap();
+        std::fs::write(
+            dir.path().join("conversation-selections.json"),
+            snapshot(&older),
+        )
+        .unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
-        assert!(!staged.exists());
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), snapshot(&current));
         let mut plain = job();
         store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
         assert_eq!(plain.mention.model.as_deref(), Some("current"));
@@ -1356,9 +1935,7 @@ mod tests {
         let mut latest = job();
         latest.mention.ascension = Some(0);
         latest.mention.model = Some("latest".into());
-        store
-            .accept_job(&mut latest, |_| Ok(true), |_| Ok(()))
-            .unwrap();
+        store.accept_job(&mut latest, None, |_| Ok(true)).unwrap();
         store.remove_job(latest.id).unwrap();
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
@@ -1366,7 +1943,7 @@ mod tests {
         store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
         assert_eq!(plain.mention.model.as_deref(), Some("latest"));
         assert_eq!(plain.mention.ascension, None);
-        assert_eq!(store.workflow_ascension(&plain.message), Some(0));
+        assert_eq!(store.workflow_ascension(&plain.message).unwrap(), Some(0));
         let mut offsets: Vec<_> = store
             .pending_jobs()
             .unwrap()
@@ -1391,11 +1968,8 @@ mod tests {
         rejected.mention.ascension = Some(-2);
         rejected.auto_key = Some("ci:a/b:88:2".into());
         rejected.mention.agent = Some("custom".into());
-        let result = store.accept_job(
-            &mut rejected,
-            |_| Ok(true),
-            |_| Err(std::io::Error::other("checkpoint failed").into()),
-        );
+        store.db.block_inserts("auto_triggers");
+        let result = store.accept_job(&mut rejected, None, |_| Ok(true));
         assert!(result.is_err());
         let reopened = SessionStore::open(dir.path()).unwrap();
         for store in [&store, &reopened] {
@@ -1419,14 +1993,10 @@ mod tests {
         let mut first = job();
         first.mention.model = Some("original".into());
         store.select_conversation(&mut first, |_| Ok(true)).unwrap();
-        std::fs::remove_dir(dir.path().join("jobs")).unwrap();
+        store.db.block_inserts("jobs");
         let mut rejected = job();
         rejected.mention.model = Some("rejected".into());
-        assert!(
-            store
-                .accept_job(&mut rejected, |_| Ok(true), |_| Ok(()))
-                .is_err()
-        );
+        assert!(store.accept_job(&mut rejected, None, |_| Ok(true)).is_err());
         let reopened = SessionStore::open(dir.path()).unwrap();
         for store in [&store, &reopened] {
             let mut next = job();
@@ -1584,11 +2154,7 @@ mod tests {
                 .is_err()
         );
         // Failed disk writes must leave the remembered preference untouched.
-        let tmp = dir
-            .path()
-            .join(CONVERSATION_SELECTIONS_FILE)
-            .with_extension("json.tmp");
-        std::fs::create_dir(&tmp).unwrap();
+        store.db.block_inserts("conversation_selections");
         let mut failed_update = job();
         failed_update.mention.effort = Some("low".into());
         assert!(
@@ -1596,7 +2162,7 @@ mod tests {
                 .select_conversation(&mut failed_update, |_| Ok(true))
                 .is_err()
         );
-        std::fs::remove_dir(tmp).unwrap();
+        store.db.unblock_inserts();
         let reopened = SessionStore::open(dir.path()).unwrap();
         for store in [&store, &reopened] {
             let mut plain = job();
@@ -1634,11 +2200,12 @@ mod tests {
                 pending_pi_efforts: vec![],
             },
         )]);
-        std::fs::write(
-            dir.path().join(CONVERSATION_SELECTIONS_FILE),
-            serde_json::to_vec_pretty(&selections).unwrap(),
-        )
-        .unwrap();
+        for (key, choice) in selections {
+            store
+                .db
+                .write(|db| save_selection(db, &key, &choice))
+                .unwrap();
+        }
         drop(store);
 
         let store = SessionStore::open(dir.path()).unwrap();
@@ -1734,11 +2301,12 @@ mod tests {
                 pending_pi_efforts: vec![],
             },
         )]);
-        std::fs::write(
-            dir.path().join(CONVERSATION_SELECTIONS_FILE),
-            serde_json::to_vec_pretty(&selections).unwrap(),
-        )
-        .unwrap();
+        for (key, choice) in selections {
+            store
+                .db
+                .write(|db| save_selection(db, &key, &choice))
+                .unwrap();
+        }
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
         let mut other_agent = job();
@@ -1769,11 +2337,12 @@ mod tests {
                 pending_pi_efforts: vec![],
             },
         )]);
-        std::fs::write(
-            dir.path().join(CONVERSATION_SELECTIONS_FILE),
-            serde_json::to_vec_pretty(&selections).unwrap(),
-        )
-        .unwrap();
+        for (key, choice) in selections {
+            store
+                .db
+                .write(|db| save_selection(db, &key, &choice))
+                .unwrap();
+        }
         // Reopen so the checked Codex fixture is actually read instead of the
         // in-memory Pi selection written above.
         drop(store);
@@ -1792,6 +2361,59 @@ mod tests {
                 .recovered_effort,
             None
         );
+    }
+
+    #[test]
+    fn archived_pi_setup_failure_cannot_supply_a_future_effort() {
+        for keep_pending in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SessionStore::open(dir.path()).unwrap();
+            let admit = |level: &str| {
+                let mut work = job();
+                work.agent = "pi-rpc".into();
+                work.mention.effort = Some(level.into());
+                store.accept_job(&mut work, None, |_| Ok(true)).unwrap();
+                work
+            };
+            let confirmed = admit("low");
+            store.finish_pi_effort(&confirmed, true).unwrap();
+            store.remove_job(confirmed.id).unwrap();
+            let other = keep_pending.then(|| admit("medium"));
+            let rejected = admit("high");
+            store.begin_dispatch(&rejected, false).unwrap();
+            store.db.block_inserts("conversation_selections");
+            let failure = AgentOutcome::failure("setup failed", Duration::ZERO);
+            assert!(
+                store
+                    .finish(&rejected.session_key(), rejected.id, "pi-rpc", &failure)
+                    .is_err()
+            );
+            store.archive_delivery(&rejected).unwrap();
+            let inherited = |store: &SessionStore| {
+                let mut plain = job();
+                store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
+                plain.mention.effort
+            };
+            let expected = Some(if keep_pending { "medium" } else { "low" });
+            assert_eq!(inherited(&store).as_deref(), expected);
+            store.db.unblock_inserts();
+            drop(store);
+            let reopened = SessionStore::open(dir.path()).unwrap();
+            assert_eq!(
+                reopened
+                    .pending_jobs()
+                    .unwrap()
+                    .iter()
+                    .map(|j| j.id)
+                    .collect::<Vec<_>>(),
+                other.iter().map(|j| j.id).collect::<Vec<_>>()
+            );
+            assert_eq!(inherited(&reopened).as_deref(), expected);
+            if let Some(other) = other {
+                reopened.finish_pi_effort(&other, false).unwrap();
+                assert_eq!(inherited(&reopened).as_deref(), Some("low"));
+            }
+        }
     }
 
     #[test]
@@ -1881,35 +2503,46 @@ mod tests {
     }
 
     #[test]
-    fn complete_scan_restarts_when_unrelated_jobs_finish_between_listing_and_reading() {
+    fn concurrent_workers_preserve_waits_and_completed_jobs_do_not_replay() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         let mut wait = job();
         wait.after = Some(1);
-        let first = job();
-        let second = job();
-        for pending in [&wait, &first, &second] {
-            store.save_job(pending).unwrap();
-        }
-        let wait_path = dir.path().join("jobs").join(format!("{}.json", wait.id));
-        let mut unrelated = 0;
-        let pending = store
-            .scan_pending_jobs(JobRead::Complete, |path| {
-                if path != wait_path {
-                    unrelated += 1;
-                    // One job was already read; the other is about to be opened.
-                    if unrelated == 2 {
-                        store.remove_job(first.id).unwrap();
-                        store.remove_job(second.id).unwrap();
-                    }
-                }
-                std::fs::read_to_string(path)
-            })
-            .unwrap();
-        assert_eq!(unrelated, 2);
+        store.save_job(&wait).unwrap();
+        let workers: Vec<_> = (0..8)
+            .map(|_| SessionStore::open(dir.path()).unwrap())
+            .collect();
+        std::thread::scope(|scope| {
+            for (i, worker) in workers.into_iter().enumerate() {
+                scope.spawn(move || {
+                    let mut work = job();
+                    work.message.number = Some(100 + i as u64);
+                    worker.save_job(&work).unwrap();
+                    worker.begin(&work).unwrap();
+                    assert!(
+                        worker
+                            .complete_pending_jobs()
+                            .unwrap()
+                            .iter()
+                            .any(|j| j.after == Some(1))
+                    );
+                    worker
+                        .finish(
+                            &work.session_key(),
+                            work.id,
+                            "codex",
+                            &AgentOutcome::success("done", Duration::ZERO),
+                        )
+                        .unwrap();
+                });
+            }
+        });
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert_eq!(store.list().len(), 8);
+        let pending = store.pending_jobs().unwrap();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].1.job.id, wait.id);
-        assert_eq!(pending[0].1.job.after, Some(1));
+        assert_eq!(pending[0].id, wait.id);
+        assert_eq!(pending[0].after, Some(1));
     }
 
     #[test]
@@ -1979,7 +2612,8 @@ mod tests {
                 issue.id,
                 "linked review".into(),
                 3,
-                Some(issue_review),
+                issue_review,
+                true,
             )
             .unwrap();
         store.begin(&pr).unwrap();
@@ -1993,7 +2627,9 @@ mod tests {
                 true,
             )
             .unwrap();
-        // Reopening closes both old runs, as on upgrade from separate keys.
+        // A replay of the same job is a distinct attempt.
+        store.begin(&pr).unwrap();
+        // Reopening closes both active runs, as on upgrade from separate keys.
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
         let old = store.get(&pr.session_key()).unwrap();
@@ -2004,21 +2640,27 @@ mod tests {
         assert_eq!(pr.session_key(), issue.session_key());
         store.reconcile_linked_session(&pr.message, None).unwrap();
         let merged = store.get(&issue.session_key()).unwrap();
-        assert_eq!(merged.runs.len(), 2);
+        assert_eq!(merged.runs.len(), 3);
         assert_eq!(merged.location, "http://forge.local/a/b/issues/2");
         assert_eq!(store.list().len(), 1);
         // Simulate a crash after the merged file was saved, before deletion.
-        store.persist_locked(&old).unwrap();
+        store.db.write(|db| insert_session(db, &old)).unwrap();
         store.save_job(&pr).unwrap();
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
         assert_eq!(store.list().len(), 1);
         let runs = store.get(&issue.session_key()).unwrap().runs;
-        assert_eq!(runs.len(), 2);
+        assert_eq!(runs.len(), 3);
         assert_eq!(runs[0].pr_review_job, Some(issue_review));
         assert_eq!(runs[1].pr_review_job, None);
         assert_eq!(runs[1].prompt, old.runs[0].prompt);
-        assert!(!store.is_first_pr_review(&issue.session_key(), pr.id));
+        assert_eq!(runs[2].job_id, pr.id);
+        assert_eq!(runs[2].started_at, old.runs[1].started_at);
+        assert!(
+            !store
+                .is_first_pr_review(&issue.session_key(), pr.id)
+                .unwrap()
+        );
         assert_eq!(
             store.pending_jobs().unwrap()[0].message.location,
             pr.message.location
@@ -2061,18 +2703,25 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!(store.is_first_pr_review(&key, review));
+        assert!(store.is_first_pr_review(&key, review).unwrap());
         store
-            .record_follow_up(&key, issue.id, "first review".into(), 3, Some(review))
+            .record_follow_up(&key, issue.id, "first review".into(), 3, review, true)
             .unwrap();
         store
-            .record_follow_up(&key, issue.id, "more feedback".into(), 4, None)
+            .record_follow_up(
+                &key,
+                issue.id,
+                "more feedback".into(),
+                4,
+                Uuid::new_v4(),
+                false,
+            )
             .unwrap();
         drop(store);
 
         let store = SessionStore::open(dir.path()).unwrap();
-        assert!(store.is_first_pr_review(&key, review));
-        assert!(!store.is_first_pr_review(&key, Uuid::new_v4()));
+        assert!(store.is_first_pr_review(&key, review).unwrap());
+        assert!(!store.is_first_pr_review(&key, Uuid::new_v4()).unwrap());
     }
 
     #[test]
@@ -2230,18 +2879,17 @@ mod tests {
         original.message.repository = "org/core.api".into();
         let mut other = job();
         other.message.repository = "org/core_api".into();
-        let store = SessionStore::open(dir.path()).unwrap();
-        let session = store.begin(&original).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let session = SessionStore::open(source.path())
+            .unwrap()
+            .begin(&original)
+            .unwrap();
         let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
         let legacy = sessions.join("forgejo_org_core_api_issue_2.json");
-        std::fs::rename(
-            sessions.join(format!("{}.json", file_key(&session.key))),
-            &legacy,
-        )
-        .unwrap();
-        drop(store);
+        std::fs::write(&legacy, serde_json::to_vec(&session).unwrap()).unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
-        assert!(!legacy.exists());
+        assert!(legacy.exists());
         store.begin(&other).unwrap();
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
@@ -2289,8 +2937,15 @@ mod tests {
 
     /// Age a stored session so the eviction test does not have to wait.
     fn age_session(store: &SessionStore, key: &str, age: chrono::Duration) {
-        let mut sessions = store.sessions.lock().unwrap();
-        sessions.get_mut(key).unwrap().updated_at = Utc::now() - age;
+        store
+            .db
+            .write(|db| {
+                Ok(db.execute(
+                    "UPDATE sessions SET updated_at=?1 WHERE key=?2",
+                    [&timestamp(Utc::now() - age), key],
+                )?)
+            })
+            .unwrap();
     }
 
     #[test]
@@ -2309,13 +2964,17 @@ mod tests {
             .unwrap();
         assert_eq!(removed, 1);
         assert!(store.get(&key).is_none());
-        let path = dir
-            .path()
-            .join("sessions")
-            .join(format!("{}.json", file_key(&key)));
-        assert!(
-            !path.exists(),
-            "an evicted session must leave no file behind"
+        let reopened = SessionStore::open(dir.path()).unwrap();
+        assert!(reopened.get(&key).is_none());
+        assert_eq!(
+            reopened
+                .db
+                .read(
+                    |db| Ok(db.query_row("SELECT count(*) FROM runs", [], |row| row
+                        .get::<_, usize>(0))?)
+                )
+                .unwrap(),
+            0
         );
     }
 
@@ -2409,11 +3068,53 @@ mod user_settings_tests {
     }
 
     #[test]
-    fn unreadable_settings_file_is_ignored() {
+    fn invalid_legacy_state_rolls_back_and_can_be_retried() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(USER_SETTINGS_FILE), "not json").unwrap();
-        let store = SessionStore::open(dir.path()).unwrap();
-        assert!(store.user_settings("default").is_empty());
+        let path = dir.path();
+        std::fs::write(
+            path.join("agent-sessions.json"),
+            r#"{"codex\u001fkey":"old"}"#,
+        )
+        .unwrap();
+        let settings = path.join("agent-settings.json");
+        std::fs::write(&settings, "not json").unwrap();
+        let err = SessionStore::open(path).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("agent-settings.json"),
+            "{err:#}"
+        );
+        let conn = Connection::open(path.join("forge-bot.db")).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+        assert!(!conn.table_exists(None, "agent_sessions").unwrap());
+        std::fs::write(&settings, r#"{"default":{"model":"legacy"}}"#).unwrap();
+        let store = SessionStore::open(path).unwrap();
+        assert_eq!(
+            store.user_settings("default").model.as_deref(),
+            Some("legacy")
+        );
+        assert_eq!(
+            crate::agent::session::SessionStore::load(path)
+                .get("codex", "key")
+                .as_deref(),
+            Some("old")
+        );
+        store
+            .set_user_settings("default", UserAgentSettings::default())
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            r#"{"default":{"model":"legacy"}}"#
+        );
+        assert!(
+            SessionStore::open(path)
+                .unwrap()
+                .user_settings("default")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2424,9 +3125,7 @@ mod user_settings_tests {
             .set_user_settings("default", settings("old", "low"))
             .unwrap();
 
-        // A directory where the temporary file belongs makes the write fail.
-        let tmp = dir.path().join("agent-settings.json.tmp");
-        std::fs::create_dir(&tmp).unwrap();
+        store.db.block_inserts("agent_settings");
         assert!(
             store
                 .set_user_settings("default", settings("new", "high"))
@@ -2440,7 +3139,7 @@ mod user_settings_tests {
         assert_eq!(store.user_settings("default"), settings("old", "low"));
         assert!(store.user_settings("fresh").is_empty());
 
-        std::fs::remove_dir(&tmp).unwrap();
+        store.db.unblock_inserts();
         store
             .set_user_settings("default", settings("new", "high"))
             .unwrap();

@@ -1402,15 +1402,21 @@ async fn role_page() -> Response {
 
 /// Prompt-token consumption by model, agent user, repository and thread.
 async fn statistics_page(State(state): State<AppState>) -> Response {
-    fresh_html(statistics::render_html(&statistics_snapshot(&state)))
+    match statistics_snapshot(&state) {
+        Ok(stats) => fresh_html(statistics::render_html(&stats)),
+        Err(error) => thread_status_error(error).into_response(),
+    }
 }
 
 async fn statistics_json(State(state): State<AppState>) -> Response {
-    fresh(Json(statistics_snapshot(&state)))
+    match statistics_snapshot(&state) {
+        Ok(stats) => fresh(Json(stats)),
+        Err(error) => thread_status_error(error).into_response(),
+    }
 }
 
-fn statistics_snapshot(state: &AppState) -> statistics::Statistics {
-    statistics::build(&state.dispatcher.sessions(), |location| {
+fn statistics_snapshot(state: &AppState) -> crate::error::Result<statistics::Statistics> {
+    statistics::from_database(state.dispatcher.database(), |location| {
         state.dispatcher.web_location(location)
     })
 }
@@ -1718,8 +1724,11 @@ async fn receive(
                 continue;
             }
             Err(error) => {
-                tracing::warn!(%error, "failed to route trigger");
-                continue;
+                tracing::error!(%error, "failed to route trigger");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": error.to_string() })),
+                );
             }
         };
 

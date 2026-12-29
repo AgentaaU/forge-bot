@@ -1264,7 +1264,7 @@ impl PoolInner {
         // The conversation's own persisted session, if it has run before. A
         // brand-new conversation falls back to a stable deterministic id so a
         // failed first attempt does not orphan the id it just created.
-        let stored_session = self.sessions.get("pi-rpc", key);
+        let stored_session = self.sessions.try_get("pi-rpc", key)?;
 
         loop {
             // Register before inspecting the pool so a release between the
@@ -1564,7 +1564,7 @@ impl Agent for PiPoolAgent {
     }
 
     async fn run(&self, request: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
-        self.run_with_dispatch(request, context, Box::new(|| {}))
+        self.run_with_checkpoint(request, context, Box::pin(async { Ok(()) }))
             .await
     }
 
@@ -1573,6 +1573,23 @@ impl Agent for PiPoolAgent {
         request: &AgentRequest,
         context: &AgentContext,
         dispatch: Box<dyn FnOnce() + Send + 'a>,
+    ) -> Result<AgentOutcome> {
+        self.run_with_checkpoint(
+            request,
+            context,
+            Box::pin(async move {
+                dispatch();
+                Ok(())
+            }),
+        )
+        .await
+    }
+
+    async fn run_with_checkpoint<'a>(
+        &self,
+        request: &AgentRequest,
+        context: &AgentContext,
+        dispatch: super::Dispatch<'a>,
     ) -> Result<AgentOutcome> {
         let started = Instant::now();
         let key = conversation_key(context);
@@ -1609,7 +1626,7 @@ impl Agent for PiPoolAgent {
         // Remember the exact session the conversation is on so a later process
         // can resume it and a later reuse of this one can switch back to it.
         if let Some(id) = &state.id {
-            self.inner.sessions.set("pi-rpc", &key, id);
+            self.inner.sessions.try_set("pi-rpc", &key, id)?;
         }
         if let Some(file) = &state.file {
             self.inner
@@ -1634,6 +1651,20 @@ impl Agent for PiPoolAgent {
                 source
             }
         };
+        let sessions = &self.inner.sessions;
+        let session = state.id.as_deref().unwrap_or(&key);
+        let mut saved = sessions.pi_baseline(session)?;
+        // Pi writes a new level to its own session during preflight. Until
+        // dispatch confirms the choice, preserve the old native baseline,
+        // including any earlier interrupted Ascension adjustment.
+        if context.explicit_effort
+            && saved.is_none()
+            && let Some(current) = state.effort.as_deref()
+            && context.effort.as_deref() != Some(current)
+        {
+            sessions.set_pi_baseline(session, Some(current))?;
+            saved = Some(current.to_owned());
+        }
         // A resumed session can retain a level the active model doesn't offer.
         // Check every explicit request, even when get_state echoes that level.
         if let Some(level) = context.effort.as_ref()
@@ -1656,13 +1687,11 @@ impl Agent for PiPoolAgent {
 
         // Pi starts with the unshifted launch effort or its session default.
         // After interruption the session may still hold our temporary level.
-        let sessions = &self.inner.sessions;
-        let session = state.id.as_deref().unwrap_or(&key);
         let mut restore = None;
         if let Some(current) = state.effort.as_deref()
-            && super::EFFORT_LEVELS.contains(&current)
+            && (super::EFFORT_LEVELS.contains(&current)
+                || (context.effort.is_none() && saved.is_some()))
         {
-            let saved = sessions.pi_baseline(session);
             let baseline = if context.effort.is_some() {
                 current
             } else {
@@ -1674,7 +1703,9 @@ impl Agent for PiPoolAgent {
                 .await
                 .map_err(|error| effort_error(baseline, error))?;
             if target != baseline {
-                sessions.set_pi_baseline(session, Some(baseline));
+                if !context.explicit_effort || saved.is_none() {
+                    sessions.set_pi_baseline(session, Some(baseline))?;
+                }
                 restore = Some(baseline.to_owned());
             }
             if target != current {
@@ -1685,15 +1716,24 @@ impl Agent for PiPoolAgent {
                     .map_err(|error| effort_error(&target, error))?;
                 state.effort = Some(target);
             }
-            if restore.is_none() && saved.is_some() {
-                sessions.set_pi_baseline(session, None);
+            if !context.explicit_effort && restore.is_none() && saved.is_some() {
+                sessions.set_pi_baseline(session, None)?;
             }
         }
         *context
             .reported_effort
             .lock()
             .expect("effort mutex poisoned") = state.effort.clone();
-        dispatch();
+        dispatch.await?;
+        // Only a confirmed choice may replace the rollback value. If
+        // cleanup fails, the confirmed selection still takes precedence
+        // over the stale baseline on the next checkout.
+        if context.explicit_effort
+            && saved.is_some()
+            && let Err(error) = sessions.set_pi_baseline(session, restore.as_deref())
+        {
+            tracing::warn!(%error, "could not replace Pi rollback baseline");
+        }
         context.start_compression_tracking();
         match guard
             .client_mut()?
@@ -1705,7 +1745,11 @@ impl Agent for PiPoolAgent {
                 // failure must not replay a prompt that already completed.
                 if let Some(level) = restore {
                     match guard.client_mut()?.set_thinking_level(&level).await {
-                        Ok(()) => sessions.set_pi_baseline(session, None),
+                        Ok(()) => {
+                            if let Err(error) = sessions.set_pi_baseline(session, None) {
+                                tracing::warn!(%error, "could not clear restored Pi baseline");
+                            }
+                        }
                         Err(error) => {
                             tracing::warn!(%error, "could not restore Pi thinking level");
                             guard.invalidate();
@@ -2294,10 +2338,13 @@ mod tests {
         config.env.remove("FAKE_PI_WAIT_FOR_STEER");
         let sessions = Arc::new(SessionStore::load(dir.path()));
         let id = sessions.get("pi-rpc", &conversation_key(&context)).unwrap();
-        assert_eq!(sessions.pi_baseline(&id).as_deref(), Some("medium"));
+        assert_eq!(
+            sessions.pi_baseline(&id).unwrap().as_deref(),
+            Some("medium")
+        );
         let agent = PiPoolAgent::new(&config, sessions.clone(), 1);
         assert!(agent.run(&request, &context).await.unwrap().success);
-        assert_eq!(sessions.pi_baseline(&id), None);
+        assert_eq!(sessions.pi_baseline(&id).unwrap(), None);
         context.is_orchestrator = true;
         context.orchestrator_targets = Some(crate::agent::fixtures::orchestrator_targets());
         assert!(agent.run(&request, &context).await.unwrap().success);
