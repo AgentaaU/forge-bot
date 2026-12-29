@@ -4446,6 +4446,35 @@ async fn incomplete_orchestrator_prompt_reports_the_missing_peer_before_dispatch
 }
 
 #[tokio::test]
+async fn first_inline_orchestrator_comment_needs_no_delegation_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path(), |config| {
+        add_planner(config, "lead");
+        config.users.get_mut("lead").unwrap().role = UserRole::Orchestrator;
+    });
+    let mut event: Value =
+        serde_json::from_str(&review_event(101, 7, "shylock", "@lead status")).unwrap();
+    event["comment"]["pull_request_review_id"] = json!(23);
+    event["comment"]["path"] = json!("src/lib.rs");
+    event["comment"]["position"] = json!(9);
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &event.to_string()).await,
+        1
+    );
+    assert_idle(&h).await;
+
+    let sessions = h.sessions.list();
+    let run = &sessions[0].runs[0];
+    assert_eq!(run.success, Some(true));
+    assert!(
+        run.prompt
+            .as_deref()
+            .unwrap()
+            .starts_with("Apply this follow-up comment")
+    );
+}
+
+#[tokio::test]
 async fn orchestrator_follow_up_needs_no_targets_but_acceptance_requires_them() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();

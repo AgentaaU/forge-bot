@@ -2447,8 +2447,13 @@ impl Inner {
         // targets before checkout or dispatch, so a failed setup can be retried
         // with the full initial prompt.
         let is_orchestrator = user.role == UserRole::Orchestrator;
-        let orchestrator_targets = if is_orchestrator && (!follow_up || dependency_action.is_some())
-        {
+        let inline = job
+            .message
+            .reply_target
+            .inline_target(job.message.is_pull_request, is_auto_trigger(&job.message))
+            .is_some();
+        let needs_targets = dependency_action.is_some() || (!follow_up && !inline);
+        let orchestrator_targets = if is_orchestrator && needs_targets {
             match self.identities.orchestrator_targets(
                 &user,
                 job.message.forge == crate::location::ForgeKind::Forgejo
@@ -4895,7 +4900,7 @@ mod tests {
         let live = dispatcher.threads().unwrap();
         assert_eq!(live[0].context_percent, Some(25.0));
         assert_eq!(live[0].context_compressions, Some(1));
-        assert_eq!(live[0].preset_context_percent, Some(0.1515625)); // 194 fixed tokens
+        assert_eq!(live[0].preset_context_percent, Some(0.14140625)); // 181 fixed tokens
         steering.ready.store(true, Ordering::SeqCst);
         if fallback {
             // Explicitly selecting the original adapter must not steer its fallback.
@@ -9770,9 +9775,10 @@ echo finished
                     pr.repository
                 ))
                 .unwrap();
-                pr.linked_issue = Some(crate::forge::IssueRef {
-                    repository: cross_repo.then(|| "o/r".into()),
-                    number: 3,
+                pr.linked_issue = crate::forge::forgejo_issue_ref(if cross_repo {
+                    "Closes o/r#3"
+                } else {
+                    "Closes #3"
                 });
                 let (first, second) = if pr_first { (pr, issue) } else { (issue, pr) };
                 for (message, token) in [(first, "TOKEN_A"), (second.clone(), "TOKEN_B")] {

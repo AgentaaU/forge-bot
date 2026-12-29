@@ -1,7 +1,7 @@
 //! Select prompt instructions from the call context, then substitute literal values.
 
 use crate::config::UserRole;
-use crate::forge::{ReplyTarget, ReviewCommentTarget};
+use crate::forge::ReviewCommentTarget;
 use crate::location::ForgeKind;
 
 use super::{
@@ -68,18 +68,10 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             (Accept, None, None) => template!("navigator/resume"),
         };
     }
-    macro_rules! pr {
-        ($role:literal, $suffix:literal) => {
-            if inline_target(context).is_some() {
-                template!(concat!($role, "/inline-pr", $suffix))
-            } else {
-                template!(concat!($role, "/initial-pr", $suffix))
-            }
-        };
-    }
-    // Research runs on separate issues. A discussion can be the first
-    // prompt ever dispatched in the goal's own session.
-    let follow_up = follow_up || context.navigator_follow_up;
+    // An anchored PR comment continues the review thread, even on the
+    // first dispatch in this agent's session.
+    let inline = inline_target(context).is_some();
+    let follow_up = follow_up || context.navigator_follow_up || inline;
     let human_reply = follow_up
         && !context.automatic_event
         && context.humans.first().is_some_and(|login| {
@@ -89,7 +81,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         macro_rules! review {
             ($route:literal) => {
                 if !follow_up {
-                    pr!("reviewer", $route)
+                    template!(concat!("reviewer/initial-pr", $route))
                 } else if context.first_pr_review {
                     template!(concat!("reviewer/first-pr-follow-up", $route))
                 } else {
@@ -116,9 +108,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         return match (context.issue_after_pr_review, human_reply) {
             (true, true) => template!("reviewer/follow-up-issue-human"),
             (true, false) => template!("reviewer/follow-up-issue"),
-            (false, true) if inline_target(context).is_some() => {
-                template!("follow-up-inline-human")
-            }
+            (false, true) if inline => template!("follow-up-inline-human"),
             (false, true) => template!("follow-up-human"),
             (false, false) => template!("follow-up"),
         };
@@ -128,23 +118,28 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     }
     if context.orchestrator_targets.is_some() {
         return if context.is_pull_request {
-            pr!("orchestrator", "")
+            template!("orchestrator/initial-pr")
         } else {
             template!("orchestrator/initial-issue")
         };
     }
     if context.planner_target.is_some() {
         return if context.is_pull_request {
-            pr!("planner", "")
+            template!("planner/initial-pr")
         } else {
             template!("planner/initial-issue")
         };
     }
-    if context.is_pull_request {
-        pr!("default", "")
-    } else {
-        template!("default/initial-issue")
+    if !context.is_pull_request {
+        return template!("default/initial-issue");
     }
+    if let Some(issue) = &context.linked_issue
+        && !context.repository.is_empty()
+        && issue.repository_or(&context.repository) != context.repository
+    {
+        return template!("default/initial-pr-cross-issue");
+    }
+    template!("default/initial-pr")
 }
 
 /// Render initial and follow-up prompts with synthetic inputs only, even on a live server.
@@ -211,16 +206,9 @@ fn render(mut template: &str, value: impl Fn(&str) -> String) -> String {
 }
 
 fn inline_target(context: &AgentContext) -> Option<&ReviewCommentTarget> {
-    let ReplyTarget::ReviewComment(target) = &context.reply_target else {
-        return None;
-    };
-    // Zero is unset. Negative lines anchor the old side of the diff.
-    (context.is_pull_request
-        && !context.automatic_event
-        && target.review_id > 0
-        && !target.path.is_empty()
-        && target.line != 0)
-        .then_some(target)
+    context
+        .reply_target
+        .inline_target(context.is_pull_request, context.automatic_event)
 }
 
 // Select existing context-dependent lines before literal substitution.
@@ -382,6 +370,7 @@ pub(crate) fn build_follow_up_prompt(request: &AgentRequest, context: &AgentCont
 mod tests {
     use super::*;
     use crate::agent::fixtures::orchestrator_targets;
+    use crate::forge::ReplyTarget;
 
     fn assert_preset_tokens(context: &AgentContext, tokens: u64) {
         assert_eq!(
@@ -402,8 +391,8 @@ mod tests {
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 1,127 fixed characters.
-        assert_preset_tokens(&context, 282);
+        // A reviewer replaces the standalone ascension line. 1,074 fixed characters.
+        assert_preset_tokens(&context, 269);
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
         context.title = Some(value.clone());
@@ -411,7 +400,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 282);
+        assert_preset_tokens(&context, 269);
     }
 
     #[test]
@@ -431,12 +420,12 @@ mod tests {
 
     #[test]
     fn preset_estimate_tracks_review_scenario() {
-        let (_, mut context) = sample();
+        let (_, mut context) = inline_sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 203);
+        assert_preset_tokens(&context, 43);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 203);
+        assert_preset_tokens(&context, 43);
         context.reply_target = ReplyTarget::Conversation;
         assert_preset_tokens(&context, 168);
         context.follow_up = true;
@@ -470,7 +459,6 @@ mod tests {
     #[test]
     fn workflow_links_show_the_reviewed_worker_and_reviewer_prompts() {
         let (mut request, mut context) = sample();
-        context.reply_target = ReplyTarget::Conversation;
         context.is_pull_request = false;
         context.issue_number = Some(499);
         request.location = "https://forge.example/o/r/issues/499#issuecomment-9"
@@ -506,39 +494,10 @@ mod tests {
     }
 
     #[test]
-    fn inline_templates_add_only_the_thread_instruction() {
-        for (ordinary, inline) in [
-            (
-                template!("follow-up-human"),
-                template!("follow-up-inline-human"),
-            ),
-            (
-                template!("default/initial-pr"),
-                template!("default/inline-pr"),
-            ),
-            (
-                template!("planner/initial-pr"),
-                template!("planner/inline-pr"),
-            ),
-            (
-                template!("orchestrator/initial-pr"),
-                template!("orchestrator/inline-pr"),
-            ),
-            (
-                template!("reviewer/initial-pr-direct"),
-                template!("reviewer/inline-pr-direct"),
-            ),
-            (
-                template!("reviewer/initial-pr-agent"),
-                template!("reviewer/inline-pr-agent"),
-            ),
-            (
-                template!("reviewer/initial-pr-lookup"),
-                template!("reviewer/inline-pr-lookup"),
-            ),
-        ] {
-            insta::assert_snapshot!("inline_template_instruction", added_line(ordinary, inline));
-        }
+    fn inline_human_follow_up_adds_only_the_thread_instruction() {
+        let ordinary = template!("follow-up-human");
+        let inline = template!("follow-up-inline-human");
+        insta::assert_snapshot!("inline_template_instruction", added_line(ordinary, inline));
     }
 
     #[test]
@@ -566,44 +525,40 @@ mod tests {
     }
 
     #[test]
-    fn inline_prompts_add_only_the_thread_instruction() {
+    fn anchored_pr_comments_use_follow_up_prompts_even_on_first_dispatch() {
         let (request, mut context) = sample();
-        context.humans = vec!["admin".into()];
-        context.reviewer = Some("reviewer".into());
-        for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
-            context.forge = Some(forge);
-            for role in [
-                UserRole::Default,
-                UserRole::Reviewer,
-                UserRole::Planner,
-                UserRole::Orchestrator,
-            ] {
-                context.is_reviewer = role == UserRole::Reviewer;
-                context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
-                context.orchestrator_targets =
-                    (role == UserRole::Orchestrator).then(orchestrator_targets);
-                context.reply_target = ReplyTarget::Conversation;
-                let ordinary = build_prompt(&request, &context);
-                let follow_up = build_follow_up_prompt(&request, &context);
-                context.reply_target = ReplyTarget::ReviewComment(ReviewCommentTarget {
-                    review_id: 7,
-                    path: "src/{{ line }}.rs".into(),
-                    line: -42,
-                    extra_lines_count: 0,
-                });
-                let inline = build_prompt(&request, &context);
-                insta::assert_snapshot!("inline_instruction", added_line(&ordinary, &inline));
-                assert_eq!(build_follow_up_prompt(&request, &context), follow_up);
-                context.follow_up = true;
-                assert_eq!(build_prompt(&request, &context), follow_up);
-                context.follow_up = false;
+        context.humans = vec!["alice".into(), "bob".into()];
+        context.reply_target = ReplyTarget::ReviewComment(ReviewCommentTarget {
+            review_id: 7,
+            path: "src/{{ line }}.rs".into(),
+            line: -42,
+            extra_lines_count: 0,
+        });
+        for role in [
+            UserRole::Default,
+            UserRole::Planner,
+            UserRole::Orchestrator,
+            UserRole::Reviewer,
+        ] {
+            context.is_reviewer = role == UserRole::Reviewer;
+            context.planner_target = (role == UserRole::Planner).then(|| "worker".into());
+            context.orchestrator_targets =
+                (role == UserRole::Orchestrator).then(orchestrator_targets);
+            for author in ["alice", "bob", "worker"] {
+                context.requester = author.into();
+                let prompt = build_prompt(&request, &context);
+                assert_eq!(prompt, build_follow_up_prompt(&request, &context));
+                assert!(prompt.starts_with("Apply this follow-up comment"));
+                if !context.is_reviewer && author == "alice" {
+                    insta::assert_snapshot!("inline_instruction", prompt);
+                }
             }
         }
     }
 
     #[test]
     fn inline_guidance_requires_a_pr_comment_with_review_coordinates() {
-        let (request, mut context) = sample();
+        let (request, mut context) = inline_sample();
         let anchor = context.reply_target.clone();
         context.reply_target = ReplyTarget::Conversation;
         insta::assert_snapshot!("pr_conversation", build_prompt(&request, &context));
@@ -635,7 +590,6 @@ mod tests {
     fn reviewer_instructions_by_forge() {
         let (request, mut context) = sample();
         context.is_reviewer = true;
-        context.reply_target = ReplyTarget::Conversation;
         for forge in [
             Some(ForgeKind::Forgejo),
             Some(ForgeKind::Gitea),
@@ -686,7 +640,6 @@ mod tests {
     fn workflow_instructions_are_independent_of_forge() {
         let (request, mut context) = sample();
         context.issue_number = Some(4);
-        context.reply_target = ReplyTarget::Conversation;
         context.reviewer = Some("reviewer".into());
         for role in [
             UserRole::Default,
@@ -737,8 +690,6 @@ mod tests {
             assert!(prompt.contains("@other-lead (orchestrator) for large, long-running tasks"));
         };
 
-        check(build_prompt(&request, &context)); // Inline PR comment.
-        context.reply_target = ReplyTarget::Conversation;
         check(build_prompt(&request, &context));
         context.is_pull_request = false;
         context.issue_number = Some(4);
@@ -765,7 +716,7 @@ mod tests {
 
     #[test]
     fn worker_and_coordinator_prompts() {
-        let (mut request, mut context) = sample();
+        let (mut request, mut context) = inline_sample();
         request.message = "  {{ context.title }} <test> & {% endif %}  ".into();
         context.title = Some("A < B & C".into());
         context.humans = vec!["admin".into()];
@@ -805,7 +756,6 @@ mod tests {
     fn reviewer_prompts() {
         let (request, mut context) = sample();
         context.is_reviewer = true;
-        context.reply_target = ReplyTarget::Conversation;
         for (recipient, caller, role) in [
             ("direct", "human", None),
             ("agent", "bot", Some(UserRole::Default)),
@@ -819,7 +769,7 @@ mod tests {
 
     #[test]
     fn issue_review_ignores_pr_links_and_findings_recipients() {
-        let (mut request, mut context) = sample();
+        let (mut request, mut context) = inline_sample();
         request.message =
             "Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}".into();
         context.is_reviewer = true;
@@ -842,7 +792,7 @@ mod tests {
 
     #[test]
     fn human_replies_on_live_and_resumed_follow_ups() {
-        let (request, mut context) = sample();
+        let (request, mut context) = inline_sample();
         context.humans = vec!["alice".into(), "bob".into()];
         for (caller, role, automatic, mention) in [
             ("Alice", UserRole::Human, false, true),
@@ -892,7 +842,7 @@ mod tests {
     #[test]
     fn coordinator_follow_ups_use_the_shared_templates_without_delegation_targets() {
         for navigator in [true, false] {
-            let (mut request, mut context) = sample();
+            let (mut request, mut context) = inline_sample();
             request.message = "Status?\n{{ human }}".into();
             context.navigator_follow_up = navigator;
             context.is_orchestrator = !navigator;
@@ -923,7 +873,7 @@ mod tests {
 
     #[test]
     fn first_pr_review_in_an_existing_conversation() {
-        let (request, mut context) = sample();
+        let (request, mut context) = inline_sample();
         context.is_reviewer = true;
         context.follow_up = true;
         context.humans = vec!["admin".into(), "human".into()];
@@ -959,7 +909,6 @@ mod tests {
         request.message = "Dependency #5 closed.".into();
         context.issue_number = Some(4);
         context.is_pull_request = false;
-        context.reply_target = ReplyTarget::Conversation;
         context.ascension = 2;
         for (name, role) in [
             ("planner", UserRole::Planner),
@@ -982,6 +931,33 @@ mod tests {
                 insta::assert_snapshot!(format!("{name}_{stage}"), prompt);
             }
         }
+    }
+
+    #[test]
+    fn worker_qualifies_references_only_for_top_level_cross_repository_prs() {
+        let (request, mut context) = inline_sample();
+        let inline = build_prompt(&request, &context);
+        context.linked_issue = crate::forge::linked_issue_ref("Closes other/r#3");
+        assert_eq!(select_template(&context, false), template!("follow-up"));
+        assert_eq!(build_prompt(&request, &context), inline);
+
+        context.reply_target = ReplyTarget::Conversation;
+        context.linked_issue = None;
+        let ordinary = build_prompt(&request, &context);
+        let follow_up = build_follow_up_prompt(&request, &context);
+        for link in ["Closes #3", "Closes o/r#3", "Closes O/R#3"] {
+            context.linked_issue = crate::forge::linked_issue_ref(link);
+            assert_eq!(build_prompt(&request, &context), ordinary);
+        }
+        context.linked_issue = crate::forge::linked_issue_ref("Closes other/r#3");
+        let cross_issue = build_prompt(&request, &context);
+        assert_eq!(
+            added_line(&ordinary, &cross_issue),
+            "Qualify cross-repository references with owner/repo.\n"
+        );
+        assert_eq!(build_follow_up_prompt(&request, &context), follow_up);
+        context.repository.clear();
+        assert_eq!(build_prompt(&request, &context), ordinary);
     }
 
     #[test]
@@ -1033,8 +1009,6 @@ mod tests {
         };
 
         let update = "Request review immediately after pushing each locally tested PR head";
-        check(&mut context, update); // Inline PR comment.
-        context.reply_target = ReplyTarget::Conversation;
         check(&mut context, update);
         context.is_pull_request = false;
         context.issue_number = Some(4);
@@ -1048,7 +1022,6 @@ mod tests {
     fn worker_routing_is_independent_of_the_caller() {
         let (mut request, mut context) = sample();
         context.issue_number = Some(467);
-        context.reply_target = ReplyTarget::Conversation;
         context.humans = vec!["admin".into(), "human".into()];
         context.ascension = -2;
         for forge in [ForgeKind::Forgejo, ForgeKind::GitHub] {
@@ -1090,7 +1063,7 @@ mod tests {
 
     #[test]
     fn reviewer_routes_findings_to_the_caller_or_automatic_submitter() {
-        let (mut request, mut context) = sample();
+        let (mut request, mut context) = inline_sample();
         context.humans = vec!["admin".into(), "Alice".into()];
         context.is_reviewer = true;
         context.pull_request_author = Some("submitter-bot".into());
@@ -1102,7 +1075,10 @@ mod tests {
         ] {
             context.requester = caller.into();
             context.requester_role = role;
-            snapshot_conversation(&format!("inline_review_{route}"), &request, &context);
+            insta::assert_snapshot!(
+                format!("inline_review_{route}"),
+                build_prompt(&request, &context)
+            );
         }
 
         context.automatic_event = true;
@@ -1126,7 +1102,6 @@ mod tests {
     fn automatic_worker_handoffs() {
         let (mut request, mut context) = sample();
         request.location.set_fragment(None);
-        context.reply_target = ReplyTarget::Conversation;
         context.automatic_event = true;
         context.requester = crate::auto_trigger::AUTO_TRIGGER_AUTHOR.into();
         context.reviewer = Some("review-bot".into());
@@ -1167,6 +1142,17 @@ mod tests {
         }
     }
 
+    fn inline_sample() -> (AgentRequest, AgentContext) {
+        let (request, mut context) = sample();
+        context.reply_target = ReplyTarget::ReviewComment(ReviewCommentTarget {
+            review_id: 7,
+            path: "src/lib.rs".into(),
+            line: 42,
+            extra_lines_count: 0,
+        });
+        (request, context)
+    }
+
     fn sample() -> (AgentRequest, AgentContext) {
         (
             AgentRequest {
@@ -1195,12 +1181,6 @@ mod tests {
                 requester: "alice".into(),
                 requester_role: Some(UserRole::Default),
                 is_pull_request: true,
-                reply_target: ReplyTarget::ReviewComment(ReviewCommentTarget {
-                    review_id: 7,
-                    path: "src/lib.rs".into(),
-                    line: 42,
-                    extra_lines_count: 0,
-                }),
                 ..Default::default()
             },
         )
@@ -1211,7 +1191,7 @@ mod tests {
         let (request, mut context) = sample();
         let prompt = build_prompt(&request, &context);
 
-        insta::assert_snapshot!("inline_worker", prompt);
+        assert!(prompt.contains("Inspect this PR"));
         context.model = Some("provider/requested-model".into());
         context.effort = Some("high".into());
         assert_eq!(build_prompt(&request, &context), prompt);

@@ -57,6 +57,25 @@ pub enum ReplyTarget {
     ReviewComment(ReviewCommentTarget),
 }
 
+impl ReplyTarget {
+    /// Only a PR comment with a complete diff anchor can continue a review thread.
+    pub(crate) fn inline_target(
+        &self,
+        is_pull_request: bool,
+        automatic_event: bool,
+    ) -> Option<&ReviewCommentTarget> {
+        let Self::ReviewComment(target) = self else {
+            return None;
+        };
+        (is_pull_request
+            && !automatic_event
+            && target.review_id > 0
+            && !target.path.is_empty()
+            && target.line != 0)
+            .then_some(target)
+    }
+}
+
 /// Identity of an inline review thread.
 ///
 /// Forgejo / Gitea group inline comments by the review they belong to plus the

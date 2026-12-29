@@ -17,7 +17,6 @@ Preserve existing handoffs. Choose one agent for each ready group.
 - @planner --ascension=-2 (planner) for medium tasks that need a plan and validation steps. The planner is responsible for completing the whole task.
 - @other-lead --ascension=-2 (orchestrator) for large, long-running tasks that need subagents.
 Delegate each group once in a new top-level PR comment linking the plan. Mention only the chosen agent at the start.
-For inline discussion reply in the same review thread (review id 7, file `src/lib.rs`, line 42). Use top-level PR conversation comments for agent handoffs.
 After dispatching all ready work, end the turn to release the worker. When resumed, verify the integrated result against the acceptance checks and post results or blockers without mentions on this PR.
 
 --- Follow-up ---

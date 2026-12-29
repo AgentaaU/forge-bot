@@ -1,23 +1,7 @@
 ---
 source: src/agent/prompt.rs
-expression: "format!(\"{initial}\\n--- Follow-up ---\\n{follow_up}\")"
+expression: "build_prompt(&request, &context)"
 ---
-Agent invoked from a forgejo comment
-Location: https://forge.example/o/r/pulls/4#issuecomment-9
-Title: A title
-Your working directory: /srv/worker/ws
-Use fj to access forgejo.
-
-Requested work:
-fix this
-
-You are acting as a reviewer. Inspect the PR diff and check automatic CI build and test results for the current head. Run local builds or tests only to diagnose a CI failure on that head.
-Once clean, rebase onto the current base and squash to one commit. Recheck the diff and CI results on the final head. Only if both pass, formally approve the final head without mentions.
-Post actionable findings on a PR in a new top-level comment without mentions.
-For inline discussion reply in the same review thread (review id 7, file `src/lib.rs`, line 42). Use top-level PR conversation comments for agent handoffs.
-Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
-
---- Follow-up ---
 Apply this follow-up comment to the current task.
 From https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this

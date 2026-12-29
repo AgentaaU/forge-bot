@@ -13,6 +13,12 @@ navigators share it across issues and PRs. Reviewers use it for issue
 assessments until the conversation includes a PR review. See
 [reviewer routes](#reviewer-routes) for the exceptions.
 
+A PR comment anchored to a diff continues its review thread, even when
+it starts the agent's session. Select the usual follow-up for the role
+and caller. A valid anchor has a positive review ID, a file path and a
+nonzero line number. Automatic events and comments without a valid anchor
+use the normal session history to select the prompt.
+
 For a follow-up comment from the first configured human, use
 `follow-up-human.txt` to mention that person in the reply. If that comment
 is anchored to a PR diff, use `follow-up-inline-human.txt` to keep discussion
@@ -32,21 +38,19 @@ handles later orchestrator handoffs directly. Both roles use
 All forges use the same issue and PR templates. The forge name and CLI
 in the prompt header come from the call context.
 
-| Role | Issue | PR | Anchored PR comment |
-| --- | --- | --- | --- |
-| `default/`, `planner/` and `orchestrator/` | `initial-issue.txt` | `initial-pr.txt` | `inline-pr.txt` |
-| `reviewer/` | `initial-issue.txt` | `initial-pr-<route>.txt` | `inline-pr-<route>.txt` |
+| Role | Issue | PR |
+| --- | --- | --- |
+| `default/`, `planner/` and `orchestrator/` | `initial-issue.txt` | `initial-pr.txt` |
+| `reviewer/` | `initial-issue.txt` | `initial-pr-<route>.txt` |
 
-Add an `inline-pr` counterpart only for an initial PR prompt that can receive
-an anchored comment. It differs from `initial-pr` only by the instruction to
-reply in the same review thread. Automatic events use the ordinary initial
-file when starting a conversation.
+Only top-level worker prompts for PRs linked to issues in another repository
+use `default/initial-pr-cross-issue.txt` to ask for qualified references.
 
 ## Reviewer routes
 
 Replace `<route>` in every reviewer PR filename with the route for actionable
 findings. The reviewer always posts findings in a new top-level PR comment,
-even for `inline-pr-direct.txt`.
+including when a review starts with an inline comment.
 
 | Route | Who to mention |
 | --- | --- |
