@@ -26,11 +26,12 @@
 </div>
 </section>
 <section>
-<h2>Running threads</h2>
-<p>Terminating a run notifies the thread. Queued mentions still run afterwards.</p>
-<div class="table-scroll" tabindex="0" role="region" aria-label="Running threads">
-<table><thead><tr><th>Thread</th><th>Agent</th><th>Running since</th><th>Action</th></tr></thead><tbody>{thread_rows}</tbody></table>
+<h2>Running and queued threads</h2>
+<p>Terminating a running thread stops only its current run. Terminating a queued thread cancels all its waiting mentions.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Running and queued threads">
+<table><thead><tr><th>Thread</th><th>Agent</th><th>Activity</th><th>Action</th></tr></thead><tbody>{thread_rows}</tbody></table>
 </div>
+<p id="thread-result" role="status"></p>
 </section>
 <section>
 <h2>Create agent user</h2>
@@ -255,18 +256,21 @@ document.querySelectorAll('button[data-agent]').forEach(button => {{
 }});
 document.querySelectorAll('button[data-key]').forEach(button => {{
     button.addEventListener('click', async () => {{
-        if (!window.confirm('Terminate the running agent for this thread?')) return;
+        const {{key, state}} = button.dataset;
+        const queued = state === 'queued';
+        if (!window.confirm(queued ? 'Cancel all queued mentions for this thread?'
+                                   : 'Terminate the running agent for this thread?')) return;
         button.disabled = true;
-        const result = document.getElementById('result');
+        const result = document.getElementById('thread-result');
         try {{
             const response = await fetch('/admin/terminate-thread', {{
                 method: 'POST', headers: {{'Content-Type': 'application/json'}},
-                body: JSON.stringify({{key: button.dataset.key}})
+                body: JSON.stringify({{key, state}})
             }});
-            if (response.status === 404) throw new Error('That thread is no longer running.');
+            if (response.status === 404) throw new Error('Thread activity changed. Refresh the page before trying again.');
             if (!response.ok) throw new Error('Terminate failed (' + response.status + ')');
             button.closest('tr').children[2].textContent = 'Terminated';
-            result.textContent = 'Terminated the run for ' + button.dataset.key + '.';
+            result.textContent = (queued ? 'Cancelled queued mentions for ' : 'Terminated the run for ') + key + '.';
         }} catch (error) {{ result.textContent = error.message; button.disabled = false; }}
     }});
 }});

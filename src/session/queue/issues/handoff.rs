@@ -139,6 +139,13 @@ impl Inner {
         delivery_receipt(&delivery_key(&comment), agent)
     }
 
+    fn cancelled_comment(&self, task: &ForgeMessage, comment: &IssueComment) -> bool {
+        comment.id.is_some_and(|id| {
+            let receipt = Self::comment_receipt(task, id, self.is_agent_author(&comment.author));
+            self.delivery_cancelled(&receipt)
+        })
+    }
+
     fn delivered_comment(&self, task: &ForgeMessage, id: i64, agent: bool) -> bool {
         self.delivery_seen(&Self::comment_receipt(task, id, agent))
     }
@@ -196,7 +203,8 @@ impl Inner {
     ) -> Option<RecordedMention<'_>> {
         self.handoff_request(message, owner, comment)
             .filter(|request| {
-                request.bounds.after.is_none() || self.delivered_request(message, comment)
+                !self.cancelled_comment(message, comment)
+                    && (request.bounds.after.is_none() || self.delivered_request(message, comment))
             })
     }
 
@@ -223,12 +231,22 @@ impl Inner {
             Some(c) => Some(Self::comment_receipt(message, c.id?, agent)),
             None => Some(Self::description_receipt(message, &issue.body, agent)),
         };
+        // Classify old scheduling links even when cancellation prevents
+        // the request itself from authorizing this plan.
+        if request.leading
+            && let Some(after) = request.bounds.after
+            && !started(&receipt()?, after, comment.and_then(|c| c.id))
+        {
+            return None;
+        }
+        let cancelled = match comment {
+            Some(c) => self.cancelled_comment(message, c),
+            None => self.auto.cancelled_description(message, &issue.body),
+        };
+        if cancelled {
+            return None;
+        }
         if request.leading {
-            if let Some(after) = request.bounds.after
-                && !started(&receipt()?, after, comment.and_then(|c| c.id))
-            {
-                return None;
-            }
             return Some((request.mention, request.bounds.after));
         }
         if agent {
@@ -302,7 +320,8 @@ impl Inner {
             }
             let delivered = self.auto.is_seen(receipt);
             let pending = parked(receipt);
-            if (delivered || pending)
+            let cancelled_legacy = self.auto.is_seen(&cancelled_receipt(receipt));
+            if (delivered || pending || cancelled_legacy)
                 && dependencies.iter().any(|d| d.number == after)
                 && !legacy_waits.contains(&after)
                 && !self.auto.is_seen(&format!("reused:{after}:{receipt}"))
@@ -358,6 +377,9 @@ impl Inner {
                     started(&Self::comment_receipt(&message, id, true), after, Some(id))
                 })
             {
+                continue;
+            }
+            if self.cancelled_comment(&message, comment) {
                 continue;
             }
             // Apply the same parent check as live assignment delivery.

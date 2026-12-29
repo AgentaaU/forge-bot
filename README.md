@@ -833,15 +833,21 @@ account may already exist. If both accounts exist but the token is missing,
 reset the new user’s password in Forgejo, revoke any unused `forge-bot` token
 and create a replacement with the scopes above.
 
-The **Running threads** table lists every thread with an agent run in flight.
-**Terminate thread** stops that run: the agent process and its cgroup are
-killed, the run is recorded as failed with the summary `terminated by an
-administrator`, and the thread gets a comment saying so. Mentions already queued
-for the thread are not removed and start once the worker frees up. The page uses
-`POST /admin/terminate-thread` with a JSON body such as
-`{"key":"forgejo:owner/repo:issue:12"}`; the key is the one shown by
-`/status.json`. It returns 404 when the thread is not running, including a run
-that has already produced its outcome, which can no longer be terminated.
+In **Running and queued threads**, check the agent account and activity before
+choosing **Terminate thread**.
+
+- **Running** stops the agent process and its cgroup, records a failed run with
+  the summary `terminated by an administrator`, and notifies the thread.
+  Waiting mentions can still start when the worker frees up.
+- **Queued** cancels all waiting mentions for that conversation and agent
+  account, including requests waiting on `--after`. This leaves run history
+  intact. New mentions can still start work.
+
+The page sends `POST /admin/terminate-thread` with JSON such as
+`{"key":"user:default:forgejo:owner/repo:issue:12","state":"queued"}`.
+Use the key and state from `/admin/snapshot`. If the thread is idle or its
+state has changed, the server returns 404. A request with only a key stops
+the active run if present or cancels the queue for a waiting thread.
 
 Repository scopes are checked against the configured forges when opening the admin
 page and saving overrides. A missing or inaccessible repository reports an error;

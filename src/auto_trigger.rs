@@ -257,6 +257,19 @@ impl AutoTrigger {
         Ok(true)
     }
 
+    /// Change a delivery's disposition atomically. Keeping two independent
+    /// receipts could let one survive eviction of the other.
+    pub(crate) fn replace(&self, old: &str, new: &str) -> Result<()> {
+        let mut seen = self.seen.lock().expect("auto-trigger state poisoned");
+        let mut next = seen.clone();
+        next.keys.remove(old);
+        next.order.retain(|stored| stored != old);
+        next.insert(new.to_owned());
+        self.save(&next)?;
+        *seen = next;
+        Ok(())
+    }
+
     /// An obsolete dependency update never ran. Allow that work to become
     /// actionable again, e.g. when a temporarily revoked assignment returns.
     pub(crate) fn forget(&self, key: &str) -> Result<()> {
@@ -293,17 +306,37 @@ impl AutoTrigger {
     }
 
     pub(crate) fn rejected_description(&self, description: &crate::notify::DescriptionKey) -> bool {
+        self.description_recorded("rejected:", description)
+    }
+
+    pub(crate) fn cancelled_description(
+        &self,
+        message: &crate::forge::ForgeMessage,
+        body: &str,
+    ) -> bool {
+        let description = crate::notify::DescriptionKey::new(message, "issues", body);
+        self.description_recorded("cancelled:", &description)
+    }
+
+    // An edit webhook names the editor, while the issue names its creator.
+    // A negative decision applies to that exact body regardless of editor.
+    fn description_recorded(
+        &self,
+        prefix: &str,
+        description: &crate::notify::DescriptionKey,
+    ) -> bool {
         self.seen
             .lock()
             .expect("auto-trigger state poisoned")
             .order
             .iter()
             .rev()
-            .any(|key| {
-                key.strip_prefix("rejected:delivery:")
-                    .or_else(|| key.strip_prefix("rejected:handoff:"))
-                    .is_some_and(|key| description.matches_version(key))
+            .filter_map(|key| key.strip_prefix(prefix))
+            .filter_map(|key| {
+                key.strip_prefix("delivery:")
+                    .or_else(|| key.strip_prefix("handoff:"))
             })
+            .any(|key| description.matches_version(key.strip_suffix(":queue-only").unwrap_or(key)))
     }
 
     pub(crate) fn is_seen(&self, key: &str) -> bool {

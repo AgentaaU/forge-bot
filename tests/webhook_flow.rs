@@ -2045,9 +2045,17 @@ async fn sequential_delivery_alone_does_not_prove_a_reused_link() {
     check_lost_schedule_evidence(3, LostEvidence::LinkReceipt).await;
 }
 
+#[tokio::test]
+async fn cancelled_wait_distinguishes_legacy_prerequisite_from_later_child() {
+    check_lost_schedule_evidence(4, LostEvidence::CancelledLegacy).await;
+    check_lost_schedule_evidence(4, LostEvidence::CancelledQueueOnly).await;
+}
+
 #[derive(PartialEq)]
 enum LostEvidence {
     LinkReceipt,
+    CancelledLegacy,
+    CancelledQueueOnly,
     DeliveryOnly,
     BothReceipts,
     LaterChildRestart,
@@ -2077,6 +2085,7 @@ async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
     let h = match lost {
         LostEvidence::LegacyLink
         | LostEvidence::LinkReceipt
+        | LostEvidence::CancelledLegacy
         | LostEvidence::DeliveryOnly
         | LostEvidence::BothReceipts => {
             // Old jobs and deliveries used the same unversioned receipt.
@@ -2107,7 +2116,22 @@ async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
                 receipts.push("dependency:shylock/forge-bot:1:4".into());
             }
             std::fs::write(path, serde_json::to_vec(&receipts).unwrap()).unwrap();
-            close_only_harness(dir.path(), &base, |_| {})
+            if lost == LostEvidence::CancelledLegacy {
+                harness_with_api(
+                    dir.path(),
+                    |cfg| {
+                        cfg.session.recover = true;
+                        add_orchestration_users(cfg);
+                    },
+                    workflow_api(&base),
+                )
+            } else {
+                close_only_harness(dir.path(), &base, |_| {})
+            }
+        }
+        LostEvidence::CancelledQueueOnly => {
+            db.0.lock().unwrap()["deps"]["1"] = json!([2, 3, 4]);
+            h
         }
         LostEvidence::LaterChildRestart => {
             drop(h);
@@ -2131,12 +2155,27 @@ async fn check_lost_schedule_evidence(after: u64, lost: LostEvidence) {
             h
         }
     };
+    let h = if matches!(
+        lost,
+        LostEvidence::CancelledLegacy | LostEvidence::CancelledQueueOnly
+    ) {
+        let key = h.sessions.pending_jobs().unwrap()[0].session_key();
+        assert!(h.dispatcher.terminate_queued(&key).await.unwrap());
+        drop(h);
+        let h = close_only_harness(dir.path(), &base, |_| {});
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+        h
+    } else {
+        h
+    };
     db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
     wake_issue(&h, 2).await;
     db.handoff_event(3);
     if matches!(
         lost,
-        LostEvidence::LaterChild | LostEvidence::LaterChildRestart
+        LostEvidence::LaterChild
+            | LostEvidence::LaterChildRestart
+            | LostEvidence::CancelledQueueOnly
     ) {
         db.handoff_event(4);
         assert_eq!(db.0.lock().unwrap()["assigned"], json!(["3", "4"]));
@@ -2167,6 +2206,45 @@ fn edit_request(db: &Workflow, number: u64, editor: &str, body: &str) -> String 
     edit["action"] = json!("edited");
     edit["sender"]["login"] = json!(editor);
     edit.to_string()
+}
+
+#[tokio::test]
+async fn cancelled_description_edit_suppresses_only_that_version_across_editors() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    db.0.lock().unwrap()["issues"]["1"]["body"] = json!("plain parent");
+    let h = harness_with_sampler(
+        dir.path(),
+        |cfg| {
+            cfg.session.recover = false;
+            add_orchestration_users(cfg);
+        },
+        workflow_api(&base),
+        || forge_bot::load::Readings {
+            cpu_busy: Some(99.),
+            ..Default::default()
+        },
+    );
+    let body = "@lead-bot coordinate the work";
+    let edit = edit_request(&db, 1, "other", body);
+    assert_eq!(accepted(&h.app, "issues", &edit).await, 1);
+    let key = h.sessions.pending_jobs().unwrap()[0].session_key();
+    assert!(h.dispatcher.terminate_queued(&key).await.unwrap());
+    db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+    wake_issue(&h, 2).await;
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+    drop(h);
+
+    let h = close_only_harness(dir.path(), &base, |_| {});
+    wake_issue(&h, 2).await;
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+    let replay = opening_request(&db, 1, body);
+    assert_eq!(accepted(&h.app, "issues", &replay).await, 0);
+    db.0.lock().unwrap()["issues"]["1"]["body"] = json!("@lead-bot new plan");
+    wake_issue(&h, 2).await;
+    db.handoff_event(3);
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!(["3"]));
+    server.abort();
 }
 
 #[tokio::test]
@@ -2734,6 +2812,15 @@ fn scheduled_handoff(db: &Workflow, recipient: &str) -> String {
 
 #[tokio::test]
 async fn sequential_self_handoff_does_not_accept_its_prerequisite() {
+    check_self_handoff(false).await;
+}
+
+#[tokio::test]
+async fn cancelled_self_handoff_cannot_authorize_acceptance_after_restart() {
+    check_self_handoff(true).await;
+}
+
+async fn check_self_handoff(cancel: bool) {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
     let h = specialist_harness(dir.path(), &base, UserRole::Planner);
@@ -2748,6 +2835,32 @@ async fn sequential_self_handoff_does_not_accept_its_prerequisite() {
         s["deps"]["3"] = json!([4]);
         s["timeline"]["3"][1] = json!([dependency_event("lead-bot", 4)]);
     }
+    let key = "user:lead-bot:forgejo:shylock/forge-bot:issue:3";
+    if cancel {
+        let parked = h.sessions.pending_jobs().unwrap().pop().unwrap();
+        assert!(h.dispatcher.terminate_queued(key).await.unwrap());
+        closed_event(&h, 4).await;
+        assert!(h.sessions.list().is_empty());
+        let restarted = specialist_harness(dir.path(), &base, UserRole::Planner);
+        assert_eq!(accepted(&restarted.app, "issue_comment", &event).await, 0);
+        closed_event(&restarted, 4).await;
+        assert!(restarted.sessions.list().is_empty());
+
+        // Simulate interruption between receipt replacement and file removal.
+        restarted.sessions.save_job(&parked).unwrap();
+        let recovered = harness_with_api(
+            dir.path(),
+            |config| {
+                config.session.recover = true;
+                add_orchestration_users(config);
+            },
+            workflow_api(&base),
+        );
+        assert!(recovered.sessions.pending_jobs().unwrap().is_empty());
+        assert_eq!(recovered.dispatcher.capacity().queued, 0);
+        server.abort();
+        return;
+    }
     // A parked handoff cannot yet authorize acceptance of a real link.
     wake_issue(&h, 4).await;
     waiting_for(&h, 1).await;
@@ -2755,7 +2868,6 @@ async fn sequential_self_handoff_does_not_accept_its_prerequisite() {
     db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
     closed_event(&h, 2).await;
     closed_event(&h, 2).await;
-    let key = "user:lead-bot:forgejo:shylock/forge-bot:issue:3";
     let session = h.sessions.get(key).unwrap();
     assert_eq!(session.runs.len(), 1);
     assert_eq!(
@@ -6834,7 +6946,8 @@ enum ParentUpdate {
 
 #[derive(Default)]
 struct DelayedAck {
-    hold: Option<i64>,
+    hold_update: Option<i64>,
+    first_update: std::sync::OnceLock<()>,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -6850,11 +6963,25 @@ impl forge_bot::forge_api::ForgeApi for DelayedAck {
         message: &forge_bot::forge::ForgeMessage,
         _: &str,
     ) -> forge_bot::error::Result<Option<String>> {
-        if self.hold.is_none() || self.hold == message.comment_id {
+        if let Some(id) = self.hold_update {
+            return Ok((message.comment_id == Some(id)).then(|| id.to_string()));
+        }
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(None)
+    }
+
+    async fn update_reply(
+        &self,
+        _: &forge_bot::forge::ForgeMessage,
+        _: &str,
+        _: &str,
+    ) -> forge_bot::error::Result<()> {
+        if self.first_update.set(()).is_ok() {
             self.started.notify_one();
             self.release.notified().await;
         }
-        Ok(None)
+        Ok(())
     }
 }
 
@@ -10045,6 +10172,207 @@ async fn admin_resets_only_the_selected_agent_cooldown() {
     }
 }
 
+async fn terminate_thread(h: &Harness, body: Value) -> StatusCode {
+    h.app
+        .clone()
+        .oneshot(
+            Request::post("/admin/terminate-thread")
+                .header("authorization", "Bearer test-operator-token")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn admin_terminates_only_the_selected_queued_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with_sampler(
+        dir.path(),
+        |config| config.auth = false,
+        Arc::new(NoopForgeApi),
+        || forge_bot::load::Readings {
+            cpu_busy: Some(99.),
+            ..Default::default()
+        },
+    );
+    for (id, number) in [(77, 1), (78, 1), (79, 2)] {
+        let event = review_event(id, number, "shylock", "@shylock-bot queued");
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    }
+    let key = "user:default:forgejo:shylock/forge-bot:issue:1";
+    let html = get_admin(h.app.clone()).await;
+    assert!(html.contains(&format!(r#"data-key="{key}" data-state="queued""#)));
+    assert!(html.contains("Queued (2)"));
+    let snapshot = get_json(&h, "/admin/snapshot").await;
+    let threads = snapshot["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 2);
+    assert!(threads.iter().all(|t| t["state"] == "queued"));
+
+    assert_eq!(
+        terminate_thread(&h, json!({"key":key,"state":"running"})).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(h.dispatcher.capacity().queued, 3);
+    let cancel = json!({"key":key,"state":"queued"});
+    assert_eq!(
+        terminate_thread(&h, cancel.clone()).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(terminate_thread(&h, cancel).await, StatusCode::NOT_FOUND);
+    assert_eq!(h.dispatcher.capacity().queued, 1);
+    assert!(!get_admin(h.app.clone()).await.contains(key));
+    let reopened = SessionStore::open(dir.path()).unwrap();
+    let remaining = reopened.pending_jobs().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].message.number, Some(2));
+    assert!(reopened.list().is_empty());
+}
+
+#[tokio::test]
+async fn admin_shows_running_during_blocked_startup_acknowledgement() {
+    for stop_running in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(DelayedAck {
+            hold_update: Some(77),
+            ..Default::default()
+        });
+        let h = harness_with_api(
+            dir.path(),
+            |cfg| {
+                cfg.auth = false;
+                cfg.reply.ack = true;
+            },
+            api.clone(),
+        );
+        let first = review_event(77, 1, "shylock", "@shylock-bot first");
+        assert_eq!(accepted(&h.app, "issue_comment", &first).await, 1);
+        tokio::time::timeout(Duration::from_secs(3), api.started.notified())
+            .await
+            .unwrap();
+        assert!(h.sessions.list().is_empty());
+        let key = h.sessions.pending_jobs().unwrap()[0].session_key();
+        let second = review_event(78, 1, "shylock", "@shylock-bot second");
+        assert_eq!(accepted(&h.app, "issue_comment", &second).await, 1);
+        let html = get_admin(h.app.clone()).await;
+        assert!(html.contains(&format!(r#"data-key="{key}" data-state="running""#)));
+        let snapshot = get_json(&h, "/admin/snapshot").await;
+        let threads = snapshot["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0]["state"], "running");
+        assert!(threads[0]["running_since"].is_string());
+        assert_eq!(threads[0]["queued"], 1);
+        assert_eq!(
+            terminate_thread(&h, json!({"key":key, "state":"queued"})).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(h.dispatcher.capacity().queued, 1);
+        if stop_running {
+            assert_eq!(
+                terminate_thread(&h, json!({"key":key, "state":"running"})).await,
+                StatusCode::NO_CONTENT
+            );
+        } else {
+            api.release.notify_one();
+        }
+        assert_idle(&h).await;
+        let session = h.sessions.get(&key).unwrap();
+        assert_eq!(session.runs.len(), if stop_running { 1 } else { 2 });
+        assert_eq!(
+            session.runs.last().unwrap().message.as_deref(),
+            Some("second")
+        );
+        assert!(session.runs.iter().all(|run| run.success == Some(true)));
+    }
+}
+
+#[tokio::test]
+async fn admin_ignores_unrecovered_jobs_even_on_an_owned_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = || {
+        harness_with_sampler(
+            dir.path(),
+            |config| {
+                config.auth = false;
+                config.session.recover = false;
+            },
+            Arc::new(NoopForgeApi),
+            || forge_bot::load::Readings {
+                cpu_busy: Some(99.),
+                ..Default::default()
+            },
+        )
+    };
+    let old = held();
+    let event = review_event(77, 1, "shylock", "@shylock-bot old");
+    assert_eq!(accepted(&old.app, "issue_comment", &event).await, 1);
+    let h = held();
+    let key = h.sessions.pending_jobs().unwrap()[0].session_key();
+    assert!(!get_admin(h.app.clone()).await.contains(&key));
+    let event = review_event(78, 1, "shylock", "@shylock-bot new");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    assert_eq!(
+        get_json(&h, "/admin/snapshot").await["threads"][0]["queued"],
+        1
+    );
+    assert!(h.dispatcher.terminate_queued(&key).await.unwrap());
+    assert_eq!(get_json(&h, "/admin/snapshot").await["threads"], json!([]));
+    assert_eq!(h.sessions.pending_jobs().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn admin_cancels_queued_navigator_without_starting_research() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = workflow_with_load(dir.path(), &base, false, true);
+    let event = review_event(84, 3, "shylock", "@nav research options");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    let key = h.sessions.pending_jobs().unwrap()[0].session_key();
+    assert_eq!(
+        terminate_thread(&h, json!({"key":key, "state":"queued"})).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_idle(&h).await;
+    assert!(h.sessions.list().is_empty());
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    let state = db.0.lock().unwrap();
+    assert_eq!(state["issues"].as_object().unwrap().len(), 3);
+    assert!(
+        state["comments"]["3"]
+            .to_string()
+            .contains("cancelled by administrator")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn admin_terminated_after_job_stays_cancelled_when_prerequisite_closes() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = specialist_harness(dir.path(), &base, UserRole::Planner);
+    add_workflow_issue(&mut db.0.lock().unwrap(), 1, &[]);
+    let event = sequential_event(&db, 2, 82, "@shylock-bot --after=1 wait");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    // The independent request can start only once the first job is parked.
+    let other = review_event(83, 2, "shylock", "@shylock-bot independent");
+    assert_eq!(accepted(&h.app, "issue_comment", &other).await, 1);
+    waiting_for(&h, 1).await;
+    let key = h.sessions.pending_jobs().unwrap()[0].session_key();
+    assert_eq!(
+        terminate_thread(&h, json!({"key":key})).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(h.dispatcher.capacity().queued, 0);
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("closed");
+    closed_event(&h, 1).await;
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    assert_eq!(h.sessions.get(&key).unwrap().runs.len(), 1);
+    server.abort();
+}
+
 #[tokio::test]
 async fn admin_terminate_rejects_threads_that_are_not_running() {
     let dir = tempfile::tempdir().unwrap();
@@ -10065,8 +10393,8 @@ async fn admin_terminate_rejects_threads_that_are_not_running() {
         .await
         .unwrap();
     let html = std::str::from_utf8(&body).unwrap();
-    assert!(html.contains("Running threads"));
-    assert!(html.contains("No active runs."));
+    assert!(html.contains("Running and queued threads"));
+    assert!(html.contains("No running or queued threads."));
     assert!(!html.contains("Terminate thread</button>"));
 
     // A form post cannot stop a run; only the JSON body reaches the handler.

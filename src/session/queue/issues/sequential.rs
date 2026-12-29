@@ -18,7 +18,7 @@ impl Inner {
         invalid: bool,
     ) -> Result<bool> {
         if job.auto_key.as_ref().is_some_and(|key| {
-            self.delivery_seen(key) || self.auto.is_seen(&format!("rejected:{key}"))
+            self.delivery_recorded(key) || self.auto.is_seen(&format!("rejected:{key}"))
         }) || (job.navigator.is_some() && self.sessions.navigation_exists(job.id)?)
         {
             return Ok(false);

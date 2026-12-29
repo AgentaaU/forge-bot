@@ -1137,10 +1137,11 @@ impl SessionStore {
     /// Remove a completed job.
     pub fn remove_job(&self, id: Uuid) -> Result<()> {
         let path = self.dir.join("jobs").join(format!("{id}.json"));
-        if path.exists() {
-            std::fs::remove_file(path)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
         }
-        Ok(())
     }
 
     /// Load jobs that were pending when the process stopped.
@@ -1231,6 +1232,16 @@ impl SessionStore {
                             continue;
                         };
                         nav.recover_halt();
+                    }
+                    // Old halt checkpoints, including quarantined creations,
+                    // may still carry a wait that only applied to research.
+                    if record
+                        .job
+                        .navigator
+                        .as_ref()
+                        .is_some_and(|nav| nav.halting())
+                    {
+                        record.job.after = None;
                     }
                     jobs.push((path, record));
                 }

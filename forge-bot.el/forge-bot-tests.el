@@ -744,6 +744,23 @@
        (should-not header-line-format)
        (should (equal (buffer-string) "@"))))))
 
+(ert-deftest forge-bot-admin-cancels-the-displayed-queue ()
+  (with-temp-buffer
+    (forge-bot--admin-page '((repository . "") (capacity . "Busy")
+                             (threads . (((key . "task") (repository . "o/r")
+                                          (agent . "custom") (state . "queued") (queued . 2))))))
+    (goto-char (point-min))
+    (search-forward "Queued (2)")
+    (search-forward "Cancel queue")
+    (let (saved)
+      (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t))
+                ((symbol-function 'forge-bot--admin-action)
+                 (lambda (path payload _message)
+                   (should (equal path "terminate-thread"))
+                   (setq saved payload))))
+        (button-activate (button-at (1- (point))))
+        (should (equal saved '((key . "task") (state . "queued"))))))))
+
 (ert-deftest forge-bot-create-user-shows-missing-setup-before-prompting ()
   (with-temp-buffer
     (forge-bot--admin-page '((repository . "") (capacity . "Idle")

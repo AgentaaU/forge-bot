@@ -417,7 +417,7 @@ async fn admin_page(
         ));
     }
     let user_rows = agent_user_rows(&state, repository);
-    let thread_rows = running_thread_rows(&state);
+    let thread_rows = admin_thread_rows(&state);
     Ok(Html(format!(
         include_str!("../web/admin.html"),
         capacity = worker_capacity_summary(&state.dispatcher.capacity()),
@@ -509,7 +509,7 @@ async fn admin_json(State(state): State<AppState>, Query(scope): Query<AdminScop
             "recovery_users": users,
         })));
     }
-    let threads = match running_threads(&state) {
+    let threads = match admin_threads(&state) {
         Ok(threads) => threads,
         Err(error) => return thread_status_error(error).into_response(),
     };
@@ -900,33 +900,34 @@ fn effort_options(current: Option<&str>, levels: &[&str]) -> String {
     options
 }
 
-fn running_threads(state: &AppState) -> crate::error::Result<Vec<status::ThreadStatus>> {
-    let mut threads = state.dispatcher.threads()?;
-    threads.retain(|thread| thread.state == ThreadState::Running);
+fn admin_threads(state: &AppState) -> crate::error::Result<Vec<status::ThreadStatus>> {
+    let mut threads = state.dispatcher.admin_threads()?;
+    threads.retain(|thread| thread.state != ThreadState::Idle);
     Ok(threads)
 }
 
-/// One row per thread with an agent run in flight, each with a terminate
-/// button keyed by the thread's conversation key.
-fn running_thread_rows(state: &AppState) -> String {
-    let threads = match running_threads(state) {
+/// Include the expected state so a stale button cannot stop a different kind of work.
+fn admin_thread_rows(state: &AppState) -> String {
+    let threads = match admin_threads(state) {
         Ok(threads) if threads.is_empty() => {
-            return r#"<tr class="empty"><td colspan="4">No active runs.</td></tr>"#.to_owned();
+            return r#"<tr class="empty"><td colspan="4">No running or queued threads.</td></tr>"#
+                .to_owned();
         }
         Ok(threads) => threads,
         Err(error) => {
             tracing::warn!(%error, "failed to list threads for the admin page");
-            return r#"<tr class="empty"><td colspan="4">Could not load running threads.</td></tr>"#.to_owned();
+            return r#"<tr class="empty"><td colspan="4">Could not load threads.</td></tr>"#
+                .to_owned();
         }
     };
     let now = chrono::Utc::now();
     let mut rows = String::new();
     for thread in &threads {
         let number = thread.number.map(|n| format!(" #{n}")).unwrap_or_default();
-        let since = thread
-            .running_since
-            .map(|since| status::humanize_age(now, since))
-            .unwrap_or_else(|| "—".to_owned());
+        let activity = match thread.running_since {
+            Some(since) => format!("Running · {}", status::humanize_age(now, since)),
+            None => format!("Queued ({})", thread.queued),
+        };
         rows.push_str(&format!(
             include_str!("../web/admin-thread-row.html"),
             location = status::escape_html(&thread.location),
@@ -934,7 +935,9 @@ fn running_thread_rows(state: &AppState) -> String {
             number = status::escape_html(&number),
             kind = status::escape_html(&thread.thread_type.replace('_', " ")),
             agent = status::escape_html(&thread.agent),
-            since = status::escape_html(&since),
+            worker = status::escape_html(thread.worker.as_deref().unwrap_or_default()),
+            activity = status::escape_html(&activity),
+            state = thread.state.label(),
             key = status::escape_html(&thread.key),
         ));
     }
@@ -944,6 +947,7 @@ fn running_thread_rows(state: &AppState) -> String {
 #[derive(serde::Deserialize)]
 struct TerminateThread {
     key: String,
+    state: Option<ThreadState>,
 }
 
 // Same JSON-only guard as cooldown resets: a cross-origin form cannot stop a run.
@@ -951,11 +955,28 @@ async fn terminate_thread(
     State(state): State<AppState>,
     Json(request): Json<TerminateThread>,
 ) -> Response {
-    if !state.dispatcher.terminate(&request.key) {
-        return (StatusCode::NOT_FOUND, "thread is not running\n").into_response();
+    let result = match request.state {
+        Some(ThreadState::Idle) => Ok(false),
+        Some(ThreadState::Queued) => state.dispatcher.terminate_queued(&request.key).await,
+        Some(ThreadState::Running) => Ok(state.dispatcher.terminate(&request.key)),
+        None if state.dispatcher.terminate(&request.key) => Ok(true),
+        None => state.dispatcher.terminate_queued(&request.key).await,
+    };
+    match result {
+        Ok(true) => {
+            tracing::info!(key = %request.key, "thread terminated by admin");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "thread is no longer in that state\n").into_response(),
+        Err(error) => {
+            tracing::error!(%error, key = %request.key, "failed to cancel queued jobs");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not cancel queued jobs\n",
+            )
+                .into_response()
+        }
     }
-    tracing::info!(key = %request.key, "thread terminated by admin");
-    StatusCode::NO_CONTENT.into_response()
 }
 
 // Like individual resets, allow removal even when forge access has been lost.

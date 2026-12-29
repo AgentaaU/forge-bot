@@ -21,7 +21,7 @@ use super::store::Session;
 use crate::agent::{ContextUsage, TokenUsage};
 
 /// What a conversation is doing right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadState {
     /// An agent is working on the thread.

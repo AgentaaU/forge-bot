@@ -45,7 +45,7 @@ enum Phase {
     Prepare,
     // A POST may already have reached the forge. Only a lookup is safe.
     Creating,
-    // A quarantined creation can only recover a child for cleanup.
+    // Interrupted creation can only recover a child for cleanup after a halt.
     RecoveringHalt,
     Active,
     Verifying(String),
@@ -1149,12 +1149,25 @@ impl Navigation {
         Ok(())
     }
 
+    pub(crate) fn halting(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::RecoveringHalt | Phase::Closing(Continuation::Halt(_)) | Phase::Stopped(_)
+        )
+    }
+
     fn halt(&mut self, reason: &str) {
+        if self.halting() {
+            return;
+        }
+        // A pending close still owns the child. Replace its continuation
+        // with marker-checked halt notices before archiving the cursor.
         self.phase = match self.phase {
             Phase::Active
             | Phase::Publishing(_)
             | Phase::PostingChild(_)
-            | Phase::PostingParent(_) => Phase::Closing(Continuation::Halt(reason.into())),
+            | Phase::PostingParent(_)
+            | Phase::Closing(_) => Phase::Closing(Continuation::Halt(reason.into())),
             _ => Phase::Stopped(reason.into()),
         };
     }
@@ -1164,7 +1177,6 @@ impl Navigation {
     pub(crate) fn recover_halt(&mut self) {
         match self.phase {
             Phase::Creating => self.phase = Phase::RecoveringHalt,
-            Phase::RecoveringHalt | Phase::Closing(Continuation::Halt(_)) | Phase::Stopped(_) => {}
             _ => self.halt("The halt reason could not be saved"),
         }
     }
@@ -1573,10 +1585,42 @@ impl Navigation {
 
 impl Inner {
     pub(super) async fn stop_navigation(&self, job: &Job, reason: &str) {
-        self.settle_pi_effort(job, false);
-        let mut stopped = job.clone();
+        match self.checkpoint_navigation_stop(job.clone(), reason) {
+            Ok(stopped) => self.complete_navigation_stop(stopped, reason).await,
+            Err(error) => {
+                tracing::error!(%error, job=%job.id, "could not quarantine Navigator cursor")
+            }
+        }
+    }
+
+    pub(super) fn cancel_queued_navigation(self: &Arc<Self>, mut job: Job) -> Result<()> {
+        const REASON: &str = "cancelled by administrator";
+        // A recovered creation may have reached the forge before its child
+        // number was saved. Persist lookup-only cleanup before returning.
+        let nav = job.navigator.as_mut().unwrap();
+        if matches!(nav.phase, Phase::Creating) {
+            nav.phase = Phase::RecoveringHalt;
+        }
+        let stopped = self.checkpoint_navigation_stop(job, REASON)?;
+        let inner = self.clone();
+        tokio::spawn(async move {
+            if matches!(
+                stopped.navigator.as_ref().unwrap().phase,
+                Phase::RecoveringHalt
+            ) {
+                inner.drive_navigation(stopped).await;
+            } else {
+                inner.complete_navigation_stop(stopped, REASON).await;
+            }
+        });
+        Ok(())
+    }
+
+    fn checkpoint_navigation_stop(&self, mut stopped: Job, reason: &str) -> Result<Job> {
+        self.settle_pi_effort(&stopped, false);
+        stopped.after = None;
         let nav = stopped.navigator.as_mut().unwrap();
-        let user = self.user_for(job.user_id.as_deref()).ok();
+        let user = self.user_for(stopped.user_id.as_deref()).ok();
         let id = nav.id;
         if user
             .as_ref()
@@ -1588,21 +1632,23 @@ impl Inner {
         }
         if let Err(error) = self.sessions.save_job(&stopped) {
             tracing::warn!(%error, %id, "quarantining stale Navigator cursor");
-            if let Err(error) = self.sessions.quarantine_navigation(id) {
-                tracing::error!(%error, %id, "could not quarantine Navigator cursor");
-                return;
-            }
+            self.sessions.quarantine_navigation(id)?;
             // Preserve the exact reason when only the normal temporary path
             // was unavailable. The rename alone already prevents replay.
             if let Err(error) = self.sessions.save_job(&stopped) {
                 tracing::error!(%error, %id, "could not save Navigator halt reason");
             }
         }
-        if let Some(user) = user {
+        Ok(stopped)
+    }
+
+    async fn complete_navigation_stop(&self, mut stopped: Job, reason: &str) {
+        let id = stopped.navigator.as_ref().unwrap().id;
+        if let Ok(user) = self.user_for(stopped.user_id.as_deref()) {
             let nav = stopped.navigator.as_mut().unwrap();
             if matches!(nav.phase, Phase::Closing(_)) {
-                let api = self.api_for(job.user_id.as_deref());
-                if let Err(error) = nav.close(&job.message, api.as_ref(), &user.login).await {
+                let api = self.api_for(stopped.user_id.as_deref());
+                if let Err(error) = nav.close(&stopped.message, api.as_ref(), &user.login).await {
                     self.report_close_error(&stopped, &error).await;
                     return;
                 }
@@ -1613,8 +1659,8 @@ impl Inner {
             } else {
                 self.reply(
                     &nav.parent,
-                    &nav.halt_notice(&job.message, reason),
-                    job.user_id.as_deref(),
+                    &nav.halt_notice(&stopped.message, reason),
+                    stopped.user_id.as_deref(),
                 )
                 .await;
             }
@@ -1996,7 +2042,7 @@ impl Inner {
                 .await?;
             job.message = nav.record_child(number)?;
             nav.phase = Phase::Closing(Continuation::Halt(
-                "Could not save Navigator progress after issue creation".into(),
+                "Navigator issue creation was interrupted".into(),
             ));
         }
         let halting = matches!(nav.phase, Phase::Closing(Continuation::Halt(_)));
@@ -2112,14 +2158,7 @@ impl Inner {
         let _cleanup = self.workspace_cleanup.lock().await;
         self.sessions.inherit_ascension(job)?;
         self.sessions.save_job(job)?;
-        self.waiting_jobs.fetch_add(1, Ordering::SeqCst);
-        self.admissions
-            .lock()
-            .unwrap()
-            .order
-            .entry(job.session_key())
-            .or_default()
-            .push_back(job.id);
+        self.admissions.lock().unwrap().admit(job);
         permit.send(job.clone());
         Ok(())
     }
@@ -2455,6 +2494,300 @@ mod tests {
             .location
             .set_path(&format!("/o/r/issues/{number}"));
         (job, api)
+    }
+
+    // Keep the scheduler in the host sample until the test releases it.
+    fn held_navigator(
+        dir: &std::path::Path,
+        api: Arc<dyn ForgeApi>,
+    ) -> (Arc<Dispatcher>, oneshot::Sender<()>) {
+        let mut config = explicit_config(dir);
+        config.policy.allow_all = true;
+        config.users.get_mut("shylock-reviewer").unwrap().role = UserRole::Navigator;
+        let (release, wait) = oneshot::channel();
+        let wait = Mutex::new(Some(wait));
+        let dispatcher = Dispatcher::with_sampler(
+            Arc::new(config.clone()),
+            Arc::new(crate::agent::fixtures::registry(&config)),
+            Arc::new(SessionStore::open(dir).unwrap()),
+            api,
+            Policy::new(&config.policy),
+            move || {
+                if let Some(wait) = wait.lock().unwrap().take() {
+                    let _ = wait.blocking_recv();
+                }
+                crate::load::Readings {
+                    cpu_busy: Some(0.),
+                    memory_available: Some(80.),
+                    io_some_avg10: Some(0.),
+                }
+            },
+        )
+        .unwrap();
+        (dispatcher, release)
+    }
+
+    #[tokio::test]
+    async fn cancelling_pending_close_halts_child_without_continuing() {
+        for continuation in [
+            Continuation::Advance,
+            Continuation::Deliver(Delivery {
+                created: None,
+                progress: String::new(),
+                instructions: "implement".into(),
+                scope: NavigationScope::Default,
+            }),
+            Continuation::Conclude(
+                FinalReport {
+                    sequence: Uuid::new_v4(),
+                    decision: Decision::Enough,
+                    assessed: vec![],
+                },
+                String::new(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (job, api) = pending_child("shylock-reviewer", Phase::Closing(continuation)).await;
+            SessionStore::open(dir.path())
+                .unwrap()
+                .save_job(&job)
+                .unwrap();
+            let (d, release) = held_navigator(dir.path(), api.clone());
+            assert!(d.terminate_queued(&job.session_key()).await.unwrap());
+            release.send(()).unwrap();
+            wait_for_drain(&d.inner.sessions).await;
+            assert!(d.inner.sessions.list().is_empty());
+            assert_eq!(api.issues().len(), 1);
+            assert!(api.closed_issues().is_empty());
+            let notices = api.comments();
+            assert_eq!(notices.len(), 2);
+            assert_eq!(
+                notices[0].0,
+                job.navigator.as_ref().unwrap().parent.location
+            );
+            assert_eq!(notices[1].0, job.message.location);
+            assert!(
+                notices
+                    .iter()
+                    .all(|(_, body)| body.contains("cancelled by administrator"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_retries_only_missing_child_notice() {
+        struct FailedNotice(Arc<RecordingForgeApi>);
+        #[async_trait::async_trait]
+        impl ForgeApi for FailedNotice {
+            async fn post_comment(&self, url: &url::Url, body: &str) -> Result<()> {
+                self.0.post_comment(url, body).await
+            }
+
+            async fn has_issue_comment(
+                &self,
+                message: &ForgeMessage,
+                login: &str,
+                marker: &str,
+            ) -> Result<bool> {
+                self.0.has_issue_comment(message, login, marker).await
+            }
+
+            async fn close_issue(
+                &self,
+                parent: &ForgeMessage,
+                child: &ForgeMessage,
+                login: &str,
+                marker: &str,
+                halt: Option<&str>,
+            ) -> Result<()> {
+                self.0.issue_closed(parent, child, login, marker).await?;
+                assert!(halt.is_some());
+                Err(BotError::ForgeApi("child notice failed".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (job, api) =
+            pending_child("shylock-reviewer", Phase::Closing(Continuation::Advance)).await;
+        SessionStore::open(dir.path())
+            .unwrap()
+            .save_job(&job)
+            .unwrap();
+        let (d, release) = held_navigator(dir.path(), Arc::new(FailedNotice(api.clone())));
+        assert!(d.terminate_queued(&job.session_key()).await.unwrap());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !api
+                .comments()
+                .iter()
+                .any(|(_, body)| body.contains("checkpoint is retained"))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let pending = d.inner.sessions.pending_jobs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            pending[0].navigator.as_ref().unwrap().phase,
+            Phase::Closing(Continuation::Halt(_))
+        ));
+        drop(d);
+
+        let (d, release) = held_navigator(dir.path(), api.clone());
+        release.send(()).unwrap();
+        wait_for_drain(&d.inner.sessions).await;
+        let notices: Vec<_> = api
+            .comments()
+            .into_iter()
+            .filter(|(_, body)| body.contains("halted"))
+            .collect();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[1].0, job.message.location);
+        assert!(api.closed_issues().is_empty());
+        assert!(d.inner.sessions.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_recovered_creation_only_reconciles_the_child() {
+        for copies in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut job, api) = pending_child("shylock-reviewer", Phase::Creating).await;
+            let nav = job.navigator.as_mut().unwrap();
+            nav.issues.clear();
+            job.message = nav.parent.clone();
+            if copies == 2 {
+                api.create_issue(&nav.parent, "child", &nav.marker())
+                    .await
+                    .unwrap();
+            }
+            SessionStore::open(dir.path())
+                .unwrap()
+                .save_job(&job)
+                .unwrap();
+            let (d, release) = held_navigator(dir.path(), api.clone());
+            assert!(d.terminate_queued(&job.session_key()).await.unwrap());
+            release.send(()).unwrap();
+            if copies == 1 {
+                wait_for_drain(&d.inner.sessions).await;
+                let notices = api.comments();
+                assert_eq!(notices.len(), 2);
+                assert!(notices.iter().all(|(_, body)| body.contains("halted")));
+                assert!(notices.iter().any(|(url, _)| url != &job.message.location));
+            } else {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while api.comments().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(api.comments()[0].1.contains("Could not uniquely identify"));
+                let jobs = d.inner.sessions.pending_jobs().unwrap();
+                assert_eq!(jobs.len(), 1);
+                assert!(matches!(
+                    jobs[0].navigator.as_ref().unwrap().phase,
+                    Phase::RecoveringHalt
+                ));
+            }
+            assert_eq!(api.issues().len(), copies);
+            assert!(api.closed_issues().is_empty());
+            assert!(d.inner.sessions.list().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_halt_cleanup_survives_cancellation_and_ignores_old_wait() {
+        for lookup in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut job, api) = pending_child(
+                "shylock-reviewer",
+                Phase::Closing(Continuation::Halt("original".into())),
+            )
+            .await;
+            if lookup {
+                let nav = job.navigator.as_mut().unwrap();
+                nav.issues.clear();
+                nav.phase = Phase::RecoveringHalt;
+                job.message = nav.parent.clone();
+            }
+            job.after = Some(42);
+            SessionStore::open(dir.path())
+                .unwrap()
+                .save_job(&job)
+                .unwrap();
+            let (d, release) = held_navigator(dir.path(), api.clone());
+            assert!(!d.terminate_queued(&job.session_key()).await.unwrap());
+            assert_eq!(d.capacity().queued, 0);
+            release.send(()).unwrap();
+            wait_for_drain(&d.inner.sessions).await;
+            assert_eq!(api.comments().len(), 2);
+            assert!(
+                api.comments()
+                    .iter()
+                    .all(|(_, body)| body.contains("halted"))
+            );
+            assert_eq!(api.issues().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_navigator_unblocks_linked_work_during_slow_halt_reply() {
+        #[derive(Default)]
+        struct SlowHalt {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl ForgeApi for SlowHalt {
+            async fn post_comment(&self, _: &url::Url, body: &str) -> Result<()> {
+                if body.contains("halted") {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(SlowHalt::default());
+        let (d, release) = held_navigator(dir.path(), api.clone());
+        let mut pr = message("o/r");
+        pr.body = "@shylock-reviewer --agent=custom goal".into();
+        pr.is_pull_request = true;
+        pr.location.set_path("/o/r/pulls/1");
+        let (mention, agent) = d.route(&pr).unwrap().unwrap();
+        let old_key = SessionStore::key(&pr, Some("shylock-reviewer"));
+        d.submit(pr.clone(), mention, &agent).await.unwrap();
+        pr.linked_issue = Some(crate::forge::IssueRef {
+            repository: None,
+            number: 2,
+        });
+        pr.comment_id = Some(123);
+        pr.body = "@shylock-reviewer --follow-up --agent=custom discuss".into();
+        let key = SessionStore::key(&pr, Some("shylock-reviewer"));
+        let (mention, agent) = d.route(&pr).unwrap().unwrap();
+        d.submit(pr, mention, &agent).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !d.inner.admissions.lock().unwrap().order.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(d.terminate_queued(&old_key).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(3), api.started.notified())
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while d.session(&key).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("linked job should run before archival");
+        api.release.notify_one();
+        wait_for_drain(&d.inner.sessions).await;
     }
 
     #[tokio::test]

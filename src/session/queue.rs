@@ -52,8 +52,23 @@ struct Admissions {
     /// Durable acceptance order until the scheduler receives each job. Forge
     /// acknowledgements may finish out of order within a conversation.
     order: HashMap<String, VecDeque<Uuid>>,
+    /// Cancellable jobs from acceptance through dispatch or live delivery.
+    /// A recovered Navigator halt still needs cleanup but is no longer waiting.
+    waiting: HashMap<Uuid, String>,
+    /// Cancellation releases input capacity even during the forge acknowledgement.
+    permits: HashMap<Uuid, mpsc::OwnedPermit<Job>>,
     /// At most one legacy checkpoint per session, always first in its queue.
     rechecks: HashMap<String, Recheck>,
+}
+
+impl Admissions {
+    fn admit(&mut self, job: &Job) {
+        let key = job.session_key();
+        if !job.navigator.as_deref().is_some_and(Navigation::halting) {
+            self.waiting.insert(job.id, key.clone());
+        }
+        self.order.entry(key).or_default().push_back(job.id);
+    }
 }
 
 struct Recheck {
@@ -93,6 +108,7 @@ struct Inner {
     user_agents: Mutex<HashMap<String, String>>,
     tx: mpsc::Sender<Job>,
     wake_after: mpsc::UnboundedSender<String>,
+    cancel_queue: mpsc::Sender<CancelQueue>,
     /// Serialize forge reconciliation and coalesce pending CI timers per PR.
     reconciliation: tokio::sync::Mutex<HashMap<(String, u64), crate::forge_api::MergeTarget>>,
     pressure: pressure::Gate,
@@ -107,11 +123,6 @@ struct Inner {
     /// Worker slots running a conversation. Updated when a job is spawned and
     /// when it ends, so the admin page never waits on the scheduler loop.
     busy_workers: AtomicUsize,
-    /// Accepted jobs that have not started or been merged into a run yet:
-    /// buffered in the input channel, held in a per-conversation queue, or
-    /// awaiting follow-up delivery. Updated at each hand-off, so it stays
-    /// accurate while the scheduler is blocked on a follow-up.
-    waiting_jobs: AtomicUsize,
 }
 
 /// A snapshot of worker-pool occupancy for the admin page.
@@ -132,9 +143,17 @@ impl Capacity {
     }
 }
 
+const QUEUE_TERMINATED: &str = "🛑 Queued request terminated by an administrator.";
+
+struct CancelQueue {
+    key: String,
+    reply: oneshot::Sender<Result<bool>>,
+}
+
 /// An in-flight job that an operator can terminate.
 struct ActiveRun {
     job_id: Uuid,
+    started_at: chrono::DateTime<Utc>,
     cancel: oneshot::Sender<()>,
     /// Coalesce dependency events while the orchestrator owns the handoffs.
     recheck_parent: Option<oneshot::Sender<ForgeMessage>>,
@@ -183,6 +202,14 @@ impl Drop for RunningGuard<'_> {
 }
 
 impl Job {
+    fn delivery_to_cancel(&self) -> Option<&str> {
+        // Navigator steps reuse the original delivery after it has started.
+        self.auto_key.as_deref().filter(|key| {
+            (key.starts_with("delivery:") || key.starts_with("handoff:"))
+                && self.navigator.as_ref().is_none_or(|nav| nav.id == self.id)
+        })
+    }
+
     fn needs_assignment_check(&self, user: &crate::identity::UserRuntime) -> bool {
         self.is_assignment()
             && self.navigator.is_none()
@@ -214,7 +241,22 @@ fn queue_only_receipt(key: &str) -> String {
     format!("{key}:queue-only")
 }
 
+fn cancelled_receipt(key: &str) -> String {
+    // Retain the protocol so a cancelled legacy wait still identifies a
+    // possible scheduling link, while a queue-only wait never creates one.
+    format!("cancelled:{key}")
+}
+
 impl Inner {
+    fn delivery_recorded(&self, key: &str) -> bool {
+        self.delivery_seen(key) || self.delivery_cancelled(key)
+    }
+
+    fn delivery_cancelled(&self, key: &str) -> bool {
+        let base = key.strip_suffix(":queue-only").unwrap_or(key);
+        self.delivery_seen(&cancelled_receipt(base))
+    }
+
     fn delivery_seen(&self, key: &str) -> bool {
         self.auto.is_seen(key) || self.auto.is_seen(&queue_only_receipt(key))
     }
@@ -253,6 +295,7 @@ impl Dispatcher {
         let capacity = config.session.queue_capacity.max(1);
         let (tx, rx) = mpsc::channel(capacity);
         let (wake_after, wake_rx) = mpsc::unbounded_channel();
+        let (cancel_queue, cancel_rx) = mpsc::channel(capacity);
 
         // Resolve identities before the pool starts so an invalid `[users.*]`
         // configuration fails fast instead of accepting webhooks it cannot
@@ -315,31 +358,50 @@ impl Dispatcher {
             user_agents: Mutex::new(user_agents),
             tx,
             wake_after,
+            cancel_queue,
             reconciliation: Default::default(),
             pressure: pressure::Gate::new(sampler),
             admissions: Mutex::default(),
             running: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             busy_workers: AtomicUsize::new(0),
-            waiting_jobs: AtomicUsize::new(0),
         });
 
         // Start the consumer before feeding persisted jobs. Recovery can exceed
         // the bounded channel capacity, so await space instead of dropping jobs.
         let (done_tx, done_rx) = mpsc::unbounded_channel();
-        tokio::spawn(scheduler_loop(inner.clone(), rx, done_tx, done_rx, wake_rx));
+        tokio::spawn(scheduler_loop(
+            inner.clone(),
+            rx,
+            done_tx,
+            done_rx,
+            wake_rx,
+            cancel_rx,
+        ));
         if config.session.recover {
             match inner.sessions.recover_jobs(|job| {
                 inner
                     .user_for(job.user_id.as_deref())
                     .is_ok_and(|user| user.role == UserRole::Orchestrator)
             }) {
-                Ok(jobs) if !jobs.is_empty() => {
+                Ok(records) if !records.is_empty() => {
+                    let mut jobs = Vec::with_capacity(records.len());
                     {
                         let mut accepted = inner.accepted.lock().expect("delivery mutex poisoned");
                         let mut admissions = inner.admissions.lock().unwrap();
-                        for record in &jobs {
+                        for record in records {
                             let job = &record.job;
+                            // Complete a cancellation interrupted after replacing
+                            // the receipt but before retiring the job file.
+                            let cleanup = job.navigator.as_deref().is_some_and(Navigation::halting);
+                            if !cleanup
+                                && job
+                                    .delivery_to_cancel()
+                                    .is_some_and(|key| inner.delivery_cancelled(key))
+                            {
+                                inner.remove_waiting(job, false)?;
+                                continue;
+                            }
                             let key = job.session_key();
                             if record.load_recheck.is_some() {
                                 admissions.rechecks.insert(
@@ -350,22 +412,24 @@ impl Dispatcher {
                                     },
                                 );
                             }
-                            admissions.order.entry(key).or_default().push_back(job.id);
+                            admissions.admit(job);
                             if let Some(key) = &job.auto_key {
-                                inner.auto.remember(key)?;
+                                // A halted cursor is only a cleanup obligation.
+                                // Never restore its former plan authorization.
+                                if !cleanup {
+                                    inner.auto.remember(key)?;
+                                }
                             } else if !is_auto_trigger(&job.message) {
                                 accepted.insert(&delivery_key(&job.message));
                             }
+                            jobs.push(record.job);
                         }
                     }
                     tracing::info!(count = jobs.len(), "recovering pending jobs");
-                    // Count the entire backlog immediately, including jobs waiting
-                    // for channel capacity in the recovery producer.
-                    inner.waiting_jobs.fetch_add(jobs.len(), Ordering::SeqCst);
                     let recovery = inner.clone();
                     tokio::spawn(async move {
-                        for record in jobs {
-                            if let Err(error) = recovery.tx.send(record.job).await {
+                        for job in jobs {
+                            if let Err(error) = recovery.tx.send(job).await {
                                 tracing::warn!(%error, "could not requeue recovered job");
                                 break;
                             }
@@ -601,10 +665,20 @@ impl Dispatcher {
             }
             // Serialize the check and durable acceptance with other deliveries.
             // No reservation survives cancellation while awaiting queue space.
+            let message = &job.message;
+            let description = delivery.is_some()
+                && message.event == "issues"
+                && message.comment_id.is_none()
+                && message.review_id.is_none();
             if job
                 .auto_key
                 .as_ref()
-                .is_some_and(|key| self.inner.delivery_seen(key))
+                .is_some_and(|key| self.inner.delivery_recorded(key))
+                || (description
+                    && self
+                        .inner
+                        .auto
+                        .cancelled_description(message, &message.body))
             {
                 return Ok(None);
             }
@@ -659,10 +733,11 @@ impl Dispatcher {
                     if let Err(error) = self.inner.sessions.remove_job(check.id) {
                         tracing::error!(%error, job = %check.id, "could not remove superseded recheck");
                     }
-                } else {
-                    self.inner.waiting_jobs.fetch_add(1, Ordering::SeqCst);
+                    let superseded = check.id;
+                    admissions.waiting.remove(&superseded);
                 }
-                admissions.order.entry(key).or_default().push_back(job.id);
+                admissions.admit(&job);
+                admissions.permits.insert(job.id, permit);
                 if let Some(delivery) = delivery {
                     accepted.insert(&delivery);
                 }
@@ -693,8 +768,22 @@ impl Dispatcher {
             if job.navigator.is_none() {
                 inner.acknowledge(&mut job).await;
             }
-            tracing::info!(job = %id, agent = %job.agent, repo = %job.message.repository, "job queued");
-            permit.send(job);
+            {
+                let mut admissions = inner.admissions.lock().unwrap();
+                if let Some(permit) = admissions.permits.remove(&id) {
+                    if job.status_comment.is_some() && let Err(error) = inner.sessions.save_job(&job) {
+                        tracing::warn!(%error, job = %id, "could not persist acknowledgement id");
+                    }
+                    tracing::info!(job = %id, agent = %job.agent, repo = %job.message.repository, "job queued");
+                    permit.send(job);
+                    return;
+                }
+            }
+            // The queue released the permit during acknowledgement. Only this
+            // task knows whether to edit the late reply or post a new notice.
+            if job.navigator.is_none() {
+                inner.update_ack(&job, QUEUE_TERMINATED).await;
+            }
         })
         .await
         .map_err(|error| BotError::Other(error.into()))?;
@@ -845,8 +934,57 @@ impl Dispatcher {
     /// A snapshot of every conversation the bot is tracking, newest activity
     /// first within each state. Powers the `/status` page.
     pub fn threads(&self) -> Result<Vec<ThreadStatus>> {
+        self.thread_snapshot(false)
+    }
+
+    /// Status includes persisted work even when recovery is disabled. Admin
+    /// must offer actions and counts only for jobs this process can stop.
+    pub(crate) fn admin_threads(&self) -> Result<Vec<ThreadStatus>> {
+        self.thread_snapshot(true)
+    }
+
+    fn thread_snapshot(&self, admin: bool) -> Result<Vec<ThreadStatus>> {
         let mut sessions = self.inner.sessions.list();
-        let pending = self.inner.sessions.pending_jobs()?;
+        let mut pending = self.inner.sessions.pending_jobs()?;
+        let mut starting = HashMap::new();
+        if admin {
+            let admissions = self.inner.admissions.lock().unwrap();
+            let active = self.inner.active.lock().unwrap();
+            // Only show running sessions that still accept termination.
+            let mut running = HashSet::new();
+            sessions.retain(|session| {
+                if !session.is_running() {
+                    return true;
+                }
+                if let Some(run) = active.get(&session.key)
+                    && session
+                        .runs
+                        .last()
+                        .is_some_and(|last| last.job_id == run.job_id)
+                {
+                    running.insert(run.job_id);
+                    return true;
+                }
+                false
+            });
+            pending.retain_mut(|job| {
+                if running.contains(&job.id) || admissions.waiting.contains_key(&job.id) {
+                    return true;
+                }
+                // Startup can block on forge I/O before sessions.begin.
+                // Keep the worker's job for the row even without a session.
+                let key = job.session_key();
+                if let Some(run) = active.get(&key)
+                    && run.job_id == job.id
+                    && !job.navigator.as_deref().is_some_and(Navigation::halting)
+                {
+                    job.after = None;
+                    starting.insert(key, (run.started_at, job.agent.clone()));
+                    return true;
+                }
+                false
+            });
+        }
         // Overlay live readings on the matching run before computing both window shares.
         let running = self
             .inner
@@ -879,6 +1017,12 @@ impl Dispatcher {
         drop(running);
         let mut threads = status::snapshot(sessions, pending);
         for thread in &mut threads {
+            if let Some((since, agent)) = starting.remove(&thread.key) {
+                thread.state = status::ThreadState::Running;
+                thread.running_since = Some(since);
+                thread.agent = agent;
+                thread.queued -= 1; // The starting job is already owned by the worker.
+            }
             if let Some(user_id) = thread.worker.as_deref() {
                 if let Some(user) = self.inner.config.users.get(user_id) {
                     thread.worker = Some(self.inner.config.effective_login(user_id, user.role));
@@ -971,12 +1115,10 @@ impl Dispatcher {
         Capacity {
             workers: self.inner.config.session.workers.max(1),
             busy: self.inner.busy_workers.load(Ordering::SeqCst),
-            queued: self.inner.waiting_jobs.load(Ordering::SeqCst),
+            queued: self.inner.admissions.lock().unwrap().waiting.len(),
         }
     }
 
-    /// Terminate the run in flight for conversation `key`.
-    ///
     /// Operator overrides (model, effort) for an agent user, set from `/admin`.
     pub fn user_settings(&self, user_id: &str) -> UserAgentSettings {
         self.inner.sessions.user_settings(user_id)
@@ -1102,6 +1244,23 @@ impl Dispatcher {
         self.inner.sessions.set_user_settings(user_id, settings)
     }
 
+    /// Let the scheduler serialize cancellation with launch, steering and
+    /// prerequisite checks. A stale queued action must never stop a live run.
+    pub async fn terminate_queued(&self, key: &str) -> Result<bool> {
+        let (reply, response) = oneshot::channel();
+        let closed = || BotError::Other(anyhow::anyhow!("job queue is closed"));
+        self.inner
+            .cancel_queue
+            .send(CancelQueue {
+                key: key.into(),
+                reply,
+            })
+            .await
+            .map_err(|_| closed())?;
+        response.await.map_err(|_| closed())?
+    }
+
+    /// Terminate the run in flight for conversation `key`.
     /// The job future is dropped, which kills the agent process and its
     /// cgroup, records the run as failed and tells the thread. Returns `false`
     /// when nothing is running for `key`. Jobs waiting in the queue are not
@@ -1120,7 +1279,7 @@ impl Dispatcher {
     }
 }
 
-/// Whether work for one object key is still running, queued, or persisted.
+/// Whether work for one object key is still running or queued.
 ///
 /// A PR that only gained its issue link after being enqueued still runs under
 /// its old object key. Linked work must wait for all of it, including jobs that
@@ -1137,11 +1296,9 @@ fn object_has_work(
             .sessions
             .get(key)
             .is_some_and(|session| session.is_running())
-        || inner
-            .sessions
-            .pending_jobs()
-            .map(|jobs| jobs.iter().any(|job| job.session_key() == key))
-            .unwrap_or(false)
+        // Includes parked work and slow acknowledgements. A cancelled
+        // Navigator cursor can remain on disk while its halt reply is sent.
+        || inner.admissions.lock().unwrap().waiting.values().any(|k| k == key)
 }
 
 /// Release linked conversations whose old object key just settled.
@@ -1195,31 +1352,129 @@ fn settle_dependencies(
 #[derive(Default)]
 struct OrderedInbox {
     early: HashMap<Uuid, Job>,
-    next: Option<Job>,
+    next: VecDeque<Job>,
 }
 
 impl OrderedInbox {
     async fn recv(&mut self, inner: &Inner, rx: &mut mpsc::Receiver<Job>) -> Option<Job> {
         loop {
-            let job = match self.next.take() {
+            let job = match self.next.pop_front() {
                 Some(job) => job,
                 None => rx.recv().await?,
             };
             let key = job.session_key();
             let mut admissions = inner.admissions.lock().unwrap();
-            let order = admissions.order.get_mut(&key).expect("accepted job");
+            // A cancelled job may still arrive from a slow acknowledgement
+            // or the recovery producer, even after a new request for this key.
+            let Some(order) = admissions.order.get_mut(&key) else {
+                continue;
+            };
             if order.front() != Some(&job.id) {
-                self.early.insert(job.id, job);
+                if order.contains(&job.id) {
+                    self.early.insert(job.id, job);
+                }
                 continue;
             }
             order.pop_front();
-            if let Some(id) = order.front() {
-                self.next = self.early.remove(id);
-            } else {
-                admissions.order.remove(&key);
-            }
+            self.advance(&mut admissions, &key);
             return Some(job);
         }
+    }
+
+    fn advance(&mut self, admissions: &mut Admissions, key: &str) {
+        if let Some(id) = admissions.order[key].front() {
+            self.next.extend(self.early.remove(id));
+        } else {
+            admissions.order.remove(key);
+        }
+    }
+
+    /// Cancel only jobs owned by this scheduler. A pending file alone may
+    /// belong to a completed run, a disabled recovery or a Navigator cleanup.
+    fn cancel(
+        &mut self,
+        inner: &Arc<Inner>,
+        key: &str,
+        queues: &mut HashMap<String, VecDeque<Job>>,
+        parked: &mut HashMap<String, Vec<Job>>,
+    ) -> Result<bool> {
+        let mut admissions = inner.admissions.lock().unwrap();
+        let mut cancelled = HashSet::new();
+        if let Some(check) = admissions.rechecks.get(key)
+            && check.superseded
+        {
+            // Its file and queue slot were already transferred to the update.
+            cancelled.insert(check.id);
+        }
+
+        // Only scan disk for accepted jobs still awaiting acknowledgement or
+        // channel delivery. The scheduler already owns all other waiting jobs.
+        let mut incoming = Vec::new();
+        if let Some(order) = admissions.order.get(key) {
+            let mut ids: HashSet<_> = order.iter().copied().collect();
+            ids.retain(|id| !cancelled.contains(id));
+            for job in inner.sessions.pending_jobs()? {
+                if ids.remove(&job.id) {
+                    incoming.push(job);
+                }
+            }
+            if !ids.is_empty() {
+                return Err(BotError::Other(anyhow::anyhow!(
+                    "missing persisted queued job"
+                )));
+            }
+        }
+        let waiting = queues
+            .get(key)
+            .into_iter()
+            .flatten()
+            .chain(
+                parked
+                    .values()
+                    .flatten()
+                    .filter(|job| job.session_key() == key),
+            )
+            .chain(&incoming);
+        // Only discard jobs whose cancellation is durable. A failed removal
+        // stays runnable and the operator can retry it.
+        let mut error = None;
+        for job in waiting {
+            if !admissions.waiting.contains_key(&job.id) {
+                continue;
+            }
+            match inner.cancel_waiting(job, admissions.permits.contains_key(&job.id)) {
+                Ok(()) => {
+                    cancelled.insert(job.id);
+                    admissions.waiting.remove(&job.id);
+                    admissions.permits.remove(&job.id);
+                }
+                Err(err) => error = Some(err),
+            }
+        }
+        if admissions
+            .rechecks
+            .get(key)
+            .is_some_and(|check| cancelled.contains(&check.id))
+        {
+            admissions.rechecks.remove(key);
+        }
+        if let Some(order) = admissions.order.get_mut(key) {
+            order.retain(|id| !cancelled.contains(id));
+            self.early.retain(|id, _| !cancelled.contains(id));
+            self.next.retain(|job| !cancelled.contains(&job.id));
+            self.advance(&mut admissions, key);
+        }
+        if let Some(queue) = queues.get_mut(key) {
+            queue.retain(|job| !cancelled.contains(&job.id));
+            if queue.is_empty() {
+                queues.remove(key);
+            }
+        }
+        parked.retain(|_, jobs| {
+            jobs.retain(|job| !cancelled.contains(&job.id));
+            !jobs.is_empty()
+        });
+        error.map_or(Ok(!cancelled.is_empty()), Err)
     }
 }
 
@@ -1237,13 +1492,14 @@ async fn scheduler_loop(
     done_tx: mpsc::UnboundedSender<String>,
     mut done_rx: mpsc::UnboundedReceiver<String>,
     mut wake_rx: mpsc::UnboundedReceiver<String>,
+    mut cancel_rx: mpsc::Receiver<CancelQueue>,
 ) {
     let mut inbox = OrderedInbox::default();
     // A parked delivery still owns its job file and receipt, but no worker
     // or place at the head of an otherwise runnable conversation.
     let mut parked: HashMap<String, Vec<Job>> = HashMap::new();
     let mut probes = tokio::task::JoinSet::new();
-    let mut probing = HashSet::new();
+    let mut probing = HashMap::new();
     let concurrency = inner.config.session.workers.max(1);
     tracing::info!(concurrency, "agent worker pool started");
 
@@ -1281,7 +1537,7 @@ async fn scheduler_loop(
                     };
                     let key = ready.remove(position).expect("ready key");
                     let Some(queue) = queues.get_mut(&key) else { continue };
-                    if probing.contains(&key) {
+                    if probing.contains_key(&key) {
                         continue;
                     }
                     // Serialize launch with acceptance. If the update is still
@@ -1299,9 +1555,9 @@ async fn scheduler_loop(
                         // but keep draining unrelated work during forge reads.
                         let job = job.clone();
                         let inner = inner.clone();
-                        probing.insert(key.clone());
                         let holds = inner.pressure.holds();
-                        probes.spawn(async move {
+                        let probe_key = key.clone();
+                        let probe = probes.spawn(async move {
                             let result = inner.after_ready(&job, after, false).await;
                             // A slow forge can outlive a clear sample. Refresh
                             // load without repeating successful reads unless
@@ -1311,6 +1567,7 @@ async fn scheduler_loop(
                             }
                             (key, result, holds)
                         });
+                        probing.insert(probe_key, probe);
                         continue;
                     }
                     let job = queue.pop_front();
@@ -1319,7 +1576,7 @@ async fn scheduler_loop(
                     }
                     let Some(job) = job else { continue };
                     running.insert(key.clone());
-                    spawn_job(&inner, job, key, &done_tx);
+                    spawn_job(&inner, &mut admissions, job, key, &done_tx);
                 }
                 for key in steer {
                     if !inner.pressure.recently_clear() {
@@ -1353,8 +1610,37 @@ async fn scheduler_loop(
                 }
                 queue.push_back(job);
             }
-            Some(probe) = probes.join_next() => {
-                let (key, result, holds) = probe.expect("prerequisite check");
+            Some(CancelQueue { key, reply }) = cancel_rx.recv() => {
+                // The worker retains the key while posting a committed result.
+                // Only an active run makes the queued action stale.
+                if inner.active.lock().expect("active run mutex poisoned").contains_key(&key) {
+                    let _ = reply.send(Ok(false));
+                    continue;
+                }
+                let head = queues.get(&key).and_then(|q| q.front()).map(|job| job.id);
+                let result = inbox.cancel(&inner, &key, &mut queues, &mut parked);
+                if head != queues.get(&key).and_then(|q| q.front()).map(|job| job.id) {
+                    if let Some(probe) = probing.remove(&key) {
+                        probe.abort();
+                    }
+                    ready.retain(|k| k != &key);
+                    if !queues.contains_key(&key) {
+                        blocked.remove(&key);
+                    } else if !running.contains(&key) {
+                        ready.push_back(key.clone());
+                    }
+                }
+                if matches!(result, Ok(true)) {
+                    settle_dependencies(&inner, &key, &running, &queues, &mut ready, &mut blocked);
+                }
+                let _ = reply.send(result);
+            }
+            Some(probe) = probes.join_next_with_id() => {
+                if matches!(&probe, Err(error) if error.is_cancelled()) { continue; }
+                let (id, (key, result, holds)) = probe.expect("prerequisite check");
+                // An aborted probe may already have completed. Never apply its
+                // result to a replacement job in the same conversation.
+                if probing.get(&key).is_none_or(|probe| probe.id() != id) { continue; }
                 probing.remove(&key);
                 let queue = queues.get_mut(&key).expect("checking queue");
                 if matches!(result, Ok(true)) {
@@ -1365,7 +1651,7 @@ async fn scheduler_loop(
                     {
                         let job = queue.pop_front().expect("checked job");
                         running.insert(key.clone());
-                        spawn_job(&inner, job, key.clone(), &done_tx);
+                        spawn_job(&inner, &mut inner.admissions.lock().unwrap(), job, key.clone(), &done_tx);
                     }
                 } else {
                     let job = queue.pop_front().expect("checked job");
@@ -1479,7 +1765,13 @@ async fn session_eviction_loop(inner: Arc<Inner>) {
 /// stopped by their guards before the run is recorded as terminated. The run
 /// stops being cancellable as soon as its outcome is committed (see
 /// [`Inner::claim_outcome`]), so a completed run can never be overwritten.
-fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::UnboundedSender<String>) {
+fn spawn_job(
+    inner: &Arc<Inner>,
+    admissions: &mut Admissions,
+    job: Job,
+    key: String,
+    done_tx: &mpsc::UnboundedSender<String>,
+) {
     let inner = inner.clone();
     let job_id = job.id;
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -1497,13 +1789,14 @@ fn spawn_job(inner: &Arc<Inner>, job: Job, key: String, done_tx: &mpsc::Unbounde
             key.clone(),
             ActiveRun {
                 job_id,
+                started_at: Utc::now(),
                 cancel: cancel_tx,
                 recheck_parent,
             },
         );
     // The job leaves the waiting count exactly once, here, as it starts. The
     // slot is freed by `DoneGuard` when the task ends, even on a panic.
-    inner.waiting_jobs.fetch_sub(1, Ordering::SeqCst);
+    admissions.waiting.remove(&job.id);
     inner.busy_workers.fetch_add(1, Ordering::SeqCst);
     let done = DoneGuard {
         key: Some(key.clone()),
@@ -1658,11 +1951,6 @@ impl Inner {
         job.status_comment = self
             .reply_tracked(&job.message, &ack, job.user_id.as_deref())
             .await;
-        if job.status_comment.is_some()
-            && let Err(error) = self.sessions.save_job(job)
-        {
-            tracing::warn!(%error, job = %job.id, "could not persist acknowledgement id");
-        }
     }
 
     /// API client for `user_id`. Callers that must not fall back resolve the
@@ -1949,7 +2237,7 @@ impl Inner {
                 // The follow-up is now part of the run in flight, so it stops
                 // waiting. This is the only path that merges a job, so it is
                 // released exactly once.
-                self.waiting_jobs.fetch_sub(1, Ordering::SeqCst);
+                self.admissions.lock().unwrap().waiting.remove(&job.id);
                 self.ack_merged(job, &receipt.notice).await;
                 // Drop its persisted job instead of replaying it after a restart.
                 if let Err(error) = self.sessions.remove_job(job.id) {
@@ -1972,7 +2260,10 @@ impl Inner {
         if !self.config.reply.ack {
             return;
         }
-        let notice = merged_notice(job, notice);
+        self.update_ack(job, &merged_notice(job, notice)).await;
+    }
+
+    async fn update_ack(&self, job: &Job, notice: &str) {
         match &job.status_comment {
             Some(id) => {
                 let body = format!("forge-bot: {notice}");
@@ -1981,11 +2272,11 @@ impl Inner {
                     .update_reply(&job.message, id, &body)
                     .await
                 {
-                    tracing::warn!(%error, "failed to update the merged follow-up status");
+                    tracing::warn!(%error, "failed to update the job status");
                 }
             }
             None => {
-                self.reply(&job.message, &notice, job.user_id.as_deref())
+                self.reply(&job.message, notice, job.user_id.as_deref())
                     .await
             }
         }
@@ -2985,6 +3276,42 @@ impl Inner {
         {
             tracing::warn!(%error, "failed to remove persisted job");
         }
+    }
+
+    /// Commit the cancellation before releasing the queue slot. Forge I/O
+    /// must not hold up the scheduler or create a run for an unstarted job.
+    fn cancel_waiting(self: &Arc<Self>, job: &Job, acknowledging: bool) -> Result<()> {
+        // Once the pending file disappears, a delivery receipt would imply
+        // that the request started. Replace it before that can be observed.
+        let receipt = job.delivery_to_cancel();
+        if let Some(key) = receipt {
+            self.auto.replace(key, &cancelled_receipt(key))?;
+        }
+        let result = self.remove_waiting(job, acknowledging);
+        if result.is_err()
+            && let Some(key) = receipt
+        {
+            self.auto.replace(&cancelled_receipt(key), key)?;
+        }
+        result
+    }
+
+    fn remove_waiting(self: &Arc<Self>, job: &Job, acknowledging: bool) -> Result<()> {
+        if job.navigator.is_some() {
+            self.cancel_queued_navigation(job.clone())?;
+        } else {
+            let inner = self.clone();
+            self.sessions.remove_job(job.id)?;
+            self.settle_pi_effort(job, false);
+            if acknowledging {
+                return Ok(());
+            }
+            let job = job.clone();
+            tokio::spawn(async move {
+                inner.update_ack(&job, QUEUE_TERMINATED).await;
+            });
+        }
+        Ok(())
     }
 
     /// Record and announce a run stopped by [`Dispatcher::terminate`]. The
@@ -4570,7 +4897,7 @@ mod tests {
                 .join("\n")
                 .replace(dir.path().to_str().unwrap(), "[root]")
         );
-        assert_eq!(dispatcher.inner.waiting_jobs.load(Ordering::SeqCst), 0);
+        assert_eq!(dispatcher.capacity().queued, 0);
     }
 
     #[tokio::test]
@@ -8793,13 +9120,21 @@ echo finished
 
     #[derive(Default)]
     struct SlowChildAck {
+        notices: Mutex<Vec<String>>,
         started: tokio::sync::Notify,
         release: tokio::sync::Notify,
     }
 
     #[async_trait::async_trait]
     impl ForgeApi for SlowChildAck {
-        async fn post_comment(&self, _: &Url, _: &str) -> Result<()> {
+        async fn post_comment(&self, _: &Url, body: &str) -> Result<()> {
+            self.notices.lock().unwrap().push(body.into());
+            Ok(())
+        }
+
+        async fn update_reply(&self, _: &ForgeMessage, id: &str, body: &str) -> Result<()> {
+            assert_eq!(id, "delayed");
+            self.notices.lock().unwrap().push(body.into());
             Ok(())
         }
 
@@ -8807,6 +9142,7 @@ echo finished
             if message.author == "lead" {
                 self.started.notify_one();
                 self.release.notified().await;
+                return Ok(Some("delayed".into()));
             }
             Ok(None)
         }
@@ -8818,6 +9154,69 @@ echo finished
         message.body = format!("@agent --agent=gate {token}");
         let (mention, agent) = dispatcher.route(&message).unwrap().unwrap();
         dispatcher.submit(message, mention, &agent).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminate_queued_discards_late_ack_and_buffered_mentions() {
+        check_cancel_ack(2).await;
+        check_cancel_ack(1).await;
+    }
+
+    async fn check_cancel_ack(capacity: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, log, release) = gated_config(dir.path(), 1);
+        config.reply.ack = true;
+        config.session.queue_capacity = capacity;
+        add_orchestration_users(&mut config);
+        let config = Arc::new(config);
+        let api = Arc::new(SlowChildAck::default());
+        let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+        let dispatcher = Dispatcher::new(
+            config.clone(),
+            isolated_registry(&config, &["gate"]),
+            sessions.clone(),
+            api.clone(),
+            Policy::new(&config.policy),
+        )
+        .unwrap();
+        let d = dispatcher.clone();
+        let child = tokio::spawn(async move { submit_child(&d, 1, "TOKEN_A").await });
+        api.started.notified().await;
+        if capacity > 1 {
+            submit_token(&dispatcher, "o/r", 1, "TOKEN_B").await;
+        }
+        let key = sessions.pending_jobs().unwrap()[0].session_key();
+        assert!(dispatcher.terminate_queued(&key).await.unwrap());
+        assert_eq!(dispatcher.capacity().queued, 0);
+        assert!(sessions.pending_jobs().unwrap().is_empty());
+
+        // A new request can start even before the cancelled acknowledgement returns.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            submit_token(&dispatcher, "o/r", 1, "TOKEN_C"),
+        )
+        .await
+        .expect("cancellation must release the input permit");
+        wait_for_log(&log, "start:TOKEN_C").await;
+        api.release.notify_one();
+        child.await.unwrap();
+        assert_eq!(
+            api.notices
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|body| body.contains(QUEUE_TERMINATED))
+                .count(),
+            capacity
+        );
+        assert!(!dispatcher.terminate_queued(&key).await.unwrap());
+        release_token(&release, "TOKEN_C");
+        wait_for_drain(&sessions).await;
+        assert_eq!(sessions.get(&key).unwrap().runs.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            "start:TOKEN_C\nend:TOKEN_C\n"
+        );
     }
 
     #[tokio::test]
@@ -9897,6 +10296,33 @@ echo finished
         }
     }
 
+    #[tokio::test]
+    async fn terminate_queued_skips_cancelled_jobs_when_a_worker_frees_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dispatcher, sessions, log, release) = gated_dispatcher(dir.path(), 1);
+        submit_token(&dispatcher, "o/r", 7, "TOKEN_A").await;
+        wait_for_log(&log, "start:TOKEN_A").await;
+        submit_token(&dispatcher, "o/r", 8, "TOKEN_B").await;
+        submit_token(&dispatcher, "o/r", 7, "TOKEN_C").await;
+        let active = sessions.list()[0].key.clone();
+        let queued = dispatcher
+            .threads()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.number == Some(8))
+            .unwrap();
+        assert!(!dispatcher.terminate_queued(&active).await.unwrap());
+        assert!(dispatcher.terminate_queued(&queued.key).await.unwrap());
+        assert_eq!(dispatcher.capacity().queued, 1);
+        assert!(dispatcher.terminate(&active));
+        wait_for_log(&log, "start:TOKEN_C").await;
+        release_token(&release, "TOKEN_C");
+        wait_for_drain(&sessions).await;
+        assert!(!std::fs::read_to_string(log).unwrap().contains("TOKEN_B"));
+        assert!(sessions.get(&queued.key).is_none());
+        assert_eq!(dispatcher.capacity().queued, 0);
+    }
+
     /// Terminating a thread stops its run, records it as failed, and frees the
     /// worker slot so the next queued mention starts. Idle threads report
     /// nothing to terminate.
@@ -10254,7 +10680,7 @@ echo finished
     async fn termination_cannot_overwrite_a_committed_outcome() {
         let dir = tempfile::tempdir().unwrap();
         let api = Arc::new(BlockingResultApi::default());
-        let (dispatcher, sessions, _log, release) =
+        let (dispatcher, sessions, log, release) =
             gated_dispatcher_with_api(dir.path(), 1, api.clone(), true);
 
         // The gate agent completes at once: its release file already exists.
@@ -10275,22 +10701,20 @@ echo finished
             "a run with a committed outcome must not be terminable"
         );
 
+        submit_token(&dispatcher, "o/r", 7, "TOKEN_B").await;
+        assert!(dispatcher.admin_threads().unwrap().iter().any(|t| {
+            t.key == key && t.state == crate::session::ThreadState::Queued && t.queued == 1
+        }));
+        assert!(dispatcher.terminate_queued(&key).await.unwrap());
+        assert_eq!(dispatcher.capacity().queued, 0);
+
         api.release.notify_one();
         wait_for_drain(&sessions).await;
-        for _ in 0..200 {
-            if api
-                .replies
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|body| body.contains("✅ finished"))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_for_capacity(&dispatcher, |c| c.busy == 0 && c.queued == 0).await;
 
         let session = sessions.get(&key).expect("the thread keeps its history");
+        assert_eq!(session.runs.len(), 1);
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("TOKEN_B"));
         let run = session.runs.last().unwrap();
         assert_eq!(run.success, Some(true), "{run:?}");
         assert_ne!(
@@ -10298,10 +10722,11 @@ echo finished
             Some("terminated by an administrator")
         );
         let replies = api.replies.lock().unwrap();
+        assert!(replies.iter().any(|body| body.contains("✅ finished")));
         assert!(
             !replies
                 .iter()
-                .any(|body| body.contains("terminated by an administrator")),
+                .any(|body| body.contains("Run terminated by an administrator")),
             "{replies:?}"
         );
     }

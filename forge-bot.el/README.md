@@ -1,7 +1,7 @@
 # forge-bot for Emacs
 
 Browse thread status, live run output, token statistics, role templates, and human
-notifications in Emacs. Operators can also manage agents and running threads.
+notifications in Emacs. Operators can also manage agents and terminate running or queued threads.
 
 ## Install
 
