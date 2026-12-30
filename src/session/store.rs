@@ -15,7 +15,7 @@ use crate::agent::{AgentOutcome, ContextUsage, LiveOutput, TokenUsage};
 use crate::database::Database;
 use crate::error::Result;
 use crate::forge::ForgeMessage;
-use crate::session::Job;
+use crate::session::{Job, queue::idle};
 
 mod migration;
 pub(crate) use migration::import_legacy;
@@ -678,6 +678,7 @@ impl SessionStore {
         agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
     ) -> Result<()> {
         self.db.write(|db| {
+            idle::accept(db, job)?;
             Self::resolve_selection(db, job, agent_supports_effort)?;
             if let Some(id) = superseded {
                 delete_job(db, id)?;
@@ -918,6 +919,7 @@ impl SessionStore {
                 preset_tokens,
                 first_pr_review,
             )?;
+            idle::dispatched(db, job)?;
             if agent == "pi-rpc" && job.agent == "pi-rpc" && job.mention.effort.is_some() {
                 Self::settle_effort(db, job, true)?;
             }
@@ -944,6 +946,16 @@ impl SessionStore {
                 }
                 Ok(())
             })?;
+            if let Some(raw) = db
+                .query_row(
+                    "SELECT payload FROM jobs WHERE id=?1 AND state='pending'",
+                    [merged.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                idle::dispatched(db, &serde_json::from_str(&raw)?)?;
+            }
             delete_job(db, merged)
         })
     }
@@ -1244,6 +1256,34 @@ impl SessionStore {
         })
     }
 
+    /// Undo only the provisional run created before setup. Keep the admitted
+    /// job for retry unless the reminder is now known to be obsolete.
+    pub(super) fn abort_idle_start(&self, job: &Job, obsolete: bool) -> Result<bool> {
+        let removed = self.db.write(|db| {
+            if db.execute(
+                "DELETE FROM runs WHERE id=(SELECT id FROM runs WHERE job_id=?1
+                 ORDER BY id DESC LIMIT 1) AND finished_at IS NULL
+                 AND payload ->> 'prompt' IS NULL AND id NOT IN (SELECT run_id FROM retired_runs)",
+                [job.id.to_string()],
+            )? == 0
+            {
+                return Ok(false);
+            }
+            if obsolete {
+                Self::settle_effort(db, job, false)?;
+                delete_job(db, job.id)?;
+            }
+            Ok(true)
+        })?;
+        if removed {
+            self.live_output
+                .lock()
+                .expect("live output map poisoned")
+                .remove(&job.id);
+        }
+        Ok(removed)
+    }
+
     /// The receipt, pending preference and queue entry have one lifetime.
     pub(super) fn discard_job(&self, job: &Job, receipt: Receipt) -> Result<()> {
         self.db.write(|db| {
@@ -1345,6 +1385,12 @@ impl SessionStore {
             if let Some(key) = release {
                 forget(db, key)?;
             }
+            // Publish the end of the Navigator wait and start the parent's
+            // quiet interval atomically, even after a restart on a later step.
+            db.execute(
+                "UPDATE idle_receipts SET activity=max(activity,?1),checked=0 WHERE cycle=?2",
+                params![Utc::now().timestamp_millis(), id.to_string()],
+            )?;
             db.execute("UPDATE jobs SET state='done' WHERE id=?1", [id.to_string()])?;
             Ok(())
         })
@@ -1418,6 +1464,7 @@ impl Receipt {
         match self {
             Self::Keep => {}
             Self::Cancel => {
+                idle::cancel(db, job)?;
                 if let Some(key) = job.delivery_to_cancel() {
                     forget(db, key)?;
                     crate::auto_trigger::remember(db, &super::queue::cancelled_receipt(key))?;
@@ -1879,7 +1926,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))
                 .unwrap(),
-            2
+            3
         );
         for file in std::fs::read_dir(dir.path()).unwrap() {
             assert!(

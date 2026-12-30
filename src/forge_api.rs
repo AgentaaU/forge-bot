@@ -19,6 +19,7 @@ mod workflow;
 pub use workflow::{Issue, IssueTimeline, Issues, MergeTarget};
 
 /// A top-level issue comment with its original delivery identity, when available.
+#[derive(PartialEq, Eq)]
 pub struct IssueComment {
     pub id: Option<i64>,
     /// The forge reports an update that cannot be attributed to creation.
@@ -170,6 +171,23 @@ pub trait ForgeApi: Send + Sync {
     async fn issue(&self, _message: &ForgeMessage) -> Result<Option<Issue>> {
         Ok(None)
     }
+    /// Verify the original object and return its conversation in forge order.
+    /// For review bodies include activity at or after the submission time.
+    /// An approved reviewer waiting on the current head is not actionable.
+    async fn idle_snapshot(
+        &self,
+        message: &ForgeMessage,
+        _reviewer: Option<&str>,
+    ) -> Result<Option<(Issue, Vec<IssueComment>)>> {
+        if message.is_pull_request {
+            return Ok(None);
+        }
+        let Some(issue) = self.issue(message).await? else {
+            return Ok(None);
+        };
+        Ok(Some((issue, self.issue_comments(message).await?)))
+    }
+
     /// List repository issues or one direction of an issue dependency.
     async fn issues_for(&self, _message: &ForgeMessage, _relation: Issues) -> Result<Vec<Issue>> {
         Ok(vec![])
@@ -800,6 +818,19 @@ impl ForgeApi for HttpForgeApi {
     async fn issue(&self, message: &ForgeMessage) -> Result<Option<Issue>> {
         self.read_issue(message).await.map(Some)
     }
+    async fn idle_snapshot(
+        &self,
+        message: &ForgeMessage,
+        reviewer: Option<&str>,
+    ) -> Result<Option<(Issue, Vec<IssueComment>)>> {
+        if message.is_pull_request {
+            self.read_idle_pull(message, reviewer).await
+        } else {
+            let issue = self.read_issue(message).await?;
+            Ok(Some((issue, self.read_issue_comments(message).await?)))
+        }
+    }
+
     async fn issues_for(&self, message: &ForgeMessage, relation: Issues) -> Result<Vec<Issue>> {
         self.read_issues(message, relation).await
     }
@@ -1520,6 +1551,68 @@ mod tests {
                 extra_lines_count: 0,
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn idle_pull_checks_repository_state_merge_and_original_review() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        let mut request = review_message();
+        let body = request.body.clone();
+        let pull = |axum::extract::Path(n): axum::extract::Path<u64>| async move {
+            let repo = if n == 23 { "other/project" } else { "a/b" };
+            let state = if n == 24 { "unknown" } else { "open" };
+            Json(json!({
+                "number": n, "base": {"repo": {"full_name": repo}},
+                "state": state, "merged": n == 25
+            }))
+        };
+        let comments = move || async move {
+            Json(json!([{"id":9039, "user":{"login":"shylock"}, "body":body}]))
+        };
+        let app = Router::new()
+            .route("/api/v1/repos/a/b/pulls/{n}", get(pull))
+            .route(
+                "/api/v1/repos/a/b/issues/22/comments",
+                get(|| async { Json(json!([])) }),
+            )
+            .route(
+                "/api/v1/repos/a/b/pulls/22/reviews/103/comments",
+                get(comments),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = Config::default();
+        config.forges.forgejo = Some(ForgejoConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            token: Some("test".into()),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = HttpForgeApi::new(config).unwrap();
+        assert!(
+            !api.idle_snapshot(&request, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .closed
+        );
+        request.body.push_str(" edited");
+        assert!(api.idle_snapshot(&request, None).await.unwrap().is_none());
+        for number in [23, 24] {
+            request.number = Some(number);
+            assert!(api.idle_snapshot(&request, None).await.is_err());
+        }
+        request.number = Some(25);
+        assert!(
+            api.idle_snapshot(&request, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .closed
+        );
+        server.abort();
     }
 
     #[tokio::test]

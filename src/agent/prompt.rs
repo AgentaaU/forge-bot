@@ -73,6 +73,7 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
     let inline = inline_target(context).is_some();
     let follow_up = follow_up || context.navigator_follow_up || inline;
     let human_reply = follow_up
+        && !context.idle_reminder
         && !context.automatic_event
         && context.humans.first().is_some_and(|login| {
             !login.is_empty() && login.eq_ignore_ascii_case(context.requester.trim())

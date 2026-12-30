@@ -750,6 +750,11 @@ pub struct SessionConfig {
     pub queue_capacity: usize,
     /// Requeue persisted (unfinished) jobs on startup.
     pub recover: bool,
+    /// Quiet period after work settles or an automatic reminder is confirmed.
+    /// Zero disables the idle check.
+    pub idle_timeout_secs: u64,
+    /// Maximum confirmed reminders before one best-effort pet warning.
+    pub idle_mention_limit: u32,
     /// How long an idle thread keeps its status and run history. A thread
     /// untouched for longer loses its history. A thread with a run in flight or a
     /// mention waiting is never evicted. `0` disables eviction and keeps every
@@ -764,6 +769,8 @@ impl Default for SessionConfig {
             workers: 16,
             queue_capacity: 256,
             recover: true,
+            idle_timeout_secs: 60,
+            idle_mention_limit: 3,
             // Seven days: long enough that a quiet thread still shows up in
             // the status page, short enough that an always-on bot does not
             // accumulate status forever.

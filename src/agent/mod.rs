@@ -181,6 +181,8 @@ pub struct AgentContext {
     pub requester: String,
     /// This invocation comes from an automatic forge event, without a caller comment.
     pub automatic_event: bool,
+    /// Peer-delivered reminders retain the review route without asking a human to respond.
+    pub idle_reminder: bool,
     /// One configured reviewer selected for PR handoffs.
     pub reviewer: Option<String>,
     /// Whether this run belongs to an account with the reviewer role.
@@ -714,6 +716,7 @@ mod tests {
             repository: "o/r".into(),
             requester: "alice".into(),
             automatic_event: false,
+            idle_reminder: false,
             reviewer: None,
             is_reviewer: false,
             first_pr_review: false,

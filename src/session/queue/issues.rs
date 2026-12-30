@@ -1175,7 +1175,7 @@ impl Inner {
         self.agent_message(repo, number)
     }
 
-    fn agent_message(&self, repo: &str, number: u64) -> Option<ForgeMessage> {
+    pub(super) fn agent_message(&self, repo: &str, number: u64) -> Option<ForgeMessage> {
         let mut parts = repo.split('/');
         for part in [parts.next()?, parts.next()?] {
             if matches!(part, "" | "." | "..")

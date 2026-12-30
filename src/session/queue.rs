@@ -37,6 +37,7 @@ use crate::session::status::{self, ThreadStatus};
 use crate::session::{Job, SessionStore, UserAgentSettings, store::Receipt};
 use crate::workspace::WorkspaceManager;
 
+pub(super) mod idle;
 mod issues;
 pub mod navigator;
 mod pressure;
@@ -60,6 +61,8 @@ struct Admissions {
     permits: HashMap<Uuid, mpsc::OwnedPermit<Job>>,
     /// At most one legacy checkpoint per session, always first in its queue.
     rechecks: HashMap<String, Recheck>,
+    // Keep the worker visible through final replies, after claim_outcome.
+    executing: HashSet<String>,
 }
 
 impl Admissions {
@@ -203,6 +206,11 @@ impl Drop for RunningGuard<'_> {
 }
 
 impl Job {
+    fn is_idle_reminder(&self) -> bool {
+        self.message.forge == crate::location::ForgeKind::Forgejo
+            && idle::marked(&self.message.body)
+    }
+
     pub(super) fn delivery_to_cancel(&self) -> Option<&str> {
         // Navigator steps reuse the original delivery after it has started.
         self.auto_key.as_deref().filter(|key| {
@@ -467,6 +475,9 @@ impl Dispatcher {
         if config.session.recover {
             let recovery = dispatcher.clone();
             tokio::spawn(async move { recovery.recover_issues().await });
+        }
+        if config.session.idle_timeout_secs > 0 {
+            tokio::spawn(idle::monitor(Arc::downgrade(&dispatcher)));
         }
         Ok(dispatcher)
     }
@@ -1726,7 +1737,7 @@ async fn scheduler_loop(
                     // or later arrivals. Normal queue cancellation still applies.
                     inner.admissions.lock().unwrap().waiting.insert(job.id, key.clone());
                     let until = tokio::time::Instant::now() + Duration::from_secs(1);
-                    if retry_at.insert(key.clone(), until).is_none() {
+                    if retry_at.insert(key.clone(), until).is_none() && !job.is_idle_reminder() {
                         let inner = inner.clone();
                         let job = job.clone();
                         tokio::spawn(async move {
@@ -1883,6 +1894,7 @@ fn spawn_job(
     // A failed start returns to the waiting set when the scheduler takes
     // ownership again. DoneGuard frees the worker even on a panic.
     admissions.waiting.remove(&job.id);
+    admissions.executing.insert(key.clone());
     inner.busy_workers.fetch_add(1, Ordering::SeqCst);
     let done = DoneGuard {
         key: key.clone(),
@@ -1955,6 +1967,7 @@ struct DoneGuard {
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
+        self.busy_workers.settle_idle(&self.key);
         self.busy_workers
             .busy_workers
             .fetch_sub(1, Ordering::SeqCst);
@@ -2215,6 +2228,7 @@ impl Inner {
             || job.navigator.is_some()
             || job.message.event == issues::UPDATE
             || job.is_assignment()
+            || job.is_idle_reminder()
         {
             return Ok(false);
         }
@@ -2303,6 +2317,7 @@ impl Inner {
         context.linked_issue.clone_from(&job.message.linked_issue);
         context.reply_target.clone_from(&job.message.reply_target);
         context.automatic_event = is_auto_trigger(&job.message);
+        context.idle_reminder = false;
         context.requester = job.message.author.clone();
         context.requester_role = self.requester_role(&job.message);
         context.follow_up = true;
@@ -2430,7 +2445,9 @@ impl Inner {
         // cancellation even if the handler hands ownership to Navigator.
         let job = job.clone();
         // Sequential handoffs complete this check in the retryable probe.
-        if job.after.is_none() && job.needs_assignment_check(&user) {
+        // Idle validation checks the original assignment and the peer's
+        // parent link together, distinguishing a failed read from a mismatch.
+        if job.after.is_none() && !job.is_idle_reminder() && job.needs_assignment_check(&user) {
             match self.assignment_ready(&job, &user).await {
                 Ok(true) => {}
                 result => {
@@ -2451,6 +2468,30 @@ impl Inner {
                 }
             }
         }
+        let original = if job.is_idle_reminder() {
+            match self.idle_request(&job, &user).await {
+                Ok(Some(request)) => Some(request),
+                Err(error) => {
+                    tracing::warn!(%error,job=%job.id,"deferring idle follow-up");
+                    *retry = Some(Box::new(job));
+                    return;
+                }
+                Ok(None) => {
+                    if self.claim_outcome(&job)
+                        && let Err(error) = self.sessions.discard_job(&job, Receipt::Keep)
+                    {
+                        tracing::warn!(%error,"could not retire obsolete reminder");
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let requester = original
+            .as_ref()
+            .filter(|_| user.role == UserRole::Reviewer && job.message.is_pull_request)
+            .unwrap_or(&job.message);
         if let Some(nav) = &job.navigator
             && (user.role != UserRole::Navigator || !nav.active())
         {
@@ -2661,8 +2702,9 @@ impl Inner {
             workspace,
             forge: Some(job.message.forge),
             repository: job.message.repository.clone(),
-            requester: job.message.author.clone(),
+            requester: requester.author.clone(),
             automatic_event: is_auto_trigger(&job.message),
+            idle_reminder: original.is_some(),
             issue_number: job.message.number,
             is_pull_request: job.message.is_pull_request,
             linked_issue: job.message.linked_issue.clone(),
@@ -2695,7 +2737,7 @@ impl Inner {
                 .map(|nav| nav.context(self.identities.navigator_targets())),
             is_orchestrator,
             orchestrator_targets,
-            requester_role: self.requester_role(&job.message),
+            requester_role: self.requester_role(requester),
             humans: self
                 .identities
                 .humans()
@@ -2831,6 +2873,18 @@ impl Inner {
             // but must not consume the initial prompt or first PR review.
             let mut running_guard = None;
             let dispatch = async {
+                // Checkout, host pressure and adapter preflight can all outlast
+                // the original request. Verify again just before sending input.
+                if original.is_some() {
+                    self.idle_request(&job, &user)
+                        .await
+                        .and_then(|request| {
+                            request.ok_or_else(|| {
+                                BotError::Unauthorized("obsolete idle reminder".into())
+                            })
+                        })
+                        .map_err(|error| BotError::Dispatch(Box::new(error)))?;
+                }
                 let prompt = build_prompt(&request, &context);
                 let tokens = estimate_preset_tokens(&context);
                 Self::retry_run_write(&job, || {
@@ -2911,6 +2965,28 @@ impl Inner {
                     break result;
                 }
             };
+            if original.is_some()
+                && let Err(BotError::Dispatch(error)) = &result
+            {
+                let obsolete = matches!(**error, BotError::Unauthorized(_));
+                // Only retry an unsent prompt. An earlier fallback candidate
+                // may already have committed a dispatch for this attempt.
+                match Self::retry_run_write(&job, || self.sessions.abort_idle_start(&job, obsolete))
+                    .await
+                {
+                    Ok(true) => {
+                        if obsolete {
+                            self.claim_outcome(&job);
+                        } else {
+                            tracing::warn!(%error,job=%job.id,"deferring idle dispatch");
+                            *retry = Some(Box::new(job.clone()));
+                        }
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error,job=%job.id,"could not reset idle attempt"),
+                }
+            }
             if name == "pi-rpc" && result.is_err() {
                 self.settle_pi_effort(&job, false);
             }
@@ -3486,6 +3562,9 @@ impl Inner {
     /// agent process is already gone when this runs.
     async fn terminated(self: &Arc<Self>, job: &Job, report: ContextReport) {
         let key = job.session_key();
+        if let Err(error) = self.sessions.db.write(|db| idle::cancel(db, job)) {
+            tracing::error!(%error, %key, "could not retire idle reminders");
+        }
         if self.sessions.live_output(job.id).is_none() {
             self.retire_before_start(job, "Cancelled by administrator before dispatch.")
                 .await;

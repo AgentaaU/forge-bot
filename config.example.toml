@@ -235,6 +235,13 @@ dir = "~/.local/state/forge-bot/state"
 workers = 16
 queue_capacity = 256
 recover = true
+# After work settles, a separate authorized Forgejo agent can ask the latest
+# agent to continue. Set idle_timeout_secs = 0 to disable idle checks.
+idle_timeout_secs = 60
+# A new authorized request resets the count. Reminders and their replies
+# never reset it. After one more idle interval, send one warning if [pet]
+# url is set and stop, even when the warning cannot be delivered.
+idle_mention_limit = 3
 # How long an idle thread keeps its status and run history. A thread untouched
 # for longer loses its stored history. A thread with a run in flight or a mention
 # waiting is never evicted. `0` disables eviction and keeps every thread.

@@ -161,6 +161,25 @@ impl PetService {
         }
     }
 
+    pub(crate) fn enqueue_idle(&self, item: &ForgeMessage, login: &str, posts: u32) {
+        self.enqueue(PetAlert {
+            title: truncate(
+                &format!("Still idle in {}", item.repository),
+                MAX_ALERT_TITLE,
+            ),
+            body: truncate(
+                &format!(
+                    "@{login} received {posts} automatic reminders. Please check the open work."
+                ),
+                MAX_ALERT_BODY,
+            ),
+            severity: PetSeverity::Warning,
+            source: Some("forge-bot".into()),
+            url: alert_url(item.location.as_str()),
+            ttl_seconds: Some(self.ttl_seconds),
+        });
+    }
+
     fn enqueue(&self, mut alert: PetAlert) {
         // The browser may be on a different host from the bot's API endpoint.
         if let (Some((api, web)), Some(location)) = (&self.forgejo_bases, &alert.url) {

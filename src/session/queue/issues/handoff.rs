@@ -65,7 +65,7 @@ impl Inner {
         })
     }
 
-    pub(super) fn has_coordination_parent(
+    pub(in crate::session::queue) fn has_coordination_parent(
         &self,
         parents: &[Issue],
         task: &ForgeMessage,
@@ -90,6 +90,10 @@ impl Inner {
         author: &str,
         body: &str,
     ) -> Option<RecordedMention<'_>> {
+        // A reminder cannot establish a plan or authorize another handoff.
+        if idle::marked(body) {
+            return None;
+        }
         let matches = self.identities.agent_mentions(body);
         let [(target, range)] = matches.as_slice() else {
             return None;

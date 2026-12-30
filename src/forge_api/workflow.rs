@@ -46,6 +46,10 @@ impl Issue {
             .filter(|n| *n > 0 && expected.is_none_or(|x| x == *n))
             .ok_or_else(|| BotError::ForgeApi("incorrect issue number".into()))?;
         let closed = verified_closed(value, message, number, None)?;
+        Self::from_item(value, number, closed)
+    }
+
+    fn from_item(value: &Value, number: u64, closed: bool) -> Result<Self> {
         let mut assignees = Vec::new();
         if !value["assignees"].is_null() {
             for user in value["assignees"]
@@ -172,6 +176,115 @@ impl HttpForgeApi {
         Issue::parse(message, &value, Some(n))
     }
 
+    pub(super) async fn read_idle_pull(
+        &self,
+        message: &ForgeMessage,
+        reviewer: Option<&str>,
+    ) -> Result<Option<(Issue, Vec<IssueComment>)>> {
+        let invalid = || BotError::ForgeApi("unverified pull request".into());
+        let number = message
+            .number
+            .filter(|n| *n > 0 && message.forge == ForgeKind::Forgejo)
+            .ok_or_else(invalid)?;
+        let pull = self.pull_details(&message.repository, number).await?;
+        if pull["number"] != number
+            || !pull["base"]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(&message.repository))
+        {
+            return Err(invalid());
+        }
+        if pull["state"] == "closed" || pull["merged"] == true {
+            return Ok(Some((Issue::from_item(&pull, number, true)?, vec![])));
+        }
+        if pull["state"] != "open" || pull["merged"] != false {
+            return Err(invalid());
+        }
+        let reviews = if message.review_id.is_some() || reviewer.is_some() {
+            self.pages(message, &format!("pulls/{number}/reviews"))
+                .await?
+        } else {
+            vec![]
+        };
+        if let Some(login) = reviewer {
+            let head = pull["head"]["sha"]
+                .as_str()
+                .filter(|sha| {
+                    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .ok_or_else(invalid)?;
+            // One reviewer's work may be done even if branch rules require
+            // further approvals and no automatic merge retry is scheduled.
+            if reviewer_approved(&reviews, login, head)? {
+                return Ok(None);
+            }
+        }
+        let original =
+            |row: &Value| authored_by(row, &message.author) && row["body"] == message.body;
+        let mut since = None;
+        let mut comments = vec![];
+        if let ReplyTarget::ReviewComment(target) = &message.reply_target {
+            let id = message
+                .comment_id
+                .filter(|id| *id > 0)
+                .ok_or_else(invalid)?;
+            let rows = self
+                .pages(
+                    message,
+                    &format!("pulls/{number}/reviews/{}/comments", target.review_id),
+                )
+                .await?;
+            if !rows.iter().any(|row| row["id"] == id && original(row)) {
+                return Ok(None);
+            }
+            // Forgejo omits inline replies from the top-level conversation.
+            // Both streams use the same monotonically increasing comment IDs.
+            for row in rows {
+                let reply = parse_comment(&row).ok_or_else(invalid)?;
+                if reply.id.ok_or_else(invalid)? > id {
+                    comments.push(reply);
+                }
+            }
+        } else if let Some(id) = message.review_id {
+            if id <= 0 {
+                return Err(invalid());
+            }
+            let Some(review) = reviews.iter().find(|row| {
+                row["id"] == id
+                    && original(row)
+                    && crate::forge::forgejo::review_event(&row["state"]).is_some()
+            }) else {
+                return Ok(None);
+            };
+            // Pending reviews retain their creation time in submitted_at.
+            // Match the poller's visibility timestamp. Review IDs and issue
+            // comment IDs belong to different sequences.
+            let visible = review
+                .get("updated_at")
+                .filter(|t| !t.is_null())
+                .unwrap_or(&review["submitted_at"]);
+            since = Some(timestamp(visible).ok_or_else(invalid)?);
+        }
+        for row in self
+            .pages(message, &format!("issues/{number}/comments"))
+            .await?
+        {
+            if let Some(start) = since {
+                let created = timestamp(&row["created_at"]).ok_or_else(invalid)?;
+                // Keep ties for the activity check. A simultaneous request
+                // or human wait blocks action. An acknowledgement can pass.
+                if created < start {
+                    continue;
+                }
+            }
+            comments.push(parse_comment(&row).ok_or_else(invalid)?);
+        }
+        if matches!(message.reply_target, ReplyTarget::ReviewComment(_)) {
+            comments.sort_by_key(|comment| comment.id);
+        }
+        Ok(Some((Issue::from_item(&pull, number, false)?, comments)))
+    }
+
     pub(super) async fn read_issues(
         &self,
         message: &ForgeMessage,
@@ -189,19 +302,15 @@ impl HttpForgeApi {
         &self,
         message: &ForgeMessage,
     ) -> Result<Vec<IssueComment>> {
-        let number = dispatch_number(message)?;
+        let number = message
+            .number
+            .filter(|n| *n > 0 && message.forge == ForgeKind::Forgejo)
+            .ok_or_else(|| BotError::ForgeApi("expected a Forgejo issue or pull".into()))?;
         Ok(self
             .pages(message, &format!("issues/{number}/comments"))
             .await?
             .into_iter()
-            .filter_map(|v| {
-                Some(IssueComment {
-                    id: v["id"].as_i64().filter(|id| *id > 0),
-                    edited: comment_edited(&v),
-                    author: v["user"]["login"].as_str()?.into(),
-                    body: v["body"].as_str()?.into(),
-                })
-            })
+            .filter_map(|v| parse_comment(&v))
             .collect())
     }
 
@@ -415,19 +524,8 @@ impl HttpForgeApi {
             return Ok(None);
         }
         let reviews = self.pages(message, &format!("pulls/{pr}/reviews")).await?;
-        let decision = reviews
-            .iter()
-            .filter(|r| {
-                authored_by(r, reviewer)
-                    && matches!(r["state"].as_str(), Some("APPROVED" | "REQUEST_CHANGES"))
-            })
-            .max_by_key(|r| r["id"].as_u64());
-        if decision.is_some_and(|r| {
-            r["state"] == "APPROVED"
-                && r["dismissed"] == false
-                && r["stale"] == false
-                && r["commit_id"] == head
-        }) && let Some(author) = pull["user"]["login"].as_str()
+        if reviewer_approved(&reviews, reviewer, head)?
+            && let Some(author) = pull["user"]["login"].as_str()
         {
             // A reopen retires an old reciprocal link. Never use that merge
             // to close the issue again. Once the forge confirms a later
@@ -493,6 +591,15 @@ impl MergeTarget {
 
 fn timestamp(value: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok()
+}
+
+fn parse_comment(v: &Value) -> Option<IssueComment> {
+    Some(IssueComment {
+        id: v["id"].as_i64().filter(|id| *id > 0),
+        edited: comment_edited(v),
+        author: v["user"]["login"].as_str()?.into(),
+        body: v["body"].as_str()?.into(),
+    })
 }
 
 // Legacy responses may omit update metadata. If an update is reported,
@@ -773,7 +880,7 @@ fn merge_target(pull: &Value, repo: &str, pr: u64) -> Result<Option<MergeTarget>
     }))
 }
 
-fn approvals_met(reviews: &[Value], reviewer: &str, head: &str, required: u64) -> Result<bool> {
+fn latest_decisions(reviews: &[Value]) -> Result<impl Iterator<Item = &Value>> {
     // Pick the latest decision *before* testing validity. A dismissed or
     // stale decision must never resurrect an earlier approval.
     let mut latest = std::collections::HashMap::new();
@@ -799,9 +906,25 @@ fn approvals_met(reviews: &[Value], reviewer: &str, head: &str, required: u64) -
         }
     }
 
+    Ok(latest.into_values().map(|(_, review)| review))
+}
+
+// Completion of a review is independent of other votes and branch rules.
+fn reviewer_approved(reviews: &[Value], reviewer: &str, head: &str) -> Result<bool> {
+    let Some(review) = latest_decisions(reviews)?.find(|r| authored_by(r, reviewer)) else {
+        return Ok(false);
+    };
+    let invalid = || BotError::ForgeApi("incomplete reviewer decision".into());
+    Ok(review["state"] == "APPROVED"
+        && !review["dismissed"].as_bool().ok_or_else(invalid)?
+        && !review["stale"].as_bool().ok_or_else(invalid)?
+        && review["commit_id"].as_str().ok_or_else(invalid)? == head)
+}
+
+fn approvals_met(reviews: &[Value], reviewer: &str, head: &str, required: u64) -> Result<bool> {
     let mut approvals = 0;
     let mut configured = false;
-    for (_, review) in latest.values() {
+    for review in latest_decisions(reviews)? {
         let invalid = || BotError::ForgeApi("incomplete review status".into());
         if !review["official"].as_bool().ok_or_else(invalid)?
             || review["dismissed"].as_bool().ok_or_else(invalid)?
@@ -1009,6 +1132,8 @@ mod tests {
         assert!(!meets(&[vote(1, "other")], 0));
         assert!(meets(&[vote(1, "bot")], 0));
         assert!(meets(&[vote(1, "bot")], 1));
+        assert!(!meets(&[vote(1, "bot")], 2));
+        assert!(reviewer_approved(&[vote(1, "bot")], "bot", "head").unwrap());
         assert!(!meets(&[vote(1, "bot"), vote(2, "BOT")], 2));
         assert!(meets(&[vote(2, "bot"), vote(1, "other")], 2));
     }
@@ -1025,6 +1150,11 @@ mod tests {
             let mut latest = vote(3, "Bot");
             latest[field] = value;
             let reviews = [latest, vote(1, "bot"), vote(2, "other")];
+            assert_eq!(
+                reviewer_approved(&reviews, "bot", "head").unwrap(),
+                field == "official",
+                "{field}"
+            );
             assert!(
                 !approvals_met(&reviews, "bot", "head", 1).unwrap(),
                 "{field}"

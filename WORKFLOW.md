@@ -126,6 +126,38 @@ The [Lean model](lean/README.md) checks when work finishes, even with a
 single worker. It shows why a reviewed issue can stay open after the last
 agent exits and which assumptions guarantee eventual closure.
 
+### Idle reminders
+
+The dispatcher checks retained Forgejo requests that reached an agent.
+It waits for all users on the issue and linked PR to finish, including
+queued requests, then allows a full idle interval. It verifies the original
+request, current permissions, assignment and open state on the forge.
+Cancelled work, requests for human help and coordinators waiting on children
+stay quiet. Each dispatched child is checked independently. When dependencies
+clear, normal dispatch, acceptance and Navigator verification take priority.
+
+A separate permitted agent posts a top-level comment on the original issue
+or PR addressing the last agent user. Navigator gets `--follow-up`. The
+normal webhook or poller delivers the comment once with the conversation's
+saved choices. A confirmed reminder stays available until delivery, even if
+the final warning comes first. Later reminders wait for that delivery. Before
+sending the prompt, the worker rechecks the original caller and the live issue
+or PR. A failed forge read keeps the same job queued for retry. A newer
+request invalidates an outstanding reminder, even during checkout.
+
+Reviewers send findings to the original implementer. Automatic follow-ups
+do not ask agents to mention a human. Requests for human help in the
+conversation or the original review thread pause reminders and warnings.
+Reviewers stay quiet after approving the current head while other approvals
+are pending. Automatic comments cannot authorize a new coordination plan.
+
+Under `[session]`, `idle_timeout_secs` defaults to 60 and `idle_mention_limit`
+defaults to 3. A fresh authorized request starts a new count. Automatic
+follow-ups and status replies preserve it. After the limit and one more
+quiet interval, reminders stop even if the pet is unavailable. Configure
+`[pet] url` and the optional token for [one warning](README.md#desktop-pet-alerts)
+linking back to the open item.
+
 ### Sequential jobs
 
 To run a chain without a coordinator, post `@forge-bot do it` on #1,

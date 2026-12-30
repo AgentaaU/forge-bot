@@ -994,6 +994,10 @@ impl Workflow {
                     get(|State(db): State<Self>, Path(n): Path<String>| async move {
                         let slow = {
                             let mut s = db.0.lock().unwrap();
+                            if s["fail_issue_once"] == n {
+                                s["fail_issue_once"] = Value::Null;
+                                return Err(StatusCode::SERVICE_UNAVAILABLE);
+                            }
                             if s["unreadable_issue"] == n {
                                 return Err(StatusCode::FORBIDDEN);
                             }
@@ -8159,6 +8163,80 @@ async fn duplicate_deliveries_are_ignored() {
         .get("user:default:forgejo:shylock/forge-bot:issue:1")
         .expect("session should exist");
     assert_eq!(session.runs.len(), 1, "the duplicate must be dropped");
+}
+
+#[tokio::test]
+async fn idle_monitor_posts_without_polling_then_poll_and_webhook_share_one_delivery() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with_api(
+        dir.path(),
+        |config| {
+            config.session.recover = false;
+            config.session.idle_timeout_secs = 2;
+            config.session.idle_mention_limit = 1;
+            config.poller.interval_secs = 15;
+            config.forges.forgejo.as_mut().unwrap().base_url = base.clone();
+            config.users.get_mut("default").unwrap().token = Some("worker-token".into());
+            add_reviewer(config);
+        },
+        workflow_api(&base),
+    );
+    let event = thread_comment(
+        work_event(2),
+        77,
+        "shylock",
+        "@shylock-bot --agent=custom implement",
+    );
+    db.0.lock().unwrap()["comments"]["2"] = json!([event["comment"]]);
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &event.to_string()).await,
+        1
+    );
+    assert_idle(&h).await;
+    // Age just the delivery receipt. The monitor runs with no poller installed.
+    database(dir.path())
+        .execute("UPDATE idle_receipts SET activity=0", [])
+        .unwrap();
+    db.wait_for_comments("2", 2).await;
+    // Simulate the first poll arriving after the final warning. Neither
+    // confirmation nor the warning should consume the outstanding delivery.
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        let conn = database(dir.path());
+        while !conn
+            .query_row("SELECT alerted FROM idle_receipts", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let published = db.0.lock().unwrap()["comments"]["2"][1].clone();
+    let body = published["body"].as_str().unwrap();
+    assert!(body.starts_with("@shylock-bot Please continue"));
+    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+    let event = thread_comment(work_event(2), 78, "review-bot", body);
+    let mut comment = event["comment"].clone();
+    comment["issue_url"] = event["issue"]["html_url"].clone();
+    comment["created_at"] = json!(chrono::Utc::now().to_rfc3339());
+    db.0.lock().unwrap()["polled"] = json!([comment]);
+    // A 503 after admission must retry the same durable job. The webhook
+    // replay cannot create a second run or rescue a lost first one.
+    db.0.lock().unwrap()["fail_issue_once"] = json!("2");
+    workflow_poller(&h, dir.path(), &base).tick().await.unwrap();
+    assert_idle(&h).await;
+    assert!(db.0.lock().unwrap()["fail_issue_once"].is_null());
+    assert_eq!(h.sessions.list()[0].runs.len(), 2);
+    assert_eq!(
+        accepted(&h.app, "issue_comment", &event.to_string()).await,
+        0
+    );
+    assert_idle(&h).await;
+    assert_eq!(h.sessions.list()[0].runs.len(), 2);
+    server.abort();
 }
 
 #[tokio::test]

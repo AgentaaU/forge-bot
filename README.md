@@ -254,7 +254,7 @@ most important options:
 | `[policy]` | `allow_all`, `allowed_users`, `allowed_repos`. |
 | `[workspace]` | Whether to prepare a checkout, where to keep it, and how long to keep idle checkouts (`retention_secs`, default seven days). |
 | `[reply]` | `ack` defaults to true. The acknowledgement and fallback notices share a status comment. Forgejo agents post their own results. On other forges, `result = true` adds a completion summary (default false). Failures always post a brief notice with the final attempt’s cause when recognized. Raw diagnostics stay in server logs and run history. |
-| `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
+| `[session]` | Queue/state directory, worker count (the global cap on concurrent agent runs), recovery, [idle reminders](#idle-reminders), and how long an idle thread keeps its status (`retention_secs`, `0` disables eviction). |
 | `[capacity]` | Set `fallback = false` to disable automatic fallback (enabled by default). Configure `cooldown_secs` (default 5 h) and extra `markers` here too. `[quota]` is an alias. |
 | `[pet]` | Optional desktop pet alerts: `url` (empty disables), `token`, `timeout_secs`, `ttl_seconds`, `notify_runs` (default false), `notify_humans` (default true). See [Desktop pet alerts](#desktop-pet-alerts). |
 | `[agents.<name>]` | Protocol executable (`command`), `enabled`, `timeout_secs`, `env` for Codex, AGY and Claude. Use `[pi_rpc]` for Pi. |
@@ -1120,6 +1120,23 @@ Eviction removes its history and token statistics. A thread with a run in
 flight or a mention waiting is never evicted. Set `retention_secs = 0` to keep
 every thread forever.
 
+### Idle reminders
+
+If an assigned Forgejo issue or an open PR still needs work after 60 seconds
+without a queued or running agent, forge-bot asks the last agent to continue.
+The check runs even with polling off. Enable comment webhooks or polling so
+the reminder reaches the queue. Give the recipient read access and configure
+a different agent with a token that can post comments. A missing credential,
+uncertain read or unresolved dependency defers the reminder.
+
+Set `[session] idle_timeout_secs` to change the interval or use `0` to disable
+the check. The default `idle_mention_limit = 3` allows three reminders, each
+after a full quiet interval. A new authorized request resets the count.
+Reminders, their runs, status replies and restarts preserve it. After another
+interval, forge-bot stops and queues one warning if [desktop pet alerts](#desktop-pet-alerts)
+are configured. A limit of zero goes straight to the warning. See the
+[workflow rules](WORKFLOW.md#idle-reminders) for eligible work.
+
 ## Human notifications
 
 Post routine progress, checks and initial results without mentions.
@@ -1237,9 +1254,10 @@ durable record.
 
 The optional [pet](https://forgejo.shylockhg.me/shylock/pet) integration posts
 a speech bubble through its local alert API in addition to the browser
-notifications. By default it alerts only when an agent mentions a configured
-human, which is the call that needs attention. Alerts for finished or failed
-agent runs are opt-in:
+notifications. With a pet URL configured, it alerts when an agent mentions
+a configured human and when open work exhausts its idle reminders. The idle
+warning includes the agent, count and item link. Alerts for finished or
+failed agent runs are opt-in.
 
 ```toml
 [pet]
