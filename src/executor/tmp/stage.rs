@@ -57,6 +57,11 @@ impl<'a> Stage<'a> {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn inherited_descriptor(&self) -> File {
+        self.dir.try_clone().unwrap()
+    }
+
     pub(super) fn remove(
         &self,
         parent: &File,
@@ -248,6 +253,11 @@ impl Drop for Stage<'_> {
     fn drop(&mut self) {
         if let Err(error) = unlinkat(self.root, self.name.as_str(), AtFlags::REMOVEDIR) {
             tracing::warn!(%error, stage = self.name, "could not remove /tmp staging directory");
+        }
+        // A child forked by another worker can retain the open file description
+        // until exec. Release the sweep lock even if the stage still has work.
+        if let Err(error) = self.dir.unlock() {
+            tracing::warn!(%error, stage = self.name, "could not unlock /tmp staging directory");
         }
     }
 }

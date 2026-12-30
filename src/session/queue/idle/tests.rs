@@ -1,5 +1,6 @@
 use super::super::tests::{explicit_config, message, wait_for_drain};
 use super::*;
+use crate::session::ThreadState;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
@@ -12,6 +13,7 @@ struct Forge {
     closed: AtomicBool,
     uncertain: AtomicBool,
     fail_read: AtomicBool,
+    reads: AtomicUsize,
     author_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     race: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -41,6 +43,7 @@ impl Forge {
 #[async_trait]
 impl ForgeApi for Forge {
     async fn issue(&self, m: &ForgeMessage) -> Result<Option<Issue>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         if self.fail_read.swap(false, Ordering::Relaxed) {
             return Err(BotError::ForgeApi("503 Service Unavailable".into()));
         }
@@ -52,7 +55,7 @@ impl ForgeApi for Forge {
             number: m.number.unwrap(),
             closed: self.closed.load(Ordering::Relaxed),
             closed_at: None,
-            assignees: vec![owner],
+            assignees: (!owner.is_empty()).then_some(owner).into_iter().collect(),
             author: "alice".into(),
             body: if m.is_pull_request {
                 "Closes o/r#1".into()
@@ -132,6 +135,9 @@ impl Agent for AgentStub {
     async fn run(&self, request: &AgentRequest, _: &AgentContext) -> Result<AgentOutcome> {
         if request.message == "hold" {
             std::future::pending::<()>().await;
+        }
+        if request.message == "fail" {
+            return Ok(AgentOutcome::failure("failed", Duration::ZERO));
         }
         Ok(AgentOutcome::success("ok", Duration::ZERO))
     }
@@ -959,4 +965,213 @@ async fn inline_human_wait_blocks_both_reminder_and_warning() {
     d.check_idle(t + 240000).await.unwrap();
     assert!(alerted(&d));
     server.abort();
+}
+
+#[tokio::test]
+async fn zombie_follows_live_issue_even_without_reminders_or_native_assignee() {
+    for (work, success) in [("implement", true), ("fail", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, api) = setup(dir.path());
+        config.session.idle_timeout_secs = 0;
+        config.capacity.fallback = false;
+        api.owner.lock().unwrap().clear();
+        let d = start(&config, &api);
+        run(
+            &d,
+            api.add(message("o/r"), "alice", &format!("@worker {work}")),
+        )
+        .await;
+        let changes = || d.database().read(|db| Ok(db.total_changes())).unwrap();
+        let before = changes();
+        let status = || d.status_threads(None);
+        let thread = status().await.unwrap().pop().unwrap();
+        assert_eq!(thread.state, ThreadState::Zombie);
+        assert_eq!(thread.last_success, Some(success));
+        assert_eq!(thread.runs, 1);
+        api.closed.store(true, Ordering::Relaxed);
+        assert_eq!(status().await.unwrap()[0].state, ThreadState::Idle);
+        api.closed.store(false, Ordering::Relaxed);
+        *api.owner.lock().unwrap() = "somebody-else".into();
+        assert_eq!(status().await.unwrap()[0].state, ThreadState::Idle);
+        *api.owner.lock().unwrap() = "WORKER".into();
+        api.fail_read.store(true, Ordering::Relaxed);
+        assert_eq!(status().await.unwrap()[0].state, ThreadState::Idle);
+        assert_eq!(status().await.unwrap()[0].state, ThreadState::Zombie);
+        assert_eq!(changes(), before);
+        assert!(api.reminders().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn zombie_belongs_only_to_the_latest_issue_recipient_after_linked_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, api) = setup(dir.path());
+    config.session.idle_timeout_secs = 0;
+    let d = start(&config, &api);
+    run(
+        &d,
+        api.add(message("o/r"), "alice", "@shylock-reviewer discuss"),
+    )
+    .await;
+    run(
+        &d,
+        api.add(message("o/r"), "shylock-reviewer", "@worker implement"),
+    )
+    .await;
+    let mut pr = pull(&api);
+    pr.linked_issue = crate::forge::forgejo_issue_ref("Closes O/R#1");
+    *api.owner.lock().unwrap() = "worker".into();
+    let review_key = SessionStore::key(&pr, Some("shylock-reviewer"));
+    submit(&d, api.add(pr, "alice", "@shylock-reviewer hold"))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !d.inner.running.lock().unwrap().contains_key(&review_key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let reads = api.reads.load(Ordering::Relaxed);
+    let threads = d.status_threads(None).await.unwrap();
+    assert_eq!(threads[0].state, ThreadState::Running);
+    assert!(threads[1..].iter().all(|t| t.state == ThreadState::Idle));
+    assert_eq!(api.reads.load(Ordering::Relaxed), reads);
+    assert!(d.terminate(&review_key));
+    wait_for_drain(&d.inner.sessions).await;
+    drop(d);
+
+    let d = held(&config, &api);
+    let reads = api.reads.load(Ordering::Relaxed);
+    let threads = d.status_threads(None).await.unwrap();
+    assert_eq!(api.reads.load(Ordering::Relaxed), reads + 1);
+    assert_eq!(threads[0].state, ThreadState::Zombie);
+    assert_eq!(threads[0].worker.as_deref(), Some("worker"));
+    assert!(threads[1..].iter().all(|t| t.state == ThreadState::Idle));
+    api.owner.lock().unwrap().clear();
+    assert!(
+        d.status_threads(None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.state == ThreadState::Idle)
+    );
+    *api.owner.lock().unwrap() = "worker".into();
+    submit(
+        &d,
+        api.add(message("o/r"), "alice", "@shylock-reviewer check"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let threads = d.status_threads(None).await.unwrap();
+    assert_eq!(threads[0].state, ThreadState::Queued);
+    assert!(threads[1..].iter().all(|t| t.state == ThreadState::Idle));
+}
+
+#[tokio::test]
+async fn zombie_reads_are_bounded_and_scoped_to_the_requested_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, api) = setup(dir.path());
+    config.session.idle_timeout_secs = 0;
+    let d = held(&config, &api);
+    submit(&d, api.add(message("o/r"), "alice", "@worker work"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut job = d.inner.sessions.pending_jobs().unwrap().pop().unwrap();
+    drop(d);
+    let d = start(&config, &api);
+    let store = &d.inner.sessions;
+    for n in 10..=75 {
+        job.message.number = Some(n);
+        job.message.location.set_path(&format!("/o/r/issues/{n}"));
+        store.begin_dispatch(&job, false).unwrap();
+        // A setup failure on the newest issue has no dispatch.
+        if n != 75 {
+            store
+                .record_dispatch(&job, "custom", "work", 1, false)
+                .unwrap();
+        }
+        store
+            .finish(
+                &job.session_key(),
+                job.id,
+                "custom",
+                &AgentOutcome::failure("failed", Duration::ZERO),
+            )
+            .unwrap();
+        job.id = Uuid::new_v4();
+    }
+
+    let threads = d.status_threads(None).await.unwrap();
+    assert_eq!(api.reads.load(Ordering::Relaxed), 64);
+    assert_eq!(
+        threads
+            .iter()
+            .filter(|t| t.state == ThreadState::Zombie)
+            .count(),
+        64
+    );
+    for n in [10, 75] {
+        assert_eq!(
+            threads.iter().find(|t| t.number == Some(n)).unwrap().state,
+            ThreadState::Idle
+        );
+    }
+    let filtered = d.status_threads(Some("o/r/issues/10")).await.unwrap();
+    assert_eq!(filtered[0].number, Some(10));
+    assert_eq!(filtered[0].state, ThreadState::Zombie);
+    assert_eq!(api.reads.load(Ordering::Relaxed), 65);
+}
+
+#[tokio::test]
+async fn zombie_survives_v3_upgrade_linked_review_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, api) = setup(dir.path());
+    config.session.idle_timeout_secs = 0;
+    let d = start(&config, &api);
+    run(&d, api.add(message("o/r"), "alice", "@worker implement")).await;
+    drop(d);
+
+    // Recreate v3 with an actual issue receipt and no run-level provenance.
+    let db = Connection::open(dir.path().join("forge-bot.db")).unwrap();
+    db.execute_batch(
+        "DROP INDEX runs_issue_mentions;
+        UPDATE runs SET payload=json_remove(payload,'$.issue_mention');
+        PRAGMA user_version=3;",
+    )
+    .unwrap();
+    drop(db);
+
+    let d = start(&config, &api);
+    let pr = pull(&api);
+    api.owner.lock().unwrap().clear();
+    let (ready, waiting) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    *api.author_gate.lock().unwrap() = Some((ready, gate));
+    let review = api.add(pr, "alice", "@shylock-reviewer review");
+    tokio::join!(run(&d, review), async {
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let threads = d.status_threads(None).await.unwrap();
+        assert_eq!(threads[0].state, ThreadState::Running);
+        assert_eq!(threads[1].state, ThreadState::Idle);
+        release.send(()).unwrap();
+    });
+    assert_eq!(
+        d.status_threads(None).await.unwrap()[0].state,
+        ThreadState::Zombie
+    );
+    drop(d);
+    let d = start(&config, &api);
+    let threads = d.status_threads(None).await.unwrap();
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[0].state, ThreadState::Zombie);
+    assert_eq!(threads[0].worker.as_deref(), Some("worker"));
+    assert_eq!(threads[1].state, ThreadState::Idle);
+    assert_eq!(threads[1].last_success, Some(true));
 }

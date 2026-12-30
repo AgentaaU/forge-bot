@@ -177,7 +177,7 @@ dd { margin: .25rem 0 0; }
 /* Status and statistics */
 .metrics {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
   gap: 1px;
   background: var(--line);
   overflow: hidden;
@@ -193,6 +193,7 @@ dd { margin: .25rem 0 0; }
 }
 .running { --dot: #2aac78; }
 .queued { --dot: #df992f; }
+.zombie { --dot: var(--danger); }
 .idle { --dot: #93a19b; }
 .metrics dt { display: flex; align-items: center; gap: .45rem; }
 .state::before, dt[class]::before {
@@ -216,6 +217,7 @@ dd { margin: .25rem 0 0; }
 }
 .state.running { background: var(--selected); color: var(--accent); }
 .state.queued { color: var(--warning); }
+.state.zombie { color: var(--danger); }
 .table-scroll { overflow-x: auto; margin-top: 1rem; }
 /* Without the sticky scrollbar, flip the native one above the headers. */
 #status-scrollbar[hidden] + #status-threads,

@@ -434,15 +434,18 @@
                      (repository . "one") (last_success . :false)))
             (second '((key . "b") (state . "queued") (repository . "two"))))
         (setq forge-bot--view 'status
-              forge-bot--snapshot `((threads ,first ,second)))
+              forge-bot--snapshot `((threads ,first ,second ((key . "c") (state . "zombie")))))
         (forge-bot--render)
-        (should (string-match-p "1 running · 1 queued · 0 idle" forge-bot--view-line))
+        (should (string-match-p "1 running · 1 queued · 1 zombie · 0 idle" forge-bot--view-line))
         (goto-char (point-min))
         (should (eq (get-text-property (point) 'face) 'forge-bot-running))
         (search-forward "Failed")
         (should (eq (get-text-property (1- (point)) 'face) 'error))
         (forward-line 1)
         (should (eq (get-text-property (point) 'face) 'forge-bot-queued))
+        (save-excursion
+          (forward-line 1)
+          (should (eq (get-text-property (point) 'face) 'forge-bot-zombie)))
         ;; Refresh first with unchanged data, then with the selected row
         ;; moved.  No post-command hook runs between rendering and checking.
         (hl-line-highlight)
@@ -452,7 +455,7 @@
           (should (equal (car (tabulated-list-get-id)) "b"))
           (should (= (overlay-start hl-line-overlay) (line-beginning-position)))
           (should (= (overlay-end hl-line-overlay) (line-beginning-position 2))))
-        (should (string-match-p "0 running · 1 queued · 0 idle" forge-bot--view-line))))))
+        (should (string-match-p "0 running · 1 queued · 0 zombie · 0 idle" forge-bot--view-line))))))
 
 (ert-deftest forge-bot-background-refresh-respects-nonsticky-highlighting ()
   (save-window-excursion

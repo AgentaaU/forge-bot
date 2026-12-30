@@ -484,6 +484,9 @@ fn restart_resumes_verified_parent_and_detached_child_after_partial_purge() {
         .unwrap();
     let (_, detached) = publish(&tree, "detached", 1);
     let (_, file) = publish(&tree, "file", 1);
+    // A concurrent fork can keep the open file description alive until exec.
+    // Keep a duplicate through the restart to model that window deterministically.
+    let _inherited = stage.inherited_descriptor();
     // Another sweep cannot recover a live stage.
     f.run(60).unwrap();
     assert!(parent.join("remaining/leaf").exists() && detached.join("leaf").exists());

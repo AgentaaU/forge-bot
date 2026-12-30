@@ -20,6 +20,36 @@ use crate::session::{Job, queue::idle};
 mod migration;
 pub(crate) use migration::import_legacy;
 
+/// Provenance of the latest issue mention in a run. A linked PR shares the
+/// session and can replace its reminder receipt, but never the issue request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueMention {
+    #[serde(with = "chrono::serde::ts_nanoseconds")]
+    pub at: DateTime<Utc>,
+    pub direct: bool,
+}
+
+impl IssueMention {
+    fn from_job(job: &Job) -> Option<Self> {
+        let message = &job.message;
+        if message.is_pull_request || job.navigator.is_some() || job.is_idle_reminder() {
+            return None;
+        }
+        let direct = match job.auto_key.as_deref() {
+            Some(key) if key.starts_with("delivery:") => true,
+            Some(key) if key.starts_with("handoff:") => false,
+            // Only Forgejo persists delivery receipts. Other adapters submit
+            // mentions without a key and automatic events with a key.
+            None if message.forge != crate::location::ForgeKind::Forgejo => true,
+            _ => return None,
+        };
+        Some(Self {
+            at: job.created_at,
+            direct,
+        })
+    }
+}
+
 /// One execution of an agent inside a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -37,6 +67,8 @@ pub struct RunRecord {
     /// Estimated fixed tokens in the latest prompt sent, including live follow-ups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_mention: Option<IssueMention>,
     /// Job that supplied the PR workflow in this run, including a live follow-up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_review_job: Option<Uuid>,
@@ -190,6 +222,34 @@ pub(super) struct StatusSnapshot {
     pub sessions: Vec<Session>,
     pub counts: HashMap<String, usize>,
     pub pending: Vec<Job>,
+    /// Latest dispatched issue request per canonical conversation.
+    pub mentions: HashMap<String, (String, IssueMention)>,
+    pub detail: Option<Session>,
+}
+
+fn issue_mentions(db: &Connection) -> Result<HashMap<String, (String, IssueMention)>> {
+    // Newer requests win across users, even if an older run ends later.
+    let mut mentions = HashMap::new();
+    let mut stmt = db.prepare(
+        "SELECT session_key, payload ->> '$.issue_mention.direct',
+                payload ->> '$.issue_mention.at' AS admitted
+         FROM runs WHERE payload ->> 'prompt' IS NOT NULL
+                     AND payload ->> '$.issue_mention.at' IS NOT NULL
+         ORDER BY admitted",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let mention = IssueMention {
+            direct: row.get(1)?,
+            at: DateTime::from_timestamp_nanos(row.get(2)?),
+        };
+        mentions.insert(
+            super::status::conversation_key(&key).to_ascii_lowercase(),
+            (key, mention),
+        );
+    }
+    Ok(mentions)
 }
 
 /// Retain the legacy marker until the scheduler takes ownership of the job.
@@ -851,6 +911,7 @@ impl SessionStore {
                     prompt: None,
                     follow_up_prompts: Vec::new(),
                     preset_tokens: None,
+                    issue_mention: IssueMention::from_job(job),
                     pr_review_job: None,
                     started_at: now,
                     finished_at: None,
@@ -938,15 +999,7 @@ impl SessionStore {
         first_pr_review: bool,
     ) -> Result<()> {
         self.db.write(|db| {
-            update_run(db, key, job_id, |run| {
-                run.follow_up_prompts.push(prompt);
-                run.preset_tokens = Some(preset_tokens);
-                if first_pr_review {
-                    run.pr_review_job = Some(merged);
-                }
-                Ok(())
-            })?;
-            if let Some(raw) = db
+            let mention = if let Some(raw) = db
                 .query_row(
                     "SELECT payload FROM jobs WHERE id=?1 AND state='pending'",
                     [merged.to_string()],
@@ -954,8 +1007,23 @@ impl SessionStore {
                 )
                 .optional()?
             {
-                idle::dispatched(db, &serde_json::from_str(&raw)?)?;
-            }
+                let job = serde_json::from_str(&raw)?;
+                idle::dispatched(db, &job)?;
+                IssueMention::from_job(&job)
+            } else {
+                None
+            };
+            update_run(db, key, job_id, |run| {
+                if mention.is_some() {
+                    run.issue_mention = mention;
+                }
+                run.follow_up_prompts.push(prompt);
+                run.preset_tokens = Some(preset_tokens);
+                if first_pr_review {
+                    run.pr_review_job = Some(merged);
+                }
+                Ok(())
+            })?;
             delete_job(db, merged)
         })
     }
@@ -1048,7 +1116,11 @@ impl SessionStore {
 
     /// Only the current and most recently finished attempts are displayed.
     /// Read these, the full counts and pending jobs in the same snapshot.
-    pub(super) fn status_snapshot(&self) -> Result<StatusSnapshot> {
+    pub(super) fn status_snapshot(
+        &self,
+        include_mentions: bool,
+        detail_key: Option<&str>,
+    ) -> Result<StatusSnapshot> {
         self.db.read(|db| {
             let tx = db.unchecked_transaction()?;
             let sessions = read_sessions(
@@ -1062,11 +1134,24 @@ impl SessionStore {
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let pending = pending(&tx)?.into_iter().map(|r| r.job).collect();
+            let mentions = if include_mentions {
+                issue_mentions(&tx)?
+            } else {
+                HashMap::new()
+            };
+            // A detail row and its complete history must describe the same
+            // attempts, even when another delivery arrives during the GET.
+            let detail = match detail_key {
+                Some(key) => history(&tx, Some(key))?.pop(),
+                None => None,
+            };
             tx.commit()?;
             Ok(StatusSnapshot {
+                detail,
                 sessions,
                 counts,
                 pending,
+                mentions,
             })
         })
     }
@@ -1852,7 +1937,7 @@ mod tests {
         store.save_job(&work).unwrap();
         store.begin_dispatch(&work, false).unwrap();
         store.archive_delivery(&work).unwrap();
-        let status = store.status_snapshot().unwrap();
+        let status = store.status_snapshot(false, None).unwrap();
         assert!(status.pending.is_empty());
         assert!(!status.sessions[0].is_running());
         assert_eq!(status.sessions[0].runs[0].success, Some(false));
@@ -1926,7 +2011,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))
                 .unwrap(),
-            3
+            4
         );
         for file in std::fs::read_dir(dir.path()).unwrap() {
             assert!(

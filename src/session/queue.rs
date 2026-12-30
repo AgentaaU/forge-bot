@@ -42,6 +42,7 @@ mod issues;
 pub mod navigator;
 mod pressure;
 mod thread_tmp;
+mod zombies;
 use navigator::Navigation;
 
 /// Routes jobs from webhooks to agents.
@@ -206,7 +207,7 @@ impl Drop for RunningGuard<'_> {
 }
 
 impl Job {
-    fn is_idle_reminder(&self) -> bool {
+    pub(super) fn is_idle_reminder(&self) -> bool {
         self.message.forge == crate::location::ForgeKind::Forgejo
             && idle::marked(&self.message.body)
     }
@@ -964,24 +965,29 @@ impl Dispatcher {
             .unwrap_or_else(|| self.inner.agents.default_name().to_owned())
     }
 
-    /// A snapshot of every conversation the bot is tracking, newest activity
-    /// first within each state. Powers the `/status` page.
+    /// Local activity only. Public status views also verify issue mentions
+    /// asynchronously via `status_threads`.
     pub fn threads(&self) -> Result<Vec<ThreadStatus>> {
-        self.thread_snapshot(false)
+        Ok(self.thread_snapshot(self.inner.sessions.status_snapshot(false, None)?, false))
     }
 
     /// Status includes persisted work even when recovery is disabled. Admin
     /// must offer actions and counts only for jobs this process can stop.
     pub(crate) fn admin_threads(&self) -> Result<Vec<ThreadStatus>> {
-        self.thread_snapshot(true)
+        Ok(self.thread_snapshot(self.inner.sessions.status_snapshot(false, None)?, true))
     }
 
-    fn thread_snapshot(&self, admin: bool) -> Result<Vec<ThreadStatus>> {
+    fn thread_snapshot(
+        &self,
+        snapshot: super::store::StatusSnapshot,
+        admin: bool,
+    ) -> Vec<ThreadStatus> {
         let super::store::StatusSnapshot {
             mut sessions,
             counts,
             mut pending,
-        } = self.inner.sessions.status_snapshot()?;
+            ..
+        } = snapshot;
         let mut starting = HashMap::new();
         if admin {
             let admissions = self.inner.admissions.lock().unwrap();
@@ -1088,7 +1094,7 @@ impl Dispatcher {
                 }
             }
         }
-        Ok(threads)
+        threads
     }
 
     /// Models paired with the adapter that actually reported them. Thread

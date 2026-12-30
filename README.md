@@ -160,7 +160,7 @@ Implemented:
 - [x] Signed Forgejo webhooks mention the PR creator when Actions fails or an approved PR falls behind its target branch
 - [x] Agent capacity / quota handling: a failed run that looks like a usage limit, rate limit or provider overload marks the agent unavailable for a cooldown and the job is retried on another available agent (adapters that cannot even start are skipped too). The requested (or default) agent is always tried first, even while it is cooling down, so a recovered quota is picked up without a restart; a successful run clears the mark. The cooldown only removes an agent from the *automatic* fallback list, and the fallback notice names each skipped agent with the reason it was taken out of rotation (for example `capacity limit` or `start failed`); when none is left the bot replies `No available agent` listing those reasons
 - [x] Web status page: `/status` renders every known thread with its state
-  (running / queued / idle), the agent involved, the queued follow-ups and the
+  (running / queued / zombie / idle), the agent involved, the queued follow-ups and the
   last result, and searches by comment/issue URL;
   `/status.json` serves the same snapshot (and filter) for scripts
 - [x] Human notifications: a `role = "human"` account is a person, not an
@@ -850,9 +850,10 @@ choosing **Terminate thread**.
 
 The page sends `POST /admin/terminate-thread` with JSON such as
 `{"key":"user:default:forgejo:owner/repo:issue:12","state":"queued"}`.
-Use the key and state from `/admin/snapshot`. If the thread is idle or its
-state has changed, the server returns 404. A request with only a key stops
-the active run if present or cancels the queue for a waiting thread.
+Use the key and state from `/admin/snapshot`. The server returns 404 for
+idle or zombie threads and for a state that has changed. A request with
+only a key stops the active run if present or cancels the queue for a waiting
+thread.
 
 Repository scopes are checked against the configured forges when opening the admin
 page and saving overrides. A missing or inaccessible repository reports an error;
@@ -999,11 +1000,24 @@ Repository permission changes take effect without restarting forge-bot.
 ## Status page
 
 While the server is running, `GET /status` renders a self-refreshing HTML page
-listing every thread the bot knows about: conversations with an agent in flight
-(*running*), mentions waiting for a worker (*queued*), and idle threads with
-their most recent result. Each row names the agent. `GET /status.json`
-returns the same snapshot as JSON for dashboards or scripts, and `GET /`
+listing threads in order of state (*running*, *queued*, *zombie*, *idle*).
+Each row names the agent and shows its most recent result. The counts reflect
+the current filter. `GET /status.json` returns the same snapshot for dashboards
+or scripts. The HTML and JSON detail views use the same states. `GET /`
 reports the enabled forges and agents.
+
+A **zombie** is an open issue where an agent received a mention and no agent
+is running or queued on the issue or a linked PR. Only the latest issue
+recipient gets the badge. A direct human mention counts even without a native
+assignee. A handoff requires the recipient to remain assigned. A successful
+run can still leave the issue open.
+
+Status checks the forge on refresh, independently of idle reminders. Closed
+issues, reassigned work, standalone PRs and unverified issues appear idle
+when inactive. Each page checks up to 64 matching issues, newest activity
+first, with eight concurrent reads and a three-second deadline. Filter by
+issue or open its details to check an older thread directly. Status reads
+never send reminders or change assignments.
 
 **Duration** shows elapsed time from thread creation to the end of the latest
 run, including time between runs. Running and queued threads show **—**, as
@@ -1011,7 +1025,7 @@ do threads without a recorded finish.
 
 **Context** shows the percentage of the model’s context window occupied at
 the latest reported call in the active run, or in the last finished run when
-idle or queued. Codex app-server and Pi RPC report token counts and window
+idle, zombie or queued. Codex app-server and Pi RPC report token counts and window
 sizes. Until both values are known and the window size is positive, the page
 shows **—** and `/status.json` returns `null` for `context_percent`.
 
@@ -1115,7 +1129,7 @@ one transaction and preserves the original files. Subsequent changes go to
 SQLite. See [upgrade, backup, restore and rollback](deploy.md#state-upgrades-and-recovery)
 before replacing an older installation.
 
-An idle thread is kept for `[session] retention_secs` (default seven days).
+Idle and zombie threads are kept for `[session] retention_secs` (default seven days).
 Eviction removes its history and token statistics. A thread with a run in
 flight or a mention waiting is never evicted. Set `retention_secs = 0` to keep
 every thread forever.

@@ -58,6 +58,7 @@ impl Database {
                 include_str!("schema/001.sql"),
                 include_str!("schema/002.sql"),
                 include_str!("schema/003.sql"),
+                include_str!("schema/004.sql"),
             ];
             if version > MIGRATIONS.len() {
                 return Err(anyhow::anyhow!(

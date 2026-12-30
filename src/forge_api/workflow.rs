@@ -50,6 +50,10 @@ impl Issue {
     }
 
     fn from_item(value: &Value, number: u64, closed: bool) -> Result<Self> {
+        Self::from_item_for(value, number, closed, "login")
+    }
+
+    fn from_item_for(value: &Value, number: u64, closed: bool, login: &str) -> Result<Self> {
         let mut assignees = Vec::new();
         if !value["assignees"].is_null() {
             for user in value["assignees"]
@@ -57,7 +61,7 @@ impl Issue {
                 .ok_or_else(|| BotError::ForgeApi("invalid assignees".into()))?
             {
                 assignees.push(
-                    user["login"]
+                    user[login]
                         .as_str()
                         .ok_or_else(|| BotError::ForgeApi("missing assignee".into()))?
                         .to_owned(),
@@ -164,16 +168,76 @@ impl HttpForgeApi {
         })
     }
 
-    pub(super) async fn read_issue(&self, message: &ForgeMessage) -> Result<Issue> {
-        let n = dispatch_number(message)?;
-        let value = self
+    async fn issue_item(&self, message: &ForgeMessage, n: u64) -> Result<Value> {
+        Ok(self
             .issues_request(message, Method::GET, &format!("/{n}"))?
             .send()
             .await?
             .error_for_status()?
             .json()
-            .await?;
-        Issue::parse(message, &value, Some(n))
+            .await?)
+    }
+
+    pub(super) async fn read_issue(&self, message: &ForgeMessage) -> Result<Issue> {
+        let n = dispatch_number(message)?;
+        Issue::parse(message, &self.issue_item(message, n).await?, Some(n))
+    }
+
+    pub(super) async fn read_status_issue(&self, message: &ForgeMessage) -> Result<Issue> {
+        let forge = message.forge;
+        let number = message
+            .number
+            .filter(|n| *n > 0 && !message.is_pull_request)
+            .ok_or_else(|| BotError::ForgeApi("expected an issue".into()))?;
+        let login = if forge == ForgeKind::GitLab {
+            "username"
+        } else {
+            "login"
+        };
+        let (value, issue) = if forge == ForgeKind::Forgejo {
+            let value = self.issue_item(message, number).await?;
+            let issue = Issue::parse(message, &value, Some(number))?;
+            (value, issue)
+        } else {
+            let value = self
+                .verified_thread(forge, &message.repository, number, false)
+                .await?;
+            let open = if forge == ForgeKind::GitLab {
+                "opened"
+            } else {
+                "open"
+            };
+            if !value["pull_request"].is_null()
+                || (value["state"] != open && value["state"] != "closed")
+            {
+                return Err(BotError::ForgeApi("unverified issue state".into()));
+            }
+            let issue = Issue::from_item_for(&value, number, value["state"] == "closed", login)?;
+            (value, issue)
+        };
+
+        // Forgejo also represents an unassigned issue with two explicit nulls.
+        // Indexing would treat a missing field as null too.
+        if forge == ForgeKind::Forgejo
+            && value.get("assignee") == Some(&Value::Null)
+            && value.get("assignees") == Some(&Value::Null)
+        {
+            return Ok(issue);
+        }
+        if !value["assignees"].is_array()
+            || value.get("assignee").is_some_and(|user| {
+                if user.is_null() {
+                    !issue.assignees.is_empty()
+                } else {
+                    !user[login]
+                        .as_str()
+                        .is_some_and(|name| issue.assigned_to(name))
+                }
+            })
+        {
+            return Err(BotError::ForgeApi("unverified issue ownership".into()));
+        }
+        Ok(issue)
     }
 
     pub(super) async fn read_idle_pull(

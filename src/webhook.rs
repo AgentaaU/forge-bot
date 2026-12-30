@@ -902,7 +902,7 @@ fn effort_options(current: Option<&str>, levels: &[&str]) -> String {
 
 fn admin_threads(state: &AppState) -> crate::error::Result<Vec<status::ThreadStatus>> {
     let mut threads = state.dispatcher.admin_threads()?;
-    threads.retain(|thread| thread.state != ThreadState::Idle);
+    threads.retain(|thread| thread.state.active());
     Ok(threads)
 }
 
@@ -956,7 +956,7 @@ async fn terminate_thread(
     Json(request): Json<TerminateThread>,
 ) -> Response {
     let result = match request.state {
-        Some(ThreadState::Idle) => Ok(false),
+        Some(ThreadState::Idle | ThreadState::Zombie) => Ok(false),
         Some(ThreadState::Queued) => state.dispatcher.terminate_queued(&request.key).await,
         Some(ThreadState::Running) => Ok(state.dispatcher.terminate(&request.key)),
         None if state.dispatcher.terminate(&request.key) => Ok(true),
@@ -1191,7 +1191,7 @@ async fn reset_cooldown(
 
 /// Human-readable status page for every thread the bot knows about.
 async fn status_page(State(state): State<AppState>, Query(query): Query<StatusQuery>) -> Response {
-    match state.dispatcher.threads() {
+    match state.dispatcher.status_threads(query.q.as_deref()).await {
         Ok(threads) => fresh_html(status::render_html(&threads, query.q.as_deref())),
         Err(error) => {
             tracing::warn!(%error, "failed to build thread status");
@@ -1209,7 +1209,7 @@ async fn status_details(
     State(state): State<AppState>,
     Query(query): Query<DetailsQuery>,
 ) -> Response {
-    match thread_details(&state, &query.key) {
+    match thread_details(&state, &query.key).await {
         Ok((thread, session, live_output)) => fresh_html(status::render_live_details(
             &thread,
             session.as_ref(),
@@ -1241,7 +1241,7 @@ async fn status_details_json(
     State(state): State<AppState>,
     Query(query): Query<DetailsQuery>,
 ) -> Response {
-    match thread_details(&state, &query.key) {
+    match thread_details(&state, &query.key).await {
         Ok((thread, session, live_output)) => fresh(Json(json!({
             "thread": thread,
             "runs": session.map(|session| session.runs).unwrap_or_default(),
@@ -1267,10 +1267,16 @@ fn status_thread(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "thread not found\n".to_owned()))
 }
 
-fn thread_details(state: &AppState, key: &str) -> Result<ThreadDetails, (StatusCode, String)> {
-    let threads = state.dispatcher.threads().map_err(thread_status_error)?;
+async fn thread_details(
+    state: &AppState,
+    key: &str,
+) -> Result<ThreadDetails, (StatusCode, String)> {
+    let (threads, session) = state
+        .dispatcher
+        .status_view(None, Some(key))
+        .await
+        .map_err(thread_status_error)?;
     let thread = status_thread(threads, key)?;
-    let session = state.dispatcher.session(key);
     let live_output = session
         .as_ref()
         .and_then(|session| session.runs.last())
@@ -1307,7 +1313,7 @@ fn fresh(body: impl IntoResponse) -> Response {
 
 /// Machine-readable form of the status page, optionally filtered by `q`.
 async fn status_json(State(state): State<AppState>, Query(query): Query<StatusQuery>) -> Response {
-    match state.dispatcher.threads() {
+    match state.dispatcher.status_threads(query.q.as_deref()).await {
         Ok(threads) => fresh(Json(
             json!({ "threads": status::search(&threads, query.q.as_deref()) }),
         )),

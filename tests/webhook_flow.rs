@@ -9365,6 +9365,273 @@ async fn details_show_output_while_the_agent_is_running() {
 }
 
 #[tokio::test]
+async fn zombie_lookup_rechecks_activity_and_mention_before_rendering_history() {
+    use tokio::sync::Semaphore;
+
+    enum Change {
+        FollowUp,
+        LinkedReview,
+        CompletedFollowUp,
+    }
+    for change in [
+        Change::FollowUp,
+        Change::LinkedReview,
+        Change::CompletedFollowUp,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let waiting = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let mock = Router::new().route(
+            "/issues/1",
+            get({
+                let waiting = waiting.clone();
+                let release = release.clone();
+                move || {
+                    let release = release.clone();
+                    waiting.add_permits(1);
+                    async move {
+                        release.acquire().await.unwrap().forget();
+                        Json(
+                            json!({"number": 1, "repository": {"full_name": "shylock/forge-bot"},
+                        "state": "open", "assignees": []}),
+                        )
+                    }
+                }
+            }),
+        );
+        let (h, server) = graph_harness(dir.path(), mock).await;
+        assert_eq!(accepted(&h.app, "issue_comment", PAYLOAD).await, 1);
+        assert_idle(&h).await;
+
+        let key = "user:default:forgejo:shylock/forge-bot:issue:1";
+        let html_uri = format!("/status/details?key={key}");
+        let json_uri = format!("/status/details.json?key={key}");
+        let during_get = async {
+            tokio::time::timeout(Duration::from_secs(2), waiting.acquire_many(3))
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            if matches!(change, Change::CompletedFollowUp) {
+                let next = PAYLOAD.replace("77", "78");
+                assert_eq!(accepted(&h.app, "issue_comment", &next).await, 1);
+                assert_idle(&h).await;
+            } else {
+                let mut job = graph_job("default", "custom", 1);
+                if matches!(change, Change::LinkedReview) {
+                    job.user_id = Some("reviewer".into());
+                    job.message.is_pull_request = true;
+                    job.message.number = Some(7);
+                    job.message.location.set_path("/shylock/forge-bot/pulls/7");
+                    job.message.linked_issue = Some(forge_bot::forge::IssueRef {
+                        repository: None,
+                        number: 1,
+                    });
+                }
+                h.sessions.begin(&job).unwrap();
+                h.sessions
+                    .live_output(job.id)
+                    .unwrap()
+                    .append(b"new output");
+            }
+            release.add_permits(3);
+        };
+        let (html, details, list, ()) = tokio::join!(
+            status_get(&h, &html_uri, StatusCode::OK),
+            get_json(&h, &json_uri),
+            get_json(&h, "/status.json"),
+            during_get,
+        );
+        server.abort();
+        let (state, count) = match change {
+            Change::FollowUp => ("running", 2),
+            Change::LinkedReview => ("idle", 1),
+            // The old GET cannot establish ownership of a newer mention.
+            Change::CompletedFollowUp => ("idle", 2),
+        };
+        let rows = list["threads"].as_array().unwrap();
+        let selected = rows.iter().find(|row| row["key"] == key).unwrap();
+        assert_eq!(selected, &details["thread"]);
+        assert_eq!(selected["state"], state);
+        assert_eq!(selected["runs"], count);
+        assert_eq!(details["runs"].as_array().unwrap().len(), count);
+        assert!(html.contains(&format!(r#"class="state {state}">{state}</span>"#)));
+        assert_eq!(html.contains(r#"http-equiv="refresh""#), state == "running");
+        if state == "running" {
+            assert_eq!(details["live_output"], "new output");
+            assert!(html.contains("new output"));
+        } else {
+            assert!(details["live_output"].is_null());
+        }
+        if matches!(change, Change::LinkedReview) {
+            assert_eq!(rows[0]["state"], "running");
+            assert_eq!(rows[0]["worker"], "reviewer");
+        }
+    }
+}
+
+#[tokio::test]
+async fn zombie_status_agrees_across_routes_and_refreshes_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let issue = Arc::new(std::sync::Mutex::new(json!({
+        "number": 1, "repository": {"full_name": "shylock/forge-bot"},
+        "state": "open", "assignee": null, "assignees": null
+    })));
+    let current = issue.clone();
+    let mock = Router::new().route(
+        "/issues/1",
+        get(move || {
+            let response = current.lock().unwrap().clone();
+            async move { Json(response) }
+        }),
+    );
+    let (h, server) = graph_harness(dir.path(), mock).await;
+    assert_eq!(accepted(&h.app, "issue_comment", PAYLOAD).await, 1);
+    assert_idle(&h).await;
+
+    // An ordinary historical attempt with no dispatched mention and a
+    // standalone PR both remain idle, even with more recent activity.
+    let history = graph_job("default", "custom", 2);
+    h.sessions.begin(&history).unwrap();
+    h.sessions
+        .finish(
+            &history.session_key(),
+            history.id,
+            "custom",
+            &forge_bot::agent::AgentOutcome::success("done", Duration::ZERO),
+        )
+        .unwrap();
+    let pr = review_event(78, 7, "shylock", "@shylock-bot review").replace("Closes #1", "");
+    assert_eq!(accepted(&h.app, "issue_comment", &pr).await, 1);
+    assert_idle(&h).await;
+
+    let before = state_fingerprint(dir.path());
+    let list = get_json(&h, "/status.json").await;
+    let threads = list["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 3);
+    let thread = &threads[0];
+    assert_eq!(thread["state"], "zombie");
+    assert_eq!(thread["last_success"], true);
+    assert!(threads[1..].iter().all(|row| row["state"] == "idle"));
+    let badge = r#"<span class="state zombie">zombie</span>"#;
+    let filter = "?q=/shylock/forge-bot/issues/1";
+    let html = status_get(&h, &format!("/status{filter}"), StatusCode::OK).await;
+    assert!(html.contains(badge));
+    assert!(html.contains("<dt>Matches</dt><dd>1 of 3</dd>"));
+    assert!(html.contains(r#"<dt class="zombie">Zombie</dt><dd>1</dd>"#));
+    assert!(html.contains(r#"<dt class="idle">Idle</dt><dd>0</dd>"#));
+    assert_eq!(
+        get_json(&h, &format!("/status.json{filter}")).await["threads"],
+        json!([thread])
+    );
+    let query = "key=user%3Adefault%3Aforgejo%3Ashylock%2Fforge-bot%3Aissue%3A1";
+    let details = status_get(&h, &format!("/status/details?{query}"), StatusCode::OK).await;
+    assert!(details.contains(badge) && details.contains("<h3>Result</h3>"));
+    let details = get_json(&h, &format!("/status/details.json?{query}")).await;
+    assert_eq!(&details["thread"], thread);
+    assert_eq!(details["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(state_fingerprint(dir.path()), before);
+
+    let response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/admin/snapshot")
+                .header("authorization", "Bearer test-operator-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let admin: Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(admin["threads"], json!([]));
+    assert_eq!(
+        terminate_thread(&h, json!({"key": thread["key"], "state": "zombie"})).await,
+        StatusCode::NOT_FOUND
+    );
+
+    for state in ["closed", "unknown", "open"] {
+        issue.lock().unwrap()["state"] = json!(state);
+        let expected = if state == "open" { "zombie" } else { "idle" };
+        assert_eq!(
+            get_json(&h, &format!("/status.json{filter}")).await["threads"][0]["state"],
+            expected
+        );
+    }
+    for (ownership, expected) in [
+        (json!({}), "idle"),
+        (json!({"assignee": null}), "idle"),
+        (json!({"assignees": null}), "idle"),
+        (
+            json!({"assignees": null, "assignee": {"login":"someone-else"}}),
+            "idle",
+        ),
+        (json!({"assignees": []}), "zombie"),
+        (json!({"assignee": {"login":"someone-else"}}), "idle"),
+        (
+            json!({"assignees": [], "assignee": {"login":"someone-else"}}),
+            "idle",
+        ),
+        (
+            json!({"assignees":[{"login":"shylock-bot"}], "assignee":{"login":"other"}}),
+            "idle",
+        ),
+        (
+            json!({"assignees":[{"login":"shylock-bot"}], "assignee":{"login":"SHYLOCK-BOT"}}),
+            "zombie",
+        ),
+        (json!({"assignees": [], "assignee": null}), "zombie"),
+    ] {
+        let mut item =
+            json!({"number": 1, "repository": {"full_name": "shylock/forge-bot"}, "state": "open"});
+        item.as_object_mut()
+            .unwrap()
+            .extend(ownership.as_object().unwrap().clone());
+        *issue.lock().unwrap() = item;
+        assert_eq!(
+            get_json(&h, &format!("/status.json{filter}")).await["threads"][0]["state"],
+            expected,
+            "{ownership}"
+        );
+    }
+    server.abort();
+    assert_eq!(
+        get_json(&h, &format!("/status.json{filter}")).await["threads"][0]["state"],
+        "idle"
+    );
+}
+
+#[tokio::test]
+async fn unassigned_forgejo_peer_handoff_stays_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, base, server) = Workflow::start().await;
+    let h = harness_with_api(dir.path(), add_reviewer, workflow_api(&base));
+    // Issue 2 starts assigned to the worker, so the handoff can dispatch.
+    let handoff = review_event(77, 2, "review-bot", "@shylock-bot --agent=custom implement");
+    assert_eq!(accepted(&h.app, "issue_comment", &handoff).await, 1);
+    assert_idle(&h).await;
+    let list = get_json(&h, "/status.json").await;
+    let thread = &list["threads"][0];
+    assert_eq!(thread["last_success"], true);
+    assert_eq!(thread["state"], "zombie");
+
+    {
+        let mut state = db.0.lock().unwrap();
+        let issue = &mut state["issues"]["2"];
+        issue["assignee"] = Value::Null;
+        issue["assignees"] = Value::Null;
+    }
+    let key = thread["key"].as_str().unwrap();
+    let details = get_json(&h, &format!("/status/details.json?key={key}")).await;
+    assert_eq!(details["thread"]["state"], "idle");
+    assert_eq!(
+        get_json(&h, "/status.json").await["threads"][0],
+        details["thread"]
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn status_json_lists_a_finished_thread() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(dir.path());

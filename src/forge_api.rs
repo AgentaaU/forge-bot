@@ -171,6 +171,11 @@ pub trait ForgeApi: Send + Sync {
     async fn issue(&self, _message: &ForgeMessage) -> Result<Option<Issue>> {
         Ok(None)
     }
+    /// The empty assignee list must mean verified unassigned for status.
+    async fn status_issue(&self, message: &ForgeMessage) -> Result<Option<Issue>> {
+        self.issue(message).await
+    }
+
     /// Verify the original object and return its conversation in forge order.
     /// For review bodies include activity at or after the submission time.
     /// An approved reviewer waiting on the current head is not actionable.
@@ -382,6 +387,71 @@ impl HttpForgeApi {
             requests.push((ForgeKind::GitLab, request));
         }
         requests
+    }
+
+    async fn verified_thread(
+        &self,
+        forge: ForgeKind,
+        repo: &str,
+        number: u64,
+        pull: bool,
+    ) -> Result<serde_json::Value> {
+        let endpoint = match (forge, pull) {
+            (_, false) => "issues",
+            (ForgeKind::GitLab, true) => "merge_requests",
+            _ => "pulls",
+        };
+        let target = if forge == ForgeKind::Gitea {
+            ForgeKind::Forgejo
+        } else {
+            forge
+        };
+        let request = self
+            .repository_requests(repo, &format!("/{endpoint}/{number}"))
+            .into_iter()
+            .find(|(kind, _)| *kind == target)
+            .ok_or_else(|| BotError::ForgeApi("thread forge unavailable".into()))?
+            .1;
+        let item: serde_json::Value = request.send().await?.error_for_status()?.json().await?;
+        let (id, link) = if forge == ForgeKind::GitLab {
+            ("iid", "web_url")
+        } else {
+            ("number", "html_url")
+        };
+        let url = item[link].as_str().and_then(|link| Url::parse(link).ok());
+        let matches = if target == ForgeKind::Forgejo {
+            // The API may run on loopback. Check the returned public link
+            // against the configured web origin and installation subpath.
+            self.config
+                .forges
+                .forgejo
+                .as_ref()
+                .and_then(|cfg| Url::parse(cfg.web_base()).ok())
+                .zip(url)
+                .is_some_and(|(base, url)| {
+                    let prefix = base.path().trim_end_matches('/');
+                    url.origin() == base.origin()
+                        && url.path().strip_prefix(prefix).is_some_and(|path| {
+                            path.eq_ignore_ascii_case(&format!("/{repo}/{endpoint}/{number}"))
+                        })
+                })
+        } else {
+            let kind = if pull {
+                crate::location::LocationKind::PullRequest
+            } else {
+                crate::location::LocationKind::Issue
+            };
+            url.and_then(|url| ForgeLocation::parse_for(&url, forge).ok())
+                .is_some_and(|loc| {
+                    loc.number == Some(number)
+                        && loc.kind == kind
+                        && loc.repository().eq_ignore_ascii_case(repo)
+                })
+        };
+        if item[id] != number || !matches {
+            return Err(BotError::ForgeApi("unverified thread identity".into()));
+        }
+        Ok(item)
     }
 
     async fn pull_details(&self, repository: &str, number: u64) -> Result<serde_json::Value> {
@@ -818,6 +888,11 @@ impl ForgeApi for HttpForgeApi {
     async fn issue(&self, message: &ForgeMessage) -> Result<Option<Issue>> {
         self.read_issue(message).await.map(Some)
     }
+
+    async fn status_issue(&self, message: &ForgeMessage) -> Result<Option<Issue>> {
+        self.read_status_issue(message).await.map(Some)
+    }
+
     async fn idle_snapshot(
         &self,
         message: &ForgeMessage,
@@ -1025,61 +1100,7 @@ impl ForgeApi for HttpForgeApi {
         number: u64,
         pull: bool,
     ) -> Result<bool> {
-        let endpoint = match (forge, pull) {
-            (_, false) => "issues",
-            (ForgeKind::GitLab, true) => "merge_requests",
-            _ => "pulls",
-        };
-        let target = if forge == ForgeKind::Gitea {
-            ForgeKind::Forgejo
-        } else {
-            forge
-        };
-        let request = self
-            .repository_requests(repo, &format!("/{endpoint}/{number}"))
-            .into_iter()
-            .find(|(kind, _)| *kind == target)
-            .ok_or_else(|| BotError::ForgeApi("thread forge unavailable".into()))?
-            .1;
-        let item: serde_json::Value = request.send().await?.error_for_status()?.json().await?;
-        let (id, link) = if forge == ForgeKind::GitLab {
-            ("iid", "web_url")
-        } else {
-            ("number", "html_url")
-        };
-        let url = item[link].as_str().and_then(|link| Url::parse(link).ok());
-        let matches = if target == ForgeKind::Forgejo {
-            // The API may run on loopback. Check the returned public link
-            // against the configured web origin and installation subpath.
-            self.config
-                .forges
-                .forgejo
-                .as_ref()
-                .and_then(|cfg| Url::parse(cfg.web_base()).ok())
-                .zip(url)
-                .is_some_and(|(base, url)| {
-                    let prefix = base.path().trim_end_matches('/');
-                    url.origin() == base.origin()
-                        && url.path().strip_prefix(prefix).is_some_and(|path| {
-                            path.eq_ignore_ascii_case(&format!("/{repo}/{endpoint}/{number}"))
-                        })
-                })
-        } else {
-            let kind = if pull {
-                crate::location::LocationKind::PullRequest
-            } else {
-                crate::location::LocationKind::Issue
-            };
-            url.and_then(|url| ForgeLocation::parse_for(&url, forge).ok())
-                .is_some_and(|loc| {
-                    loc.number == Some(number)
-                        && loc.kind == kind
-                        && loc.repository().eq_ignore_ascii_case(repo)
-                })
-        };
-        if item[id] != number || !matches {
-            return Err(BotError::ForgeApi("unverified thread identity".into()));
-        }
+        let item = self.verified_thread(forge, repo, number, pull).await?;
         Ok(item["state"] == "closed"
             || (forge == ForgeKind::GitLab && pull && item["state"] == "merged"))
     }
@@ -1805,10 +1826,16 @@ mod tests {
         let app = Router::new()
             .route("/api/v1/repos/a/b/issues/7", get(|headers: axum::http::HeaderMap| async move {
                 assert_eq!(headers["authorization"], "token agent");
-                Json(serde_json::json!({"number":7,"state":"closed","html_url":"https://forge/site/a/b/issues/7"}))
+                Json(serde_json::json!({"number":7,"state":"closed","assignees":[],"html_url":"https://forge/site/a/b/issues/7"}))
             }))
             .route("/api/v1/repos/a/b/issues/8", get(|| async {
                 Json(serde_json::json!({"number":8,"state":"closed","html_url":"https://other/site/a/b/issues/8"}))
+            }))
+            .route("/repos/a/b/issues/22", get(|| async {
+                Json(serde_json::json!({"number":22,"state":"open","html_url":"http://forge/a/b/issues/22","assignees":[{"login":"agent"}]}))
+            }))
+            .route("/api/v4/projects/{project}/issues/22", get(|| async {
+                Json(serde_json::json!({"iid":22,"state":"opened","web_url":"http://forge/a/b/c/-/issues/22","assignees":[{"username":"agent"}]}))
             }))
             .route("/repos/a/b/pulls/7", get(|| async {
                 Json(serde_json::json!({"number":7,"state":"closed","html_url":"http://forge/a/b/pull/7"}))
@@ -1863,6 +1890,21 @@ mod tests {
                 .await
                 .unwrap()
         );
+        for (forge, repository, number, closed) in [
+            (ForgeKind::Gitea, "a/b", 7, true),
+            (ForgeKind::GitHub, "a/b", 22, false),
+            (ForgeKind::GitLab, "a/b/c", 22, false),
+        ] {
+            let request = ForgeMessage {
+                forge,
+                repository: repository.into(),
+                number: Some(number),
+                ..issue_message()
+            };
+            let issue = api.status_issue(&request).await.unwrap().unwrap();
+            assert_eq!(issue.closed, closed);
+            assert_eq!(issue.assigned_to("agent"), !closed);
+        }
         server.abort();
     }
 

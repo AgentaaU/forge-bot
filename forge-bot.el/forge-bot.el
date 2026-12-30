@@ -67,6 +67,10 @@
   '((t :inherit warning :weight bold))
   "A thread waiting for a worker.")
 
+(defface forge-bot-zombie
+  '((t :inherit error :weight bold))
+  "An open issue with an outstanding mention and no active work.")
+
 (defface forge-bot-action
   '((t :inherit link :weight bold))
   "An action in a forge-bot buffer.")
@@ -530,6 +534,7 @@ Call FAILURE with the error if the request fails or times out."
   (forge-bot--cell state (pcase state
                            ("running" 'forge-bot-running)
                            ("queued" 'forge-bot-queued)
+                           ("zombie" 'forge-bot-zombie)
                            ("idle" 'shadow))))
 
 (defun forge-bot--cache-rate (usage)
@@ -622,11 +627,12 @@ Call FAILURE with the error if the request fails or times out."
                 ('status
                  (let ((states (mapcar (lambda (row) (alist-get 'state row))
                                        (alist-get 'threads forge-bot--snapshot))))
-                   (format "%s · %d running · %d queued · %d idle"
+                   (format "%s · %d running · %d queued · %d zombie · %d idle"
                            (if (string-empty-p (or forge-bot--argument ""))
                                "Status" "Filtered status")
                            (cl-count "running" states :test #'equal)
                            (cl-count "queued" states :test #'equal)
+                           (cl-count "zombie" states :test #'equal)
                            (cl-count "idle" states :test #'equal))))
                 ('statistics (concat "Statistics · " forge-bot--argument))
                 ('notifications (concat "Inbox · " (forge-bot--cell forge-bot--argument)))

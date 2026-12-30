@@ -1,13 +1,7 @@
 //! A read-only snapshot of every conversation the bot is tracking.
 //!
-//! The dispatcher already persists the two pieces of state the status page
-//! needs — sessions (with one run record per agent run) and not-yet-finished
-//! jobs — so this module reconstructs the current state from those instead of
-//! keeping a second in-memory registry that could drift or be lost on restart.
-//!
-//! A conversation is *running* when its newest run has no `finished_at`, and
-//! *queued* when it has no run in flight but still has a pending job. Anything
-//! else is *idle*.
+//! Running and queued work takes priority. The dispatcher checks inactive
+//! issue mentions against the forge before marking a responsible row zombie.
 
 pub(crate) mod dependencies;
 
@@ -28,7 +22,9 @@ pub enum ThreadState {
     Running,
     /// A mention is waiting for a free worker or for the current run to end.
     Queued,
-    /// The thread has no work in flight.
+    /// A dispatched issue is still open with no work in flight.
+    Zombie,
+    /// No active work or verified outstanding issue mention.
     Idle,
 }
 
@@ -38,8 +34,13 @@ impl ThreadState {
         match self {
             ThreadState::Running => "running",
             ThreadState::Queued => "queued",
+            ThreadState::Zombie => "zombie",
             ThreadState::Idle => "idle",
         }
+    }
+
+    pub(crate) fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Queued)
     }
 
     /// Sort weight: active threads come before idle ones.
@@ -47,7 +48,8 @@ impl ThreadState {
         match self {
             ThreadState::Running => 0,
             ThreadState::Queued => 1,
-            ThreadState::Idle => 2,
+            ThreadState::Zombie => 2,
+            ThreadState::Idle => 3,
         }
     }
 }
@@ -158,6 +160,11 @@ pub fn snapshot(sessions: Vec<Session>, pending: Vec<Job>) -> Vec<ThreadStatus> 
         });
     }
 
+    sort_threads(&mut threads);
+    threads
+}
+
+pub(super) fn sort_threads(threads: &mut [ThreadStatus]) {
     threads.sort_by(|a, b| {
         a.state
             .rank()
@@ -165,7 +172,6 @@ pub fn snapshot(sessions: Vec<Session>, pending: Vec<Job>) -> Vec<ThreadStatus> 
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.key.cmp(&b.key))
     });
-    threads
 }
 
 fn from_session(session: Session, waiting: Vec<Job>) -> ThreadStatus {
@@ -383,6 +389,10 @@ pub fn render_html(threads: &[ThreadStatus], query: Option<&str>) -> String {
         .iter()
         .filter(|thread| thread.state == ThreadState::Queued)
         .count();
+    let zombie = matched
+        .iter()
+        .filter(|thread| thread.state == ThreadState::Zombie)
+        .count();
     let now = Utc::now();
 
     let mut rows = String::new();
@@ -420,7 +430,8 @@ pub fn render_html(threads: &[ThreadStatus], query: Option<&str>) -> String {
         count = count,
         running = running,
         queued = queued,
-        idle = matched.len() - running - queued,
+        zombie = zombie,
+        idle = matched.len() - running - queued - zombie,
         clear = clear,
         rows = rows,
     )
@@ -463,7 +474,7 @@ fn duration_cell(thread: &ThreadStatus) -> String {
     let Some(end) = thread.last_finished_at else {
         return "—".to_owned();
     };
-    if thread.state != ThreadState::Idle || end < thread.created_at {
+    if thread.state.active() || end < thread.created_at {
         return "—".to_owned();
     }
     let seconds = (end - thread.created_at).num_seconds();
@@ -817,6 +828,7 @@ mod tests {
             prompt: None,
             follow_up_prompts: Vec::new(),
             preset_tokens: None,
+            issue_mention: None,
             pr_review_job: None,
             started_at: Utc::now() - chrono::Duration::seconds(30),
             finished_at: Some(Utc::now() - chrono::Duration::seconds(10)),
@@ -844,6 +856,7 @@ mod tests {
             prompt: None,
             follow_up_prompts: Vec::new(),
             preset_tokens: None,
+            issue_mention: None,
             pr_review_job: None,
             started_at: Utc::now() - chrono::Duration::seconds(5),
             finished_at: None,
@@ -921,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn duration_requires_an_idle_thread_with_a_valid_finish() {
+    fn duration_requires_an_inactive_thread_with_a_valid_finish() {
         let key = "forgejo:owner/repo:issue:1";
         let mut thread = from_session(session(key, vec![]), vec![]);
         assert_eq!(duration_cell(&thread), "—");
@@ -1166,6 +1179,34 @@ mod tests {
         );
         assert_eq!(threads[0].state, ThreadState::Running);
         assert_eq!(threads[1].state, ThreadState::Idle);
+    }
+
+    #[test]
+    fn zombie_sorts_between_queued_and_idle_and_keeps_result_and_duration() {
+        let mut threads = snapshot(
+            vec![
+                session("forgejo:owner/repo:issue:1", vec![finished(false)]),
+                session("forgejo:owner/repo:issue:2", vec![finished(true)]),
+                session("forgejo:owner/repo:issue:3", vec![running()]),
+            ],
+            vec![job(4, false, "codex")],
+        );
+        let zombie = threads.iter_mut().find(|t| t.number == Some(1)).unwrap();
+        zombie.state = ThreadState::Zombie;
+        zombie.created_at = zombie.last_finished_at.unwrap() - chrono::Duration::seconds(90);
+        sort_threads(&mut threads);
+        assert_eq!(
+            threads.iter().map(|t| t.state.label()).collect::<Vec<_>>(),
+            ["running", "queued", "zombie", "idle"]
+        );
+        let html = render_html(&threads, Some("/owner/repo/issues/1"));
+        assert!(html.contains(r#"<dt class="zombie">Zombie</dt><dd>1</dd>"#));
+        assert!(html.contains(r#"<dt class="idle">Idle</dt><dd>0</dd>"#));
+        assert!(html.contains("<td>1m 30s</td>"));
+        let json = serde_json::to_value(&threads[2]).unwrap();
+        assert_eq!(json["state"], "zombie");
+        assert_eq!(json["last_success"], false);
+        assert_eq!(json["last_summary"], "done");
     }
 
     #[test]
