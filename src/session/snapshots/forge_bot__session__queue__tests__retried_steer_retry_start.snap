@@ -2,6 +2,5 @@
 source: src/session/queue.rs
 expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
-Apply this follow-up comment to the current task.
-From http://forge.local/o/r/pulls/1:
+Follow-up comment from http://forge.local/o/r/pulls/1:
 reject this steer after retry_start

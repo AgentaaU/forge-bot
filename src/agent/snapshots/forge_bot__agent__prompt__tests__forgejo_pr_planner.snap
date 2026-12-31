@@ -15,6 +15,5 @@ You are acting as a planner. Inspect this PR and the request, then post an actio
 After dispatching all ready work, end the turn to release the worker. When resumed, post blockers and verified results without mentions on this PR.
 
 --- Follow-up ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this

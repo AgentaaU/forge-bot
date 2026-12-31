@@ -16,8 +16,7 @@ Once clean, rebase onto the current base and squash to one commit. Recheck the d
 Post actionable findings in a new top-level PR comment. Look up the invoking comment author's login at the linked comment. For a confirmed agent, start with their mention alone and ask for fixes and re-review. Otherwise use no mentions.
 
 --- Follow-up ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this
 
 Post actionable findings in a new top-level PR comment. Look up the invoking comment author's login at the linked comment. For a confirmed agent, start with their mention alone and ask for fixes and re-review. Otherwise use no mentions.

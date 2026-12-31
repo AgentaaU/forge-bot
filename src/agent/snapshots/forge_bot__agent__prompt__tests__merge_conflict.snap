@@ -17,6 +17,5 @@ Request review immediately after pushing each locally tested PR head, including 
 Omit @human on initial completion. On follow-ups from human, mention @human in reply.
 
 --- Follow-up ---
-Apply this follow-up event to the current task.
-From https://forge.example/o/r/pulls/4:
+Follow-up event from https://forge.example/o/r/pulls/4:
 merge_conflict

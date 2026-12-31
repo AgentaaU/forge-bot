@@ -1,3 +1,2 @@
-Apply this follow-up {{ event }} to the current task.
-From {{ location }}:
+Follow-up {{ event }} from {{ location }}:
 {{ message }}

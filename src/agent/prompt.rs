@@ -410,12 +410,12 @@ mod tests {
         let live = build_follow_up_prompt(&request, &context);
         context.follow_up = true;
         assert_eq!(build_prompt(&request, &context), live);
-        // The shared follow-up has 51 fixed characters.
-        assert_preset_tokens(&context, 13);
+        // The shared follow-up has 19 fixed characters.
+        assert_preset_tokens(&context, 5);
         let estimate = |window| estimate_preset_context_percent(&context, window);
         assert_eq!(estimate(None), None);
         assert_eq!(estimate(Some(0)), None);
-        assert_eq!(estimate(Some(256_000)), Some(0.005078125));
+        assert_eq!(estimate(Some(256_000)), Some(0.001953125));
         assert!(estimate(Some(u64::MAX)).unwrap() > 0.0);
     }
 
@@ -424,16 +424,16 @@ mod tests {
         let (_, mut context) = inline_sample();
         context.is_reviewer = true;
         context.humans.push("human".into());
-        assert_preset_tokens(&context, 43);
+        assert_preset_tokens(&context, 35);
         context.requester = "reviewer🦀 {{ login }}".repeat(1024);
-        assert_preset_tokens(&context, 43);
+        assert_preset_tokens(&context, 35);
         context.reply_target = ReplyTarget::Conversation;
         assert_preset_tokens(&context, 168);
         context.follow_up = true;
         context.first_pr_review = true;
-        assert_preset_tokens(&context, 139);
+        assert_preset_tokens(&context, 131);
         context.first_pr_review = false;
-        assert_preset_tokens(&context, 43);
+        assert_preset_tokens(&context, 35);
     }
 
     #[test]
@@ -549,7 +549,7 @@ mod tests {
                 context.requester = author.into();
                 let prompt = build_prompt(&request, &context);
                 assert_eq!(prompt, build_follow_up_prompt(&request, &context));
-                assert!(prompt.starts_with("Apply this follow-up comment"));
+                assert!(prompt.starts_with("Follow-up comment from "));
                 if !context.is_reviewer && author == "alice" {
                     insta::assert_snapshot!("inline_instruction", prompt);
                 }
@@ -818,6 +818,7 @@ mod tests {
                 context.first_pr_review = first;
                 context.issue_after_pr_review = returning;
                 context.follow_up = false;
+                assert!(select_template(&context, true).starts_with(template!("follow-up")));
                 let live = build_follow_up_prompt(&request, &context);
                 context.follow_up = true;
                 assert_eq!(live, build_prompt(&request, &context));

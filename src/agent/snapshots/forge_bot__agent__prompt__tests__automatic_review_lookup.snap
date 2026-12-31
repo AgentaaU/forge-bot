@@ -17,8 +17,7 @@ Post actionable findings in a new top-level PR comment. Look up the PR submitter
 Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
 
 --- Follow-up ---
-Apply this follow-up event to the current task.
-From https://forge.example/o/r/pulls/4:
+Follow-up event from https://forge.example/o/r/pulls/4:
 fix this
 
 Post actionable findings in a new top-level PR comment. Look up the PR submitter's login. For a confirmed agent, start with their mention alone and ask for fixes and re-review. Otherwise use no mentions.

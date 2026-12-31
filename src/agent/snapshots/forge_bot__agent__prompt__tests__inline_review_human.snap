@@ -2,8 +2,7 @@
 source: src/agent/prompt.rs
 expression: "build_prompt(&request, &context)"
 ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this
 
 Post actionable findings on a PR in a new top-level comment without mentions.

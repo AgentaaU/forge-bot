@@ -2,8 +2,7 @@
 source: tests/webhook_flow.rs
 expression: "prompt.replace(dir.path().to_str().unwrap(), \"[root]\")"
 ---
-Apply this follow-up comment to the current task.
-From http://forge.local/shylock/forge-bot/pulls/32#issuecomment-21044:
+Follow-up comment from http://forge.local/shylock/forge-bot/pulls/32#issuecomment-21044:
 review this head
 
 Inspect the PR diff and check automatic CI build and test results for the current head. Run local builds or tests only to diagnose a CI failure on that head.

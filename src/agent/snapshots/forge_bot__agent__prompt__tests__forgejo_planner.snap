@@ -17,6 +17,5 @@ Dispatch each ready assignment once in a separate top-level comment on its issue
 Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
 
 --- Follow-up ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/issues/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/issues/4#issuecomment-9:
 {{ context.title }} <test> & {% endif %}

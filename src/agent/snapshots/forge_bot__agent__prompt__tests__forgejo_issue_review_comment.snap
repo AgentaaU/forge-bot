@@ -15,6 +15,5 @@ You are acting as a reviewer. Assess the request and supporting evidence, then p
 Omit @human on initial completion. On follow-ups from human, mention @human in reply.
 
 --- Follow-up ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/4#issuecomment-9:
 Review https://forge.example/o/r/pulls/9 {{ login }} {{ source }}

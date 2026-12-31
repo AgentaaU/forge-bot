@@ -2,12 +2,10 @@
 source: src/session/queue.rs
 expression: "run.follow_up_prompts.join(\"\\n\")"
 ---
-Apply this follow-up comment to the current task.
-From http://forge.local/o/r/issues/3:
+Follow-up comment from http://forge.local/o/r/issues/3:
 assess
 
-Apply this follow-up comment to the current task.
-From http://forge.local/o/r/pulls/4:
+Follow-up comment from http://forge.local/o/r/pulls/4:
 assess
 
 Inspect the PR diff and check automatic CI build and test results for the current head. Run local builds or tests only to diagnose a CI failure on that head.
@@ -15,14 +13,12 @@ Once clean, rebase onto the current base and squash to one commit. Recheck the d
 Post actionable findings in a new top-level PR comment. Start with @shylock-bot only and ask for fixes and a fresh review request.
 Leave the issue open for the merge.
 
-Apply this follow-up comment to the current task.
-From http://forge.local/o/r/pulls/4:
+Follow-up comment from http://forge.local/o/r/pulls/4:
 assess
 
 Post actionable findings on a PR in a new top-level comment without mentions.
 
-Apply this follow-up comment to the current task.
-From http://forge.local/o/r/issues/3:
+Follow-up comment from http://forge.local/o/r/issues/3:
 assess
 
 Update your assessment on the original issue without mentions.

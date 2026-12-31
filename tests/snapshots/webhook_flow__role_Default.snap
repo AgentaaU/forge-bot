@@ -19,6 +19,5 @@ Post results or blockers once without mentions. For work without a PR close only
 Omit @{human} on initial completion. On follow-ups from {human}, mention @{human} in reply.
 
 --- Follow-up ---
-Apply this follow-up comment to the current task.
-From https://forge.example/owner/repo/issues/1#issuecomment-2:
+Follow-up comment from https://forge.example/owner/repo/issues/1#issuecomment-2:
 {message}

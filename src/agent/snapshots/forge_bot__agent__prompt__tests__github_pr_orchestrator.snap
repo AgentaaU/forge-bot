@@ -20,6 +20,5 @@ Delegate each group once in a new top-level PR comment linking the plan. Mention
 After dispatching all ready work, end the turn to release the worker. When resumed, verify the integrated result against the acceptance checks and post results or blockers without mentions on this PR.
 
 --- Follow-up ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this

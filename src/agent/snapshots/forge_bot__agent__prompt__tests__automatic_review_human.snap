@@ -17,8 +17,7 @@ Post actionable findings on a PR in a new top-level comment without mentions.
 Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
 
 --- Follow-up ---
-Apply this follow-up event to the current task.
-From https://forge.example/o/r/pulls/4:
+Follow-up event from https://forge.example/o/r/pulls/4:
 fix this
 
 Post actionable findings on a PR in a new top-level comment without mentions.

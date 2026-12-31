@@ -21,6 +21,5 @@ Omit @admin on initial completion. On follow-ups from admin, mention @admin in r
 After dispatching all ready work, end the turn to release the worker. When resumed, verify the integrated result against the acceptance checks and post results or blockers without mentions on this PR.
 
 --- Follow-up ---
-Apply this follow-up event to the current task.
-From https://forge.example/o/r/pulls/4:
+Follow-up event from https://forge.example/o/r/pulls/4:
 {{ context.title }} <test> & {% endif %}

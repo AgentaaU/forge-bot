@@ -5147,9 +5147,9 @@ mod tests {
         assert_eq!(stored.runs.len(), 1);
         let run = &stored.runs[0];
         assert_eq!(run.follow_up_prompts.len(), 1);
-        assert_eq!(run.preset_tokens, Some(13));
+        assert_eq!(run.preset_tokens, Some(5));
         let reopened = status::snapshot(vec![stored.clone()], vec![]);
-        assert_eq!(reopened[0].preset_context_percent, Some(0.01015625));
+        assert_eq!(reopened[0].preset_context_percent, Some(0.00390625));
         assert_eq!(reopened[0].context_compressions, Some(1));
         let prompts = [run.prompt.as_deref().unwrap(), &run.follow_up_prompts[0]];
         insta::assert_snapshot!(
@@ -10880,7 +10880,7 @@ echo finished
         assert_eq!(
             stored[0].runs[2].prompt.as_deref(),
             Some(
-                "Apply this follow-up comment to the current task.\nFrom http://forge.local/o/r/pulls/4#issuecomment-43:\nTOKEN_C\n"
+                "Follow-up comment from http://forge.local/o/r/pulls/4#issuecomment-43:\nTOKEN_C\n"
             )
         );
         assert!(api.issues().is_empty());

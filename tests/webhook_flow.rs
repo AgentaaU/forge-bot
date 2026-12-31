@@ -4554,7 +4554,7 @@ async fn first_inline_orchestrator_comment_needs_no_delegation_targets() {
         run.prompt
             .as_deref()
             .unwrap()
-            .starts_with("Apply this follow-up comment")
+            .starts_with("Follow-up comment from ")
     );
 }
 
@@ -4596,7 +4596,7 @@ async fn orchestrator_follow_up_needs_no_targets_but_acceptance_requires_them() 
     let follow_up = session.runs[1].prompt.as_deref().unwrap();
     assert_eq!(
         follow_up,
-        "Apply this follow-up comment to the current task.\nFrom http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-91:\nstatus\n"
+        "Follow-up comment from http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-91:\nstatus\n"
     );
     assert!(session.runs[2].prompt.is_none());
     assert_eq!(session.runs[2].success, Some(false));
@@ -14059,7 +14059,7 @@ async fn check_blocked_follow_up(prior_discussion: bool) {
     );
     assert_eq!(
         prompt,
-        "Apply this follow-up comment to the current task.\nFrom http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-79:\nWhat's blocked?\n"
+        "Follow-up comment from http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-79:\nWhat's blocked?\n"
     );
     let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
     let goal = "user:nav:forgejo:shylock/forge-bot:1";
@@ -14123,7 +14123,7 @@ async fn check_navigator_discussion(fresh: bool, options: &str, expected: &str) 
         assert_eq!(
             saved,
             format!(
-                "Apply this follow-up comment to the current task.\nFrom http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-{id}:\nWhy is #102 pending?\n"
+                "Follow-up comment from http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-{id}:\nWhy is #102 pending?\n"
             )
         );
         let s = db.0.lock().unwrap();

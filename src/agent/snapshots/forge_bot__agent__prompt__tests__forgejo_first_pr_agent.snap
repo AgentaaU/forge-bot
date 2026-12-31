@@ -2,8 +2,7 @@
 source: src/agent/prompt.rs
 expression: "format!(\"{first}\\n--- Later review ---\\n{later}\")"
 ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this
 
 Inspect the PR diff and check automatic CI build and test results for the current head. Run local builds or tests only to diagnose a CI failure on that head.
@@ -12,8 +11,7 @@ Post actionable findings in a new top-level PR comment. Start with @bot only and
 Leave the issue open for the merge.
 
 --- Later review ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/4#issuecomment-9:
 fix this
 
 Post actionable findings in a new top-level PR comment. Start with @bot only and ask for fixes and a fresh review request.

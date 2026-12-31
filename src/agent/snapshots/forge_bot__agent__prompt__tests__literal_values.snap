@@ -16,6 +16,5 @@ Post results or blockers once without mentions on this PR.
 Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
 
 --- Follow-up ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/4#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/4#issuecomment-9:
 Keep {title}, {{location}} and {caller}

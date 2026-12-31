@@ -17,6 +17,5 @@ For handoffs on this PR, put --ascension=-2 immediately after the recipient ment
 Omit @admin on initial completion. On follow-ups from admin, mention @admin in reply.
 
 --- Follow-up ---
-Apply this follow-up comment to the current task.
-From https://forge.example/o/r/pulls/467#issuecomment-9:
+Follow-up comment from https://forge.example/o/r/pulls/467#issuecomment-9:
 fix this
