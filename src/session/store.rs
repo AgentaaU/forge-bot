@@ -464,6 +464,18 @@ fn write_dispatch(
     touch(db, key, agent)
 }
 
+fn follows_prompt(db: &Connection, key: &str, job_id: Uuid) -> Result<bool> {
+    let first: Option<String> = db
+        .query_row(
+            "SELECT job_id FROM runs WHERE session_key=?1
+             AND payload ->> 'prompt' IS NOT NULL ORDER BY id LIMIT 1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(first.is_some_and(|id| id != job_id.to_string()))
+}
+
 fn first_pr_review(db: &Connection, key: &str, job_id: Uuid) -> Result<bool> {
     let first: Option<String> = db
         .query_row(
@@ -858,19 +870,27 @@ impl SessionStore {
         self.start(job, |db, key| Ok(history(db, Some(key))?.pop().unwrap()))
     }
 
+    pub(super) fn follows_prompt(
+        &self,
+        message: &ForgeMessage,
+        user_id: Option<&str>,
+        job_id: Uuid,
+    ) -> Result<bool> {
+        let key = Self::key(message, user_id);
+        let old_key = Self::object_key(message, user_id);
+        // Reconciliation leaves a running PR under its original key until
+        // dispatch can merge it. Admission already needs its prompt history.
+        self.db.read(|db| {
+            Ok((old_key != key && follows_prompt(db, &old_key, job_id)?)
+                || follows_prompt(db, &key, job_id)?)
+        })
+    }
+
     /// Read prompt history after reconciling linked issues, in the start transaction.
     pub(super) fn begin_dispatch(&self, job: &Job, reviewer: bool) -> Result<(bool, bool)> {
         self.start(job, |db, key| {
-            let first: Option<String> = db
-                .query_row(
-                    "SELECT job_id FROM runs WHERE session_key=?1
-                 AND payload ->> 'prompt' IS NOT NULL ORDER BY id LIMIT 1",
-                    [key],
-                    |r| r.get(0),
-                )
-                .optional()?;
             Ok((
-                first.is_some_and(|id| id != job.id.to_string()),
+                follows_prompt(db, key, job.id)?,
                 reviewer && first_pr_review(db, key, job.id)?,
             ))
         })

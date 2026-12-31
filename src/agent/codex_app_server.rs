@@ -1232,6 +1232,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn navigator_discussion_resumes_the_verification_thread_after_restart() {
+        use crate::agent::{NavigatorContext, NavigatorStep, NavigatorTask};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rpc.log");
+        let mut config = base_config(&log);
+        config.env.insert(
+            "FAKE_CODEX_THREADS".into(),
+            dir.path().join("threads.json").display().to_string(),
+        );
+        let start = || agent(config.clone(), Arc::new(SessionStore::load(dir.path())));
+        let mut verify = context(&dir.path().join("verify"));
+        verify.navigator = Some(NavigatorContext {
+            sequence_id: uuid::Uuid::new_v4(),
+            parent: request().location.to_string(),
+            round: 1,
+            task: NavigatorTask::Verify(NavigatorStep::ProjectStatus, "report".into()),
+            targets: Default::default(),
+        });
+        assert!(start().run(&request(), &verify).await.unwrap().success);
+
+        let mut discussion = context(&dir.path().join("goal"));
+        discussion.navigator_follow_up = true;
+        discussion.follow_up = true;
+        assert!(start().run(&request(), &discussion).await.unwrap().success);
+
+        let turns = turn_params(&log);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["threadId"], turns[1]["threadId"]);
+        assert!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .contains("thread/resume")
+        );
+    }
+
+    #[tokio::test]
     async fn new_conversations_start_distinct_sessions_and_resume_their_own() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log.jsonl");

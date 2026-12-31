@@ -230,6 +230,7 @@ impl Inner {
         owner: &UserRuntime,
         issue: &Issue,
         comment: Option<&IssueComment>,
+        comments: &[IssueComment],
         mut started: impl FnMut(&str, u64, Option<i64>) -> Result<bool>,
     ) -> Result<Option<(Mention, Option<u64>)>> {
         let Some(request) = (match comment {
@@ -238,8 +239,7 @@ impl Inner {
         }) else {
             return Ok(None);
         };
-        // A Navigator discussion cannot authorize acceptance of dependencies.
-        if request.target.id != owner.id || request.bounds.follow_up {
+        if request.target.id != owner.id || !request.bounds.valid() {
             return Ok(None);
         }
         let agent = self.is_agent_author(&message.author);
@@ -264,6 +264,17 @@ impl Inner {
             None => self.auto.cancelled_description(message, &issue.body),
         };
         if cancelled? {
+            return Ok(None);
+        }
+        // A plain Navigator reply may continue a linked PR discussion that
+        // is invisible on this issue. Require positive evidence of research
+        // for that exact comment before it can authorize dependency acceptance.
+        if request.bounds.follow_up
+            || (owner.role == UserRole::Navigator
+                && request.bounds.allows_discussion()
+                && comment
+                    .is_some_and(|c| !Navigation::reported_first_step(owner, message, c, comments)))
+        {
             return Ok(None);
         }
         if request.leading {
@@ -354,7 +365,8 @@ impl Inner {
             }
             Ok(delivered && !pending)
         };
-        let initial = self.direct_request(&mut message, owner, issue, None, &mut started)?;
+        let initial =
+            self.direct_request(&mut message, owner, issue, None, comments, &mut started)?;
         let mut direct = initial.as_ref().is_some_and(|(_, after)| after.is_none());
         let opening = initial.as_ref().is_some_and(|(_, after)| after.is_some())
             && owner.role != UserRole::Navigator;
@@ -376,9 +388,14 @@ impl Inner {
                     .by_login(author)
                     .is_some_and(|u| u.role == UserRole::Orchestrator);
             if !delegated {
-                if let Some((request, after)) =
-                    self.direct_request(&mut message, owner, issue, Some(comment), &mut started)?
-                {
+                if let Some((request, after)) = self.direct_request(
+                    &mut message,
+                    owner,
+                    issue,
+                    Some(comment),
+                    comments,
+                    &mut started,
+                )? {
                     if after.is_none() {
                         direct = true;
                     } else if owner.role != UserRole::Navigator {

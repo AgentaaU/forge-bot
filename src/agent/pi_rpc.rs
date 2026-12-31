@@ -2532,7 +2532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn navigator_tasks_use_distinct_pi_sessions_even_when_ordinary_threads_share() {
+    async fn navigator_shares_verification_with_goal_discussion_and_isolates_research() {
         use crate::agent::{NavigatorContext, NavigatorStep, NavigatorTask};
 
         for session_per_conversation in [true, false] {
@@ -2602,10 +2602,14 @@ mod tests {
 
             let sessions = read_sessions(&log);
             assert_eq!(sessions.len(), 8);
-            let navigator: HashSet<_> = sessions[1..6].iter().collect();
+            assert_eq!(
+                sessions[4], sessions[5],
+                "discussion must resume verification"
+            );
+            let navigator: HashSet<_> = sessions[1..5].iter().collect();
             assert_eq!(
                 navigator.len(),
-                5,
+                4,
                 "session_per_conversation={session_per_conversation}: {sessions:?}"
             );
             assert!(!navigator.contains(&sessions[0]));

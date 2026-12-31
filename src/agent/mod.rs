@@ -426,15 +426,18 @@ impl AgentContext {
 /// references one, so both threads share a routing key and backend session. This
 /// is internal routing data and is deliberately never rendered into a prompt.
 pub fn conversation_key(context: &AgentContext) -> String {
-    let base = if let Some(nav) = &context.navigator {
+    // Verification belongs to the goal conversation so the next question
+    // can resume the verifier's thread. Each research step starts fresh.
+    let base = if let Some(nav) = &context.navigator
+        && let NavigatorTask::Research(step) = &nav.task
+    {
         let forge = context.forge.map(ForgeKind::as_str).unwrap_or_default();
-        let task = match &nav.task {
-            NavigatorTask::Research(step) => step.number().to_string(),
-            NavigatorTask::Verify(..) => "verify".into(),
-        };
         format!(
-            "{forge}:{}:navigator:{}:{}:{task}",
-            context.repository, nav.sequence_id, nav.round
+            "{forge}:{}:navigator:{}:{}:{}",
+            context.repository,
+            nav.sequence_id,
+            nav.round,
+            step.number()
         )
     } else if context.repository.is_empty() {
         context.workspace.to_string_lossy().into_owned()

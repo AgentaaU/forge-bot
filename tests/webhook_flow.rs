@@ -13945,6 +13945,146 @@ async fn navigator_selection_failure_during_admission_keeps_both_locks_usable() 
 }
 
 #[tokio::test]
+async fn navigator_discussion_cannot_authorize_acceptance_via_a_plain_reply() {
+    for linked_pr in [false, true] {
+        check_navigator_discussion_authority(linked_pr).await;
+    }
+}
+
+async fn check_navigator_discussion_authority(linked_pr: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "steps");
+    let discussion = "@nav --follow-up What's pending?";
+    if linked_pr {
+        let pr = review_event(77, 7, "shylock", discussion);
+        assert_eq!(accepted(&h.app, "issue_comment", &pr).await, 1);
+        assert_idle(&h).await;
+    } else {
+        navigator_command(&h, &db, 77, discussion).await;
+    }
+    navigator_command(&h, &db, 78, "@nav Tell me more").await;
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["assignees"] = json!([{"login":"nav"}]);
+        s["deps"]["1"] = json!([2]);
+        s["issues"]["2"]["state"] = json!("closed");
+    }
+    closed_event(&h, 2).await;
+    let session = h
+        .sessions
+        .get("user:nav:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    assert_eq!(session.runs.len(), 2);
+    assert_eq!(session.runs[1].message.as_deref(), Some("Tell me more"));
+    let fresh = tempfile::tempdir().unwrap();
+    let restarted = navigator_harness(fresh.path(), workflow_api(&base), "steps");
+    closed_event(&restarted, 2).await;
+    assert!(restarted.sessions.list().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_plain_request_requires_its_own_research_report_for_acceptance() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = navigator_harness(dir.path(), workflow_api(&base), "none");
+    navigator_command(&h, &db, 77, "@nav Check setup").await;
+    {
+        let mut s = db.0.lock().unwrap();
+        s["issues"]["1"]["state"] = json!("open");
+        s["issues"]["1"]["assignees"] = json!([{"login":"nav"}]);
+        s["deps"]["1"] = json!([2]);
+        s["issues"]["2"]["state"] = json!("closed");
+        s["comments"]["1"][0]["id"] = json!(78);
+    }
+    let fresh = tempfile::tempdir().unwrap();
+    let restarted = navigator_harness(fresh.path(), workflow_api(&base), "none");
+    closed_event(&restarted, 2).await;
+    assert!(restarted.sessions.list().is_empty());
+    db.0.lock().unwrap()["comments"]["1"][0]["id"] = json!(77);
+    closed_event(&restarted, 2).await;
+    let session = restarted
+        .sessions
+        .get("user:nav:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    assert_eq!(
+        session.runs[0].message.as_deref(),
+        Some("Closed dependencies [2].")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn navigator_plain_comment_after_blocked_verification_continues_the_goal() {
+    for prior_discussion in [false, true] {
+        check_blocked_follow_up(prior_discussion).await;
+    }
+}
+
+async fn check_blocked_follow_up(prior_discussion: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "early-block");
+    let h = start();
+    navigator_command(&h, &db, 77, "@nav --model=chosen Improve onboarding").await;
+    if prior_discussion {
+        navigator_command(&h, &db, 78, "@nav --follow-up What's pending?").await;
+    }
+    set_navigator_work(&db, 102, Some(20));
+    closed_event(&h, 102).await;
+    assert!(
+        db.0.lock().unwrap()["comments"]["1"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["body"]
+            .as_str()
+            .unwrap()
+            .contains("Acceptance is blocked")
+    );
+    drop(h);
+
+    let h = start();
+    navigator_command(&h, &db, 79, "@nav What's blocked?").await;
+    let session = h
+        .sessions
+        .get("user:nav:forgejo:shylock/forge-bot:issue:1")
+        .unwrap();
+    assert_eq!(session.runs.len(), 2 + usize::from(prior_discussion));
+    let prompt = std::fs::read_to_string(dir.path().join("1")).unwrap();
+    assert_eq!(
+        session.runs.last().unwrap().prompt.as_deref(),
+        Some(prompt.as_str())
+    );
+    assert_eq!(
+        prompt,
+        "Apply this follow-up comment to the current task.\nFrom http://forge.local:3000/shylock/forge-bot/issues/1#issuecomment-79:\nWhat's blocked?\n"
+    );
+    let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
+    let goal = "user:nav:forgejo:shylock/forge-bot:1";
+    let conversations: Vec<_> = trace
+        .lines()
+        .map(|line| line.split_whitespace().last().unwrap())
+        .collect();
+    assert!(conversations[0].contains(":navigator:"));
+    assert_eq!(&conversations[1..], vec![goal; session.runs.len()]);
+    assert!(trace.lines().last().unwrap().contains("--model chosen "));
+    {
+        let s = db.0.lock().unwrap();
+        assert!(s["issues"]["103"].is_null());
+        assert_eq!(s["deps"]["1"], json!([102]));
+        assert_eq!(s["issues"]["1"]["state"], "open");
+    }
+
+    navigator_command(&h, &db, 80, "@nav --min_round=1 Reassess onboarding").await;
+    let research = std::fs::read_to_string(dir.path().join("103")).unwrap();
+    assert!(!research.contains("verified delivery"));
+    assert!(!research.contains("What's blocked?"));
+    server.abort();
+}
+
+#[tokio::test]
 async fn navigator_follow_up_discusses_the_goal_without_restarting_or_advancing_research() {
     check_navigator_discussion(false, "", "chosen").await;
     check_navigator_discussion(true, "", "chosen").await;

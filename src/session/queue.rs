@@ -611,7 +611,7 @@ impl Dispatcher {
         }
         let after = bounds.after;
         let invalid_after = bounds.invalid_after;
-        let navigator_follow_up = bounds.follow_up;
+        let mut navigator_follow_up = false;
         if user.role == UserRole::Navigator
             && let Some(delivery) = &delivery
         {
@@ -627,8 +627,16 @@ impl Dispatcher {
                 }
                 return Ok(None);
             }
-            // An explicit discussion runs on the requested thread, not on a
-            // fresh research issue. Plain mentions remain independent goals.
+            // Decide before creating a cursor, which would move the prompt to
+            // a fresh research issue. Only prior prompts on the goal itself
+            // count here. Scheduling options explicitly start new research.
+            navigator_follow_up = bounds.follow_up
+                || (bounds.allows_discussion()
+                    && (message.comment_id.is_some() || message.review_id.is_some())
+                    && self
+                        .inner
+                        .sessions
+                        .follows_prompt(&message, user_id.as_deref(), id)?);
             if !navigator_follow_up {
                 navigator = Some(Box::new(Navigation::new(id, message.clone(), bounds)));
             }
@@ -10765,46 +10773,79 @@ echo finished
 
     #[tokio::test]
     async fn link_added_during_run_must_serialize_old_pr_work() {
+        check_link_added_during_run(false).await;
+    }
+
+    #[tokio::test]
+    async fn link_added_during_navigator_discussion_keeps_plain_reply_on_goal() {
+        check_link_added_during_run(true).await;
+    }
+
+    async fn check_link_added_during_run(navigator: bool) {
+        let (user, trigger) = if navigator {
+            ("nav", "@nav")
+        } else {
+            ("default", "@agent")
+        };
         let dir = tempfile::tempdir().unwrap();
-        let (dispatcher, sessions, log, release) = gated_dispatcher(dir.path(), 2);
+        let (mut config, log, release) = gated_config(dir.path(), 2);
+        config.agent_sequence = vec!["gate".into()];
+        let mut nav = config.users["default"].clone();
+        nav.role = UserRole::Navigator;
+        config.users.insert("nav".into(), nav);
+        let config = Arc::new(config);
+        let api = Arc::new(RecordingForgeApi::new());
+        let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+        let dispatcher = Dispatcher::new(
+            config.clone(),
+            isolated_registry(&config, &["gate"]),
+            sessions.clone(),
+            api.clone(),
+            Policy::new(&config.policy),
+        )
+        .unwrap();
 
         let mut pr = message_at("o/r", 4);
         pr.is_pull_request = true;
-        pr.location = Url::parse("http://forge.local/o/r/pulls/4#issuecomment-4").unwrap();
-        let mention = |token: &str| Mention {
-            ascension: None,
-            model: None,
-            effort: None,
-            agent: Some("gate".into()),
-            message: token.into(),
+        pr.location = Url::parse("http://forge.local/o/r/pulls/4").unwrap();
+        let submit = async |mut message: ForgeMessage, id: i64, text: &str| {
+            message.comment_id = Some(id);
+            message
+                .location
+                .set_fragment(Some(&format!("issuecomment-{id}")));
+            message.body = format!("{trigger} {text}");
+            let (mention, agent) = dispatcher.route(&message).unwrap().unwrap();
+            dispatcher
+                .submit(message, mention, &agent)
+                .await
+                .unwrap()
+                .unwrap()
         };
-
-        dispatcher
-            .submit(pr.clone(), mention("TOKEN_A"), "gate")
-            .await
-            .unwrap();
+        let first = if navigator {
+            "--follow-up TOKEN_A"
+        } else {
+            "TOKEN_A"
+        };
+        submit(pr.clone(), 41, first).await;
         wait_for_log(&log, "start:TOKEN_A").await;
 
         // This mention still sees the unlinked PR, so it queues behind A under
         // the old PR key.
-        pr.comment_id = Some(42);
-        dispatcher
-            .submit(pr.clone(), mention("TOKEN_B"), "gate")
-            .await
-            .unwrap();
+        submit(pr.clone(), 42, "TOKEN_B").await;
 
         // The link is added while A runs. This mention already uses the issue
         // key, but must still wait for both A and the queued B.
         let mut linked = pr;
-        linked.comment_id = Some(43);
         linked.linked_issue = Some(crate::forge::IssueRef {
             repository: None,
             number: 3,
         });
-        dispatcher
-            .submit(linked.clone(), mention("TOKEN_C"), "gate")
-            .await
-            .unwrap();
+        let reply = submit(linked.clone(), 43, "TOKEN_C").await;
+        if navigator {
+            let queued = sessions.pending_jobs().unwrap();
+            let job = queued.iter().find(|job| job.id == reply).unwrap();
+            assert!(job.navigator_follow_up && job.navigator.is_none());
+        }
 
         tokio::time::sleep(Duration::from_millis(250)).await;
         let contents = std::fs::read_to_string(&log).unwrap();
@@ -10834,8 +10875,22 @@ echo finished
 
         let stored = sessions.list();
         assert_eq!(stored.len(), 1, "old PR history must fold into the issue");
-        assert_eq!(stored[0].key, SessionStore::key(&linked, Some("default")));
+        assert_eq!(stored[0].key, SessionStore::key(&linked, Some(user)));
         assert_eq!(stored[0].runs.len(), 3);
+        assert_eq!(
+            stored[0].runs[2].prompt.as_deref(),
+            Some(
+                "Apply this follow-up comment to the current task.\nFrom http://forge.local/o/r/pulls/4#issuecomment-43:\nTOKEN_C\n"
+            )
+        );
+        assert!(api.issues().is_empty());
+        if navigator {
+            release_token(&release, "TOKEN_D");
+            submit(linked, 44, "--min_round=1 TOKEN_D").await;
+            wait_for_log(&log, "start:TOKEN_D").await;
+            wait_for_drain(&sessions).await;
+            assert_eq!(api.issues().len(), 1);
+        }
     }
 
     #[tokio::test]

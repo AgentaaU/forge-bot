@@ -374,12 +374,26 @@ records the goal.
 @forge-navigator --max_round=1 Find where first-time users get stuck during setup.
 ```
 
-To ask about existing work, use `@forge-navigator --follow-up What is
-blocking this goal?` on the goal issue or PR. Navigator receives the shared
-follow-up prompt on that thread without starting a research issue or
-advancing the sequence. Use `--follow-up` once in the option prefix,
-without `--after`, `--min_round` or `--max_round`.
-A plain mention starts a separate research request on the same goal.
+After Navigator has verified a delivery or discussed the goal on its issue
+or PR, a comment like `@forge-navigator What's blocked?` continues the
+conversation. Navigator receives the shared follow-up prompt without
+starting a research issue or advancing the sequence. Verification and
+discussion share the goal's backend conversation, so a question can
+resume the verifier's thread even after forge-bot restarts.
+
+A discussion can start on a PR before it links to the goal. If the link
+appears during a run, a reply on that PR still follows the active prompt.
+When rebuilding a plan without a recorded handoff, forge-bot counts a
+plain Navigator comment as a research request only if Navigator posted
+the first step report for that comment on the goal. A discussion
+alone cannot authorize dependency acceptance.
+
+Research steps run on separate issues. If the goal thread has no saved
+Navigator prompt yet, a plain mention starts independent research. Use
+`@forge-navigator --follow-up What's blocked?` to request discussion
+regardless of thread history. Use `--follow-up` once in the option prefix.
+Scheduling options (`--after`, `--min_round` or `--max_round`) start a new
+sequence and cannot be combined with `--follow-up`.
 
 Forge-bot [schedules each round](src/session/queue/navigator.rs) as three
 sequential steps. Each starts in a fresh checkout and conversation with

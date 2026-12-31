@@ -77,14 +77,14 @@ pub(crate) struct RequestOptions {
 }
 
 impl RequestOptions {
+    pub fn allows_discussion(&self) -> bool {
+        self.min.is_none() && self.max.is_none() && self.after.is_none() && !self.invalid_after
+    }
+
     pub fn valid(&self) -> bool {
         !self.invalid
             && self.min.unwrap_or(1) <= self.max.unwrap_or(u32::MAX)
-            && (!self.follow_up
-                || (self.min.is_none()
-                    && self.max.is_none()
-                    && self.after.is_none()
-                    && !self.invalid_after))
+            && (!self.follow_up || self.allows_discussion())
     }
 }
 

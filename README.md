@@ -385,9 +385,10 @@ recovery scope and how to migrate pending work.
 
 Use a Forgejo issue or PR as the goal record and mention
 `@forge-navigator --min_round=2 assess onboarding for first-time users`.
-To discuss existing work without starting another sequence, use
-`@forge-navigator --follow-up What is blocking this goal?` on that thread.
-An ordinary Navigator mention starts independent research, even on the same goal.
+Once Navigator has run on the goal itself, for example to verify a delivery,
+a comment like `@forge-navigator What's blocked?` continues that conversation.
+Use `--follow-up` to ask a question even when Navigator has only run on
+research issues. Use a round option such as `--min_round=1` to start new research.
 
 Give this account read access to the repository, checks and public research
 sources. It needs permission to list, read and create issues, close research
@@ -403,9 +404,10 @@ public evidence from simulated observations.
 
 Each step starts with the original goal in a fresh conversation and
 checkout. Earlier findings, actions and verification evidence stay on the
-forge. Pi RPC keeps Navigator sessions separate even with
-`session_per_conversation = false`. Forge-bot publishes the full report on
-the step issue and previews the findings and next actions on the goal.
+forge. Pi RPC keeps research steps separate from the goal conversation
+even with `session_per_conversation = false`. Forge-bot publishes the full
+report on the step issue and previews the findings and next actions on
+the goal.
 Navigator accepts long reports and embedded `@` characters. Only previews
 use a 500-character budget per field. The forge's own posting limits apply.
 

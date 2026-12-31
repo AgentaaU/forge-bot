@@ -4,7 +4,7 @@ use super::issues::{Closure, RecordedMention};
 use super::*;
 use crate::agent::{NavigatorContext, NavigatorStep, NavigatorTask};
 use crate::forge_api::IssueComment;
-use crate::identity::{NavigationScope, NavigatorTargets};
+use crate::identity::{NavigationScope, NavigatorTargets, UserRuntime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -851,6 +851,22 @@ impl Navigation {
     pub(super) fn sequence_id(user: &str, delivery: &str) -> Uuid {
         let digest = Sha256::digest(format!("navigator:{user}:{delivery}"));
         Uuid::from_bytes(digest[..16].try_into().unwrap())
+    }
+
+    pub(super) fn reported_first_step(
+        owner: &UserRuntime,
+        task: &ForgeMessage,
+        comment: &IssueComment,
+        comments: &[IssueComment],
+    ) -> bool {
+        let Some(id) = comment.id else { return false };
+        let mut source = task.clone();
+        source.comment_id = Some(id);
+        let sequence = Self::sequence_id(&owner.id, &delivery_key(&source));
+        let marker = step_marker(sequence, 1, 1, "parent");
+        comments.iter().any(|c| {
+            c.author.eq_ignore_ascii_case(&owner.login) && c.body.lines().last() == Some(&marker)
+        })
     }
 
     pub(super) fn new(id: Uuid, parent: ForgeMessage, bounds: RequestOptions) -> Self {
