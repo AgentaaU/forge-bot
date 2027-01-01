@@ -427,7 +427,37 @@ impl HttpForgeApi {
         ))
     }
 
+    // A new native link is cyclic only if the child already reaches the
+    // parent through native dependencies. Follow closed issues as well.
+    async fn check_dependency_cycle(&self, parent: &ForgeMessage, child: u64) -> Result<()> {
+        let target = dispatch_number(parent)?;
+        let mut pending = vec![child];
+        let mut seen = HashSet::new();
+        let mut issue = parent.clone();
+        while let Some(number) = pending.pop() {
+            if number == target {
+                return Err(BotError::ForgeApi(
+                    "The requested dependency would create a cycle.".into(),
+                ));
+            }
+            if !seen.insert(number) {
+                continue;
+            }
+            if seen.len() > MAX_GRAPH_ISSUES {
+                return Err(BotError::ForgeApi(
+                    "Cannot verify the full prerequisite graph.".into(),
+                ));
+            }
+            issue.number = Some(number);
+            for dependency in self.read_issues(&issue, Issues::Dependencies).await? {
+                pending.push(dependency.number);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn post_dependency(&self, parent: &ForgeMessage, number: u64) -> Result<()> {
+        self.check_dependency_cycle(parent, number).await?;
         let (owner, repo) = parent
             .repository
             .split_once('/')

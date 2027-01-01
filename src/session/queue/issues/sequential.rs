@@ -39,7 +39,7 @@ impl Inner {
         let detail = match error {
             BotError::InvalidPayload(reason) => reason,
             BotError::UnknownAgent(name) => unknown_agent_message(&name, &self.agents.names()),
-            _ => "Cannot verify --after. Check read access to both issues and their dependencies."
+            _ => "Cannot verify --after. Check read access to both issues and the requesting issue’s dependencies."
                 .into(),
         };
         if let Some(receipt) = &job.auto_key {
@@ -165,7 +165,7 @@ impl Inner {
             .await?
             .ok_or_else(|| invalid("Cannot verify the prerequisite issue."))?;
         if admission {
-            self.check_cycle(api.as_ref(), &task, source).await?;
+            self.check_wait_cycle(&task, after)?;
             // Unlike a comment, an opening description has no timeline
             // event. Keep the links already present at admission out of
             // the work attributed to this delivery.
@@ -217,45 +217,29 @@ impl Inner {
         Ok(jobs)
     }
 
-    // A path back to the requesting issue can cross both native dependencies
-    // and other queued waits, including jobs restored after a restart.
-    async fn check_cycle(
-        &self,
-        api: &dyn ForgeApi,
-        task: &ForgeMessage,
-        source: ForgeMessage,
-    ) -> Result<()> {
+    // The complete queue snapshot bounds this search. Each issue may have
+    // several waiting jobs, and removing its list visits all of them once.
+    fn check_wait_cycle(&self, task: &ForgeMessage, after: u64) -> Result<()> {
         let waits = self.replayable_waits(&task.repository).map_err(|_| {
             BotError::InvalidPayload(
                 "Cannot verify --after because the job queue could not be read.".into(),
             )
         })?;
-        let mut pending = vec![source];
-        let mut seen = HashSet::new();
-        while let Some(node) = pending.pop() {
-            if !seen.insert(node.number) {
-                continue;
+        let mut edges: HashMap<u64, Vec<u64>> = HashMap::new();
+        for job in waits {
+            if let (Some(number), Some(prerequisite)) = (job.message.number, job.after) {
+                edges.entry(number).or_default().push(prerequisite);
             }
-            if seen.len() > MAX_GRAPH_ISSUES {
+        }
+        let mut pending = vec![after];
+        while let Some(number) = pending.pop() {
+            if Some(number) == task.number {
                 return Err(BotError::InvalidPayload(
-                    "Cannot verify the full prerequisite graph.".into(),
+                    "The requested wait would create a cycle.".into(),
                 ));
             }
-            let dependencies = api.issues_for(&node, Issues::Dependencies).await?;
-            let queued = waits
-                .iter()
-                .filter(|job| job.message.number == node.number)
-                .filter_map(|job| job.after);
-            for number in dependencies.iter().map(|d| d.number).chain(queued) {
-                if Some(number) == task.number {
-                    return Err(BotError::InvalidPayload(
-                        "The requested wait would create a cycle.".into(),
-                    ));
-                }
-                pending.push(
-                    self.issue_message(&task.repository, number)
-                        .ok_or_else(|| BotError::InvalidPayload("Invalid dependency.".into()))?,
-                );
+            if let Some(prerequisites) = edges.remove(&number) {
+                pending.extend(prerequisites);
             }
         }
         Ok(())

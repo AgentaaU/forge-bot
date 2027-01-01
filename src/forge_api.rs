@@ -18,6 +18,9 @@ use crate::location::{ForgeKind, ForgeLocation};
 mod workflow;
 pub use workflow::{Issue, IssueTimeline, Issues, MergeTarget};
 
+/// Bound traversals of native Forgejo issue relationships.
+pub(crate) const MAX_GRAPH_ISSUES: usize = 32;
+
 /// A top-level issue comment with its original delivery identity, when available.
 #[derive(PartialEq, Eq)]
 pub struct IssueComment {

@@ -4,7 +4,8 @@ use super::*;
 use crate::agent::DependencyAction;
 use crate::forge::reference;
 use crate::forge_api::{
-    Issue, IssueComment, Issues, MergeCheck, MergeEvent, MergeTarget, PullDecision,
+    Issue, IssueComment, Issues, MAX_GRAPH_ISSUES, MergeCheck, MergeEvent, MergeTarget,
+    PullDecision,
 };
 use crate::identity::UserRuntime;
 use crate::location::ForgeKind;
@@ -13,7 +14,6 @@ use crate::session::status::dependencies::{Graph, Unavailable};
 mod handoff;
 mod sequential;
 
-const MAX_GRAPH_ISSUES: usize = 32;
 // Bound requests independently of node count. A page can contain only
 // duplicates or issues outside the authorized repository.
 const MAX_GRAPH_PAGES: usize = 2 * MAX_GRAPH_ISSUES;

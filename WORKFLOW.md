@@ -168,8 +168,8 @@ To run a chain without a coordinator, post `@forge-bot do it` on #1,
 `@forge-navigator --after=2 --effort=xhigh do it` on #3. Use one leading
 `--after=N` per request on a Forgejo issue in the same repository. Direct
 human requests can be unassigned. Agent handoffs still need their assignment.
-The addressed account needs read access to the issues and their dependencies,
-but `--after` needs no permission to write dependencies.
+The addressed account needs read access to both issues and the requesting
+issue’s prerequisites. `--after` needs no permission to write dependencies.
 
 Forge-bot stores the wait only on the original queued request. It neither
 adds a Forgejo dependency nor requires a link to the named issue. Existing
@@ -182,14 +182,19 @@ pass for #1 and any existing prerequisites of #2. Closing #2 then releases
 Navigator. Agent success alone cannot release either job. Waiting consumes
 no worker or checkout and starts no Navigator step.
 
-Self-references, cycles through queued waits or native dependencies, invalid
-numbers and unverifiable issues prevent admission. Correct the problem and
-post a fresh request after a rejection. For an accepted job, closure events,
-poll passes and startup recovery recheck the queue, including unassigned
-issues. Before launch the bot checks the original author, account, open
-destination, request text and prerequisites again. A reopened prerequisite
-or failed check keeps the job queued. Restore the required state and allow
-another close event, poll or restart with recovery enabled to retry it.
+Forge-bot checks a new wait for cycles using only queued waits, including
+jobs it can replay after a restart. Before adding a native dependency it
+checks only native dependencies. A path that needs both kinds of links to
+form a loop passes both checks.
+
+Self-references, wait cycles, invalid numbers and unverifiable issues prevent
+admission. Correct the problem and post a fresh request after a rejection.
+Closure events, poll passes and startup recovery recheck accepted jobs,
+including those on unassigned issues. Before launch the bot checks the
+original author, account, open destination, request text and prerequisites
+again. A reopened prerequisite or failed check keeps the job queued. Restore
+the required state and allow another close event, poll or restart with
+recovery enabled to retry it.
 
 ### Upgrading in-flight work
 

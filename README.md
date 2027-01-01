@@ -979,8 +979,9 @@ prerequisite on the status page and leave workers free.
 
 Use one positive issue number with `--after=` among the leading options.
 It applies only to that request. Later prose and code stay in the task text.
-Invalid, cyclic or unverifiable requests do not start. Check the issue for
-the reason and [troubleshooting steps](WORKFLOW.md#sequential-jobs).
+Forge-bot checks for cycles among queued waits separately from native
+issue dependencies. If a request is rejected, check the issue for the
+reason and see the [troubleshooting steps](WORKFLOW.md#sequential-jobs).
 
 ### Forgejo issue dependencies
 

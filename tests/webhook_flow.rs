@@ -1118,7 +1118,10 @@ impl Workflow {
                 .route(
                     "/issues/{n}/dependencies",
                     get(|State(db): State<Self>, Path(n): Path<String>| async move {
-                        let s = db.0.lock().unwrap();
+                        let mut s = db.0.lock().unwrap();
+                        if let Some(reads) = s["dependency_reads"].as_array_mut() {
+                            reads.push(json!(n));
+                        }
                         if s["dependency_fault"] == "read" {
                             return Err(StatusCode::BAD_GATEWAY);
                         }
@@ -1538,7 +1541,76 @@ async fn sequential_jobs_recover_recheck_and_never_inherit_after() {
 }
 
 #[tokio::test]
-async fn sequential_jobs_reject_cycles_across_queued_waits_and_native_dependencies() {
+async fn sequential_wait_ignores_large_native_graph_of_open_prerequisite() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        s["dependency_reads"] = json!([]);
+        let history: Vec<_> = (3..=35).collect();
+        for &number in &history {
+            add_workflow_issue(&mut s, number, &[]);
+            s["issues"][number.to_string()]["state"] = json!("closed");
+        }
+        add_workflow_issue(&mut s, 1, &history);
+        add_workflow_issue(&mut s, 2, &[]);
+    }
+    let h = workflow_harness(dir.path(), &base, false);
+    let event = sequential_event(&db, 2, 81, "@shylock-bot --after=1 wait");
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    waiting_for(&h, 1).await;
+    assert!(h.sessions.list().is_empty());
+    assert_eq!(h.sessions.pending_jobs().unwrap()[0].after, Some(1));
+    {
+        let mut s = db.0.lock().unwrap();
+        let reads = s["dependency_reads"].as_array().unwrap();
+        assert!(!reads.is_empty() && reads.iter().all(|n| n == "2"));
+        assert_eq!(s["dependency_posts"], json!([]));
+        s["issues"]["1"]["state"] = json!("closed");
+    }
+    closed_event(&h, 1).await;
+    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_jobs_reject_wait_cycles_before_and_after_recovery() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut s = db.0.lock().unwrap();
+        for n in 1..=3 {
+            add_workflow_issue(&mut s, n, &[]);
+        }
+    }
+    for (restart, id) in [(false, 83), (true, 84)] {
+        let h = workflow_harness(dir.path(), &base, false);
+        if !restart {
+            let first = sequential_event(&db, 2, 81, "@shylock-bot --after=1 wait");
+            let second = sequential_event(&db, 3, 82, "@shylock-bot --after=2 wait");
+            for event in [&first, &second] {
+                assert_eq!(accepted(&h.app, "issue_comment", event).await, 1);
+            }
+        }
+        waiting_for(&h, 2).await;
+        let event = sequential_event(&db, 1, id, "@shylock-bot --after=3 cycle");
+        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+        assert!(h.sessions.list().is_empty());
+    }
+    let s = db.0.lock().unwrap();
+    assert_eq!(
+        s["comments"]["1"]
+            .to_string()
+            .matches("create a cycle")
+            .count(),
+        2
+    );
+    assert_eq!(s["dependency_posts"], json!([]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sequential_waits_and_native_dependencies_check_cycles_independently() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
     {
@@ -1547,34 +1619,55 @@ async fn sequential_jobs_reject_cycles_across_queued_waits_and_native_dependenci
         add_workflow_issue(&mut s, 2, &[]);
         add_workflow_issue(&mut s, 3, &[2]);
     }
-    let first = sequential_event(&db, 2, 81, "@shylock-bot --after=1 wait");
-    {
-        let h = workflow_harness(dir.path(), &base, false);
-        assert_eq!(accepted(&h.app, "issue_comment", &first).await, 1);
-        waiting_for(&h, 1).await;
-    }
     let h = workflow_harness(dir.path(), &base, false);
-    for after in [2, 3] {
-        let body = format!("@shylock-bot --after={after} cycle");
-        let event = sequential_event(&db, 1, 81 + after, &body);
-        assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
+    // Only a mixed traversal can follow 1 -> 3 -> 2 -> 1.
+    let first = sequential_event(&db, 2, 81, "@shylock-bot --after=1 wait");
+    let second = sequential_event(&db, 1, 82, "@shylock-bot --after=3 wait");
+    for event in [&first, &second] {
+        assert_eq!(accepted(&h.app, "issue_comment", event).await, 1);
     }
-    waiting_for(&h, 1).await;
+    waiting_for(&h, 2).await;
+    assert!(h.sessions.list().is_empty());
+    assert_eq!(db.0.lock().unwrap()["dependency_posts"], json!([]));
+
+    // The native 1 -> 3 link is also safe. Adding 2 -> 1 would now
+    // complete a purely native cycle and must fail before the POST.
+    let api = workflow_api(&base);
+    let issue = |n| graph_job("default", "custom", n).message;
+    api.add_dependency(&issue(1), 3).await.unwrap();
+    let error = api.add_dependency(&issue(2), 1).await.unwrap_err();
+    assert!(error.to_string().contains("cycle"));
+    let s = db.0.lock().unwrap();
+    assert_eq!(s["dependency_posts"], json!([["1", 3]]));
+    assert_eq!(s["deps"], json!({"1":[3],"2":[],"3":[2]}));
+    server.abort();
+}
+
+#[tokio::test]
+async fn native_dependency_check_follows_closed_issues_and_requires_a_complete_graph() {
+    let (db, base, server) = Workflow::start().await;
+    let api = workflow_api(&base);
+    let parent = graph_job("default", "custom", 1).message;
     {
         let mut s = db.0.lock().unwrap();
-        assert_eq!(
-            s["comments"]["1"]
-                .to_string()
-                .matches("create a cycle")
-                .count(),
-            2
-        );
-        assert_eq!(s["deps"], json!({"1":[],"2":[],"3":[2]}));
-        assert_eq!(s["dependency_posts"], json!([]));
-        s["issues"]["1"]["state"] = json!("closed");
+        add_workflow_issue(&mut s, 1, &[]);
+        add_workflow_issue(&mut s, 2, &[3]);
+        add_workflow_issue(&mut s, 3, &[1]);
+        s["issues"]["3"]["state"] = json!("closed");
     }
-    closed_event(&h, 1).await;
-    assert_eq!(h.sessions.list()[0].runs.len(), 1);
+    let cycle = api.add_dependency(&parent, 2).await.unwrap_err();
+    assert!(cycle.to_string().contains("cycle"));
+
+    {
+        let mut s = db.0.lock().unwrap();
+        for n in 3..=34 {
+            add_workflow_issue(&mut s, n, &[n + 1]);
+        }
+        add_workflow_issue(&mut s, 35, &[]);
+    }
+    let incomplete = api.add_dependency(&parent, 2).await.unwrap_err();
+    assert!(incomplete.to_string().contains("full prerequisite graph"));
+    assert_eq!(db.0.lock().unwrap()["dependency_posts"], json!([]));
     server.abort();
 }
 
@@ -1713,16 +1806,14 @@ async fn sequential_jobs_reject_invalid_waits_but_need_no_dependency_write_acces
     for (id, value, fault) in [
         (90, "0", ""),
         (91, "2", ""),
-        (92, "1", "cycle"),
         (93, "1", "read"),
         (94, "8", "missing"),
         (96, "7", "pr"),
     ] {
         {
             let mut s = db.0.lock().unwrap();
-            add_workflow_issue(&mut s, 1, if fault == "cycle" { &[3] } else { &[] });
+            add_workflow_issue(&mut s, 1, &[]);
             add_workflow_issue(&mut s, 2, &[]);
-            add_workflow_issue(&mut s, 3, &[2]);
             add_workflow_issue(&mut s, 7, &[]);
             s["issues"]["7"]["pull_request"] = json!({});
             s["dependency_fault"] = json!(fault);
@@ -16779,7 +16870,10 @@ impl NavigatorIssues {
         let original = goal.clone();
         let links = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let read_links = links.clone();
-        Router::new().route("/api/v1/repos/shylock/forge-bot/issues/1/dependencies",
+        Router::new().route(
+            "/api/v1/repos/shylock/forge-bot/issues/104/dependencies",
+            get(|| async { Json(json!([])) }),
+        ).route("/api/v1/repos/shylock/forge-bot/issues/1/dependencies",
             get(move || async move { Json(read_links.lock().unwrap().clone()) })
             .post(move |Json(body):Json<Value>| async move {
                 assert_eq!(body,json!({"owner":"shylock","repo":"forge-bot","index":104}));
