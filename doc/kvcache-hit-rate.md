@@ -41,7 +41,8 @@ Two important qualifications, both raised in review:
 
 The gateway itself never builds model context. It hands an agent a *location*
 and a *message*, and remembers one backend session id per
-`(agent, conversation)` in `agent-sessions.json` (`src/agent/session.rs`).
+`(agent, conversation)` in the `agent_sessions` table of `forge-bot.db`
+(`src/agent/session.rs`).
 The next comment in the same issue or pull request resumes that backend
 session:
 

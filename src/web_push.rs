@@ -1,7 +1,7 @@
 //! Persistent browser subscriptions and bounded, asynchronous Web Push delivery.
 use std::{sync::Arc, time::Duration};
 
-use crate::database::{Database, legacy};
+use crate::database::Database;
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -17,35 +17,6 @@ use crate::{
 struct Subscription {
     recipient: String,
     subscription: SubscriptionInfo,
-}
-
-pub(crate) fn import_subscriptions(
-    db: &rusqlite::Connection,
-    dir: &std::path::Path,
-    configured_dir: &std::path::Path,
-) -> crate::error::Result<()> {
-    // The old push service used the literal session.dir, including a leading "~".
-    let expanded = dir.join("push-subscriptions.json");
-    let literal = configured_dir.join("push-subscriptions.json");
-    let path = if literal != expanded && (literal.try_exists()? || literal.is_symlink()) {
-        if (expanded.try_exists()? || expanded.is_symlink())
-            && std::fs::read(&literal)? != std::fs::read(&expanded)?
-        {
-            return Err(anyhow::anyhow!(
-                "conflicting Web Push subscriptions in {} and {}",
-                literal.display(),
-                expanded.display()
-            )
-            .into());
-        }
-        literal
-    } else {
-        expanded
-    };
-    for entry in legacy::<Vec<Subscription>>(&path)? {
-        insert_subscription(db, &entry)?;
-    }
-    Ok(())
 }
 
 fn insert_subscription(
@@ -301,88 +272,6 @@ mod tests {
             "BGa4N1PI79lboMR_YrwCiCsgp35DRvedt7opHcf0yM3iOBTSoQYqQLwWxAfRKE6tsDnReWmhsImkhDF_DBdkNSU",
             "EvcWjEgzr4rbvhfi3yds0A",
         )
-    }
-
-    #[tokio::test]
-    async fn migrates_literal_tilde_subscriptions_without_overwriting_conflicts() {
-        // Isolate the old working directory and HOME from concurrent tests.
-        const CHILD: &str = "FORGE_BOT_TEST_PUSH_MIGRATION";
-        if std::env::var_os(CHILD).is_none() {
-            let cwd = tempfile::tempdir().unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "web_push::tests::migrates_literal_tilde_subscriptions_without_overwriting_conflicts"])
-                .current_dir(cwd.path()).env("HOME", cwd.path().join("home")).env(CHILD, "1")
-                .status().unwrap();
-            assert!(status.success());
-            return;
-        }
-        let mut config = config(std::path::Path::new("."));
-        config.session.dir = "~/.local/state/forge-bot/state".into();
-        let literal = config.session.dir.join("push-subscriptions.json");
-        let expanded = crate::config::expand_tilde(&literal);
-        let endpoint = "https://fcm.googleapis.com/old";
-        let raw = serde_json::to_vec(&[Subscription {
-            recipient: "alice".into(),
-            subscription: subscription(endpoint),
-        }])
-        .unwrap();
-        std::fs::create_dir_all(literal.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(expanded.parent().unwrap()).unwrap();
-        std::fs::write(&literal, &raw).unwrap();
-        std::fs::write(&expanded, "[]").unwrap();
-        let error = crate::session::SessionStore::open(&config.session.dir)
-            .err()
-            .unwrap();
-        assert!(
-            error.to_string().contains("conflicting Web Push"),
-            "{error}"
-        );
-        assert_eq!(std::fs::read_to_string(&expanded).unwrap(), "[]");
-        std::fs::remove_file(&expanded).unwrap();
-        crate::session::SessionStore::open(&config.session.dir).unwrap();
-        for _ in 0..2 {
-            let service = PushService::new(&config).unwrap().unwrap();
-            assert_eq!(
-                service.subscriptions(Some("alice")).unwrap()[0]
-                    .subscription
-                    .endpoint,
-                endpoint
-            );
-            assert_eq!(std::fs::read(&literal).unwrap(), raw);
-        }
-    }
-
-    #[tokio::test]
-    async fn migrates_private_subscriptions_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
-        let root = &config.session.dir;
-        std::fs::create_dir(root).unwrap();
-        let path = root.join("push-subscriptions.json");
-        let endpoint = "https://fcm.googleapis.com/test";
-        let entries = [Subscription {
-            recipient: "alice".into(),
-            subscription: subscription(endpoint),
-        }];
-        let raw = serde_json::to_vec(&entries).unwrap();
-        std::fs::write(&path, &raw).unwrap();
-        let service = PushService::new(&config).unwrap().unwrap();
-        assert_eq!(
-            service.subscriptions(Some("Alice")).unwrap()[0]
-                .subscription
-                .endpoint,
-            endpoint
-        );
-        service.unsubscribe(endpoint).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), raw);
-        assert!(
-            PushService::new(&config)
-                .unwrap()
-                .unwrap()
-                .subscriptions(None)
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[tokio::test]

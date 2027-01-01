@@ -5447,19 +5447,25 @@ mod tests {
 
         let first_message = message("o/r");
         let key = SessionStore::key(&first_message, Some("default"));
-        let selections = std::collections::BTreeMap::from([(
-            key,
-            serde_json::json!({
-                "agent": "steering",
-                "recovered_effort": "high",
-                "effort_checked": true
-            }),
-        )]);
-        std::fs::write(
-            dir.path().join("conversation-selections.json"),
-            serde_json::to_vec_pretty(&selections).unwrap(),
-        )
-        .unwrap();
+        let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+        sessions
+            .db
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO conversation_selections VALUES (?1,?2)",
+                    [
+                        key,
+                        serde_json::json!({
+                            "agent": "steering",
+                            "recovered_effort": "high",
+                            "effort_checked": true
+                        })
+                        .to_string(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
 
         let steering = Arc::new(SteeringAgent::new());
         let mut registry = crate::agent::fixtures::registry(&config);
@@ -5469,7 +5475,6 @@ mod tests {
                 registry.mark_unavailable(&name, Duration::from_secs(3600));
             }
         }
-        let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let dispatcher = Dispatcher::new(
             config.clone(),
             Arc::new(registry),
@@ -12097,21 +12102,15 @@ echo finished
 
         let key = "forgejo:o/r:issue:1";
         let old = Utc::now() - chrono::Duration::hours(2);
-        let session = crate::session::Session {
-            key: key.into(),
-            repository: "o/r".into(),
-            location: "http://forge.local/o/r/issues/1".into(),
-            agent: "codex".into(),
-            created_at: old,
-            updated_at: old,
-            runs: Vec::new(),
-        };
-        std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
-        std::fs::write(
-            dir.path().join("sessions").join("stale.json"),
-            serde_json::to_vec_pretty(&session).unwrap(),
-        )
-        .unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        store.db.write(|db| {
+            db.execute(
+                "INSERT INTO sessions VALUES (?1,'o/r','http://forge.local/o/r/issues/1','codex',?2,?2)",
+                [key, &old.to_rfc3339()],
+            )?;
+            Ok(())
+        }).unwrap();
+        drop(store);
 
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         assert!(sessions.get(key).is_some(), "the store loads it first");

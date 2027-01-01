@@ -1128,10 +1128,10 @@ controls in Emacs.
 
 ### Runtime state
 
-The gateway creates `forge-bot.db` in `[session].dir` (overridden by
-`FORGE_BOT_SESSION_DIR`). On first startup it imports legacy JSON state in
-one transaction and preserves the original files. Subsequent changes go to
-SQLite. See [upgrade, backup, restore and rollback](deploy.md#state-upgrades-and-recovery)
+The gateway stores runtime state in `forge-bot.db` under `[session].dir`
+(overridden by `FORGE_BOT_SESSION_DIR`). It upgrades existing SQLite databases
+automatically. If the database is missing, the gateway starts empty and
+ignores any old JSON files. See [upgrade, backup, restore and rollback](deploy.md#state-upgrades-and-recovery)
 before replacing an older installation.
 
 Idle and zombie threads are kept for `[session] retention_secs` (default seven days).

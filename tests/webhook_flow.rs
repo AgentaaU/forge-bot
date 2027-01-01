@@ -391,16 +391,13 @@ fn ci_event() -> String {
 }
 
 #[tokio::test]
-async fn ci_skips_pre_upgrade_jobs_and_requires_a_peer_for_the_default_creator() {
+async fn ci_skips_recorded_runs_and_requires_a_peer_for_the_default_creator() {
     let dir = tempfile::tempdir().unwrap();
     let mut pr = pr_payload(true);
     pr["user"]["login"] = json!("shylock-bot");
     let (url, server) = mock_pr_api(pr).await;
-    std::fs::write(
-        dir.path().join("auto-triggers.json"),
-        r#"["ci:shylock/forge-bot:88:7"]"#,
-    )
-    .unwrap();
+    SessionStore::open(dir.path()).unwrap();
+    set_receipts(dir.path(), &["ci:shylock/forge-bot:88:7".into()]);
     let api = Arc::new(forge_bot::forge_api::RecordingForgeApi::new());
     let h = harness_with_api(dir.path(), |config| configure_ci(config, &url), api.clone());
     assert_eq!(accepted(&h.app, "action_run_failure", &ci_event()).await, 0);
@@ -8562,67 +8559,34 @@ async fn status_page_renders_when_idle() {
 #[tokio::test]
 async fn statistics_page_totals_tokens_by_model_agent_user_repository_and_thread() {
     let dir = tempfile::tempdir().unwrap();
-    let sessions_dir = dir.path().join("sessions");
-    std::fs::create_dir_all(&sessions_dir).unwrap();
-    // Recent timestamps: sessions idle past the retention window are evicted
-    // when the dispatcher starts.
-    let now = chrono::Utc::now().to_rfc3339();
-    let run = |job: &str, model: Option<&str>, cache: Option<(u64, u64)>| {
-        json!({
-            "job_id": job,
-            "agent": "custom",
-            "started_at": now,
-            "finished_at": now,
-            "success": true,
-            "summary": "done",
-            "model": model,
-            "cache": cache.map(|(prompt_tokens, cached_tokens)| {
-                json!({"prompt_tokens": prompt_tokens, "cached_tokens": cached_tokens})
-            }),
-        })
-    };
-    let session = |key: &str, number: u64, runs: Vec<Value>| {
-        json!({
-            "key": key,
-            "repository": "shylock/forge-bot",
-            "location": format!("http://forge.local:3000/shylock/forge-bot/issues/{number}"),
-            "agent": "custom",
-            "created_at": now,
-            "updated_at": now,
-            "runs": runs,
-        })
-    };
-    std::fs::write(
-        sessions_dir.join("one.json"),
-        session(
-            "forgejo:shylock/forge-bot:issue:1",
-            1,
-            vec![
-                run(
-                    "00000000-0000-4000-8000-000000000001",
-                    Some("model-<x>"),
-                    Some((1_234_567, 1_000_000)),
-                ),
-                run("00000000-0000-4000-8000-000000000002", None, None),
-            ],
-        )
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        sessions_dir.join("two.json"),
-        session(
-            "user:reviewer:forgejo:shylock/forge-bot:pr:2",
-            2,
-            vec![run(
-                "00000000-0000-4000-8000-000000000003",
-                Some("model-<x>"),
-                Some((100, 0)),
-            )],
-        )
-        .to_string(),
-    )
-    .unwrap();
+    use forge_bot::agent::{AgentOutcome, TokenUsage};
+
+    let sessions = SessionStore::open(dir.path()).unwrap();
+    for (user, number, usage) in [
+        (None, 1, Some((1_234_567, 1_000_000))),
+        (None, 1, None),
+        (Some("reviewer"), 2, Some((100, 0))),
+    ] {
+        let mut job = graph_job("reviewer", "custom", number);
+        job.user_id = user.map(str::to_owned);
+        job.message.is_pull_request = number == 2;
+        job.message.location = format!("http://forge.local:3000/shylock/forge-bot/issues/{number}")
+            .parse()
+            .unwrap();
+        sessions.begin(&job).unwrap();
+        let mut outcome = AgentOutcome::success("done", Duration::ZERO);
+        if let Some((prompt_tokens, cached_tokens)) = usage {
+            outcome.model = Some("model-<x>".into());
+            outcome.usage = Some(TokenUsage {
+                prompt_tokens,
+                cached_tokens,
+            });
+        }
+        sessions
+            .finish(&job.session_key(), job.id, &job.agent, &outcome)
+            .unwrap();
+    }
+    drop(sessions);
     let harness = harness(dir.path());
 
     let response = harness
@@ -9130,16 +9094,29 @@ async fn dependency_graph_flags_repeated_and_overlapping_pages() {
 async fn dependency_graph_distinguishes_isolated_unavailable_and_partial_results() {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let sessions = dir.path().join("sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    let now = chrono::Utc::now();
-    for (forge, kind) in [("forgejo", "issue"), ("forgejo", "pr"), ("github", "issue")] {
-        std::fs::write(sessions.join(format!("{forge}-{kind}.json")), json!({
-            "key": format!("{forge}:shylock/forge-bot:{kind}:1"),
-            "repository": "shylock/forge-bot", "location": "https://forge.test/shylock/forge-bot/issues/1",
-            "agent": "custom", "created_at": now, "updated_at": now, "runs": [],
-        }).to_string()).unwrap();
+    use forge_bot::location::ForgeKind;
+
+    let sessions = SessionStore::open(dir.path()).unwrap();
+    for (forge, is_pr) in [
+        (ForgeKind::Forgejo, false),
+        (ForgeKind::Forgejo, true),
+        (ForgeKind::GitHub, false),
+    ] {
+        let mut job = graph_job("default", "custom", 1);
+        job.user_id = None;
+        job.message.forge = forge;
+        job.message.is_pull_request = is_pr;
+        sessions.begin(&job).unwrap();
+        sessions
+            .finish(
+                &job.session_key(),
+                job.id,
+                &job.agent,
+                &forge_bot::agent::AgentOutcome::success("done", Duration::ZERO),
+            )
+            .unwrap();
     }
+    drop(sessions);
     let mut cfg = Config::default();
     cfg.forges.forgejo = Some(forge_bot::config::ForgejoConfig {
         base_url: base,

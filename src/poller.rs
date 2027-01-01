@@ -16,7 +16,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::config::Config;
-use crate::database::{Database, legacy};
+use crate::database::Database;
 use crate::error::{BotError, Result};
 use crate::forge::ForgeMessage;
 use crate::location::ForgeKind;
@@ -33,10 +33,6 @@ struct Cursor {
     // and make its old inline comments appear recent again.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     seen_review_comments: HashMap<i64, String>,
-}
-
-pub(crate) fn import_cursors(db: &rusqlite::Connection, dir: &std::path::Path) -> Result<()> {
-    save_cursors(db, &legacy(&dir.join("poller.json"))?)
 }
 
 fn save_cursors(db: &rusqlite::Connection, cursors: &HashMap<String, Cursor>) -> Result<()> {

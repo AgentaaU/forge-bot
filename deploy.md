@@ -313,8 +313,8 @@ checkpoints, conversation preferences, adapter session IDs, operator settings,
 polling cursors, event receipts and push subscriptions in `forge-bot.db`.
 `FORGE_BOT_SESSION_DIR` overrides `[session].dir`. The packaged unit uses
 `/var/lib/forge-bot/state`. Use persistent local storage with SQLite locking
-and enough free space for the database, its write-ahead log (WAL) and any
-legacy files. SQLite is embedded. Run one gateway per state directory.
+and enough free space for the database and its write-ahead log (WAL).
+SQLite is embedded. Run one gateway per state directory.
 
 Keep the directory private and writable by the service account. The database
 is created with mode `0600` and can contain prompts and push credentials.
@@ -322,25 +322,21 @@ Treat backups as secrets. Live output and running agent processes are
 transient. Back up the configuration, VAPID key and any required agent-native
 data separately.
 
-**Upgrade from JSON**
+**Upgrade**
 
 1. Pause incoming deliveries and let active jobs finish if possible. Stop the
-   old gateway, including any standalone poller. Save the old binary, configuration
-   and a private copy of the entire state directory, including recovery markers.
-   If Web Push was enabled with a `~/` path, also back up the literal
-   `~/…/push-subscriptions.json` under the old gateway's working directory.
-   The old push service treated `~` as a directory name. Use the same working
-   directory for migration. If the literal and expanded files differ, the
-   import stops until you reconcile them.
-2. Install the new binary with the same state directory. Start the service.
-   The first `serve` or `poll` creates the schema and imports the legacy state
-   in one transaction. A fresh directory starts empty. Existing JSON files
-   are left untouched. The committed schema version prevents a second import.
-3. Check the service log, pending work, `/status`, `/statistics` and the admin
-   settings before resuming deliveries. With recovery enabled, unfinished jobs
-   can start immediately. If import fails, the log identifies the failing
-   input. Stop the service, repair or restore the input and restart. An
-   interrupted migration can be retried without removing the database.
+   gateway and any standalone poller. Back up the state directory, configuration
+   and current binary.
+2. Check that the configured directory contains the expected `forge-bot.db`.
+   Without it, the gateway creates an empty database. It ignores old JSON
+   files, including queued jobs and event receipts. If you still have only
+   JSON state, follow the [conversion instructions from PR #660](https://forgejo.shylockhg.me/shylock/forge-bot/src/commit/cca064477b36ff7d706f059e75b5b82b7373143f/deploy.md#state-upgrades-and-recovery)
+   with that version of the gateway. Verify the database before upgrading.
+3. Install the new binary and start the service with the same state directory.
+   The gateway applies pending SQLite schema upgrades automatically. With
+   recovery enabled, unfinished jobs can start immediately. Check the service
+   log, pending work, `/status`, `/statistics` and admin settings before
+   resuming deliveries.
 
 **Failed run updates**
 
@@ -384,12 +380,9 @@ can replay work completed after the backup.
 **Rollback**
 
 Stop the new gateway and save its current state separately. Restore the old
-binary, configuration and pre-upgrade directory together. The preserved JSON
-represents the upgrade point. Changes since migration exist only in SQLite.
-Reconcile completed work, event receipts and outstanding jobs with the forge
-before allowing the old queue to run. For a later upgrade, start from the
-current legacy directory without the previous SQLite snapshot. Removing the
-database from a running installation risks importing stale JSON again.
+binary, configuration and pre-upgrade directory together. Reconcile completed
+work, event receipts and outstanding jobs with the forge before allowing the
+old queue to run.
 
 ## 7. Troubleshooting
 

@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Context;
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::Result;
@@ -29,10 +28,9 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
 
 impl Database {
     pub(crate) fn open(configured_dir: &Path) -> Result<Self> {
-        let expanded = crate::config::expand_tilde(configured_dir);
-        let dir = expanded.as_path();
+        let dir = crate::config::expand_tilde(configured_dir);
         blocking(|| {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(&dir)?;
             let path = dir.join("forge-bot.db");
             // Contains private push keys, prompts and session identifiers.
             if let Err(error) = std::fs::OpenOptions::new()
@@ -69,16 +67,6 @@ impl Database {
             }
             for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
                 tx.execute_batch(sql)?;
-                if index == 0 {
-                    crate::session::store::import_legacy(&tx, dir, configured_dir).map_err(
-                        |error| {
-                            anyhow::anyhow!(
-                                "cannot migrate JSON state in {}: {error:#}",
-                                dir.display()
-                            )
-                        },
-                    )?;
-                }
                 tx.pragma_update(None, "user_version", index + 1)?;
             }
             tx.commit()?;
@@ -98,26 +86,6 @@ impl Database {
             tx.commit()?;
             Ok(result)
         })
-    }
-}
-
-/// Read a legacy file only during the version-zero transaction. An absent
-/// file is normal, but an unreadable or invalid file must abort the upgrade.
-pub(crate) fn legacy<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid {}", path.display()))?),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && path
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(T::default())
-        }
-        Err(e) => Err(anyhow::Error::new(e)
-            .context(format!("cannot read {}", path.display()))
-            .into()),
     }
 }
 

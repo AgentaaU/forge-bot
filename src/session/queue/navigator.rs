@@ -2849,14 +2849,11 @@ mod tests {
         let (job, api) = pending_child(user, Phase::Active).await;
         let id = job.navigator.as_ref().unwrap().id;
 
-        // Upgrade after a crash between quarantine and saving the reason.
-        let jobs = dir.path().join("jobs");
-        std::fs::create_dir(&jobs).unwrap();
-        let path = jobs.join(format!("{id}.halt"));
-        std::fs::write(&path, serde_json::to_vec(&job).unwrap()).unwrap();
+        // Crash between quarantine and saving the reason.
         let store = SessionStore::open(dir.path()).unwrap();
-        assert!(path.exists());
-        assert!(store.navigation_exists(id).unwrap());
+        store.save_job(&job).unwrap();
+        store.quarantine_navigation(id).unwrap();
+        drop(store);
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
         let _dispatcher = Dispatcher::new(
             Arc::new(config.clone()),

@@ -1,6 +1,6 @@
 //! On-disk session and job persistence.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -16,9 +16,6 @@ use crate::database::Database;
 use crate::error::Result;
 use crate::forge::ForgeMessage;
 use crate::session::{Job, queue::idle};
-
-mod migration;
-pub(crate) use migration::import_legacy;
 
 /// Provenance of the latest issue mention in a run. A linked PR shares the
 /// session and can replace its reminder receipt, but never the issue request.
@@ -1672,6 +1669,7 @@ mod tests {
     use super::*;
     use crate::location::ForgeKind;
     use crate::mention::Mention;
+    use std::collections::BTreeMap;
     use std::time::Duration;
     use url::Url;
 
@@ -1716,17 +1714,39 @@ mod tests {
     }
 
     #[test]
-    fn legacy_plain_verification_halt_preserves_its_receipt_without_dispatch() {
+    fn fresh_database_ignores_existing_json_files() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = dir.path().join("jobs");
         std::fs::create_dir(&jobs).unwrap();
+        let work = job();
+        let path = jobs.join(format!("{}.json", work.id));
+        let raw = serde_json::to_vec(&work).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        let settings = dir.path().join("agent-settings.json");
+        std::fs::write(&settings, "not json").unwrap();
+
+        for _ in 0..2 {
+            let store = SessionStore::open(dir.path()).unwrap();
+            assert!(store.pending_jobs().unwrap().is_empty());
+            assert!(store.user_settings("default").is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), raw);
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), "not json");
+        }
+    }
+
+    #[test]
+    fn quarantined_plain_verification_keeps_its_receipt_without_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
         let mut verification = job();
         verification.message.event = "issue_dependencies".into();
         let key = "navigator:a/b:2:nav:104:closure";
         verification.auto_key = Some(key.into());
-        let path = jobs.join(format!("{}.halt", verification.id));
-        let raw = serde_json::to_vec(&verification).unwrap();
-        std::fs::write(&path, &raw).unwrap();
+        store
+            .accept_job(&mut verification, None, |_| Ok(true))
+            .unwrap();
+        store.quarantine_navigation(verification.id).unwrap();
+        drop(store);
         for _ in 0..2 {
             let store = SessionStore::open(dir.path()).unwrap();
             assert!(store.pending_jobs().unwrap().is_empty());
@@ -1735,218 +1755,57 @@ mod tests {
                     .is_seen(key)
                     .unwrap()
             );
-            assert_eq!(std::fs::read(&path).unwrap(), raw);
         }
     }
 
     #[test]
-    fn migrates_live_review_only_when_the_receiving_run_was_interrupted() {
-        for interrupted in [true, false] {
-            let source = tempfile::tempdir().unwrap();
-            let old = SessionStore::open(source.path()).unwrap();
-            let original = job();
-            let mut review = job();
-            review.auto_key = Some("delivery:review".into());
-            let key = original.session_key();
-            let mut session = old.begin(&original).unwrap();
-            session.runs[0].pr_review_job = Some(review.id);
-            if interrupted {
-                session.runs[0].interrupt(Utc::now());
-            } else {
-                session.runs[0].finished_at = Some(Utc::now());
-                session.runs[0].summary = Some("completed".into());
-            }
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            std::fs::create_dir(root.join("sessions")).unwrap();
-            std::fs::create_dir(root.join("jobs")).unwrap();
-            std::fs::write(
-                root.join("sessions/run.json"),
-                serde_json::to_vec(&session).unwrap(),
-            )
-            .unwrap();
-            std::fs::write(
-                root.join(format!("jobs/{}.json", review.id)),
-                serde_json::to_vec(&review).unwrap(),
-            )
-            .unwrap();
-            let migrated = SessionStore::open(root).unwrap();
-            assert_eq!(
-                migrated.get(&key).unwrap().runs[0].pr_review_job,
-                Some(review.id)
-            );
-            let pending = migrated.pending_jobs().unwrap();
-            if interrupted {
-                assert_eq!(pending.len(), 1);
-                assert_eq!(pending[0].id, review.id);
-            } else {
-                assert!(pending.is_empty());
-                assert!(
-                    crate::auto_trigger::AutoTrigger::new(migrated.db.clone())
-                        .is_seen("delivery:review")
-                        .unwrap()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn migration_retires_only_the_failed_pi_choice_from_the_committed_snapshot() {
-        let source = tempfile::tempdir().unwrap();
-        let old = SessionStore::open(source.path()).unwrap();
-        let mut failed = job();
-        failed.agent = "pi-rpc".into();
-        let mut queued = failed.clone();
-        queued.id = Uuid::new_v4();
-        let key = failed.session_key();
-        old.begin(&failed).unwrap();
-        old.finish(
-            &key,
-            failed.id,
-            "pi-rpc",
-            &AgentOutcome::failure("setup", Duration::ZERO),
-        )
-        .unwrap();
+    fn restart_recovers_only_unfinished_work_and_preserves_receipts() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir(root.join("sessions")).unwrap();
-        std::fs::create_dir(root.join("jobs")).unwrap();
-        std::fs::write(
-            root.join("sessions/run.json"),
-            serde_json::to_vec(&old.get(&key).unwrap()).unwrap(),
-        )
-        .unwrap();
-        for entry in [&failed, &queued] {
-            std::fs::write(
-                root.join(format!("jobs/{}.json", entry.id)),
-                serde_json::to_vec(entry).unwrap(),
-            )
-            .unwrap();
-        }
-        let snapshot = serde_json::json!({(key): {
-            "agent": "pi-rpc", "effort": "low", "effort_checked": true,
-            "pending_pi_efforts": [
-                {"job_id":queued.id, "level":"medium"},
-                {"job_id":failed.id, "level":"high"}
-            ]
-        }});
-        std::fs::write(
-            root.join(format!("jobs/{}.selection", failed.id)),
-            snapshot.to_string(),
-        )
-        .unwrap();
-        let migrated = SessionStore::open(root).unwrap();
-        assert_eq!(migrated.pending_jobs().unwrap()[0].id, queued.id);
-        let inherited = || {
-            let mut follow = job();
-            migrated
-                .select_conversation(&mut follow, |_| Ok(true))
-                .unwrap();
-            follow.mention.effort
-        };
-        assert_eq!(inherited().as_deref(), Some("medium"));
-        migrated.finish_pi_effort(&queued, false).unwrap();
-        assert_eq!(inherited().as_deref(), Some("low"));
-    }
-
-    #[test]
-    fn migrates_interrupted_attempts_but_never_replays_finished_jobs_or_receipts() {
-        let source = tempfile::tempdir().unwrap();
-        let old = SessionStore::open(source.path()).unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
         let mut done = job();
         done.auto_key = Some("delivery:finished".into());
-        let active = job();
-        old.begin(&done).unwrap();
-        old.finish(
-            &done.session_key(),
-            done.id,
-            "codex",
-            &AgentOutcome::success("ok", Duration::ZERO),
-        )
-        .unwrap();
-        let session = old.begin(&active).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let jobs = root.join("jobs");
-        std::fs::create_dir(&jobs).unwrap();
-        std::fs::create_dir(root.join("sessions")).unwrap();
-        let history = root.join("sessions/old.json");
-        let raw = serde_json::to_vec(&session).unwrap();
-        std::fs::write(&history, &raw).unwrap();
-        for entry in [&done, &active] {
-            std::fs::write(
-                jobs.join(format!("{}.json", entry.id)),
-                serde_json::to_vec(entry).unwrap(),
+        store.accept_job(&mut done, None, |_| Ok(true)).unwrap();
+        let key = done.session_key();
+        store.begin(&done).unwrap();
+        store
+            .finish(
+                &key,
+                done.id,
+                "codex",
+                &AgentOutcome::success("done", Duration::ZERO),
             )
             .unwrap();
-        }
-        let archived = Uuid::new_v4();
-        let waiting = Uuid::new_v4();
-        std::fs::write(jobs.join(format!("{archived}.done")), "").unwrap();
-        std::fs::write(jobs.join(format!("{waiting}.waiting")), "legacy").unwrap();
-        std::fs::write(jobs.join("unpublished.selection"), "partial").unwrap();
-        std::fs::write(
-            root.join("poller.json"),
-            r#"{"a/b":{"last_id":45,"last_time":null,"seen_review_comments":{"42":"v1"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(root.join("auto-triggers.json"), r#"["delivery:prior"]"#).unwrap();
-        std::fs::write(
-            root.join("repository-agent-settings.json"),
-            r#"{"[\"a/b\",\"worker\"]":{"agent":"codex","model":"saved"}}"#,
-        )
-        .unwrap();
+        let mut active = job();
+        store.accept_job(&mut active, None, |_| Ok(true)).unwrap();
+        store.begin(&active).unwrap();
+        drop(store);
 
-        let store = SessionStore::open(root).unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
         let pending = store.pending_jobs().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, active.id);
-        for id in [archived, waiting] {
-            assert!(store.navigation_exists(id).unwrap());
-            assert!(!store.reject_navigation(id).unwrap());
-        }
-        let auto = crate::auto_trigger::AutoTrigger::new(store.db.clone());
-        assert!(!auto.remember("delivery:prior").unwrap());
-        assert!(!auto.remember("delivery:finished").unwrap());
-        let conn = Connection::open(root.join("forge-bot.db")).unwrap();
-        let seen: String = conn
-            .query_row(
-                "SELECT payload FROM poller_cursors WHERE repository='a/b'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let cursor: serde_json::Value = serde_json::from_str(&seen).unwrap();
-        assert_eq!(cursor["last_id"], 45);
-        assert_eq!(cursor["seen_review_comments"]["42"], "v1");
-        assert_eq!(
-            store
-                .repository_settings("a/b", "worker")
+        assert!(
+            crate::auto_trigger::AutoTrigger::new(store.db.clone())
+                .is_seen("delivery:finished")
                 .unwrap()
-                .model
-                .as_deref(),
-            Some("saved")
         );
-        let runs = store.get(&session.key).unwrap().runs;
+        let runs = store.get(&key).unwrap().runs;
         assert_eq!(runs[0].success, Some(true));
         assert_eq!(runs[1].summary.as_deref(), Some(INTERRUPTED_SUMMARY));
         store.begin_dispatch(&active, false).unwrap();
         store
             .finish(
-                &session.key,
+                &key,
                 active.id,
                 "codex",
                 &AgentOutcome::success("resumed", Duration::ZERO),
             )
             .unwrap();
         drop(store);
-        let reopened = SessionStore::open(root).unwrap();
+
+        let reopened = SessionStore::open(dir.path()).unwrap();
         assert!(reopened.pending_jobs().unwrap().is_empty());
-        assert_eq!(reopened.get(&session.key).unwrap().runs.len(), 3);
-        assert_eq!(std::fs::read(history).unwrap(), raw);
-        assert!(jobs.join(format!("{}.json", active.id)).exists());
-        assert_eq!(reopened.evict_stale(Duration::from_nanos(1)).unwrap(), 1);
-        assert!(SessionStore::open(root).unwrap().list().is_empty());
+        assert_eq!(reopened.get(&key).unwrap().runs.len(), 3);
     }
 
     #[test]
@@ -1967,7 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn version_one_upgrade_preserves_history_and_skips_legacy_import() {
+    fn version_one_upgrade_preserves_receipts() {
         let dir = tempfile::tempdir().unwrap();
         let db = Connection::open(dir.path().join("forge-bot.db")).unwrap();
         db.execute_batch(include_str!("../schema/001.sql")).unwrap();
@@ -1975,7 +1834,6 @@ mod tests {
         db.execute("INSERT INTO auto_triggers(key) VALUES ('receipt')", [])
             .unwrap();
         drop(db);
-        std::fs::write(dir.path().join("auto-triggers.json"), "invalid").unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         assert!(!store.has_active_run("new").unwrap());
         assert!(
@@ -2046,40 +1904,19 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_selection_publish_recovers_once_without_reverting_newer_choices() {
+    fn queued_jobs_keep_their_selections_without_reverting_newer_choices() {
         let dir = tempfile::tempdir().unwrap();
-        let jobs = dir.path().join("jobs");
-        std::fs::create_dir(&jobs).unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
         let mut older = job();
         older.mention.ascension = Some(-2);
         older.mention.model = Some("older".into());
         let mut current = job();
         current.mention.ascension = Some(1);
         current.mention.model = Some("current".into());
-        let key = current.session_key();
-        for job in [&older, &current] {
-            std::fs::write(
-                jobs.join(format!("{}.json", job.id)),
-                serde_json::to_vec(job).unwrap(),
-            )
-            .unwrap();
-        }
-        let snapshot = |job: &Job| {
-            serde_json::json!({
-                (key.clone()): {"agent":"codex","model":job.mention.model},
-                "ascensions": {(key.clone()):job.mention.ascension}
-            })
-            .to_string()
-        };
-        let staged = jobs.join(format!("{}.selection", current.id));
-        std::fs::write(&staged, snapshot(&current)).unwrap();
-        std::fs::write(
-            dir.path().join("conversation-selections.json"),
-            snapshot(&older),
-        )
-        .unwrap();
+        store.accept_job(&mut older, None, |_| Ok(true)).unwrap();
+        store.accept_job(&mut current, None, |_| Ok(true)).unwrap();
+        drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
-        assert_eq!(std::fs::read_to_string(staged).unwrap(), snapshot(&current));
         let mut plain = job();
         store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
         assert_eq!(plain.mention.model.as_deref(), Some("current"));
@@ -3025,23 +2862,14 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_history_without_overwriting_a_colliding_repository() {
+    fn distinct_repository_names_keep_separate_histories() {
         let dir = tempfile::tempdir().unwrap();
         let mut original = job();
         original.message.repository = "org/core.api".into();
         let mut other = job();
         other.message.repository = "org/core_api".into();
-        let source = tempfile::tempdir().unwrap();
-        let session = SessionStore::open(source.path())
-            .unwrap()
-            .begin(&original)
-            .unwrap();
-        let sessions = dir.path().join("sessions");
-        std::fs::create_dir(&sessions).unwrap();
-        let legacy = sessions.join("forgejo_org_core_api_issue_2.json");
-        std::fs::write(&legacy, serde_json::to_vec(&session).unwrap()).unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
-        assert!(legacy.exists());
+        store.begin(&original).unwrap();
         store.begin(&other).unwrap();
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
@@ -3217,56 +3045,6 @@ mod user_settings_tests {
             .unwrap();
         let reopened = SessionStore::open(dir.path()).unwrap();
         assert!(reopened.user_settings("default").is_empty());
-    }
-
-    #[test]
-    fn invalid_legacy_state_rolls_back_and_can_be_retried() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        std::fs::write(
-            path.join("agent-sessions.json"),
-            r#"{"codex\u001fkey":"old"}"#,
-        )
-        .unwrap();
-        let settings = path.join("agent-settings.json");
-        std::fs::write(&settings, "not json").unwrap();
-        let err = SessionStore::open(path).err().unwrap();
-        assert!(
-            format!("{err:#}").contains("agent-settings.json"),
-            "{err:#}"
-        );
-        let conn = Connection::open(path.join("forge-bot.db")).unwrap();
-        assert_eq!(
-            conn.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))
-                .unwrap(),
-            0
-        );
-        assert!(!conn.table_exists(None, "agent_sessions").unwrap());
-        std::fs::write(&settings, r#"{"default":{"model":"legacy"}}"#).unwrap();
-        let store = SessionStore::open(path).unwrap();
-        assert_eq!(
-            store.user_settings("default").model.as_deref(),
-            Some("legacy")
-        );
-        assert_eq!(
-            crate::agent::session::SessionStore::load(path)
-                .get("codex", "key")
-                .as_deref(),
-            Some("old")
-        );
-        store
-            .set_user_settings("default", UserAgentSettings::default())
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&settings).unwrap(),
-            r#"{"default":{"model":"legacy"}}"#
-        );
-        assert!(
-            SessionStore::open(path)
-                .unwrap()
-                .user_settings("default")
-                .is_empty()
-        );
     }
 
     #[test]
