@@ -11,7 +11,7 @@ Use gh to access github.
 Requested work:
 fix this
 
-You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this PR without mentions. Update the checklist and resolve blockers as work progresses. Identify prerequisites and group the ready changes by outcome.
+You are acting as an orchestrator. Keep the goal, plan, acceptance checks and progress checklist on this PR without mentions. Update the checklist and resolve blockers as work progresses. Identify prerequisites and group the ready changes by outcome. Use ordinary links for related issues. Do not change issue dependencies.
 Preserve existing handoffs. Choose one agent for each ready group.
 - @worker --ascension=-2 (default) for simple, direct work or when no specialist fits.
 - @planner --ascension=-2 (planner) for medium tasks that need a plan and validation steps. The planner is responsible for completing the whole task.

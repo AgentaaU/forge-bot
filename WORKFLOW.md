@@ -41,10 +41,13 @@ When replying to a follow-up from the first configured human, mention
 that person in the reply. The agent posts each result directly, even when
 `reply.result` is enabled. The queue records the run separately.
 
-1. Keep the coordination issue assigned to the caller. Create or reuse one
-   issue per distinct task. Record native dependencies before dispatch.
-   For example, if #10 needs both #11 and #12, and #12 needs #11, add #11
-   and #12 to the dependencies of #10 and #11 to the dependencies of #12.
+1. Keep the coordination issue assigned to the caller. Use one issue per
+   distinct task. Record native dependencies before dispatch. Orchestrators
+   and Navigator may add only issues created for the current call. Preserve
+   existing dependencies and use ordinary links to reference other issues.
+   For example, an orchestrator that creates #11 and #12 for parent #10
+   makes #10 depend on both. If #12 needs #11, make #12 depend on #11.
+   Cite a related earlier issue #9 in the plan with an ordinary link.
 2. Assign each ready issue to one agent. Check the conversation for an
    existing dispatch. Post a short top-level comment there mentioning
    only the recipient and linking the task or plan. End the turn after
@@ -98,11 +101,11 @@ coordinator’s comment must reference the open parent, and the specialist
 must have linked a child and directed its assigned worker back to the
 plan in a leading command. This recovery preserves existing direct plans.
 Links the specialist added after the handoff identify its own children,
-including reused issues that have yet to receive a handoff. Other dependencies
-are prerequisites. They must close and pass merge checks before the nested
-plan can proceed. Closing the last prerequisite wakes the plan even when
-polling is disabled. Only children can receive assignments or count toward
-acceptance.
+including issues reused by older plans that still await dispatch. Other
+dependencies are prerequisites. They must close and pass merge checks
+before the nested plan can proceed. Closing the last prerequisite wakes
+the plan even when polling is disabled. Only children can receive
+assignments or count toward acceptance.
 
 Enable Forgejo issue, PR and comment events. Give the participating accounts
 [issue write access](README.md#forgejo-issue-dependencies). The default
@@ -352,7 +355,7 @@ Choose an orchestrator for large, long-running tasks that need subagents.
 
 | Where | What happens |
 | --- | --- |
-| Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates or reuses one child issue per distinct outcome and records acceptance checks and native dependencies. |
+| Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates one child issue per distinct new outcome and records dependencies on those children and between them. |
 | Ready child | The orchestrator assigns and dispatches the initially ready children. The queue dispatches later children to the default agent as prerequisites and required merges are verified. |
 | Child's PR | The worker records validation on the PR and requests review on each new head when configured. |
 | Child result | The assignee posts checks and links. Verified closure unblocks the next task. |
@@ -361,9 +364,10 @@ For a follow-up, mention the orchestrator again on the same thread.
 It receives the shared follow-up prompt. Dependency changes resume
 it once for integrated acceptance when every child has closed and required
 merges are verified. It updates the parent checklist against the original
-checks and delegates any gaps as new children. Completing a new child or
-reclosing a reopened child allows another integrated check. The parent
-stays open until acceptance passes.
+checks and delegates any gaps as new children. During acceptance, it may
+add only children it creates in that call as new dependencies. Completing
+a new child or reclosing a reopened child allows another integrated check.
+The parent stays open until acceptance passes.
 
 ## Navigator · decide what to improve
 
@@ -472,9 +476,13 @@ researches expert guidance against the updated project. It receives the
 original setup goal in a fresh prompt.
 
 The recipient uses its own agent and model settings and inherits the signed
-effort offset. Navigator assigns the work issue and records the goal
-issue's dependency before dispatch. Use an issue as the goal for automatic
-acceptance and reassessment. A PR can receive research and a work link.
+effort offset. Navigator cites existing issues with ordinary links and
+leaves dependency changes to forge-bot. Before dispatch, forge-bot adds
+only the work issue created for that step to the goal's dependencies.
+On recovery it checks the work issue's author and the original sequence,
+round and step marker before linking it. Use an issue as the goal for
+automatic acceptance and reassessment. A PR can receive research and a
+work link.
 
 ### Reassessing a delivery
 

@@ -363,7 +363,9 @@ to the default agent and links the plan in a single handoff per issue.
 For dependent tasks, mention `@forge-orchestrator` on a separate parent.
 The coordinator keeps that issue assigned to itself and makes it depend
 on the child issues. Each child describes a complete outcome and its
-acceptance checks and depends on its prerequisites. The coordinator
+acceptance checks. The orchestrator adds only children it creates during
+the current call as dependencies, including prerequisites between those
+children. It uses ordinary links for other issues. The coordinator
 assigns each ready outcome to one agent, dispatches once and ends the turn.
 The assignee decides how to complete it.
 
@@ -421,7 +423,8 @@ the planner, and a straightforward change goes to the default agent. Missing
 roles fall back from orchestrator to planner to default, with the first
 user ID in the selected role receiving the request.
 
-Navigator records the goal issue's dependency and assigns the work before
+Forge-bot adds only the work issue created for the current Navigator step
+as a new dependency of the goal issue and assigns the work before
 posting a single dispatch. It waits for closure and [verifies the
 delivery](WORKFLOW.md#reassessing-a-delivery) before starting the next step
 on the updated project. Blocked or unverified work stops progress.
@@ -994,8 +997,8 @@ administrator check the following in Forgejo:
    [team](https://forgejo.org/docs/v17.0/user/collaboration/repo-permissions/)
    can grant **Issues → Write** on the target repository while keeping
    code access read-only.
-3. Ask the orchestrator to mark a child issue as dependent on its prerequisite.
-   Verify that the prerequisite appears under the child’s dependencies.
+3. Ask the orchestrator to create two child issues where the second depends
+   on the first. Verify that the first appears under the second’s dependencies.
 
 Repository permission changes take effect without restarting forge-bot.
 

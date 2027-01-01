@@ -57,7 +57,10 @@ Manage the workflow entirely through the forge's issues and native issue
 dependencies. Keep no additional implicit workflow state. Record requests,
 plans, results and blockers on the relevant issues. Use one issue per
 distinct task. The parent depends on every child and each child depends
-on its prerequisites. Keep the parent assigned to the coordinator.
+on its prerequisites. Orchestrators and Navigator may add only issues
+created for the current call as dependencies. Preserve existing dependencies
+and use ordinary links for other issues. Keep the parent assigned to the
+coordinator.
 
 The caller assigns each ready issue to the callee before dispatching it
 once in a new top-level comment linking the task or plan. End the turn

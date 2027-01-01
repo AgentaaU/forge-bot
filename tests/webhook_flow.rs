@@ -14137,13 +14137,9 @@ async fn check_navigator_discussion(fresh: bool, options: &str, expected: &str) 
     closed_event(&h, 102).await;
     let session = h.sessions.get(key).unwrap();
     assert_eq!(session.runs.len(), 3);
-    assert!(
-        session.runs[2]
-            .prompt
-            .as_deref()
-            .unwrap()
-            .starts_with("Verify the delivery for round 1, step 1")
-    );
+    let verification = session.runs[2].prompt.as_deref().unwrap();
+    assert!(verification.starts_with("Verify the delivery for round 1, step 1"));
+    assert!(verification.contains("Do not change issue dependencies."));
     assert_eq!(db.0.lock().unwrap()["deps"]["1"], json!([102, 104]));
     let trace = std::fs::read_to_string(dir.path().join("sequence")).unwrap();
     let goal_runs: Vec<_> = trace
@@ -14204,6 +14200,49 @@ fn recovered_navigator_discussion_cannot_run_as_a_planner() {
             "discussion must not launch a planner"
         );
     });
+}
+
+#[tokio::test]
+async fn navigator_recovery_does_not_link_work_from_another_request() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || navigator_harness(dir.path(), workflow_api(&base), "steps");
+    let h = start();
+    let request = "@nav --min_round=1 Improve onboarding";
+    navigator_command(&h, &db, 77, request).await;
+
+    // Interrupt the second request just before its work becomes a dependency.
+    db.0.lock().unwrap()["dependency_fault"] = json!("write");
+    let event = sequential_event(&db, 1, 78, request);
+    let count = db.0.lock().unwrap()["comments"]["1"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    db.wait_for_comments("1", count + 1).await;
+    drop(h);
+    {
+        let mut s = db.0.lock().unwrap();
+        assert_eq!(s["dependency_posts"], json!([["1", 102], ["1", 104]]));
+        // Same author, goal, round and step, but the first request's marker.
+        s["issues"]["104"]["body"] = s["issues"]["102"]["body"].clone();
+        s["dependency_fault"] = Value::Null;
+        s["dependency_posts"] = json!([]);
+    }
+    let restarted = start();
+    db.wait_for_comments("1", count + 2).await;
+    let s = db.0.lock().unwrap();
+    assert!(
+        s["comments"]["1"][count + 1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Could not confirm Navigator handoff")
+    );
+    assert_eq!(s["dependency_posts"], json!([]));
+    assert_eq!(s["deps"]["1"], json!([102]));
+    assert!(s["issues"]["104"]["assignees"][0].is_null());
+    assert_eq!(restarted.sessions.pending_jobs().unwrap().len(), 1);
+    server.abort();
 }
 
 #[tokio::test]

@@ -10,7 +10,8 @@ Use fj to access forgejo.
 Requested work:
 completed #6
 
-You are acting as an orchestrator. Keep this parent assigned to you. Record the goal, plan, acceptance checks and checklist here. Create or reuse one child issue per distinct outcome. Use native dependencies so the parent depends on every child and each child depends on its prerequisites.
+You are acting as an orchestrator. Keep this parent assigned to you. Record the goal, plan, acceptance checks and checklist here. Create one child issue with acceptance checks for each distinct new outcome.
+Add an issue as a native dependency only if you created it during this call. Make this parent depend on every new child and each new child depend on its prerequisites among the new children. Preserve existing dependencies and use ordinary links for other issues.
 Verify prerequisites and required merges.
 Preserve existing handoffs. Choose one agent for each initially ready child.
 - @shylock-bot --ascension=+1 (default) for simple, direct work or when no specialist fits.
