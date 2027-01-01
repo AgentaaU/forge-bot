@@ -19,8 +19,9 @@ use uuid::Uuid;
 
 use crate::agent::capacity::is_capacity_limited;
 use crate::agent::{
-    Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, ContextReport, FollowUpFailure,
-    OriginalTurn, UnavailableReason, build_follow_up_prompt, build_prompt, estimate_preset_tokens,
+    Agent, AgentContext, AgentOutcome, AgentRegistry, AgentRequest, ContextReport,
+    EffortConfirmation, EffortOffsetOwner, FollowUpFailure, OriginalTurn, UnavailableReason,
+    build_follow_up_prompt, build_prompt, estimate_preset_tokens,
 };
 use crate::auto_trigger::{AUTO_TRIGGER_AUTHOR, AutoTrigger};
 use crate::config::{Config, UserRole};
@@ -886,11 +887,9 @@ impl Dispatcher {
             let saved = self
                 .inner
                 .sessions
-                .accept_job(&mut job, superseded, |name| {
-                    self.inner
-                        .agents
-                        .get(name)
-                        .map(|agent| agent.supports_effort())
+                .accept_job(&mut job, superseded, |name, level| {
+                    let agent = self.inner.agents.get(name)?;
+                    Ok(level.and_then(|level| agent.effort_confirmation(level)))
                 });
             if saved.is_ok() {
                 // Replace a held checkpoint at durable acceptance, before the
@@ -2359,15 +2358,11 @@ impl Inner {
                     .then(|| job.recovered_effort.clone())
                     .flatten()
             });
-        // Pi persists --thinking in the session. Launch with the baseline and
-        // let Pi RPC shift it against the active model's supported levels.
         let effort = if offset != 0
-            && name != "pi-rpc"
-            && self
-                .agents
-                .get(name)
-                .is_ok_and(|agent| agent.supports_effort())
-        {
+            && self.agents.get(name).is_ok_and(|agent| {
+                agent.supports_effort()
+                    && agent.effort_offset_owner() == EffortOffsetOwner::Scheduler
+            }) {
             effort.map(|level| crate::agent::shifted_effort(name, level, offset))
         } else {
             effort
@@ -3011,8 +3006,13 @@ impl Inner {
                     break;
                 }
             };
+            let confirmation = job
+                .mention
+                .effort
+                .as_deref()
+                .and_then(|level| agent.effort_confirmation(level));
             if let Some(level) = job.mention.effort.as_deref()
-                && (!agent.supports_effort() || !crate::agent::accepts_mention_effort(name, level))
+                && confirmation.is_none()
             {
                 let outcome = AgentOutcome::failure(
                     format!(
@@ -3105,11 +3105,10 @@ impl Inner {
                 outcome
             };
 
-            let run = agent.run_with_checkpoint(&request, &context, Box::pin(dispatch));
-            tokio::pin!(run);
+            let mut run = agent.run_with_checkpoint(&request, &context, Box::pin(dispatch));
             let mut refresh = tokio::time::interval(Duration::from_millis(100));
             let mut last_settings = execution_settings_notice(None, None);
-            let result = loop {
+            let mut result = loop {
                 let completed = tokio::select! {
                     result = &mut run => Some(result),
                     _ = refresh.tick() => None,
@@ -3137,6 +3136,7 @@ impl Inner {
                     break result;
                 }
             };
+            drop(run); // Release the checkpoint's borrow of running_guard.
             if original.is_some()
                 && let Err(BotError::Dispatch(error)) = &result
             {
@@ -3159,8 +3159,16 @@ impl Inner {
                     Err(error) => tracing::warn!(%error,job=%job.id,"could not reset idle attempt"),
                 }
             }
-            if name == "pi-rpc" && result.is_err() {
-                self.settle_pi_effort(&job, false);
+            // Preflight can return either an error or a failed outcome. Only
+            // the committed checkpoint installs a guard and confirms the choice.
+            if running_guard.is_none()
+                && name == &job.agent
+                && confirmation == Some(EffortConfirmation::Dispatch)
+                && let Err(error) =
+                    Self::retry_run_write(&job, || self.sessions.reject_pending_effort(&job)).await
+            {
+                // Do not start a fallback while new jobs can inherit a failed choice.
+                result = Err(BotError::Dispatch(Box::new(error)));
             }
             let mut outcome = match result {
                 Ok(outcome) => outcome,
@@ -3583,15 +3591,6 @@ impl Inner {
         }
         self.reply(&job.message, &message, job.user_id.as_deref())
             .await;
-    }
-
-    fn settle_pi_effort(&self, job: &Job, confirmed: bool) {
-        if job.agent == "pi-rpc"
-            && job.mention.effort.is_some()
-            && let Err(error) = self.sessions.finish_pi_effort(job, confirmed)
-        {
-            tracing::warn!(%error, job = %job.id, "failed to save Pi effort selection");
-        }
     }
 
     // A rejection or cancellation before dispatch has no run to finish.
@@ -6867,7 +6866,7 @@ mod tests {
         first.waiting = false;
         first.status_comment = None;
         sessions
-            .select_conversation(&mut first, |_| Ok(true))
+            .select_conversation(&mut first, |_, _| Ok(None))
             .unwrap();
         assert_eq!(first.recovered_effort.as_deref(), Some("high"));
         sessions.save_job(&first).unwrap();
@@ -6884,7 +6883,7 @@ mod tests {
         };
         second.created_at = first.created_at + chrono::Duration::seconds(1);
         sessions
-            .select_conversation(&mut second, |_| Ok(true))
+            .select_conversation(&mut second, |_, _| Ok(Some(EffortConfirmation::Admission)))
             .unwrap();
         assert_eq!(second.recovered_effort, None);
         sessions.save_job(&second).unwrap();
@@ -10613,19 +10612,147 @@ echo finished
     }
 
     #[tokio::test]
-    async fn dispatch_retries_prompt_and_pi_confirmation_before_sending_a_review() {
-        use rusqlite::functions::FunctionFlags;
-
-        #[derive(Default)]
-        struct PiReviewer(Mutex<Vec<(bool, bool, Option<String>)>>);
+    async fn follow_up_during_fallback_inherits_only_dispatched_effort() {
+        struct Primary {
+            dispatch_before_failure: bool,
+        }
 
         #[async_trait::async_trait]
-        impl Agent for PiReviewer {
+        impl Agent for Primary {
             fn name(&self) -> &str {
-                "pi-rpc"
+                "primary"
             }
             fn supports_effort(&self) -> bool {
                 true
+            }
+            fn effort_confirmation(&self, _: &str) -> Option<EffortConfirmation> {
+                Some(EffortConfirmation::Dispatch)
+            }
+            async fn run_with_checkpoint<'a>(
+                &self,
+                request: &AgentRequest,
+                context: &AgentContext,
+                dispatch: crate::agent::Dispatch<'a>,
+            ) -> Result<AgentOutcome> {
+                if request.message == "fail" && !self.dispatch_before_failure {
+                    return Ok(AgentOutcome::failure("setup failed", Duration::ZERO));
+                }
+                dispatch.await?;
+                self.run(request, context).await
+            }
+            async fn run(&self, request: &AgentRequest, _: &AgentContext) -> Result<AgentOutcome> {
+                if request.message == "fail" {
+                    return Ok(AgentOutcome::failure("task failed", Duration::ZERO));
+                }
+                Ok(AgentOutcome::success("done", Duration::ZERO))
+            }
+        }
+
+        #[derive(Default)]
+        struct Fallback {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl Agent for Fallback {
+            fn name(&self) -> &str {
+                "fallback"
+            }
+            fn supports_effort(&self) -> bool {
+                true
+            }
+            async fn run(&self, _: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
+                assert_eq!(context.effort.as_deref(), Some("high"));
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(AgentOutcome::success("done", Duration::ZERO))
+            }
+        }
+
+        for (dispatch_before_failure, expected) in [(false, "low"), (true, "high")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config(dir.path());
+            config.policy.allow_all = true;
+            config.capacity.fallback = true;
+            config.agent_sequence = vec!["primary".into(), "fallback".into()];
+            let config = Arc::new(config);
+            let primary = Arc::new(Primary {
+                dispatch_before_failure,
+            });
+            let fallback = Arc::new(Fallback::default());
+            let agents: [Arc<dyn Agent>; 2] = [primary, fallback.clone()];
+            let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+            let dispatcher = Dispatcher::new(
+                config.clone(),
+                Arc::new(AgentRegistry::with_agents(&config, agents)),
+                sessions.clone(),
+                Arc::new(NoopForgeApi),
+                Policy::new(&config.policy),
+            )
+            .unwrap();
+            let submit = async |body: &str| {
+                let mut msg = message("o/r");
+                msg.body = format!("@agent {body}");
+                let (mention, agent) = dispatcher.route(&msg).unwrap().unwrap();
+                dispatcher
+                    .submit(msg, mention, &agent)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            submit("--effort=low start").await;
+            wait_for_drain(&sessions).await;
+            submit("--effort=high fail").await;
+            tokio::time::timeout(Duration::from_secs(5), fallback.started.notified())
+                .await
+                .expect("fallback did not start");
+            let id = submit("continue").await;
+            let follow_up = sessions
+                .pending_jobs()
+                .unwrap()
+                .into_iter()
+                .find(|job| job.id == id)
+                .unwrap();
+            assert_eq!(follow_up.mention.effort.as_deref(), Some(expected));
+            fallback.release.notify_one();
+            wait_for_drain(&sessions).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_retries_prompt_and_effort_confirmation_before_sending_a_review() {
+        use rusqlite::functions::FunctionFlags;
+
+        #[derive(Default)]
+        struct PreflightReviewer(Mutex<Vec<(bool, bool, Option<String>)>>);
+
+        #[async_trait::async_trait]
+        impl Agent for PreflightReviewer {
+            fn name(&self) -> &str {
+                "preflight"
+            }
+            fn supports_effort(&self) -> bool {
+                true
+            }
+            fn effort_offset_owner(&self) -> EffortOffsetOwner {
+                EffortOffsetOwner::Adapter
+            }
+            fn effort_confirmation(&self, _: &str) -> Option<EffortConfirmation> {
+                Some(EffortConfirmation::Dispatch)
+            }
+            async fn run_with_checkpoint<'a>(
+                &self,
+                request: &AgentRequest,
+                context: &AgentContext,
+                dispatch: crate::agent::Dispatch<'a>,
+            ) -> Result<AgentOutcome> {
+                let baseline = context.effort.clone().unwrap();
+                let target =
+                    crate::agent::shifted_effort(self.name(), baseline, context.effort_offset());
+                *context.reported_effort.lock().unwrap() = Some(target);
+                dispatch.await?;
+                self.run(request, context).await
             }
             async fn run(&self, _: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome> {
                 self.0.lock().unwrap().push((
@@ -10644,11 +10771,11 @@ echo finished
             let dir = tempfile::tempdir().unwrap();
             let mut config = explicit_config(dir.path());
             config.policy.allow_all = true;
-            config.agent_sequence = vec!["pi-rpc".into()];
+            config.agent_sequence = vec!["preflight".into()];
             let config = Arc::new(config);
-            let pi = Arc::new(PiReviewer::default());
+            let reviewer = Arc::new(PreflightReviewer::default());
             let mut registry = crate::agent::fixtures::registry(&config);
-            registry.insert_for_test("pi-rpc", pi.clone());
+            registry.insert_for_test("preflight", reviewer.clone());
             let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
             let dispatcher = Dispatcher::new(
                 config.clone(),
@@ -10677,7 +10804,10 @@ echo finished
                     Ok(())
                 })
                 .unwrap();
-            for request in ["--agent=pi-rpc --effort=high assess", "check again"] {
+            for request in [
+                "--agent=preflight --effort=high --ascension=+1 assess",
+                "check again",
+            ] {
                 let mut msg = message_at("o/r", 4);
                 msg.is_pull_request = true;
                 msg.location = "http://forge.local/o/r/pulls/4".parse().unwrap();
@@ -10696,9 +10826,9 @@ echo finished
                     .unwrap();
                 if persistent {
                     // A rejected confirmation must roll back the prompt and
-                    // review marker too, without sending anything to Pi.
+                    // review marker too, without sending anything to the reviewer.
                     assert_eq!(attempts.load(Ordering::SeqCst), 3);
-                    assert!(pi.0.lock().unwrap().is_empty());
+                    assert!(reviewer.0.lock().unwrap().is_empty());
                     assert!(selection.effort.is_none());
                     let history = sessions.list();
                     let run = &history[0].runs[0];
@@ -10713,7 +10843,7 @@ echo finished
             }
             assert!(attempts.load(Ordering::SeqCst) >= 2);
             assert_eq!(
-                *pi.0.lock().unwrap(),
+                *reviewer.0.lock().unwrap(),
                 [
                     (false, true, Some("high".into())),
                     (true, false, Some("high".into())),
@@ -10722,6 +10852,10 @@ echo finished
             let history = sessions.list();
             let runs = &history[0].runs;
             assert_eq!(runs.len(), 2);
+            assert!(
+                runs.iter()
+                    .all(|run| run.effort.as_deref() == Some("xhigh"))
+            );
             assert!(
                 runs.iter()
                     .all(|run| run.prompt.is_some() && run.success == Some(true))

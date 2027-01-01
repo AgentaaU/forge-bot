@@ -1781,6 +1781,15 @@ impl Agent for PiPoolAgent {
         true
     }
 
+    fn effort_offset_owner(&self) -> super::EffortOffsetOwner {
+        super::EffortOffsetOwner::Adapter
+    }
+
+    fn effort_confirmation(&self, level: &str) -> Option<super::EffortConfirmation> {
+        // The live model and extensions determine which mention levels work.
+        super::is_effort_level(level).then_some(super::EffortConfirmation::Dispatch)
+    }
+
     async fn follow_up(
         &self,
         request: &AgentRequest,

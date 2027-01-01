@@ -69,14 +69,18 @@ pub fn effort_levels(agent: &str) -> &'static [&'static str] {
     }
 }
 
-/// Pi checks mention levels against the live model and its extensions. Its
-/// static levels are only the Admin fallback and the Ascension ladder.
-pub(crate) fn accepts_mention_effort(agent: &str, level: &str) -> bool {
-    if agent == "pi-rpc" {
-        is_effort_level(level)
-    } else {
-        effort_levels(agent).contains(&level)
-    }
+/// Who shifts a known effort baseline for Ascension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortOffsetOwner {
+    Scheduler,
+    Adapter,
+}
+
+/// When an accepted explicit effort becomes the conversation preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortConfirmation {
+    Admission,
+    Dispatch,
 }
 
 /// Shift a known baseline once. Persistent is a mode outside the ordered levels.
@@ -346,7 +350,8 @@ impl AgentContext {
         self.navigator.is_some() || self.navigator_follow_up
     }
 
-    pub(crate) fn effort_offset(&self) -> i8 {
+    /// Ascension for this run. Coordinators pass the offset on to their children.
+    pub fn effort_offset(&self) -> i8 {
         if self.is_navigator() || self.is_orchestrator {
             0
         } else {
@@ -658,8 +663,7 @@ pub trait Agent: Send + Sync {
     /// must not panic on agent failure.
     async fn run(&self, request: &AgentRequest, context: &AgentContext) -> Result<AgentOutcome>;
 
-    /// Record dispatch only after any adapter-specific preflight checks. Most
-    /// adapters dispatch immediately; Pi must first verify the effective effort.
+    /// Record dispatch only after any adapter-specific preflight checks.
     async fn run_with_dispatch<'a>(
         &self,
         request: &AgentRequest,
@@ -701,6 +705,21 @@ pub trait Agent: Send + Sync {
     /// accepts an effort for an agent that reports support.
     fn supports_effort(&self) -> bool {
         false
+    }
+
+    /// Adapters that need live model information receive the unshifted level
+    /// and apply the offset themselves.
+    fn effort_offset_owner(&self) -> EffortOffsetOwner {
+        EffortOffsetOwner::Scheduler
+    }
+
+    /// Return `None` for unsupported mentions. For [`EffortConfirmation::Dispatch`],
+    /// validate the baseline and target in [`Agent::run_with_checkpoint`] before
+    /// awaiting the checkpoint. Reject invalid levels with
+    /// [`crate::error::BotError::RequestedEffort`].
+    fn effort_confirmation(&self, level: &str) -> Option<EffortConfirmation> {
+        (self.supports_effort() && effort_levels(self.name()).contains(&level))
+            .then_some(EffortConfirmation::Admission)
     }
 }
 

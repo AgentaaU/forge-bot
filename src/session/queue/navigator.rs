@@ -2528,6 +2528,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn navigator_effort_confirmation_follows_parent_admission_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let parent = message("o/r");
+        let child = |number, level: &str| {
+            let nav = Navigation::new(Uuid::new_v4(), parent.clone(), RequestOptions::default());
+            let mut job = pending_job("agent", &parent, nav);
+            job.mention.effort = Some(level.into());
+            store
+                .accept_job(&mut job, None, |_, _| {
+                    Ok(Some(EffortConfirmation::Dispatch))
+                })
+                .unwrap();
+            job.id = Uuid::new_v4();
+            job.message = job
+                .navigator
+                .as_mut()
+                .unwrap()
+                .record_child(number)
+                .unwrap();
+            job
+        };
+        let older = child(2, "high");
+        let cancelled = child(3, "low");
+        let newer = child(4, "medium");
+        store.reject_pending_effort(&cancelled).unwrap();
+        for job in [newer, older] {
+            store.begin_dispatch(&job, false).unwrap();
+            store
+                .record_dispatch(&job, &job.agent, "go", 0, false)
+                .unwrap();
+            let selection = store
+                .conversation_selection(&parent, Some("agent"))
+                .unwrap();
+            assert_eq!(selection.effort.as_deref(), Some("medium"));
+        }
+    }
+
     async fn pending_child(user: &str, phase: Phase) -> (Job, Arc<RecordingForgeApi>) {
         let mut parent = message("o/r");
         parent.body = format!("@{user} --agent=custom goal");
@@ -2972,7 +3011,7 @@ mod tests {
                 worker.message.number = Some(101);
                 worker.mention.ascension = None;
                 sessions
-                    .select_conversation(&mut worker, |_| Ok(false))
+                    .select_conversation(&mut worker, |_, _| Ok(None))
                     .unwrap();
                 assert_eq!(worker.mention.ascension, Some(-2));
             }

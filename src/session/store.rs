@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use uuid::Uuid;
 
-use crate::agent::{AgentOutcome, ContextUsage, LiveOutput, TokenUsage};
+use crate::agent::{AgentOutcome, ContextUsage, EffortConfirmation, LiveOutput, TokenUsage};
 use crate::database::Database;
 use crate::error::Result;
 use crate::forge::ForgeMessage;
@@ -206,13 +206,18 @@ pub struct ConversationSelection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repeat_id: Option<Uuid>,
     /// Snapshot the newest choice at admission, but keep the last confirmed
-    /// baseline until the live Pi model has checked each queued request.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pending_pi_efforts: Vec<PendingPiEffort>,
+    /// baseline until the adapter dispatches the queued request. Keep the
+    /// original SQLite payload key for pending choices across upgrades.
+    #[serde(
+        default,
+        rename = "pending_pi_efforts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pending_efforts: Vec<PendingEffort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PendingPiEffort {
+struct PendingEffort {
     job_id: Uuid,
     level: String,
 }
@@ -416,10 +421,10 @@ fn selection(db: &Connection, key: &str) -> Result<Option<ConversationSelection>
         .optional()?;
     let Some(raw) = raw else { return Ok(None) };
     let mut choice: ConversationSelection = serde_json::from_str(&raw)?;
-    // An archived job is also a durable rejection of its unconfirmed Pi
+    // An archived job is also a durable rejection of its unconfirmed
     // choice. Honor that decision even if the selection table was unwritable
     // during archival. The next selection write drops the stale entries.
-    if !choice.pending_pi_efforts.is_empty() {
+    if !choice.pending_efforts.is_empty() {
         let mut stmt = db.prepare(
             "SELECT j.id FROM json_each(?1, '$.pending_pi_efforts') p
              JOIN jobs j ON j.id = p.value ->> 'job_id' WHERE j.state IN ('done','halt')",
@@ -428,7 +433,7 @@ fn selection(db: &Connection, key: &str) -> Result<Option<ConversationSelection>
             .query_map([raw], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
         choice
-            .pending_pi_efforts
+            .pending_efforts
             .retain(|p| !rejected.contains(&p.job_id.to_string()));
     }
     Ok(Some(choice))
@@ -688,8 +693,8 @@ impl SessionStore {
         Ok(())
     }
 
-    pub(super) fn finish_pi_effort(&self, job: &Job, confirmed: bool) -> Result<()> {
-        self.db.write(|db| Self::settle_effort(db, job, confirmed))
+    pub(super) fn reject_pending_effort(&self, job: &Job) -> Result<()> {
+        self.db.write(|db| Self::settle_effort(db, job, false))
     }
 
     fn settle_effort(db: &Connection, job: &Job, confirmed: bool) -> Result<()> {
@@ -705,7 +710,7 @@ impl SessionStore {
             return Ok(());
         };
         let Some(index) = selection
-            .pending_pi_efforts
+            .pending_efforts
             .iter()
             .position(|p| p.job_id == id)
         else {
@@ -713,9 +718,9 @@ impl SessionStore {
         };
         // Navigator children can finish out of order. Confirmation supersedes
         // only earlier choices; rejection retires just this request.
-        let pending = selection.pending_pi_efforts.remove(index);
+        let pending = selection.pending_efforts.remove(index);
         if confirmed {
-            selection.pending_pi_efforts.drain(..index);
+            selection.pending_efforts.drain(..index);
             selection.effort = Some(pending.level);
             selection.recovered_effort = None;
         }
@@ -747,21 +752,21 @@ impl SessionStore {
     pub fn select_conversation(
         &self,
         job: &mut Job,
-        agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
+        effort_confirmation: impl FnOnce(&str, Option<&str>) -> Result<Option<EffortConfirmation>>,
     ) -> Result<()> {
         self.db
-            .write(|db| Self::resolve_selection(db, job, agent_supports_effort))
+            .write(|db| Self::resolve_selection(db, job, effort_confirmation))
     }
 
     pub(crate) fn accept_job(
         &self,
         job: &mut Job,
         superseded: Option<Uuid>,
-        agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
+        effort_confirmation: impl FnOnce(&str, Option<&str>) -> Result<Option<EffortConfirmation>>,
     ) -> Result<()> {
         self.db.write(|db| {
             idle::accept(db, job)?;
-            Self::resolve_selection(db, job, agent_supports_effort)?;
+            Self::resolve_selection(db, job, effort_confirmation)?;
             if let Some(id) = superseded {
                 delete_job(db, id)?;
             }
@@ -776,7 +781,7 @@ impl SessionStore {
     fn resolve_selection(
         db: &Connection,
         job: &mut Job,
-        agent_supports_effort: impl FnOnce(&str) -> Result<bool>,
+        effort_confirmation: impl FnOnce(&str, Option<&str>) -> Result<Option<EffortConfirmation>>,
     ) -> Result<()> {
         let key = Self::selection_key(&job.message, job.user_id.as_deref());
         let prior = selection(db, &key)?;
@@ -792,7 +797,7 @@ impl SessionStore {
             .map(str::to_owned)
             .or_else(|| previous.map(|selection| selection.agent.clone()))
             .unwrap_or_else(|| job.agent.clone());
-        let supports_effort = agent_supports_effort(&agent)?;
+        let confirmation = effort_confirmation(&agent, job.mention.effort.as_deref())?;
         let previous_for_agent = previous.filter(|selection| selection.agent == agent);
         let switched_agent = previous.is_some_and(|selection| selection.agent != agent);
         // Only selections written before effort inheritance was introduced
@@ -804,20 +809,19 @@ impl SessionStore {
         // An unsupported explicit request still fails for this job, but it
         // cannot replace the saved effort used by subsequent mentions.
         let mut effort = previous_for_agent.and_then(|selection| selection.effort.clone());
-        let mut pending_pi_efforts = previous_for_agent
-            .map(|s| s.pending_pi_efforts.clone())
+        let mut pending_efforts = previous_for_agent
+            .map(|s| s.pending_efforts.clone())
             .unwrap_or_default();
-        if let Some(level) = &job.mention.effort
-            && supports_effort
-            && crate::agent::accepts_mention_effort(&agent, level)
-        {
-            if agent == "pi-rpc" {
-                pending_pi_efforts.push(PendingPiEffort {
+        if let (Some(level), Some(confirmation)) = (&job.mention.effort, confirmation) {
+            match confirmation {
+                EffortConfirmation::Admission => {
+                    pending_efforts.clear();
+                    effort = Some(level.clone());
+                }
+                EffortConfirmation::Dispatch => pending_efforts.push(PendingEffort {
                     job_id: job.id,
                     level: level.clone(),
-                });
-            } else {
-                effort = Some(level.clone());
+                }),
             }
         }
         // A recovered value has unknown provenance: use it only as a fallback
@@ -850,7 +854,7 @@ impl SessionStore {
             recovered_effort,
             effort_checked: true,
             repeat_id: previous.and_then(|s| s.repeat_id),
-            pending_pi_efforts,
+            pending_efforts,
         };
         job.agent = selection.agent.clone();
         job.mention.model = selection.model.clone();
@@ -858,7 +862,7 @@ impl SessionStore {
             .mention
             .effort
             .take()
-            .or_else(|| selection.pending_pi_efforts.last().map(|p| p.level.clone()))
+            .or_else(|| selection.pending_efforts.last().map(|p| p.level.clone()))
             .or_else(|| selection.effort.clone());
         job.recovered_effort = selection.recovered_effort.clone();
 
@@ -997,7 +1001,7 @@ impl SessionStore {
         })
     }
 
-    /// Commit the rendered input and any preflight-confirmed Pi choice together.
+    /// Commit the rendered input and any preflight-confirmed effort together.
     pub(super) fn record_dispatch(
         &self,
         job: &Job,
@@ -1027,7 +1031,8 @@ impl SessionStore {
                 save_selection(db, &key, &choice)?;
             }
             idle::dispatched(db, job)?;
-            if agent == "pi-rpc" && job.agent == "pi-rpc" && job.mention.effort.is_some() {
+            // A fallback cannot confirm the requested adapter's pending choice.
+            if agent == job.agent && job.mention.effort.is_some() {
                 Self::settle_effort(db, job, true)?;
             }
             Ok(())
@@ -1132,7 +1137,7 @@ impl SessionStore {
                     .optional()?;
                 if let Some(raw) = retired {
                     let job: Job = serde_json::from_str(&raw)?;
-                    if job.agent == "pi-rpc" {
+                    if job.mention.effort.is_some() {
                         Self::settle_effort(db, &job, false)?;
                     }
                 }
@@ -1496,11 +1501,11 @@ impl SessionStore {
                 Ok(())
             })
         };
-        if job.agent == "pi-rpc" && job.mention.effort.is_some() {
+        if job.mention.effort.is_some() {
             match archive(true) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    tracing::warn!(%error, job=%job.id, "using job retirement to reject pending Pi effort")
+                    tracing::warn!(%error, job=%job.id, "using job retirement to reject pending effort")
                 }
             }
         }
@@ -1702,6 +1707,14 @@ mod tests {
     use std::time::Duration;
     use url::Url;
 
+    fn on_admission(_: &str, level: Option<&str>) -> Result<Option<EffortConfirmation>> {
+        Ok(level.map(|_| EffortConfirmation::Admission))
+    }
+
+    fn on_dispatch(_: &str, level: Option<&str>) -> Result<Option<EffortConfirmation>> {
+        Ok(level.map(|_| EffortConfirmation::Dispatch))
+    }
+
     fn job() -> Job {
         Job {
             after: None,
@@ -1773,7 +1786,7 @@ mod tests {
         let key = "navigator:a/b:2:nav:104:closure";
         verification.auto_key = Some(key.into());
         store
-            .accept_job(&mut verification, None, |_| Ok(true))
+            .accept_job(&mut verification, None, on_admission)
             .unwrap();
         store.quarantine_navigation(verification.id).unwrap();
         drop(store);
@@ -1794,7 +1807,7 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         let mut done = job();
         done.auto_key = Some("delivery:finished".into());
-        store.accept_job(&mut done, None, |_| Ok(true)).unwrap();
+        store.accept_job(&mut done, None, on_admission).unwrap();
         let key = done.session_key();
         store.begin(&done).unwrap();
         store
@@ -1806,7 +1819,7 @@ mod tests {
             )
             .unwrap();
         let mut active = job();
-        store.accept_job(&mut active, None, |_| Ok(true)).unwrap();
+        store.accept_job(&mut active, None, on_admission).unwrap();
         store.begin(&active).unwrap();
         drop(store);
 
@@ -1900,7 +1913,7 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         let mut work = job();
         work.auto_key = Some("delivery:fresh".into());
-        store.accept_job(&mut work, None, |_| Ok(true)).unwrap();
+        store.accept_job(&mut work, None, on_admission).unwrap();
         store.begin_dispatch(&work, false).unwrap();
         store
             .finish(
@@ -1943,23 +1956,23 @@ mod tests {
         let mut current = job();
         current.mention.ascension = Some(1);
         current.mention.model = Some("current".into());
-        store.accept_job(&mut older, None, |_| Ok(true)).unwrap();
-        store.accept_job(&mut current, None, |_| Ok(true)).unwrap();
+        store.accept_job(&mut older, None, on_admission).unwrap();
+        store.accept_job(&mut current, None, on_admission).unwrap();
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
         let mut plain = job();
-        store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
+        store.select_conversation(&mut plain, on_admission).unwrap();
         assert_eq!(plain.mention.model.as_deref(), Some("current"));
         assert_eq!(plain.mention.ascension, Some(1));
         let mut latest = job();
         latest.mention.ascension = Some(0);
         latest.mention.model = Some("latest".into());
-        store.accept_job(&mut latest, None, |_| Ok(true)).unwrap();
+        store.accept_job(&mut latest, None, on_admission).unwrap();
         store.remove_job(latest.id).unwrap();
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
         let mut plain = job();
-        store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
+        store.select_conversation(&mut plain, on_admission).unwrap();
         assert_eq!(plain.mention.model.as_deref(), Some("latest"));
         assert_eq!(plain.mention.ascension, None);
         assert_eq!(store.workflow_ascension(&plain.message).unwrap(), Some(0));
@@ -1981,14 +1994,14 @@ mod tests {
         first.mention.model = Some("original".into());
         first.mention.ascension = Some(1);
         first.mention.effort = Some("high".into());
-        store.select_conversation(&mut first, |_| Ok(true)).unwrap();
+        store.select_conversation(&mut first, on_admission).unwrap();
         let expected = store.conversation_selection(&first.message, None).unwrap();
         let mut rejected = job();
         rejected.mention.ascension = Some(-2);
         rejected.auto_key = Some("ci:a/b:88:2".into());
         rejected.mention.agent = Some("custom".into());
         store.db.block_inserts("auto_triggers");
-        let result = store.accept_job(&mut rejected, None, |_| Ok(true));
+        let result = store.accept_job(&mut rejected, None, on_admission);
         assert!(result.is_err());
         let reopened = SessionStore::open(dir.path()).unwrap();
         for store in [&store, &reopened] {
@@ -1998,7 +2011,7 @@ mod tests {
             );
             let mut follow_up = job();
             store
-                .select_conversation(&mut follow_up, |_| Ok(true))
+                .select_conversation(&mut follow_up, on_admission)
                 .unwrap();
             assert_eq!(follow_up.mention.ascension, Some(1));
             assert!(store.pending_jobs().unwrap().is_empty());
@@ -2011,15 +2024,15 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         let mut first = job();
         first.mention.model = Some("original".into());
-        store.select_conversation(&mut first, |_| Ok(true)).unwrap();
+        store.select_conversation(&mut first, on_admission).unwrap();
         store.db.block_inserts("jobs");
         let mut rejected = job();
         rejected.mention.model = Some("rejected".into());
-        assert!(store.accept_job(&mut rejected, None, |_| Ok(true)).is_err());
+        assert!(store.accept_job(&mut rejected, None, on_admission).is_err());
         let reopened = SessionStore::open(dir.path()).unwrap();
         for store in [&store, &reopened] {
             let mut next = job();
-            store.select_conversation(&mut next, |_| Ok(true)).unwrap();
+            store.select_conversation(&mut next, on_admission).unwrap();
             assert_eq!(next.mention.model.as_deref(), Some("original"));
             assert!(store.pending_jobs().unwrap().is_empty());
         }
@@ -2048,13 +2061,13 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         let mut initial = job();
         store
-            .select_conversation(&mut initial, |_| Ok(true))
+            .select_conversation(&mut initial, on_admission)
             .unwrap();
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
         let mut later = job();
         later.agent = "claude".into();
-        store.select_conversation(&mut later, |_| Ok(true)).unwrap();
+        store.select_conversation(&mut later, on_admission).unwrap();
         assert_eq!(later.agent, initial.agent);
         assert_eq!(later.mention.model, None);
         assert_eq!(later.mention.effort, None);
@@ -2070,7 +2083,7 @@ mod tests {
         original.mention.model = Some("gpt-6-astra".into());
         original.mention.effort = Some("high".into());
         store
-            .select_conversation(&mut original, |_| Ok(true))
+            .select_conversation(&mut original, on_admission)
             .unwrap();
         drop(store);
         let store = SessionStore::open(dir.path()).unwrap();
@@ -2085,7 +2098,7 @@ mod tests {
         });
         let fresh = follow_up.clone();
         store
-            .select_conversation(&mut follow_up, |_| Ok(true))
+            .select_conversation(&mut follow_up, on_admission)
             .unwrap();
         assert_eq!(follow_up.agent, "codex");
         assert_eq!(follow_up.mention.model.as_deref(), Some("gpt-6-astra"));
@@ -2095,7 +2108,7 @@ mod tests {
         let mut changed = fresh.clone();
         changed.mention.agent = Some("claude".into());
         store
-            .select_conversation(&mut changed, |_| Ok(true))
+            .select_conversation(&mut changed, on_admission)
             .unwrap();
         assert_eq!(changed.mention.model, None);
         assert_eq!(changed.mention.effort, None);
@@ -2105,7 +2118,7 @@ mod tests {
         assert_eq!(recovered[0].mention.effort.as_deref(), Some("high"));
         let mut issue = job();
         issue.user_id = Some("bot".into());
-        store.select_conversation(&mut issue, |_| Ok(true)).unwrap();
+        store.select_conversation(&mut issue, on_admission).unwrap();
         assert_eq!(issue.agent, "claude", "PR updates the shared issue choice");
 
         for variant in 0..5 {
@@ -2117,7 +2130,7 @@ mod tests {
                 3 => other.message.linked_issue = None,
                 _ => other.message.linked_issue.as_mut().unwrap().number = 9,
             }
-            store.select_conversation(&mut other, |_| Ok(true)).unwrap();
+            store.select_conversation(&mut other, on_admission).unwrap();
             assert_eq!(other.agent, "pi-rpc", "variant {variant}");
             assert_eq!(other.mention.model, None);
             assert_eq!(other.mention.effort, None);
@@ -2126,7 +2139,7 @@ mod tests {
         cross_repo.message.repository = "other/repo".into();
         cross_repo.message.linked_issue.as_mut().unwrap().repository = Some("a/b".into());
         store
-            .select_conversation(&mut cross_repo, |_| Ok(true))
+            .select_conversation(&mut cross_repo, on_admission)
             .unwrap();
         assert_eq!(cross_repo.agent, "claude");
     }
@@ -2139,18 +2152,18 @@ mod tests {
         original.mention.model = Some("model-one".into());
         original.mention.effort = Some("xhigh".into());
         store
-            .select_conversation(&mut original, |_| Ok(true))
+            .select_conversation(&mut original, on_admission)
             .unwrap();
         let mut same = job();
         same.mention.agent = Some("codex".into());
-        store.select_conversation(&mut same, |_| Ok(true)).unwrap();
+        store.select_conversation(&mut same, on_admission).unwrap();
         assert_eq!(same.mention.model.as_deref(), Some("model-one"));
         assert_eq!(same.mention.effort.as_deref(), Some("xhigh"));
         let mut change_model = job();
         change_model.agent = "pi-rpc".into();
         change_model.mention.model = Some("model-two".into());
         store
-            .select_conversation(&mut change_model, |_| Ok(true))
+            .select_conversation(&mut change_model, on_admission)
             .unwrap();
         assert_eq!(change_model.agent, "codex");
         assert_eq!(change_model.mention.model.as_deref(), Some("model-two"));
@@ -2159,7 +2172,7 @@ mod tests {
         let mut change_effort = job();
         change_effort.mention.effort = Some("medium".into());
         store
-            .select_conversation(&mut change_effort, |_| Ok(true))
+            .select_conversation(&mut change_effort, on_admission)
             .unwrap();
         assert_eq!(change_effort.mention.model.as_deref(), Some("model-two"));
 
@@ -2167,7 +2180,7 @@ mod tests {
         invalid.mention.agent = Some("typo".into());
         assert!(
             store
-                .select_conversation(&mut invalid, |name| Err(
+                .select_conversation(&mut invalid, |name, _| Err(
                     crate::error::BotError::UnknownAgent(name.into())
                 ))
                 .is_err()
@@ -2178,7 +2191,7 @@ mod tests {
         failed_update.mention.effort = Some("low".into());
         assert!(
             store
-                .select_conversation(&mut failed_update, |_| Ok(true))
+                .select_conversation(&mut failed_update, on_admission)
                 .is_err()
         );
         store.db.unblock_inserts();
@@ -2186,7 +2199,7 @@ mod tests {
         for store in [&store, &reopened] {
             let mut plain = job();
             plain.agent = "pi-rpc".into();
-            store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
+            store.select_conversation(&mut plain, on_admission).unwrap();
             assert_eq!(plain.agent, "codex");
             assert_eq!(plain.mention.model.as_deref(), Some("model-two"));
             assert_eq!(plain.mention.effort.as_deref(), Some("medium"));
@@ -2217,7 +2230,7 @@ mod tests {
                 recovered_effort: None,
                 effort_checked: false,
                 repeat_id: None,
-                pending_pi_efforts: vec![],
+                pending_efforts: vec![],
             },
         )]);
         for (key, choice) in selections {
@@ -2232,7 +2245,7 @@ mod tests {
         let mut follow_up = job();
         follow_up.agent = "pi-rpc".into();
         store
-            .select_conversation(&mut follow_up, |_| Ok(true))
+            .select_conversation(&mut follow_up, on_admission)
             .unwrap();
         assert_eq!(follow_up.agent, "codex");
         assert_eq!(follow_up.mention.model.as_deref(), Some("gpt-6-astra"));
@@ -2251,7 +2264,7 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         let mut later = job();
         later.agent = "claude".into();
-        store.select_conversation(&mut later, |_| Ok(true)).unwrap();
+        store.select_conversation(&mut later, on_admission).unwrap();
         assert_eq!(
             store
                 .conversation_selection(&later.message, None)
@@ -2270,7 +2283,7 @@ mod tests {
         original.mention.agent = Some("codex".into());
         original.mention.model = Some("gpt-6-astra".into());
         store
-            .select_conversation(&mut original, |_| Ok(true))
+            .select_conversation(&mut original, on_admission)
             .unwrap();
         assert_eq!(original.mention.effort, None);
 
@@ -2283,7 +2296,7 @@ mod tests {
 
         let mut follow_up = job();
         store
-            .select_conversation(&mut follow_up, |_| Ok(true))
+            .select_conversation(&mut follow_up, on_admission)
             .unwrap();
         assert_eq!(follow_up.mention.effort, None);
         assert_eq!(
@@ -2319,7 +2332,7 @@ mod tests {
                 recovered_effort: None,
                 effort_checked: false,
                 repeat_id: None,
-                pending_pi_efforts: vec![],
+                pending_efforts: vec![],
             },
         )]);
         for (key, choice) in selections {
@@ -2333,7 +2346,7 @@ mod tests {
         let mut other_agent = job();
         other_agent.agent = "pi-rpc".into();
         store
-            .select_conversation(&mut other_agent, |_| Ok(true))
+            .select_conversation(&mut other_agent, on_admission)
             .unwrap();
         assert_eq!(other_agent.agent, "pi-rpc");
         assert_eq!(other_agent.mention.effort, None);
@@ -2356,7 +2369,7 @@ mod tests {
                 recovered_effort: None,
                 effort_checked: true,
                 repeat_id: None,
-                pending_pi_efforts: vec![],
+                pending_efforts: vec![],
             },
         )]);
         for (key, choice) in selections {
@@ -2372,7 +2385,7 @@ mod tests {
         let mut checked = job();
         checked.agent = "pi-rpc".into();
         store
-            .select_conversation(&mut checked, |_| Ok(true))
+            .select_conversation(&mut checked, on_admission)
             .unwrap();
         assert_eq!(checked.agent, "codex");
         assert_eq!(checked.mention.effort, None);
@@ -2386,19 +2399,22 @@ mod tests {
     }
 
     #[test]
-    fn archived_pi_setup_failure_cannot_supply_a_future_effort() {
+    fn archived_setup_failure_cannot_supply_a_future_effort() {
         for keep_pending in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let store = SessionStore::open(dir.path()).unwrap();
             let admit = |level: &str| {
                 let mut work = job();
-                work.agent = "pi-rpc".into();
+                work.agent = "preflight".into();
                 work.mention.effort = Some(level.into());
-                store.accept_job(&mut work, None, |_| Ok(true)).unwrap();
+                store.accept_job(&mut work, None, on_dispatch).unwrap();
                 work
             };
             let confirmed = admit("low");
-            store.finish_pi_effort(&confirmed, true).unwrap();
+            store.begin_dispatch(&confirmed, false).unwrap();
+            store
+                .record_dispatch(&confirmed, &confirmed.agent, "go", 0, false)
+                .unwrap();
             store.remove_job(confirmed.id).unwrap();
             let other = keep_pending.then(|| admit("medium"));
             let rejected = admit("high");
@@ -2407,13 +2423,13 @@ mod tests {
             let failure = AgentOutcome::failure("setup failed", Duration::ZERO);
             assert!(
                 store
-                    .finish(&rejected.session_key(), rejected.id, "pi-rpc", &failure)
+                    .finish(&rejected.session_key(), rejected.id, "preflight", &failure)
                     .is_err()
             );
             store.archive_delivery(&rejected).unwrap();
             let inherited = |store: &SessionStore| {
                 let mut plain = job();
-                store.select_conversation(&mut plain, |_| Ok(true)).unwrap();
+                store.select_conversation(&mut plain, on_dispatch).unwrap();
                 plain.mention.effort
             };
             let expected = Some(if keep_pending { "medium" } else { "low" });
@@ -2432,72 +2448,105 @@ mod tests {
             );
             assert_eq!(inherited(&reopened).as_deref(), expected);
             if let Some(other) = other {
-                reopened.finish_pi_effort(&other, false).unwrap();
+                reopened.reject_pending_effort(&other).unwrap();
                 assert_eq!(inherited(&reopened).as_deref(), Some("low"));
             }
         }
     }
 
     #[test]
-    fn queued_pi_efforts_preserve_admission_order_and_the_last_confirmed_choice() {
+    fn legacy_pending_efforts_survive_restart_and_settle_by_job() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
-        let select = |store: &SessionStore, level: Option<&str>| {
-            let mut request = job();
-            request.agent = "pi-rpc".into();
-            request.mention.effort = level.map(str::to_owned);
-            store
-                .select_conversation(&mut request, |_| Ok(true))
-                .unwrap();
-            request
-        };
-        let first = select(&store, Some("max"));
-        let second = select(&store, Some("persistent"));
+        let mut first = job();
+        first.agent = "pi-rpc".into();
+        first.mention.effort = Some("max".into());
+        store.save_job(&first).unwrap();
+        let legacy = serde_json::json!({
+            "agent": "pi-rpc", "model": null, "effort": "low", "effort_checked": true,
+            "pending_pi_efforts": [{"job_id": first.id, "level": "max"}]
+        });
+        store
+            .db
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO conversation_selections VALUES (?1,?2)",
+                    [first.session_key(), legacy.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut second = job();
+        second.mention.effort = Some("persistent".into());
+        store.accept_job(&mut second, None, on_dispatch).unwrap();
+        let mut queued = job();
+        store.accept_job(&mut queued, None, on_dispatch).unwrap();
         drop(store);
-        let store = SessionStore::open(dir.path()).unwrap();
-        store.finish_pi_effort(&first, true).unwrap();
-        let queued = select(&store, None);
-        store.finish_pi_effort(&second, false).unwrap();
-        assert_eq!(queued.mention.effort.as_deref(), Some("persistent"));
-        assert_eq!(select(&store, None).mention.effort.as_deref(), Some("max"));
 
-        // Navigator reports on separate child issues may settle out of order.
-        let older = select(&store, Some("high"));
-        let cancelled = select(&store, Some("persistent"));
-        let newer = select(&store, Some("medium"));
-        store.finish_pi_effort(&cancelled, false).unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let jobs = store.pending_jobs().unwrap();
+        let recovered = |id| jobs.iter().find(|job| job.id == id).unwrap();
+        let first = recovered(first.id);
+        assert_eq!(first.mention.effort.as_deref(), Some("max"));
         assert_eq!(
-            select(&store, None).mention.effort.as_deref(),
-            Some("medium")
+            recovered(queued.id).mention.effort.as_deref(),
+            Some("persistent")
         );
-        store.finish_pi_effort(&newer, true).unwrap();
-        store.finish_pi_effort(&older, true).unwrap();
-        assert_eq!(
-            select(&store, None).mention.effort.as_deref(),
-            Some("medium")
-        );
+        let confirmed = || {
+            store
+                .conversation_selection(&first.message, None)
+                .unwrap()
+                .effort
+        };
+        assert_eq!(confirmed().as_deref(), Some("low"));
+        store.begin_dispatch(first, false).unwrap();
+        store
+            .record_dispatch(first, &first.agent, "go", 0, false)
+            .unwrap();
+        assert_eq!(confirmed().as_deref(), Some("max"));
+
+        // A fallback can run the job, but cannot validate the requested adapter.
+        let second = recovered(second.id);
+        store.begin_dispatch(second, false).unwrap();
+        store
+            .record_dispatch(second, "codex", "retry", 0, false)
+            .unwrap();
+        store
+            .finish(
+                &second.session_key(),
+                second.id,
+                "codex",
+                &AgentOutcome::success("done", Duration::ZERO),
+            )
+            .unwrap();
+        let mut next = job();
+        store.select_conversation(&mut next, on_dispatch).unwrap();
+        assert_eq!(next.mention.effort.as_deref(), Some("max"));
     }
 
     #[test]
-    fn extended_efforts_are_inherited_for_codex_but_not_claude() {
-        for agent in ["codex", "claude"] {
+    fn only_codex_inherits_extended_efforts_at_admission() {
+        for agent in ["codex", "claude", "agy"] {
             let dir = tempfile::tempdir().unwrap();
             let store = SessionStore::open(dir.path()).unwrap();
+            let mut config = crate::config::Config::default();
+            config.session.dir = dir.path().to_owned();
+            let agents = crate::agent::AgentRegistry::from_config(&config);
+            let confirm = |name: &str, level: Option<&str>| {
+                let adapter = agents.get(name)?;
+                Ok(level.and_then(|level| adapter.effort_confirmation(level)))
+            };
             for level in ["max", "ultra", "persistent"] {
                 let mut explicit = job();
                 let body =
                     format!("@agent --agent={agent} --model=gpt-6.3-astra --effort={level} do it");
                 explicit.mention = crate::mention::extract_mention(&body, "@agent").unwrap();
                 assert_eq!(explicit.mention.message, "do it");
-                store
-                    .select_conversation(&mut explicit, |_| Ok(true))
-                    .unwrap();
+                store.select_conversation(&mut explicit, confirm).unwrap();
                 assert_eq!(explicit.mention.effort.as_deref(), Some(level));
 
                 let mut follow_up = job();
-                store
-                    .select_conversation(&mut follow_up, |_| Ok(true))
-                    .unwrap();
+                store.select_conversation(&mut follow_up, confirm).unwrap();
                 assert_eq!(follow_up.agent, agent);
                 assert_eq!(
                     follow_up.mention.effort.as_deref(),
@@ -2514,12 +2563,12 @@ mod tests {
         let mut explicit = job();
         explicit.mention.effort = Some("high".into());
         store
-            .select_conversation(&mut explicit, |_| Ok(false))
+            .select_conversation(&mut explicit, |_, _| Ok(None))
             .unwrap();
         assert_eq!(explicit.mention.effort.as_deref(), Some("high"));
         let mut plain = job();
         store
-            .select_conversation(&mut plain, |_| Ok(false))
+            .select_conversation(&mut plain, |_, _| Ok(None))
             .unwrap();
         assert_eq!(plain.mention.effort, None);
     }
@@ -2754,7 +2803,7 @@ mod tests {
             repeat: true,
             ..job()
         };
-        store.accept_job(&mut repeat, None, |_| Ok(true)).unwrap();
+        store.accept_job(&mut repeat, None, on_admission).unwrap();
         drop(store);
 
         let store = SessionStore::open(dir.path()).unwrap();

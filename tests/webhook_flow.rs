@@ -17703,6 +17703,45 @@ async fn pi_mention_cancelled_during_validation_keeps_confirmed_choice_after_res
 }
 
 #[tokio::test]
+async fn pi_confirms_the_baseline_at_dispatch_even_when_the_task_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let levels = "low medium high xhigh";
+    let h = harness_with(dir.path(), |config| {
+        configure_pi_effort(config, dir.path(), levels, None);
+        config.pi_rpc.env.insert(
+            "FAKE_PI_EVENTS".into(),
+            json!([
+                {"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "error", "errorMessage": "task failed"
+                }},
+                {"type": "agent_settled"}
+            ])
+            .to_string(),
+        );
+    });
+    let run = pi_mention(&h, 1, "--effort=medium --ascension=+1").await;
+    assert_eq!(run.success, Some(false), "{run:?}");
+    assert!(run.prompt.is_some());
+    assert_eq!(run.effort.as_deref(), Some("high"));
+    drop(h);
+
+    let h = pi_ascension_harness(dir.path(), levels);
+    // An admin change would win if the failed task had lost the preference.
+    h.dispatcher
+        .set_user_settings(
+            "default",
+            forge_bot::session::UserAgentSettings {
+                agent: Some("pi-rpc".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    pi_prompt(&h, dir.path(), 2, "", "high").await;
+    pi_prompt(&h, dir.path(), 3, "--ascension=-0", "medium").await;
+}
+
+#[tokio::test]
 async fn pi_mention_failed_ascension_never_dispatches_to_codex() {
     for (setting, value, reason) in [
         (
