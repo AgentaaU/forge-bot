@@ -47,6 +47,11 @@ A default worker's `--repeat` issue comment starts a new conversation with
 `default/repeat-issue.txt`. It keeps the issue open with or without a PR.
 Later comments use the ordinary follow-up templates.
 
+When a worker has a nonzero effort offset, no reviewer and no linked issue,
+use the `-ascension.txt` variant of `initial-issue`, `repeat-issue` or
+`initial-pr` to explain how to forward the offset on an unlinked PR. With a
+reviewer, the ordinary review request already includes the offset.
+
 Only top-level worker prompts for PRs linked to issues in another repository
 use `default/initial-pr-cross-issue.txt` to ask for qualified references.
 

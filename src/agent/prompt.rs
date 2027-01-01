@@ -131,6 +131,15 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
             template!("planner/initial-issue")
         };
     }
+    if context.reviewer.is_none() && context.ascension != 0 && context.linked_issue.is_none() {
+        return if context.is_pull_request {
+            template!("default/initial-pr-ascension")
+        } else if context.repeat_id.is_some() {
+            template!("default/repeat-issue-ascension")
+        } else {
+            template!("default/initial-issue-ascension")
+        };
+    }
     if !context.is_pull_request {
         return if context.repeat_id.is_some() {
             template!("default/repeat-issue")
@@ -220,16 +229,11 @@ fn inline_target(context: &AgentContext) -> Option<&ReviewCommentTarget> {
 // Thread guidance is determined solely by the chosen file, never by missing fields.
 fn context_lines(template: &str, context: &AgentContext) -> String {
     let issue = context.is_issue() && context.issue_number.is_some_and(|n| n > 0);
-    let reviewer = context.reviewer.is_some();
     let optional = [
         ("{{ forge_cli }}", forge_cli(context.forge).is_some()),
         ("{{ title }}", context.title.is_some()),
         ("{{ human }}", !context.humans.is_empty()),
-        ("{{ reviewer }}", reviewer),
-        (
-            "{{ ascension }}",
-            !reviewer && context.ascension != 0 && context.linked_issue.is_none(),
-        ),
+        ("{{ reviewer }}", context.reviewer.is_some()),
         ("{{ issue_number }}", issue),
     ];
     template
@@ -964,6 +968,46 @@ mod tests {
         assert_eq!(build_follow_up_prompt(&request, &context), follow_up);
         context.repository.clear();
         assert_eq!(build_prompt(&request, &context), ordinary);
+    }
+
+    #[test]
+    fn worker_ascension_templates_add_only_the_handoff_instruction() {
+        for (is_pull_request, repeat_id, ordinary, handoff) in [
+            (
+                false,
+                None,
+                template!("default/initial-issue"),
+                template!("default/initial-issue-ascension"),
+            ),
+            (
+                false,
+                Some(uuid::Uuid::nil()),
+                template!("default/repeat-issue"),
+                template!("default/repeat-issue-ascension"),
+            ),
+            (
+                true,
+                None,
+                template!("default/initial-pr"),
+                template!("default/initial-pr-ascension"),
+            ),
+        ] {
+            let mut context = AgentContext {
+                is_pull_request,
+                repeat_id,
+                ..Default::default()
+            };
+            assert_eq!(select_template(&context, false), ordinary);
+            assert!(!ordinary.contains("{{ ascension }}"));
+            let normal = prompt_template(&context, false);
+            context.ascension = 1;
+            assert_eq!(select_template(&context, false), handoff);
+            assert!(
+                added_line(&normal, &prompt_template(&context, false)).contains("{{ ascension }}")
+            );
+            context.reviewer = Some("reviewer".into());
+            assert_eq!(select_template(&context, false), ordinary);
+        }
     }
 
     #[test]

@@ -11,6 +11,5 @@ Inspect the request and any linked plan. Then make the needed changes and test. 
 Keep this issue open after every run, including work without a PR. Use only an ordinary link to this issue in PR descriptions and updates. Never use a closing keyword for it.
 Keep detailed validation on the PR and preserve links to other issues on updates.
 Request review immediately after submitting a locally tested PR and after pushing each new head, including review fixes. Do not wait for remote CI. Post one new top-level PR conversation comment per head. Start with @{{ reviewer }}{{ option }} and mention no one else. End the turn after dispatch.
-For handoffs on an unlinked PR, put --ascension={{ ascension }} immediately after the recipient mention.
 Post results or blockers once without mentions. Report failed assignment on the issue.
 Omit @{{ human }} on initial completion. On follow-ups from {{ human }}, mention @{{ human }} in reply.
