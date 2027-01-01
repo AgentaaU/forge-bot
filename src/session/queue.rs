@@ -64,11 +64,40 @@ struct Admissions {
     rechecks: HashMap<String, Recheck>,
     // Keep the worker visible through final replies, after claim_outcome.
     executing: HashSet<String>,
+    /// Issue keys learned while work still uses the original, user-scoped PR key.
+    pr_links: HashMap<String, HashSet<String>>,
 }
 
 impl Admissions {
+    fn issue_running(&self, key: &str) -> bool {
+        // A repeat affects one user's session, but any agent working on
+        // the issue (including via a linked PR) makes the issue busy.
+        let issue = status::conversation_key(key);
+        self.executing.iter().any(|running| {
+            status::conversation_key(running).eq_ignore_ascii_case(issue)
+                || self.pr_links.get(running).is_some_and(|links| {
+                    links
+                        .iter()
+                        .any(|linked| linked.eq_ignore_ascii_case(issue))
+                })
+        })
+    }
+
     fn admit(&mut self, job: &Job) {
         let key = job.session_key();
+        // Publish links at acceptance, before the acknowledgement or scheduler
+        // can delay the linked job. Earlier PR jobs keep their original key.
+        if job.message.is_pull_request && job.message.linked_issue.is_some() {
+            let pr = SessionStore::object_key(&job.message, None);
+            for old in self.executing.iter().chain(self.waiting.values()) {
+                if status::conversation_key(old).eq_ignore_ascii_case(&pr) {
+                    self.pr_links
+                        .entry(old.clone())
+                        .or_default()
+                        .insert(status::conversation_key(&key).to_owned());
+                }
+            }
+        }
         if !job.navigator.as_deref().is_some_and(Navigation::halting) {
             self.waiting.insert(job.id, key.clone());
         }
@@ -146,6 +175,11 @@ impl Capacity {
     pub fn free(&self) -> usize {
         self.workers.saturating_sub(self.busy)
     }
+}
+
+enum RepeatRejection {
+    Invalid(&'static str),
+    Busy,
 }
 
 const QUEUE_TERMINATED: &str = "🛑 Queued request terminated by an administrator.";
@@ -258,6 +292,48 @@ pub(super) fn cancelled_receipt(key: &str) -> String {
 }
 
 impl Inner {
+    async fn report_repeat_rejection(
+        &self,
+        message: &ForgeMessage,
+        user_id: Option<&str>,
+        reason: RepeatRejection,
+    ) {
+        let detail = match reason {
+            RepeatRejection::Invalid(detail) => detail,
+            RepeatRejection::Busy => {
+                "An agent is already running on this issue. Post a new --repeat request after it finishes."
+            }
+        };
+        self.reply(message, &format!("{detail} No job started."), user_id)
+            .await;
+        // A prerequisite close may have deferred a handoff on this comment.
+        // Both admission paths have already persisted the rejection and
+        // released any --after guard before reaching this point.
+        if matches!(reason, RepeatRejection::Busy)
+            && message.forge == crate::location::ForgeKind::Forgejo
+        {
+            let _guard = self.reconciliation.lock().await;
+            if let Err(error) = self.retry_deferred_child(message).await {
+                tracing::warn!(%error, "could not recheck deferred handoff after busy repeat");
+            }
+        }
+    }
+
+    fn already_submitted(
+        &self,
+        accepted: &RecentComments,
+        delivery: Option<&str>,
+        auto_key: Option<&str>,
+    ) -> Result<bool> {
+        if delivery.is_some_and(|d| accepted.contains(d)) {
+            return Ok(true);
+        }
+        match auto_key {
+            Some(key) => self.delivery_recorded(key),
+            None => Ok(false),
+        }
+    }
+
     fn delivery_recorded(&self, key: &str) -> Result<bool> {
         Ok(self.delivery_seen(key)? || self.delivery_cancelled(key)?)
     }
@@ -609,6 +685,52 @@ impl Dispatcher {
                 &mut bounds,
             );
         }
+        let repeat = bounds.repeat;
+        let repeat_receipt = delivery
+            .as_ref()
+            .filter(|_| repeat)
+            .map(|delivery| format!("rejected:{}", auto_key.as_ref().unwrap_or(delivery)));
+        if let Some(receipt) = &repeat_receipt {
+            // Check before waiting for queue capacity or reading prerequisites.
+            // Redeliveries of an accepted comment must not report a conflict.
+            let error = if user.role != UserRole::Default
+                || message.is_pull_request
+                || message.number.is_none_or(|n| n == 0)
+                || message.comment_id.is_none_or(|id| id <= 0)
+                || message.reply_target != crate::forge::ReplyTarget::Conversation
+            {
+                Some(RepeatRejection::Invalid(
+                    "Use --repeat in an issue comment addressed to the default agent.",
+                ))
+            } else if !bounds.valid() {
+                Some(RepeatRejection::Invalid(
+                    "Supply --repeat once, without a value.",
+                ))
+            } else if self.inner.admissions.lock().unwrap().issue_running(&key) {
+                Some(RepeatRejection::Busy)
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                let rejected = {
+                    let accepted = self.inner.accepted.lock().expect("delivery mutex poisoned");
+                    if self.inner.already_submitted(
+                        &accepted,
+                        delivery.as_deref(),
+                        auto_key.as_deref(),
+                    )? {
+                        return Ok(None);
+                    }
+                    self.inner.auto.remember(receipt)?
+                };
+                if rejected {
+                    self.inner
+                        .report_repeat_rejection(&message, user_id.as_deref(), error)
+                        .await;
+                }
+                return Ok(None);
+            }
+        }
         let after = bounds.after;
         let invalid_after = bounds.invalid_after;
         let mut navigator_follow_up = false;
@@ -642,6 +764,7 @@ impl Dispatcher {
             }
         }
         let mut job = Job {
+            repeat,
             after,
             navigator,
             navigator_follow_up,
@@ -678,21 +801,24 @@ impl Dispatcher {
         // Read the goal before taking admission locks. A concurrent local
         // selection takes precedence when we commit the discussion below.
         let history = self.inner.discussion_selection(&job, &user).await?;
-        // Resolve and validate under the selection lock before saving a choice:
-        // typos must not replace a working conversation preference.
-        let permit = self
-            .inner
-            .tx
-            .clone()
-            .reserve_owned()
-            .await
-            .map_err(|_| BotError::Other(anyhow::anyhow!("job queue is closed")))?;
-        let saved = {
+        let saved = 'admit: {
+            // Release the slot on rejection before reacquiring reconciliation.
+            // Another --after admission may hold that lock while waiting for a slot.
+            let permit = self
+                .inner
+                .tx
+                .clone()
+                .reserve_owned()
+                .await
+                .map_err(|_| BotError::Other(anyhow::anyhow!("job queue is closed")))?;
             let _cleanup = self.inner.workspace_cleanup.lock().await;
             let mut accepted = self.inner.accepted.lock().expect("delivery mutex poisoned");
-            if delivery.as_ref().is_some_and(|d| accepted.contains(d))
-                || (user.role == UserRole::Navigator
-                    && self.inner.sessions.navigation_exists(id)?)
+            if self.inner.already_submitted(
+                &accepted,
+                delivery.as_deref(),
+                job.auto_key.as_deref(),
+            )? || (user.role == UserRole::Navigator
+                && self.inner.sessions.navigation_exists(id)?)
             {
                 return Ok(None);
             }
@@ -703,11 +829,6 @@ impl Dispatcher {
                 && message.event == "issues"
                 && message.comment_id.is_none()
                 && message.review_id.is_none();
-            if let Some(key) = &job.auto_key
-                && self.inner.delivery_recorded(key)?
-            {
-                return Ok(None);
-            }
             if description
                 && self
                     .inner
@@ -717,6 +838,17 @@ impl Dispatcher {
                 return Ok(None);
             }
             let mut admissions = self.inner.admissions.lock().unwrap();
+            // Serialize the running check with worker startup. Never publish
+            // the request or change launch preferences on rejection.
+            if let Some(receipt) = &repeat_receipt {
+                if self.inner.auto.is_seen(receipt)? {
+                    return Ok(None);
+                }
+                if admissions.issue_running(&key) {
+                    self.inner.auto.remember(receipt)?;
+                    break 'admit Ok(Some(RepeatRejection::Busy));
+                }
+            }
             // Recovery sorts by this timestamp, so stamp under the same lock.
             job.created_at = Utc::now();
             // History only seeds a fresh conversation. Check under the
@@ -777,9 +909,15 @@ impl Dispatcher {
                     accepted.insert(&delivery);
                 }
             }
-            saved
+            saved.map(|()| None)
         };
         drop(sequential_guard);
+        if let Ok(Some(error)) = saved {
+            self.inner
+                .report_repeat_rejection(&job.message, job.user_id.as_deref(), error)
+                .await;
+            return Ok(None);
+        }
         if let Err(error) = saved {
             if let BotError::UnknownAgent(name) = &error {
                 self.inner
@@ -1358,6 +1496,16 @@ fn settle_dependencies(
     ready: &mut VecDeque<String>,
     blocked: &mut HashMap<String, HashSet<String>>,
 ) {
+    // Completion and cancellation both come through here. Forget a late
+    // link only after the last job admitted under the PR key has settled.
+    if !running.contains(settled) {
+        let mut admissions = inner.admissions.lock().unwrap();
+        if admissions.pr_links.contains_key(settled)
+            && !admissions.waiting.values().any(|key| key == settled)
+        {
+            admissions.pr_links.remove(settled);
+        }
+    }
     // The old key may still have queued jobs; wait for all of them.
     if !blocked.values().any(|keys| keys.contains(settled))
         || object_has_work(inner, settled, running, queues)
@@ -2118,6 +2266,9 @@ impl Inner {
 
     fn job_user(&self, job: &Job) -> Result<Arc<crate::identity::UserRuntime>> {
         let user = self.user_for(job.user_id.as_deref())?;
+        if job.repeat && user.role != UserRole::Default {
+            return Err(BotError::Config("Repeat task role changed".into()));
+        }
         if job.navigator_follow_up && user.role != UserRole::Navigator {
             return Err(BotError::Config("Navigator discussion role changed".into()));
         }
@@ -2238,7 +2389,8 @@ impl Inner {
     }
 
     async fn merge_follow_up(&self, job: &Job) -> Result<bool> {
-        if job.after.is_some()
+        if job.repeat
+            || job.after.is_some()
             || job.navigator.is_some()
             || job.message.event == issues::UPDATE
             || job.is_assignment()
@@ -2547,15 +2699,15 @@ impl Inner {
         let reviewer = user.role == UserRole::Reviewer;
         let start = || {
             let settings = self.run_settings(&job, &user)?;
-            let (follow_up, first_pr_review) = self.sessions.begin_dispatch(&job, reviewer)?;
-            Ok((settings, follow_up, first_pr_review))
+            let history = self.sessions.begin_dispatch(&job, reviewer)?;
+            Ok((settings, history))
         };
         let started = if retrying {
             start()
         } else {
             Self::retry_run_write(&job, start).await
         };
-        let (settings, follow_up, first_pr_review) = match started {
+        let (settings, history) = match started {
             Ok(started) => started,
             Err(error) => {
                 tracing::warn!(%error, job=%job.id, "deferring failed run start");
@@ -2564,6 +2716,11 @@ impl Inner {
             }
         };
 
+        let super::store::DispatchHistory {
+            follow_up,
+            first_pr_review,
+            repeat_id,
+        } = history;
         // Ordinary follow-ups contain no delegation fields. Resolve all required
         // targets before checkout or dispatch, so a failed setup can be retried
         // with the full initial prompt.
@@ -2709,6 +2866,7 @@ impl Inner {
         };
         let mut context = AgentContext {
             follow_up,
+            repeat_id,
             dependency_action,
             explicit_model: false,
             explicit_effort: false,
@@ -4052,6 +4210,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             id: Uuid::new_v4(),
@@ -4411,6 +4570,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -4443,6 +4603,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -4794,6 +4955,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -5316,6 +5478,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: Some("steering".into()),
@@ -5768,6 +5931,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -5852,6 +6016,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -6534,6 +6699,7 @@ mod tests {
                         after: None,
                         navigator: None,
                         navigator_follow_up: false,
+                        repeat: false,
                         auto_key: None,
                         recovered_effort: None,
                         id: Uuid::new_v4(),
@@ -6645,6 +6811,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: Some("recorder".into()),
@@ -7402,6 +7569,7 @@ mod tests {
                 after: None,
                 navigator: None,
                 navigator_follow_up: false,
+                repeat: false,
                 auto_key: None,
                 recovered_effort: None,
                 id: Uuid::new_v4(),
@@ -9978,11 +10146,8 @@ echo finished
         );
     }
 
-    #[tokio::test]
-    async fn linked_pr_runs_send_and_record_follow_ups_after_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("codex.jsonl");
-        let mut config = explicit_config(dir.path());
+    fn codex_config(dir: &std::path::Path, log: &std::path::Path) -> Config {
+        let mut config = explicit_config(dir);
         config.policy.allow_all = true;
         config.policy.allowed_repos = vec!["o/r".into()];
         config.policy.allowed_users = vec!["trusted".into()];
@@ -9997,10 +10162,177 @@ echo finished
                     )
                     .into(),
                 ),
-                env: [("FAKE_CODEX_LOG".into(), log.display().to_string())].into(),
+                env: [
+                    ("FAKE_CODEX_LOG".into(), log.display().to_string()),
+                    (
+                        "FAKE_CODEX_THREADS".into(),
+                        dir.join("threads.json").display().to_string(),
+                    ),
+                ]
+                .into(),
                 ..Default::default()
             },
         );
+        config
+    }
+
+    async fn submit_comment(dispatcher: &Dispatcher, message: ForgeMessage) -> Option<Uuid> {
+        let (mention, agent) = dispatcher.route(&message).unwrap().unwrap();
+        dispatcher.submit(message, mention, &agent).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn repeat_starts_a_new_codex_thread_and_linked_follow_ups_resume_it_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("codex.jsonl");
+        let config = codex_config(dir.path(), &log);
+        for (n, text) in [
+            (3, "--agent=codex --model=pinned start"),
+            (3, "--repeat run again"),
+            (4, "check the PR"),
+            (3, "--repeat --effort=high run once more"),
+            (3, "explain --repeat"),
+            (5, "--agent=codex --repeat first call"),
+        ] {
+            let dispatcher = dispatcher_for(config.clone(), dir.path());
+            let mut msg = message_at("o/r", n);
+            msg.body = format!("@shylock-bot {text}");
+            if n == 4 {
+                msg.is_pull_request = true;
+                msg.location.set_path("/o/r/pulls/4");
+                msg.linked_issue = crate::forge::forgejo_issue_ref("Closes #3");
+            }
+            let id = submit_comment(&dispatcher, msg.clone()).await.unwrap();
+            wait_for_drain(&dispatcher.inner.sessions).await;
+            let key = SessionStore::key(&msg, Some("shylock-bot"));
+            let history = dispatcher.inner.sessions.get(&key).unwrap();
+            let run = history.runs.last().unwrap();
+            assert_eq!(run.job_id, id);
+            assert_eq!(run.success, Some(true), "{:?}", run.summary);
+            if n != 5 {
+                assert_eq!(run.model.as_deref(), Some("pinned"));
+            }
+            let prompt = run.prompt.as_deref().unwrap();
+            if run.repeat {
+                assert!(prompt.contains("Keep this issue open"), "{prompt}");
+                assert!(prompt.contains("ordinary link"));
+                assert!(prompt.contains("@shylock-reviewer"));
+                assert!(!prompt.contains("Closes #") && !prompt.contains("--repeat"));
+            } else if history.runs.len() == 1 {
+                assert!(prompt.contains("Closes #3"));
+            } else {
+                assert!(prompt.starts_with("Follow-up comment"));
+                assert!(prompt.contains(text));
+            }
+        }
+        let threads: Vec<_> = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|call| call["method"] == "turn/start")
+            .map(|call| call["params"]["threadId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            threads,
+            [
+                "thread-1", "thread-2", "thread-2", "thread-3", "thread-3", "thread-4"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeat_rejects_busy_issues_once_without_steering_or_changing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = explicit_config(dir.path());
+        config.policy.allow_all = true;
+        let config = Arc::new(config);
+        let steering = Arc::new(SteeringAgent::new());
+        let mut registry = crate::agent::fixtures::registry(&config);
+        registry.insert_for_test("steering", steering.clone());
+        let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
+        let api = Arc::new(RecordingForgeApi::new());
+        let dispatcher = Dispatcher::new(
+            config.clone(),
+            Arc::new(registry),
+            sessions.clone(),
+            api.clone(),
+            Policy::new(&config.policy),
+        )
+        .unwrap();
+        let mut first = message("o/r");
+        first.body = "@shylock-bot --agent=steering --repeat start".into();
+        submit_comment(&dispatcher, first.clone()).await.unwrap();
+        wait_for_counter(&steering.runs, 1).await;
+        assert!(submit_comment(&dispatcher, first).await.is_none());
+        assert!(api.comments().is_empty());
+        let mut busy = message("o/r");
+        busy.body = "@shylock-bot --repeat --model=unwanted retry".into();
+        assert!(submit_comment(&dispatcher, busy.clone()).await.is_none());
+        assert_eq!(api.comments().len(), 1);
+        assert!(api.comments()[0].1.contains("already running"));
+        assert!(
+            sessions
+                .conversation_selection(&busy, Some("shylock-bot"))
+                .unwrap()
+                .model
+                .is_none()
+        );
+        assert!(steering.steers().is_empty());
+        // A full worker pool does not mean another issue is running.
+        let mut other = message_at("o/r", 2);
+        other.body = "@shylock-bot --repeat independent".into();
+        submit_comment(&dispatcher, other).await.unwrap();
+        steering.release.notify_one();
+        wait_for_drain(&sessions).await;
+        assert!(submit_comment(&dispatcher, busy).await.is_none());
+        assert_eq!(api.comments().len(), 1);
+        assert_eq!(steering.runs(), 1);
+
+        let mut review = message_at("other/repo", 7);
+        review.is_pull_request = true;
+        review.location.set_path("/other/repo/pulls/7");
+        review.linked_issue = crate::forge::forgejo_issue_ref("Closes o/r#1");
+        review.body = "@shylock-reviewer --agent=steering review".into();
+        submit_comment(&dispatcher, review).await.unwrap();
+        wait_for_counter(&steering.runs, 2).await;
+        let mut repeat = message("o/r");
+        repeat.body = "@shylock-bot --repeat run again".into();
+        assert!(submit_comment(&dispatcher, repeat).await.is_none());
+        assert!(api.comments()[1].1.contains("already running"));
+        steering.release.notify_one();
+        wait_for_drain(&sessions).await;
+    }
+
+    #[tokio::test]
+    async fn repeat_requires_a_bare_flag_on_a_default_agent_issue_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = explicit_config(dir.path());
+        config.policy.allow_all = true;
+        let dispatcher = dispatcher_for(config, dir.path());
+        for (target, option, pr, description) in [
+            ("shylock-reviewer", "--repeat", false, false),
+            ("shylock-bot", "--repeat", true, false),
+            ("shylock-bot", "--repeat", false, true),
+            ("shylock-bot", "--repeat=true", false, false),
+            ("shylock-bot", "--repeat --repeat", false, false),
+        ] {
+            let mut invalid = message("o/r");
+            invalid.body = format!("@{target} {option} try");
+            invalid.is_pull_request = pr;
+            if description {
+                invalid.comment_id = None;
+                invalid.event = "issues".into();
+            }
+            assert!(submit_comment(&dispatcher, invalid).await.is_none());
+        }
+        assert!(dispatcher.inner.sessions.pending_jobs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn linked_pr_runs_send_and_record_follow_ups_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("codex.jsonl");
+        let config = codex_config(dir.path(), &log);
         let mention = |text: &str| Mention {
             agent: Some("codex".into()),
             message: text.into(),
@@ -10778,26 +11110,32 @@ echo finished
 
     #[tokio::test]
     async fn link_added_during_run_must_serialize_old_pr_work() {
-        check_link_added_during_run(false).await;
+        check_link_added_during_run(UserRole::Default).await;
     }
 
     #[tokio::test]
     async fn link_added_during_navigator_discussion_keeps_plain_reply_on_goal() {
-        check_link_added_during_run(true).await;
+        check_link_added_during_run(UserRole::Navigator).await;
     }
 
-    async fn check_link_added_during_run(navigator: bool) {
-        let (user, trigger) = if navigator {
-            ("nav", "@nav")
-        } else {
-            ("default", "@agent")
+    #[tokio::test]
+    async fn repeat_rejects_a_reviewer_running_on_a_newly_linked_pr() {
+        check_link_added_during_run(UserRole::Reviewer).await;
+    }
+
+    async fn check_link_added_during_run(role: UserRole) {
+        let navigator = role == UserRole::Navigator;
+        let (user, trigger) = match role {
+            UserRole::Navigator => ("nav", "@nav"),
+            UserRole::Reviewer => ("reviewer", "@reviewer"),
+            _ => ("default", "@agent"),
         };
         let dir = tempfile::tempdir().unwrap();
         let (mut config, log, release) = gated_config(dir.path(), 2);
         config.agent_sequence = vec!["gate".into()];
-        let mut nav = config.users["default"].clone();
-        nav.role = UserRole::Navigator;
-        config.users.insert("nav".into(), nav);
+        let mut account = config.users["default"].clone();
+        account.role = role;
+        config.users.insert(user.into(), account);
         let config = Arc::new(config);
         let api = Arc::new(RecordingForgeApi::new());
         let sessions = Arc::new(SessionStore::open(dir.path()).unwrap());
@@ -10863,6 +11201,30 @@ echo finished
             "the linked job must wait for all old PR work: {contents}"
         );
 
+        let mut repeat = message_at("o/r", 3);
+        repeat.body = "@agent --repeat --model=unwanted TOKEN_REPEAT".into();
+        let before = sessions.conversation_selection(&repeat, Some("default"));
+        let check_busy = async |request: ForgeMessage| {
+            let queued = dispatcher.capacity().queued;
+            assert!(submit_comment(&dispatcher, request.clone()).await.is_none());
+            assert!(submit_comment(&dispatcher, request.clone()).await.is_none());
+            assert_eq!(dispatcher.capacity().queued, queued);
+            assert!(
+                !sessions
+                    .pending_jobs()
+                    .unwrap()
+                    .iter()
+                    .any(|job| job.repeat)
+            );
+            assert_eq!(
+                sessions.conversation_selection(&request, Some("default")),
+                before
+            );
+        };
+        check_busy(repeat.clone()).await;
+        assert_eq!(api.comments().len(), 1);
+        assert!(api.comments()[0].1.contains("already running"));
+
         release_token(&release, "TOKEN_A");
         wait_for_log(&log, "start:TOKEN_B").await;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -10873,8 +11235,22 @@ echo finished
             "the linked job must also wait for queued old PR work"
         );
 
+        // B also started under the original PR key.
+        repeat.comment_id = Some(46);
+        check_busy(repeat).await;
+        assert_eq!(api.comments().len(), 2);
+
         release_token(&release, "TOKEN_B");
         wait_for_log(&log, "start:TOKEN_C").await;
+        assert!(
+            dispatcher
+                .inner
+                .admissions
+                .lock()
+                .unwrap()
+                .pr_links
+                .is_empty()
+        );
         release_token(&release, "TOKEN_C");
         wait_for_drain(&sessions).await;
 
@@ -10882,12 +11258,22 @@ echo finished
         assert_eq!(stored.len(), 1, "old PR history must fold into the issue");
         assert_eq!(stored[0].key, SessionStore::key(&linked, Some(user)));
         assert_eq!(stored[0].runs.len(), 3);
-        assert_eq!(
-            stored[0].runs[2].prompt.as_deref(),
-            Some(
-                "Follow-up comment from http://forge.local/o/r/pulls/4#issuecomment-43:\nTOKEN_C\n"
-            )
-        );
+        if role == UserRole::Reviewer {
+            assert!(
+                stored[0].runs[2]
+                    .prompt
+                    .as_deref()
+                    .unwrap()
+                    .contains("TOKEN_C")
+            );
+        } else {
+            assert_eq!(
+                stored[0].runs[2].prompt.as_deref(),
+                Some(
+                    "Follow-up comment from http://forge.local/o/r/pulls/4#issuecomment-43:\nTOKEN_C\n"
+                )
+            );
+        }
         assert!(api.issues().is_empty());
         if navigator {
             release_token(&release, "TOKEN_D");
@@ -11369,6 +11755,7 @@ echo finished
                 after: None,
                 navigator: None,
                 navigator_follow_up: false,
+                repeat: false,
                 auto_key: Some(format!("ci:o/r:88:{number}")),
                 recovered_effort: None,
                 model_agent: None,
@@ -11451,7 +11838,10 @@ echo finished
         panic!("counter never reached {expected}");
     }
 
-    async fn wait_for_capacity(dispatcher: &Dispatcher, done: impl Fn(&Capacity) -> bool) {
+    pub(super) async fn wait_for_capacity(
+        dispatcher: &Dispatcher,
+        done: impl Fn(&Capacity) -> bool,
+    ) {
         for _ in 0..500 {
             if done(&dispatcher.capacity()) {
                 return;
@@ -12015,6 +12405,7 @@ echo finished
                 after: None,
                 navigator: None,
                 navigator_follow_up: false,
+                repeat: false,
                 auto_key: None,
                 recovered_effort: None,
                 model_agent: None,
@@ -12224,6 +12615,7 @@ echo finished
                 waiting: true,
                 navigator: None,
                 navigator_follow_up: false,
+                repeat: false,
                 auto_key: None,
                 recovered_effort: None,
                 configured_model_agent: None,

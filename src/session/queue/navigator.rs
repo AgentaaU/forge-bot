@@ -2513,6 +2513,7 @@ mod tests {
             id: nav.id,
             navigator: Some(Box::new(nav)),
             navigator_follow_up: false,
+            repeat: false,
             message: parent.clone(),
             mention: crate::mention::extract_mention(&parent.body, &format!("@{user}")).unwrap(),
             agent: "custom".into(),

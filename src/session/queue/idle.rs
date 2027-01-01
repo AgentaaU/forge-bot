@@ -31,6 +31,11 @@ pub(in crate::session) fn dispatched(db: &Connection, job: &Job) -> Result<()> {
             .map(|_| ())
             .ok_or_else(|| BotError::Unauthorized("superseded idle reminder".into()));
     }
+    // Older queued work can publish a receipt after repeat admission.
+    // Retire it atomically with the fresh conversation's first prompt.
+    if job.repeat {
+        return cancel(db, job);
+    }
     let message = source(job);
     let (Some(user), Some(receipt)) = (&job.user_id, &job.auto_key) else {
         return Ok(());

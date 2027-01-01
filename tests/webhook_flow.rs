@@ -2573,6 +2573,122 @@ async fn sequential_rejected_worker_edit_allows_coordinator_dispatch() {
 }
 
 #[tokio::test]
+async fn busy_repeat_releases_a_child_deferred_by_close_before_webhook() {
+    tokio::time::timeout(Duration::from_secs(6), check_deferred_repeat(false))
+        .await
+        .expect("busy rejection must release the child without polling");
+}
+
+#[tokio::test]
+async fn late_busy_repeat_releases_the_only_queue_slot_before_reconciliation() {
+    tokio::time::timeout(Duration::from_secs(6), check_deferred_repeat(true))
+        .await
+        .expect("repeat and competing --after submission must both finish");
+}
+
+async fn check_deferred_repeat(late: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with_api(
+        dir.path(),
+        |cfg| {
+            cfg.session.recover = false;
+            cfg.session.queue_capacity = 1;
+            add_orchestration_users(cfg);
+            add_reviewer(cfg);
+            let agent = cfg.agents.overrides.get_mut("custom").unwrap();
+            agent.command = Some("sh".into());
+            agent.args = Some(vec![
+                "-ec".into(),
+                r#"cat >/dev/null; if [ "$FORGE_BOT_IS_PULL_REQUEST" = true ]; then exec sleep 60; fi"#
+                    .into(),
+            ]);
+        },
+        workflow_api(&base),
+    );
+    db.0.lock().unwrap()["comments"]["7"] = json!([]);
+    db.0.lock().unwrap()["pr"]["body"] = json!("Addresses #3");
+    let review =
+        review_event(80, 7, "shylock", "@review-bot review").replace("Closes #1", "Addresses #3");
+    let key = "user:review-bot:forgejo:shylock/forge-bot:issue:3";
+    let start_review = async || {
+        assert_eq!(accepted(&h.app, "issue_comment", &review).await, 1);
+        while !h.sessions.get(key).is_some_and(|s| s.is_running()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    if !late {
+        start_review().await;
+    }
+    let body = if late {
+        "@shylock-bot --repeat --after=2 do it"
+    } else {
+        "@shylock-bot --repeat do it"
+    };
+    let repeat = sequential_event(&db, 3, 81, body);
+    db.0.lock().unwrap()["issues"]["2"]["state"] = json!("closed");
+    wake_issue(&h, 2).await;
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+
+    let mut delivery = std::pin::pin!(accepted(&h.app, "issue_comment", &repeat));
+    if late {
+        // Stop polling the webhook inside --after verification, between
+        // the initial busy check and the final locked admission check.
+        db.0.lock().unwrap()["dependency_reads"] = json!([]);
+        tokio::select! {
+            biased;
+            _ = async {
+                while db.0.lock().unwrap()["dependency_reads"][0] != "3" {
+                    tokio::task::yield_now().await;
+                }
+            } => (),
+            _ = &mut delivery => panic!("repeat finished before checking dependencies"),
+        }
+        start_review().await;
+
+        // Pause the repeat while the forge is answering its busy reply.
+        tokio::select! {
+            biased;
+            _ = async {
+                while db.0.lock().unwrap()["comments"]["3"][1].is_null() {
+                    tokio::task::yield_now().await;
+                }
+            } => (),
+            _ = &mut delivery => panic!("repeat finished before the busy reply"),
+        }
+        {
+            let mut s = db.0.lock().unwrap();
+            add_workflow_issue(&mut s, 4, &[]);
+            s["dependency_reads"] = json!([]);
+        }
+        let other = sequential_event(&db, 4, 82, "@shylock-bot --after=2 independent");
+        let (submitted, rejected) =
+            tokio::join!(accepted(&h.app, "issue_comment", &other), async {
+                // The second request holds reconciliation during this read
+                // and needs the only queue slot before it can release the lock.
+                while db.0.lock().unwrap()["dependency_reads"][0] != "4" {
+                    tokio::task::yield_now().await;
+                }
+                delivery.await
+            });
+        assert_eq!((submitted, rejected), (1, 0));
+    } else {
+        assert_eq!(delivery.await, 0);
+    }
+    assert_eq!(accepted(&h.app, "issue_comment", &repeat).await, 0);
+    {
+        let s = db.0.lock().unwrap();
+        let comments = s["comments"]["3"].to_string();
+        assert_eq!(comments.matches("already running").count(), 1);
+        assert_eq!(s["assigned"], json!(["3"]));
+        assert_eq!(comments.matches("[parent plan]").count(), 1);
+    }
+    assert!(h.dispatcher.terminate(key));
+    assert_idle(&h).await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn sequential_close_before_webhook_rechecks_rejected_worker() {
     for reject in [false, true] {
         let (db, base, server) = Workflow::start().await;
@@ -11078,6 +11194,7 @@ async fn reported_models_follow_the_reporting_adapter_not_the_queued_adapter() {
         after: None,
         navigator: None,
         navigator_follow_up: false,
+        repeat: false,
         auto_key: None,
         recovered_effort: None,
         model_agent: None,

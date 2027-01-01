@@ -132,7 +132,11 @@ fn select_template(context: &AgentContext, follow_up: bool) -> &'static str {
         };
     }
     if !context.is_pull_request {
-        return template!("default/initial-issue");
+        return if context.repeat_id.is_some() {
+            template!("default/repeat-issue")
+        } else {
+            template!("default/initial-issue")
+        };
     }
     if let Some(issue) = &context.linked_issue
         && !context.repository.is_empty()

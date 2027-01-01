@@ -27,6 +27,9 @@ pub use store::{RunRecord, Session, SessionStore, UserAgentSettings};
 /// One unit of work handed to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
+    /// Start a fresh backend conversation when this issue request dispatches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
     /// Queue-only issue prerequisite. Never part of conversation settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,

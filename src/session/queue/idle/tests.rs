@@ -1,4 +1,4 @@
-use super::super::tests::{explicit_config, message, wait_for_drain};
+use super::super::tests::{explicit_config, message, wait_for_capacity, wait_for_drain};
 use super::*;
 use crate::session::ThreadState;
 use async_trait::async_trait;
@@ -514,6 +514,58 @@ fn held(config: &Config, api: &Arc<Forge>) -> Arc<Dispatcher> {
         },
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn repeat_dispatch_retires_a_linked_pr_receipt_created_after_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, api) = setup(dir.path());
+    let d = start(&config, &api);
+    let hold = api.add(message("other/repo"), "alice", "@worker hold");
+    let key = SessionStore::key(&hold, Some("shylock-bot"));
+    submit(&d, hold).await.unwrap().unwrap();
+    wait_for_capacity(&d, |capacity| capacity.busy == 1).await;
+
+    let pr = pull(&api);
+    *api.owner.lock().unwrap() = "worker".into();
+    let pr_key = SessionStore::key(&pr, Some("shylock-bot"));
+    for request in [
+        api.add(pr, "alice", "@worker fix the PR"),
+        api.add(message("o/r"), "alice", "@worker --repeat check"),
+    ] {
+        submit(&d, request).await.unwrap().unwrap();
+    }
+    assert_eq!(d.capacity().queued, 2);
+    assert!(d.terminate(&key));
+    wait_for_drain(&d.inner.sessions).await;
+    wait_for_capacity(&d, |capacity| capacity.busy == 0).await;
+    let runs = d.inner.sessions.get(&pr_key).unwrap().runs;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].message.as_deref(), Some("fix the PR"));
+    assert!(runs[1].repeat);
+    assert!(runs.iter().all(|run| run.success == Some(true)));
+    d.check_idle(Utc::now().timestamp_millis() + 120000)
+        .await
+        .unwrap();
+    assert!(api.reminders().is_empty());
+}
+
+#[tokio::test]
+async fn repeat_leaves_the_open_issue_quiet_until_the_next_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, api) = setup(dir.path());
+    let d = start(&config, &api);
+    let t = run(&d, api.add(message("o/r"), "alice", "@worker implement")).await;
+    let repeat = api.add(message("o/r"), "alice", "@worker --repeat check");
+    submit(&d, repeat).await.unwrap().unwrap();
+    wait_for_drain(&d.inner.sessions).await;
+    drop(d);
+    let d = start(&config, &api);
+    d.check_idle(t + 120000).await.unwrap();
+    assert!(api.reminders().is_empty());
+    let t = run(&d, api.add(message("o/r"), "alice", "@worker follow up")).await;
+    d.check_idle(t + 120000).await.unwrap();
+    assert_eq!(api.reminders().len(), 1);
 }
 
 #[tokio::test]

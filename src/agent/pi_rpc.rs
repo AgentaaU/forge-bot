@@ -1258,7 +1258,9 @@ impl PoolInner {
             model: context.model.as_deref(),
             effort: context.effort.as_deref(),
         };
-        let share_session = !self.config.session_per_conversation && !context.is_navigator();
+        let share_session = !self.config.session_per_conversation
+            && !context.is_navigator()
+            && context.repeat_id.is_none();
         let deadline = (self.config.timeout_secs != 0)
             .then(|| Instant::now() + Duration::from_secs(self.config.timeout_secs));
         // The conversation's own persisted session, if it has run before. A
@@ -1289,7 +1291,7 @@ impl PoolInner {
                             client.guard.thread_generation() == context.executor.thread_generation()
                         })
                 };
-                // Check both sides so a Navigator task neither inherits another
+                // Check both sides so an isolated task neither inherits another
                 // conversation's history nor leaves its own for the next one.
                 let needs_reset =
                     |entry: &PoolEntry| entry.key != key && !(entry.share_session && share_session);
@@ -2529,6 +2531,41 @@ mod tests {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn repeat_isolates_a_new_session_even_when_pi_shares_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("sessions.log");
+        let mut config = PiRpcConfig {
+            command: fake_pi_command(),
+            session_per_conversation: false,
+            ..Default::default()
+        };
+        config
+            .env
+            .insert("FAKE_PI_SESSION_LOG".into(), log.display().to_string());
+        let agent = PiPoolAgent::new(&config, store(), 1);
+        let request = AgentRequest {
+            location: "http://forge.local/o/r/issues/1".parse().unwrap(),
+            message: "check".into(),
+        };
+        let mut context = AgentContext {
+            workspace: dir.path().to_owned(),
+            forge: Some(ForgeKind::Forgejo),
+            repository: "o/r".into(),
+            issue_number: Some(1),
+            ..Default::default()
+        };
+        let repeat = Uuid::new_v4();
+        for (id, follow_up) in [(None, false), (Some(repeat), false), (Some(repeat), true)] {
+            context.repeat_id = id;
+            context.follow_up = follow_up;
+            assert!(agent.run(&request, &context).await.unwrap().success);
+        }
+        let sessions = read_sessions(&log);
+        assert_ne!(sessions[0], sessions[1]);
+        assert_eq!(sessions[1], sessions[2]);
     }
 
     #[tokio::test]

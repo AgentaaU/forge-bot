@@ -73,6 +73,7 @@ pub(crate) struct RequestOptions {
     pub min: Option<u32>,
     pub max: Option<u32>,
     pub follow_up: bool,
+    pub repeat: bool,
     invalid: bool,
 }
 
@@ -134,6 +135,12 @@ pub(crate) fn options_after_handle(
             options.invalid_after |=
                 options.after.is_some() || number.is_none() || value.starts_with('+');
             options.after = number;
+            rest = &argument[end..];
+            continue;
+        }
+        if key == "--repeat" {
+            options.invalid |= options.repeat || token != key;
+            options.repeat = true;
             rest = &argument[end..];
             continue;
         }

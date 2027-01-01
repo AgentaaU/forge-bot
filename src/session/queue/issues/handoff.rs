@@ -57,7 +57,7 @@ impl Inner {
             return None;
         }
         let (target, mention, bounds) = self.parse_recipient(body).ok()??;
-        (target.id == owner.id).then_some(RecordedMention {
+        (target.id == owner.id && !bounds.repeat).then_some(RecordedMention {
             target,
             leading: true,
             mention,
@@ -105,7 +105,9 @@ impl Inner {
             target.role == UserRole::Navigator,
             &mut bounds,
         )?;
-        if bounds.invalid_after {
+        if bounds.invalid_after
+            || (bounds.repeat && (target.role != UserRole::Default || !bounds.valid()))
+        {
             return None;
         }
         Some(RecordedMention {
@@ -215,7 +217,8 @@ impl Inner {
             return Ok(None);
         };
         if self.cancelled_comment(message, comment)?
-            || (request.bounds.after.is_some() && !self.delivered_request(message, comment)?)
+            || ((request.bounds.after.is_some() || request.bounds.repeat)
+                && !self.delivered_request(message, comment)?)
         {
             return Ok(None);
         }
@@ -744,7 +747,7 @@ impl Inner {
                 // A close or startup sweep can see a comment before the
                 // webhook or poller resolves it. Defer a competing dispatch
                 // until admission has explicitly rejected the request.
-                if recorded.bounds.after.is_some() {
+                if recorded.bounds.after.is_some() || recorded.bounds.repeat {
                     let Some(id) = comment.id else { continue };
                     let receipt = Self::comment_receipt(task, id, self.is_agent_author(author));
                     if self.auto.is_seen(&format!("rejected:{receipt}"))? {

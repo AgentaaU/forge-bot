@@ -1403,6 +1403,15 @@ A follow-up with inline settings queues a new turn rather
 than steering a turn with different launch settings. An adapter without effort
 support fails an explicit effort request instead of silently ignoring it.
 
+To run another task on the same issue, post a comment such as
+`@agent --repeat check the latest build` to the default agent. Use `--repeat`
+once, without a value, among the leading options. It starts a fresh agent
+conversation and asks the agent to leave the issue open, using an ordinary
+issue link in any PR. The run does not trigger idle reminders. Later comments
+continue the new conversation. Saved launch choices and run history remain
+available. If an agent is already running on that issue, forge-bot reports
+the conflict and skips the request. Post a new comment once the run finishes.
+
 Use **Ascension** to shift reasoning effort by a signed number of levels.
 For example, `@agent --ascension=+1 --effort=medium investigate` runs at
 `high` and remembers `medium` as this agent's baseline. A reviewer starting at

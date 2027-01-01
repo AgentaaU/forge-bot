@@ -659,7 +659,7 @@ pub(crate) fn render_live_details(
                 )
             };
             let mut prompts = match run.prompt.as_deref() {
-                Some(text) if Some(run.job_id) != initial_job => follow_up(text),
+                Some(text) if !run.repeat && Some(run.job_id) != initial_job => follow_up(text),
                 prompt => format!(
                     include_str!("../../web/details-final-prompt.html"),
                     prompt = escape_html(prompt.unwrap_or("Unavailable for this run."))
@@ -784,6 +784,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -829,6 +830,7 @@ mod tests {
             follow_up_prompts: Vec::new(),
             preset_tokens: None,
             issue_mention: None,
+            repeat: false,
             pr_review_job: None,
             started_at: Utc::now() - chrono::Duration::seconds(30),
             finished_at: Some(Utc::now() - chrono::Duration::seconds(10)),
@@ -857,6 +859,7 @@ mod tests {
             follow_up_prompts: Vec::new(),
             preset_tokens: None,
             issue_mention: None,
+            repeat: false,
             pr_review_job: None,
             started_at: Utc::now() - chrono::Duration::seconds(5),
             finished_at: None,

@@ -173,6 +173,8 @@ pub enum DependencyAction {
 pub struct AgentContext {
     /// A different job already dispatched the first prompt in this user's session.
     pub follow_up: bool,
+    /// The last dispatched --repeat job for this conversation, including on later turns.
+    pub repeat_id: Option<uuid::Uuid>,
     pub dependency_action: Option<DependencyAction>,
     pub workspace: PathBuf,
     pub forge: Option<ForgeKind>,
@@ -450,6 +452,10 @@ pub fn conversation_key(context: &AgentContext) -> String {
             context.linked_issue.as_ref(),
         )
     };
+    let base = match context.repeat_id {
+        Some(id) => format!("{base}:repeat:{id}"),
+        None => base,
+    };
     // Every user gets its own key so two accounts never share a session.
     match &context.user_id {
         Some(user) => format!("user:{user}:{base}"),
@@ -709,6 +715,7 @@ mod tests {
             message: "do it".into(),
         };
         let ctx = AgentContext {
+            repeat_id: None,
             follow_up: false,
             dependency_action: None,
             explicit_model: false,

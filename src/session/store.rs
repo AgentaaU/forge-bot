@@ -52,6 +52,9 @@ impl IssueMention {
 pub struct RunRecord {
     pub job_id: Uuid,
     pub agent: String,
+    /// A new initial prompt within an existing issue's history.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
     /// The instruction from the triggering mention. Older records omit it.
     #[serde(default)]
     pub message: Option<String>,
@@ -198,6 +201,10 @@ pub struct ConversationSelection {
     /// seeded once from the last run in the same conversation.
     #[serde(default)]
     pub effort_checked: bool,
+    /// Backend conversation started by the latest dispatched --repeat.
+    /// Like adapter preferences, this outlives run history eviction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_id: Option<Uuid>,
     /// Snapshot the newest choice at admission, but keep the last confirmed
     /// baseline until the live Pi model has checked each queued request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -208,6 +215,12 @@ pub struct ConversationSelection {
 struct PendingPiEffort {
     job_id: Uuid,
     level: String,
+}
+
+pub(super) struct DispatchHistory {
+    pub follow_up: bool,
+    pub first_pr_review: bool,
+    pub repeat_id: Option<Uuid>,
 }
 
 pub struct SessionStore {
@@ -836,6 +849,7 @@ impl SessionStore {
             effort,
             recovered_effort,
             effort_checked: true,
+            repeat_id: previous.and_then(|s| s.repeat_id),
             pending_pi_efforts,
         };
         job.agent = selection.agent.clone();
@@ -884,12 +898,17 @@ impl SessionStore {
     }
 
     /// Read prompt history after reconciling linked issues, in the start transaction.
-    pub(super) fn begin_dispatch(&self, job: &Job, reviewer: bool) -> Result<(bool, bool)> {
+    pub(super) fn begin_dispatch(&self, job: &Job, reviewer: bool) -> Result<DispatchHistory> {
         self.start(job, |db, key| {
-            Ok((
-                follows_prompt(db, key, job.id)?,
-                reviewer && first_pr_review(db, key, job.id)?,
-            ))
+            Ok(DispatchHistory {
+                follow_up: !job.repeat && follows_prompt(db, key, job.id)?,
+                first_pr_review: reviewer && first_pr_review(db, key, job.id)?,
+                repeat_id: if job.repeat {
+                    Some(job.id)
+                } else {
+                    selection(db, key)?.and_then(|s| s.repeat_id)
+                },
+            })
         })
     }
 
@@ -924,6 +943,7 @@ impl SessionStore {
                 &RunRecord {
                     job_id: job.id,
                     agent: job.agent.clone(),
+                    repeat: job.repeat,
                     message: Some(job.mention.message.clone()),
                     prompt: None,
                     follow_up_prompts: Vec::new(),
@@ -997,6 +1017,15 @@ impl SessionStore {
                 preset_tokens,
                 first_pr_review,
             )?;
+            // Change the backend only once the prompt can be sent. Queuing,
+            // cancellation and failed preflight must leave the old session intact.
+            if job.repeat {
+                let mut choice = selection(db, &key)?.ok_or_else(|| {
+                    anyhow::anyhow!("missing conversation selection for --repeat")
+                })?;
+                choice.repeat_id = Some(job.id);
+                save_selection(db, &key, &choice)?;
+            }
             idle::dispatched(db, job)?;
             if agent == "pi-rpc" && job.agent == "pi-rpc" && job.mention.effort.is_some() {
                 Self::settle_effort(db, job, true)?;
@@ -1678,6 +1707,7 @@ mod tests {
             after: None,
             navigator: None,
             navigator_follow_up: false,
+            repeat: false,
             auto_key: None,
             recovered_effort: None,
             model_agent: None,
@@ -2186,6 +2216,7 @@ mod tests {
                 effort: None,
                 recovered_effort: None,
                 effort_checked: false,
+                repeat_id: None,
                 pending_pi_efforts: vec![],
             },
         )]);
@@ -2287,6 +2318,7 @@ mod tests {
                 effort: None,
                 recovered_effort: None,
                 effort_checked: false,
+                repeat_id: None,
                 pending_pi_efforts: vec![],
             },
         )]);
@@ -2323,6 +2355,7 @@ mod tests {
                 effort: None,
                 recovered_effort: None,
                 effort_checked: true,
+                repeat_id: None,
                 pending_pi_efforts: vec![],
             },
         )]);
@@ -2711,6 +2744,45 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         assert!(store.is_first_pr_review(&key, review).unwrap());
         assert!(!store.is_first_pr_review(&key, Uuid::new_v4()).unwrap());
+    }
+
+    #[test]
+    fn repeat_changes_the_conversation_only_when_its_prompt_is_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut repeat = Job {
+            repeat: true,
+            ..job()
+        };
+        store.accept_job(&mut repeat, None, |_| Ok(true)).unwrap();
+        drop(store);
+
+        let store = SessionStore::open(dir.path()).unwrap();
+        let pending = store.pending_jobs().unwrap().pop().unwrap();
+        let initial = store.begin_dispatch(&pending, false).unwrap();
+        assert!(!initial.follow_up);
+        assert_eq!(initial.repeat_id, Some(repeat.id));
+        let dispatch = || store.record_dispatch(&pending, "codex", "repeat", 2, false);
+        store.db.block_inserts("conversation_selections");
+        assert!(dispatch().is_err());
+        store.db.unblock_inserts();
+        let choice = || {
+            store
+                .conversation_selection(&repeat.message, None)
+                .unwrap()
+                .repeat_id
+        };
+        assert_eq!(choice(), None);
+        assert!(
+            store.get(&pending.session_key()).unwrap().runs[0]
+                .prompt
+                .is_none()
+        );
+        dispatch().unwrap();
+        assert_eq!(choice(), Some(repeat.id));
+        let retry = store.begin_dispatch(&pending, false).unwrap();
+        assert!(!retry.follow_up);
+        assert_eq!(retry.repeat_id, Some(repeat.id));
     }
 
     #[test]

@@ -43,6 +43,10 @@ in the prompt header come from the call context.
 | `default/`, `planner/` and `orchestrator/` | `initial-issue.txt` | `initial-pr.txt` |
 | `reviewer/` | `initial-issue.txt` | `initial-pr-<route>.txt` |
 
+A default worker's `--repeat` issue comment starts a new conversation with
+`default/repeat-issue.txt`. It keeps the issue open with or without a PR.
+Later comments use the ordinary follow-up templates.
+
 Only top-level worker prompts for PRs linked to issues in another repository
 use `default/initial-pr-cross-issue.txt` to ask for qualified references.
 

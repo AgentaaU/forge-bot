@@ -66,7 +66,11 @@ impl Inner {
         Ok(false)
     }
 
-    async fn retry_deferred_child(&self, request: &ForgeMessage) -> Result<()> {
+    /// Caller holds the reconciliation lock after recording a rejection.
+    pub(in crate::session::queue) async fn retry_deferred_child(
+        &self,
+        request: &ForgeMessage,
+    ) -> Result<()> {
         let repo = &request.repository;
         let Some(task) = request.number.and_then(|n| self.issue_message(repo, n)) else {
             return Ok(());
