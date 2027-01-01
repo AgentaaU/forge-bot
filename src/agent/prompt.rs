@@ -431,7 +431,7 @@ mod tests {
         assert_preset_tokens(&context, 168);
         context.follow_up = true;
         context.first_pr_review = true;
-        assert_preset_tokens(&context, 131);
+        assert_preset_tokens(&context, 122);
         context.first_pr_review = false;
         assert_preset_tokens(&context, 35);
     }

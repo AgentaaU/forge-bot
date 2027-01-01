@@ -4,4 +4,3 @@ Follow-up {{ event }} from {{ location }}:
 Inspect the PR diff and check automatic CI build and test results for the current head. Run local builds or tests only to diagnose a CI failure on that head.
 Once clean, rebase onto the current base and squash to one commit. Recheck the diff and CI results on the final head. Only if both pass, formally approve the final head without mentions.
 Post actionable findings on a PR in a new top-level comment without mentions.
-Leave the issue open for the merge.
