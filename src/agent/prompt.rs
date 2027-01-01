@@ -391,17 +391,17 @@ mod tests {
     #[test]
     fn preset_estimate_counts_only_selected_issue_lines() {
         let mut context = AgentContext::default();
-        assert_preset_tokens(&context, 129);
+        assert_preset_tokens(&context, 91);
         context.ascension = 2;
-        assert_preset_tokens(&context, 152);
+        assert_preset_tokens(&context, 114);
 
         context.forge = Some(ForgeKind::Forgejo);
         context.title = Some("Title".into());
         context.issue_number = Some(530);
         context.humans.push("human".into());
         context.reviewer = Some("reviewer".into());
-        // A reviewer replaces the standalone ascension line. 962 fixed characters.
-        assert_preset_tokens(&context, 241);
+        // A reviewer replaces the standalone ascension line. 810 fixed characters.
+        assert_preset_tokens(&context, 203);
         let value = "測試🦀 {{ title }}\n{{ human }}".repeat(1024);
         context.repository = value.clone();
         context.title = Some(value.clone());
@@ -409,7 +409,7 @@ mod tests {
         context.humans = vec![value.clone()];
         context.reviewer = Some(value);
         context.issue_number = Some(u64::MAX);
-        assert_preset_tokens(&context, 241);
+        assert_preset_tokens(&context, 203);
     }
 
     #[test]
