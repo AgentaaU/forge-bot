@@ -296,11 +296,9 @@ validation needs work.
 
 **Every planner request includes an implementation handoff.** The planner
 posts a plan and validation steps without mentions and keeps the issue open.
-For one change, it assigns the same issue to the default agent. For
-distinct tasks, it stays assigned to the parent, records native
-dependencies and assigns ready children to the default agent. It preserves
-existing dispatches, links the plan in one new top-level comment on each
-newly assigned issue and ends the turn.
+When the issue is ready, the planner assigns it to the default agent and
+links the plan in one new top-level comment, then ends the turn. It never
+repeats an existing dispatch.
 
 For a plan you want to inspect before implementation, ask the default
 agent to plan only and stop.

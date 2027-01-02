@@ -4983,7 +4983,11 @@ async fn planner_handoff_waits_for_implementation_before_releasing_a_shared_depe
     assert_eq!(session.runs[0].success, Some(true));
     let prompt = session.runs[0].prompt.as_deref().unwrap();
     assert!(prompt.contains("Delegate only outstanding work that has not already been dispatched"));
-    assert!(prompt.contains("Dispatch each ready assignment once"));
+    assert!(prompt.contains(
+        "When ready, assign this implementation issue to shylock-bot and dispatch once in a separate top-level comment linking the plan."
+    ));
+    assert!(!prompt.contains("child issues"));
+    assert!(!prompt.contains("dependencies"));
     assert_eq!(accepted(&h.app, "issue_comment", &event).await, 0);
 
     // The plan and handoff are visible, but even an early close event cannot release #89.
