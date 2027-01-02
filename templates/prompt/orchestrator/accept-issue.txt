@@ -3,7 +3,7 @@ Resume acceptance on {{ location }}.
 
 Recheck the original request, current dependencies and required merges. Verify the integrated result against the original acceptance checks and update the parent checklist. Post checks without mentions and close this parent only after acceptance. Report failed closure here and leave the issue open.
 For each distinct gap, keep this parent open and create a child issue with acceptance checks.
-Add an issue as a native dependency only if you created it during this call. Make this parent depend on every new child and each new child depend on its prerequisites among the new children. Preserve existing dependencies and use ordinary links for other issues.
+Add an issue as a native dependency only if you created it during this call. Make each child depend on its direct prerequisites and this parent on the final outcomes only (new children no other new child depends on). Preserve existing dependencies and use ordinary links for other issues.
 Preserve existing handoffs. Choose one agent for each ready fix.
 - @{{ default_login }}{{ option }} (default) for simple, direct work or when no specialist fits.
 - @{{ planner_login }}{{ option }} (planner) for medium tasks that need a plan and validation steps. The planner is responsible for completing the whole task.

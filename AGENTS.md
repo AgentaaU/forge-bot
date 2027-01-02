@@ -56,8 +56,9 @@ in the CLI and API adapters.
 Manage the workflow entirely through the forge's issues and native issue
 dependencies. Keep no additional implicit workflow state. Record requests,
 plans, results and blockers on the relevant issues. Use one issue per
-distinct task. The parent depends on every child and each child depends
-on its prerequisites. Orchestrators and Navigator may add only issues
+distinct task. Each child depends on its direct prerequisites. The parent
+depends directly only on final outcomes, reaching all other children through
+those outcomes. Orchestrators and Navigator may add only issues
 created for the current call as dependencies. Preserve existing dependencies
 and use ordinary links for other issues. Keep the parent assigned to the
 coordinator.

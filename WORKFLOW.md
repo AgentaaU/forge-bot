@@ -45,9 +45,11 @@ that person in the reply. The agent posts each result directly, even when
    distinct task. Record native dependencies before dispatch. Orchestrators
    and Navigator may add only issues created for the current call. Preserve
    existing dependencies and use ordinary links to reference other issues.
-   For example, an orchestrator that creates #11 and #12 for parent #10
-   makes #10 depend on both. If #12 needs #11, make #12 depend on #11.
-   Cite a related earlier issue #9 in the plan with an ordinary link.
+   Make each child depend on its direct prerequisites and the parent
+   depend on the final outcomes only. For example, if #12 needs #11 and
+   #13 is independent, parent #10 depends on #12 and #13. Only #12 needs
+   a link to #11. Cite a related earlier issue #9 in the plan with an
+   ordinary link.
 2. Assign each ready issue to one agent. Check the conversation for an
    existing dispatch. Post a short top-level comment there mentioning
    only the recipient and linking the task or plan. End the turn after
@@ -67,6 +69,14 @@ that person in the reply. The agent posts each result directly, even when
 A signed issue close wakes the queue. It reads the issue, dependents,
 assignments and prerequisites again. An authorized request to the sole
 coordinator must be visible in the open parent issue or its comments.
+For an orchestrator, the queue starts with the direct children of the plan.
+It follows native dependencies the orchestrator recorded between its new
+tasks before assigning them. Links added after assignment do not extend the
+outer plan, even when the same account coordinates a nested plan. A shared
+task counts once. External prerequisites still block their dependents but are
+not dispatched as children. Existing plans with direct links to all tasks
+need no edits.
+
 For orchestrator parents the queue uses that account to assign each newly
 ready child to the default agent, confirm the assignment and post one
 top-level handoff linking the parent. Normal comment delivery checks the
@@ -358,7 +368,7 @@ Choose an orchestrator for large, long-running tasks that need subagents.
 
 | Where | What happens |
 | --- | --- |
-| Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates one child issue per distinct new outcome and records dependencies on those children and between them. |
+| Parent | The orchestrator maintains the plan, acceptance checks and checklist. It creates one child issue per distinct outcome and links only the final outcomes directly to the parent. |
 | Ready child | The orchestrator assigns and dispatches the initially ready children. The queue dispatches later children to the default agent as prerequisites and required merges are verified. |
 | Child's PR | The worker records validation on the PR and requests review on each new head when configured. |
 | Child result | The assignee posts checks and links. Verified closure unblocks the next task. |

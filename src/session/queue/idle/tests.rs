@@ -10,6 +10,7 @@ struct Forge {
     comments: Mutex<Vec<ForgeMessage>>,
     owner: Mutex<String>,
     child: Mutex<Option<Issue>>,
+    indirect: Mutex<Option<Issue>>,
     closed: AtomicBool,
     uncertain: AtomicBool,
     fail_read: AtomicBool,
@@ -50,6 +51,9 @@ impl ForgeApi for Forge {
         if m.number == Some(2) {
             return Ok(self.child.lock().unwrap().clone());
         }
+        if m.number == Some(3) {
+            return Ok(self.indirect.lock().unwrap().clone());
+        }
         let owner = self.owner.lock().unwrap().clone();
         Ok(Some(Issue {
             number: m.number.unwrap(),
@@ -85,10 +89,27 @@ impl ForgeApi for Forge {
         Ok(Some((issue, self.issue_comments(m).await?)))
     }
     async fn issues_for(&self, m: &ForgeMessage, relation: Issues) -> Result<Vec<Issue>> {
-        if matches!(relation, Issues::Dependencies) && m.number == Some(1) {
-            return Ok(self.child.lock().unwrap().clone().into_iter().collect());
+        match (relation, m.number) {
+            (Issues::Dependencies, Some(1)) => {
+                Ok(self.child.lock().unwrap().clone().into_iter().collect())
+            }
+            (Issues::Dependencies, Some(2)) => {
+                Ok(self.indirect.lock().unwrap().clone().into_iter().collect())
+            }
+            _ => Ok(vec![]),
         }
-        Ok(vec![])
+    }
+    async fn task_prerequisites(&self, m: &ForgeMessage, _: &str) -> Result<HashSet<u64>> {
+        assert_eq!(m.number, Some(2));
+        Ok(HashSet::from([3]))
+    }
+    async fn conversation(&self, m: &ForgeMessage) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .issue_comments(m)
+            .await?
+            .into_iter()
+            .map(|c| (c.author, c.body))
+            .collect())
     }
     async fn issue_comments(&self, m: &ForgeMessage) -> Result<Vec<IssueComment>> {
         if let Some(race) = self.race.lock().unwrap().take() {
@@ -474,6 +495,71 @@ async fn planner_reconciles_before_reminding_and_open_child_is_independent() {
             .unwrap()
             .contains("Closed dependencies [2]")
     );
+}
+
+#[tokio::test]
+async fn indirect_blockers_prevent_the_first_orchestrator_reminder() {
+    check_indirect_blockers(false).await;
+}
+
+#[tokio::test]
+async fn indirect_blockers_prevent_delivery_of_a_stale_orchestrator_reminder() {
+    check_indirect_blockers(true).await;
+}
+
+async fn check_indirect_blockers(already_posted: bool) {
+    for reopened in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, api) = setup(dir.path());
+        for (login, role) in [
+            ("lead", UserRole::Orchestrator),
+            ("plan", UserRole::Planner),
+        ] {
+            let mut user = config.users["shylock-reviewer"].clone();
+            user.role = role;
+            config.users.insert(login.into(), user);
+        }
+        *api.owner.lock().unwrap() = "lead".into();
+        let d = start(&config, &api);
+        let parent = api.add(message("o/r"), "alice", "@lead coordinate");
+        let t = run(&d, parent.clone()).await;
+        if already_posted {
+            d.check_idle(t + 60000).await.unwrap();
+            assert_eq!(api.reminders().len(), 1);
+        }
+        let mut child = api.issue(&parent).await.unwrap().unwrap();
+        child.author = "lead".into();
+        child.assignees = vec!["worker".into()];
+        child.number = 2;
+        child.closed = true;
+        *api.child.lock().unwrap() = Some(child.clone());
+        child.number = 3;
+        child.closed = !reopened;
+        *api.indirect.lock().unwrap() = Some(child);
+        let mut task = message("o/r");
+        task.number = Some(3);
+        api.add(task.clone(), "lead", "@worker implement");
+        if !reopened {
+            api.add(task, "worker", "Implementation PR: #7");
+        }
+        if already_posted {
+            submit(&d, api.reminders()[0].clone())
+                .await
+                .unwrap()
+                .unwrap();
+            wait_for_drain(&d.inner.sessions).await;
+        } else {
+            d.check_idle(t + 60000).await.unwrap();
+            assert!(api.reminders().is_empty());
+        }
+        assert_eq!(
+            d.session(&SessionStore::key(&parent, Some("lead")))
+                .unwrap()
+                .runs
+                .len(),
+            1
+        );
+    }
 }
 
 fn pull(api: &Forge) -> ForgeMessage {

@@ -76,7 +76,7 @@ impl Inner {
             return Ok(());
         };
         let api = self.api_for(Some(&self.identities.default_user().id));
-        for parent in api.issues_for(&task, Issues::Dependents).await? {
+        for parent in self.upstream(api.as_ref(), &task, true).await? {
             if !parent.closed
                 && let Some(message) = self.issue_message(repo, parent.number)
             {

@@ -717,6 +717,31 @@ fn original_comment(event: &Value, author: &str, body: &str) -> bool {
 pub struct IssueTimeline(Vec<Value>);
 
 impl IssueTimeline {
+    /// Links made while preparing a task belong to the enclosing plan.
+    /// Work linked after assignment belongs to the assignee's own plan,
+    /// even if an orchestrator delegated to the same account.
+    pub(crate) fn task_prerequisites(&self, repo: &str, owner: &str) -> HashSet<u64> {
+        let mut preparing = true;
+        let mut links = HashSet::new();
+        for event in &self.0 {
+            match event["type"].as_str() {
+                Some("assignees" | "assignee") => preparing = false,
+                Some("add_dependency" | "remove_dependency") => {
+                    let Some(number) = dependency_number(repo, event) else {
+                        continue;
+                    };
+                    if preparing && event["type"] == "add_dependency" && authored_by(event, owner) {
+                        links.insert(number);
+                    } else {
+                        links.remove(&number);
+                    }
+                }
+                _ => {}
+            }
+        }
+        links
+    }
+
     fn after_assignment(&self, caller: &str, worker: &str) -> Option<&[Value]> {
         for (i, event) in self.0.iter().enumerate().rev() {
             match event["type"].as_str() {

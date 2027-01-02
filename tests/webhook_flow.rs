@@ -890,6 +890,14 @@ impl Workflow {
     }
 
     async fn start() -> (Self, String, tokio::task::JoinHandle<()>) {
+        fn relation(s: &Value, issue: &Value) -> Value {
+            let mut row = issue.clone();
+            if s["partial_relations"] == true {
+                row["user"] = Value::Null;
+                row["body"] = Value::Null;
+            }
+            row
+        }
         use axum::extract::{Path, Query, State};
         type Params = Query<std::collections::HashMap<String, String>>;
         let mut state = json!({"issues":{}, "comments":{}, "timeline":{}, "deps":{"1":[2,3],"2":[],"3":[2]},
@@ -1130,7 +1138,7 @@ impl Workflow {
                                 .as_array()
                                 .unwrap()
                                 .iter()
-                                .map(|id| s["issues"][id.to_string()].clone())
+                                .map(|id| relation(&s, &s["issues"][id.to_string()]))
                                 .collect::<Vec<_>>(),
                         ))
                     }).post(|State(db): State<Self>, Path(n): Path<String>, Json(body): Json<Value>| async move {
@@ -1158,7 +1166,7 @@ impl Workflow {
                                 .unwrap()
                                 .iter()
                                 .filter(|(_, v)| v.as_array().unwrap().contains(&json!(n)))
-                                .map(|(k, _)| s["issues"][k].clone())
+                                .map(|(k, _)| relation(&s, &s["issues"][k]))
                                 .collect::<Vec<_>>(),
                         ))
                     }),
@@ -5905,8 +5913,138 @@ async fn workflow_specialist_prerequisites_do_not_start_acceptance() {
     }
 }
 
+fn plan_task(s: &mut Value, number: u64, dependencies: &[u64]) {
+    add_workflow_issue(s, number, dependencies);
+    let task = &mut s["issues"][number.to_string()];
+    task["user"]["login"] = json!("lead-bot");
+    task["body"] = json!(format!("Task {number}"));
+    let links: Vec<_> = dependencies
+        .iter()
+        .map(|&n| dependency_event("lead-bot", n))
+        .collect();
+    s["timeline"][number.to_string()] = json!([links]);
+}
+
+#[tokio::test]
+async fn workflow_root_only_chain_requires_an_owned_path_and_rechecks_it_before_delivery() {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = workflow_harness(dir.path(), &base, false);
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["1"] = json!([5, 6]);
+        plan_task(&mut s, 5, &[4]);
+        plan_task(&mut s, 4, &[3]);
+        plan_task(&mut s, 3, &[2]);
+        plan_task(&mut s, 2, &[]);
+        s["partial_relations"] = json!(true);
+        s["issues"]["2"]["assignees"] = json!([{"login":"shylock-bot"}]);
+        // External work, a link added by a different coordinator and a
+        // task created by another author are blockers, not assignments.
+        plan_task(&mut s, 6, &[7, 8, 9]);
+        add_workflow_issue(&mut s, 7, &[2]);
+        plan_task(&mut s, 8, &[2]);
+        s["timeline"]["6"][0][1] = dependency_event("other", 8);
+        plan_task(&mut s, 9, &[2]);
+        s["issues"]["9"]["user"]["login"] = json!("other");
+    }
+    let first = review_event(
+        102,
+        2,
+        "lead-bot",
+        "@shylock-bot Implement and validate this issue using its scope and checks. See #1.",
+    );
+    assert_eq!(accepted(&h.app, "issue_comment", &first).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(db.0.lock().unwrap()["closed"], json!(["2"]));
+    closed_event(&h, 2).await;
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!(["3"]));
+    let next = db.handoff_event(3);
+    // A sibling assigned to the same coordinator is not the parent.
+    {
+        let mut s = db.0.lock().unwrap();
+        s["deps"]["5"] = json!([]);
+        s["issues"]["4"]["assignees"] = json!([{"login":"lead-bot"}]);
+    }
+    assert_eq!(accepted(&h.app, "issue_comment", &next).await, 1);
+    assert_idle(&h).await;
+    assert_eq!(db.0.lock().unwrap()["closed"], json!(["2"]));
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_root_only_nested_plan_retains_its_own_authority() {
+    check_nested_handoff(false).await;
+}
+
+#[tokio::test]
+async fn workflow_root_only_nested_handoff_rejects_a_relinked_branch() {
+    check_nested_handoff(true).await;
+}
+
+async fn check_nested_handoff(relink: bool) {
+    let (db, base, server) = Workflow::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = specialist_harness(dir.path(), &base, UserRole::Planner);
+    let body = "@lead-bot --ascension=+1 Coordinate this child for #1.";
+    {
+        let mut s = db.0.lock().unwrap();
+        // Outer: 1 -> 2 -> 3. Inner: 3 -> 4 -> 5 -> 6. Both coordinators
+        // use the same login; only the inner one can release 5.
+        s["deps"]["1"] = json!([2]);
+        plan_task(&mut s, 2, &[3]);
+        plan_task(&mut s, 3, &[4]);
+        plan_task(&mut s, 4, &[5]);
+        plan_task(&mut s, 5, &[6]);
+        plan_task(&mut s, 6, &[]);
+        s["issues"]["3"]["assignees"] = json!([{"login":"lead-bot"}]);
+        s["comments"]["3"] = json!([{"user":{"login":"lead-bot"},"body":body}]);
+        s["timeline"]["3"] = json!([[
+            {"type":"assignees","assignee":{"login":"lead-bot"},"removed_assignee":false},
+            {"type":"comment","user":{"login":"lead-bot"},"body":body},
+            dependency_event("lead-bot", 4)
+        ]]);
+        s["issues"]["6"]["state"] = json!("closed");
+        s["issues"]["1"]["state"] = json!("closed");
+    }
+    closed_event(&h, 6).await;
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!([]));
+    db.0.lock().unwrap()["issues"]["1"]["state"] = json!("open");
+    closed_event(&h, 6).await;
+    let event = db.child_handoff_event(3, 5);
+    assert!(event.contains("--ascension=+1"));
+    assert_eq!(db.0.lock().unwrap()["assigned"], json!(["5"]));
+    if relink {
+        // The path and assignees are unchanged, but #4 is now a prerequisite
+        // of #3 rather than a branch that the coordinator may dispatch.
+        let mut s = db.0.lock().unwrap();
+        let mut removed = dependency_event("other", 4);
+        removed["type"] = json!("remove_dependency");
+        s["timeline"]["3"][0]
+            .as_array_mut()
+            .unwrap()
+            .extend([removed, dependency_event("other", 4)]);
+    }
+    assert_eq!(accepted(&h.app, "issue_comment", &event).await, 1);
+    assert_idle(&h).await;
+    let worker = h
+        .sessions
+        .get("user:default:forgejo:shylock/forge-bot:issue:5");
+    assert_eq!(worker.map_or(0, |s| s.runs.len()), usize::from(!relink));
+    server.abort();
+}
+
+#[tokio::test]
+async fn workflow_root_only_diamond_releases_each_task_once_across_restart() {
+    check_workflow_diamond(true).await;
+}
+
 #[tokio::test]
 async fn workflow_one_worker_releases_diamond_and_accepts_only_verified_completion() {
+    check_workflow_diamond(false).await;
+}
+
+async fn check_workflow_diamond(root_only: bool) {
     let (db, base, server) = Workflow::start().await;
     let dir = tempfile::tempdir().unwrap();
     let parent = "user:lead-bot:forgejo:shylock/forge-bot:issue:1";
@@ -5925,12 +6063,19 @@ async fn workflow_one_worker_releases_diamond_and_accepts_only_verified_completi
     {
         let mut s = db.0.lock().unwrap();
         s["issues"]["1"]["body"] = json!("@lead-bot --model=parent --ascension=-2 coordinate");
-        for n in [4, 5] {
-            s["issues"][n.to_string()] = s["issues"]["3"].clone();
-            s["issues"][n.to_string()]["number"] = json!(n);
-            s["comments"][n.to_string()] = json!([]);
+        if root_only {
+            s["deps"]["1"] = json!([5]);
+            plan_task(&mut s, 2, &[]);
+            plan_task(&mut s, 3, &[2]);
+            plan_task(&mut s, 4, &[2]);
+            plan_task(&mut s, 5, &[3, 4]);
+            s["issues"]["2"]["assignees"] = json!([{"login":"shylock-bot"}]);
+            s["partial_relations"] = json!(true);
+        } else {
+            s["deps"]["1"] = json!([2, 3, 4, 5]);
+            add_workflow_issue(&mut s, 4, &[2]);
+            add_workflow_issue(&mut s, 5, &[3, 4]);
         }
-        s["deps"] = json!({"1":[2,3,4,5],"2":[],"3":[2],"4":[2],"5":[3,4]});
         s["lose_handoff"] = json!(true);
     }
     let h = start();
@@ -5940,6 +6085,8 @@ async fn workflow_one_worker_releases_diamond_and_accepts_only_verified_completi
     closed_event(&h, 2).await;
     closed_event(&h, 2).await;
     assert!(h.sessions.list().is_empty());
+    db.handoff_event(3);
+    db.handoff_event(4);
     drop(h);
     let h = start();
     poll(&h).tick().await.unwrap();
@@ -5965,7 +6112,9 @@ async fn workflow_one_worker_releases_diamond_and_accepts_only_verified_completi
     assert_eq!(h.sessions.list().len(), 3);
     {
         let mut s = db.0.lock().unwrap();
-        reviewed_task(&mut s, 5);
+        // The parent must still verify an indirect prerequisite after all
+        // its direct dependencies have closed.
+        reviewed_task(&mut s, if root_only { 2 } else { 5 });
         s["pr"]["merged"] = json!(false);
         s["issues"]["5"]["state"] = json!("closed");
     }
@@ -5973,6 +6122,14 @@ async fn workflow_one_worker_releases_diamond_and_accepts_only_verified_completi
     assert!(h.sessions.get(parent).is_none());
     assert_eq!(db.0.lock().unwrap()["comments"]["1"], json!([]));
     db.0.lock().unwrap()["pr"]["merged"] = json!(true);
+    if root_only {
+        // A partial relation row must not turn a failed author lookup into
+        // permission to skip the branch at acceptance.
+        db.0.lock().unwrap()["unreadable_issue"] = json!("3");
+        closed_event(&h, 5).await;
+        assert!(h.sessions.get(parent).is_none());
+        db.0.lock().unwrap()["unreadable_issue"] = Value::Null;
+    }
     poll(&h).tick().await.unwrap();
     assert_idle(&h).await;
     closed_event(&h, 5).await;

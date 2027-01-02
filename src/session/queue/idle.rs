@@ -200,7 +200,7 @@ impl Inner {
         if !transport.is_pull_request
             && self.requester_role(transport) == Some(UserRole::Orchestrator)
             && !self.has_coordination_parent(
-                &api.issues_for(transport, Issues::Dependents).await?,
+                &self.coordination_parents(api.as_ref(), transport).await?,
                 transport,
                 None,
             )
@@ -311,6 +311,27 @@ impl Candidate {
         })
     }
 
+    async fn dependencies_ready(
+        &self,
+        inner: &Inner,
+        target: &UserRuntime,
+        mut dependencies: Vec<Issue>,
+    ) -> Result<bool> {
+        let m = &self.request;
+        if target.role == UserRole::Orchestrator {
+            inner
+                .expand_children(
+                    inner.api_for(Some(&target.id)).as_ref(),
+                    m,
+                    &target.login,
+                    &mut dependencies,
+                    &[],
+                )
+                .await?;
+        }
+        inner.prerequisites_met(&m.repository, &dependencies).await
+    }
+
     async fn actionable(
         &self,
         inner: &Inner,
@@ -328,7 +349,7 @@ impl Candidate {
         if !m.is_pull_request {
             if inner.requester_role(m) == Some(UserRole::Orchestrator)
                 && !inner.has_coordination_parent(
-                    &api.issues_for(m, Issues::Dependents).await?,
+                    &inner.coordination_parents(api.as_ref(), m).await?,
                     m,
                     None,
                 )
@@ -351,10 +372,7 @@ impl Candidate {
                     return Ok(false);
                 }
             }
-            if !inner
-                .prerequisites_met(&m.repository, &dependencies)
-                .await?
-            {
+            if !self.dependencies_ready(inner, target, dependencies).await? {
                 return Ok(false);
             }
             if let Some(pr) = comments
@@ -637,7 +655,7 @@ impl Dispatcher {
             && !m.is_pull_request
             && sender.is_some_and(|s| s.role == UserRole::Orchestrator)
             && !inner.has_coordination_parent(
-                &api.issues_for(&item, Issues::Dependents).await?,
+                &inner.coordination_parents(api.as_ref(), &item).await?,
                 &item,
                 None,
             )
@@ -663,11 +681,13 @@ impl Dispatcher {
         // Recheck the forge after all other I/O, then compare the original
         // receipt and queue snapshot before reserving a single side effect.
         if (!m.is_pull_request
-            && api
-                .issues_for(&item, Issues::Dependencies)
-                .await?
-                .iter()
-                .any(|dependency| !dependency.closed))
+            && !c
+                .dependencies_ready(
+                    inner,
+                    target,
+                    api.issues_for(&item, Issues::Dependencies).await?,
+                )
+                .await?)
             || !api
                 .idle_snapshot(m, c.reviewer(target))
                 .await?

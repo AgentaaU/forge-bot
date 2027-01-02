@@ -27,8 +27,8 @@ No agent runs after approval.
 ## What the proof assumes
 
 - Planning produces a fixed finite acyclic graph. The root is the initial
-  issue and depends on every other issue in this request. A single task can
-  be its own root. New work, changed dependencies and reopens need a new
+  issue and reaches every other issue through one or more dependency edges.
+  A single task can be its own root. New work, changed dependencies and reopens need a new
   analysis from a stable plan.
 - At least one worker is available. Only a running job occupies a slot.
   A handoff releases the slot even when the next turn belongs to a reviewer

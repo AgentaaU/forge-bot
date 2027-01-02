@@ -33,7 +33,7 @@ impl Inner {
             .await?
             .is_some_and(|issue| !issue.closed && issue.assigned_to(&owner.login))
             && self.has_coordination_parent(
-                &api.issues_for(message, Issues::Dependents).await?,
+                &self.coordination_parents(api.as_ref(), message).await?,
                 message,
                 Some(&message.body),
             ))
@@ -428,7 +428,7 @@ impl Inner {
             // Apply the same parent check as live assignment delivery.
             let parents = match &parents {
                 Some(issues) => issues,
-                None => parents.insert(api.issues_for(task, Issues::Dependents).await?),
+                None => parents.insert(self.coordination_parents(api.as_ref(), task).await?),
             };
             let same_account = owner.login.eq_ignore_ascii_case(author);
             if !self.has_coordination_parent(
@@ -540,7 +540,7 @@ impl Inner {
         if links.is_none() && !direct {
             return Ok(None);
         }
-        let (children, prerequisites): (Vec<_>, Vec<_>) =
+        let (mut children, prerequisites): (Vec<_>, Vec<_>) =
             dependencies.into_iter().partition(|issue| {
                 !legacy_waits.contains(&issue.number)
                     && links
@@ -568,6 +568,16 @@ impl Inner {
             .await?
         {
             return Ok(None);
+        }
+        if owner.role == UserRole::Orchestrator {
+            self.expand_children(
+                api.as_ref(),
+                task,
+                &owner.login,
+                &mut children,
+                &prerequisites,
+            )
+            .await?;
         }
         Ok(Some(Plan {
             children,
@@ -800,7 +810,7 @@ impl Inner {
         Ok(())
     }
 
-    async fn handoff_authority(
+    pub(super) async fn handoff_authority(
         &self,
         parent: &ForgeMessage,
         owner: &UserRuntime,

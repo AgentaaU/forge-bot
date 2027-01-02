@@ -11,6 +11,7 @@ use crate::identity::UserRuntime;
 use crate::location::ForgeKind;
 use crate::session::status::dependencies::{Graph, Unavailable};
 
+mod graph;
 mod handoff;
 mod sequential;
 
@@ -263,11 +264,7 @@ impl Dispatcher {
             return Ok(());
         }
         let mut parents = Vec::new();
-        for dependent in self
-            .reader()
-            .issues_for(message, Issues::Dependents)
-            .await?
-        {
+        for dependent in self.inner.upstream(self.reader(), message, true).await? {
             if dependent.closed {
                 continue;
             }
@@ -280,7 +277,7 @@ impl Dispatcher {
                     .inner
                     .issue_message(&message.repository, dependent.number)
                 {
-                    parents.extend(self.reader().issues_for(&task, Issues::Dependents).await?);
+                    parents.extend(self.inner.upstream(self.reader(), &task, true).await?);
                 }
             } else {
                 parents.push(dependent);
@@ -1269,7 +1266,9 @@ impl Inner {
         let same_account = user.login.eq_ignore_ascii_case(&job.message.author);
         if self.requester_role(&job.message) == Some(UserRole::Orchestrator)
             && !self.has_coordination_parent(
-                &api.issues_for(&job.message, Issues::Dependents).await?,
+                &self
+                    .coordination_parents(api.as_ref(), &job.message)
+                    .await?,
                 &job.message,
                 same_account.then_some(job.message.body.as_str()),
             )

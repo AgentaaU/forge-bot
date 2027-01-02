@@ -208,6 +208,13 @@ pub trait ForgeApi: Send + Sync {
     async fn issue_timeline(&self, _message: &ForgeMessage) -> Result<IssueTimeline> {
         Err(BotError::ForgeApi("issue timeline unavailable".into()))
     }
+    /// Prerequisites linked by the coordinator before delegating the task.
+    async fn task_prerequisites(&self, task: &ForgeMessage, owner: &str) -> Result<HashSet<u64>> {
+        Ok(self
+            .issue_timeline(task)
+            .await?
+            .task_prerequisites(&task.repository, owner))
+    }
     /// Links added by this assignee after the first verified handoff in the
     /// current assignment. None means no matching handoff. An empty set
     /// means a handoff exists but there are no nested links yet.

@@ -18,7 +18,7 @@ structure Plan (n : Nat) where
   root : Fin n
   task : Fin n → Task
   needs : Fin n → Fin n → Prop
-  covers : ∀ i, i ≠ root → needs root i
+  covers : ∀ i, i ≠ root → Relation.TransGen needs root i
   acyclic : WellFounded (fun j i => needs i j)
   workers : Nat
   positive : 0 < workers
@@ -295,15 +295,22 @@ theorem Run.prerequisites (r : Run w) (started : r.atTime t i ≠ .waiting) :
       · exact ih waiting
     exact fun j dep => r.staysClosed (Nat.le_succ t) (ready j dep)
 
-/-- The initial call cannot finish early. The coordination issue covers
-every child, including those that also depend on one another. -/
+/-- Closure of a direct prerequisite implies closure along its entire path. -/
+theorem Run.pathClosed (r : Run w) (started : r.atTime t i ≠ .waiting)
+    {j : Fin n} (path : Relation.TransGen w.needs i j) : r.atTime t j = .closed := by
+  induction path with
+  | single edge => exact r.prerequisites started _ edge
+  | tail _ edge ih => exact r.prerequisites (by simp [ih]) _ edge
+
+/-- The initial call cannot finish early, even with only direct links to
+final outcomes. -/
 theorem rootClosedIff (r : Run w) (t : Nat) :
     r.atTime t w.root = .closed ↔ AllClosed (r.atTime t) := by
   constructor
   · intro done j
     by_cases e : j = w.root
     · rwa [e]
-    · exact r.prerequisites (by simp [done]) j (w.covers j e)
+    · exact r.pathClosed (by simp [done]) (w.covers j e)
   · exact fun all => all w.root
 
 /-- Once all agents have exited for good, the only possible outstanding
@@ -334,7 +341,7 @@ theorem afterLastExit (fair : Fair r) (exited : ∀ u ≥ t, Idle (r.atTime u)) 
 It could not even have started with a pending child. -/
 theorem childrenClosedAfterExit (fair : Fair r) (exited : ∀ u ≥ t, Idle (r.atTime u))
     (child : i ≠ w.root) : r.atTime t i = .closed := by
-  apply r.prerequisites _ i (w.covers i child)
+  apply r.pathClosed _ (w.covers i child)
   rcases afterLastExit fair exited w.root with h | h | h <;> simp [h]
 
 theorem noPendingAfterExit (fair : Fair r) (exited : ∀ u ≥ t, Idle (r.atTime u))
@@ -383,7 +390,7 @@ def plan : Plan 1 where
   root := 0
   task := fun _ => .implement 0
   needs := fun _ _ => False
-  covers := fun i ne => ne (Subsingleton.elim i 0)
+  covers := fun i ne => False.elim (ne (Subsingleton.elim i 0))
   acyclic := ⟨fun i => .intro i (fun _ dep => False.elim dep)⟩
   workers := 1
   positive := by decide

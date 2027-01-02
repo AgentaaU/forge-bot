@@ -362,12 +362,11 @@ to the default agent and links the plan in a single handoff per issue.
 
 For dependent tasks, mention `@forge-orchestrator` on a separate parent.
 The coordinator keeps that issue assigned to itself and makes it depend
-on the child issues. Each child describes a complete outcome and its
-acceptance checks. The orchestrator adds only children it creates during
-the current call as dependencies, including prerequisites between those
-children. It uses ordinary links for other issues. The coordinator
-assigns each ready outcome to one agent, dispatches once and ends the turn.
-The assignee decides how to complete it.
+only on final outcomes. Each child describes a complete outcome and its
+acceptance checks and depends on its direct prerequisites. The orchestrator
+adds only issues created during this call as dependencies and uses ordinary
+links for other issues. The coordinator assigns each ready outcome to one agent,
+dispatches once and ends the turn. The assignee decides how to complete it.
 
 Agents post initial results and checks directly, without mentions. The assignee
 closes verified tasks without a PR. For tasks delivered by a PR, put
